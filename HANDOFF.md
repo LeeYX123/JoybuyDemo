@@ -2,6 +2,46 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+## 0pj. 商家端【商品上架中心】商品卡显示真实商品图（2026-11-29，✅ 完成，未部署）
+
+**任务**：商家端商品卡原为静态稿 `art()` 的 8 款内联 SVG（headphones/watch/…，与真实商品无关），要求改显示商品真实图；无图回退原 SVG，桌面 + 手机 390 都不破版。
+
+**方案（复用既有解析，不新造）**：
+- 取图解析复用 `merchant_ops.views_catalog._primary_images(spu_ids)`，新增 `prefer_variant=True`：原 `media_usage` 查询不变（每 SPU 第一张主图），再**一次** `media_variant` 批量查询（`asset_id IN (...)`，整页一次），偏好 `card/WebP(640px) → card/AVIF → thumb/WebP → thumb/AVIF → 原图`。派生图数据源 `media.MediaVariant`（1,135,752 行全 READY，随机抽 300 个 card/WebP 文件全部存在）。
+- `MerchantCatalogProductsView`（`/merchant/catalog/products`）与 `MerchantListingsView`（`/merchant/listings`）item 新增 `image_url`（无图空串）；`_listing_payload` 旧 `image` 字段保留兼容。`q`/分页/筛选/排序语义未动。
+- 前端 `api.js buildProductRow` 把 `image_url` 写入 `products[i][5]`；`base-3.js` 新增 `productThumb(p)`（有图 `<img loading="lazy" decoding="async">`，无图 `art(p[4])`），`catalogue()` 卡片与 `productDetail()` 弹窗改用；`boot.css` 仅加图片填充规则（容器尺寸不变）。
+
+**改动文件**：`backend/merchant_ops/views_catalog.py`、`backend/merchant_ops/views_merchant_catalog.py`、`backend/merchant_ops/tests/test_merchant_modules.py`（新增 1 例覆盖 card 派生图/无图空串）、`merchant-web/src/folio/api.js`、`merchant-web/src/folio/base-3.js`、`merchant-web/src/folio/boot.css`。
+
+**SQL 增量与耗时（dev，merchant pk=11，DRF view + CaptureQueriesContext，5 次热跑）**：
+| 接口 page_size=8 | 前 SQL | 后 SQL | 前耗时 | 后耗时 |
+|---|---|---|---|---|
+| `/merchant/catalog/products` | 5 | 6 | 12.9–15.8ms | 14.8–16.3ms |
+| `/merchant/listings` | 4 | 5 | 10.9–14.2ms | 12.2–13.5ms |
+固定 +1 条批量 IN 查询，无 N+1；耗时同量级未回退。
+
+**验证矩阵（dev，真实商家会话：买家 `123456789@joybuy.com` → 购物端【切换商家端】，店铺「电子星星」）**：
+| 项 | 结果 |
+|---|---|
+| 桌面 1280 `/catalog` 首屏 8 卡 | 8/8 `<img>`，`naturalWidth=640`，`/media/.../derived/card/*.webp` 全部 200 image/webp；卡容器 185×184 不变 |
+| 手机 390 `mobile.html?p=/catalog` | 8/8 真实图，容器 164×164，`scrollWidth=375` 无横向溢出 |
+| 商品详情弹窗 | 真实图 640px，容器 409×320，无 SVG |
+| 无图回退 | 搜 “Addis Rectangular” 命中 3 件；`Addis Rectangular Washing Up Bowl - Metallic Grey` 无图 → SVG，容器 185×184 |
+| 商城 PDP 对比 | SPU `e6c123da-4f1f-4364-9d74-d0647827997f` PDP 首图 `/media/products/original/11/30/1130c757...jpg`，DB 映射到商家卡 `card/6d/bb/6dbba318...webp`，同一源图 |
+| 资源/console | 45 条资源 0 条 ≥400；`/media/` 9 条全 200；运行时 error/unhandledrejection 0；无 boot error |
+| 后端单测 | `DJANGO_DATABASE_ENGINE=sqlite DJANGO_CACHE_BACKEND=locmem manage.py test merchant_ops.tests.test_merchant_modules merchant_ops.tests.test_merchant_localization` → **47/47 OK** |
+| ruff / check | 3 个改动 py 文件 ruff 全过；`manage.py check` 0 issue |
+| `merchant-web npm run build` | exit 0（✓ built） |
+
+**坑（务必记住）**：
+1. dev 后端是 `runserver --noreload` 且当时**两个进程**同时占 8000；改完必须全杀再启，否则浏览器测到旧代码（本次首轮接口没有 `image_url` 就是这个）。
+2. `catalog.models.Spu.image_urls` 在 dev 几乎全空，真实图只能走 `media_usage`/`media_variant`；不要从 `image_urls` 找图。
+3. 只改最终生效的 folio 代码（桌面 base-3 的 `catalogue`/`productDetail`；base-4 当前是手机壳 IIFE，不含 catalogue）。folio 不要跑 prettier。
+4. 图片 URL 为站内 `/media/...`；vite 已代理 `/media` 到 8000，生产由 Nginx/Spaces 反代。
+
+**产物**：`var/merchant_thumbs_20261129/`（README、`verification.json`、桌面/手机截图）。
+**提交**：独立 `GIT_INDEX_FILE` 路径限定 commit（仅 `backend/merchant_ops/**`、`merchant-web/src/folio/**`、`HANDOFF.md`），**未部署**。
+
 ## 0pi. 管理端「商家商品管理」/listings 慢：三段诊断 + SQL 修复（2026-11-29，✅ 已上产线，commit `70fda3a`）
 
 - **用户报障**：管理端 `127.0.0.1:5173/listings`（`admin-web/src/views/MerchantListingsView.vue` → `GET /api/v1/admin/merchant-listings`）打开还是很慢；要求先分清「SQL 慢」还是「页面/数据加载慢」。

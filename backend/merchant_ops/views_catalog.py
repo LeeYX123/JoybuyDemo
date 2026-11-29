@@ -27,7 +27,7 @@ from catalog.models import (
     SpuTranslation,
     SpuVideo,
 )
-from media.models import MediaUsage
+from media.models import MediaUsage, MediaVariant
 from media.storage import media_url
 from merchant_ops.api_utils import (
     OpsAPIView,
@@ -55,8 +55,23 @@ def _category_payload(category: LocalCategory | None) -> dict | None:
     }
 
 
-def _primary_images(spu_ids) -> dict:
-    """批量取商品主图：优先主图角色，其次任意排序最小的图片。"""
+# 派生图偏好顺序：卡片用 card/WebP（640px），其次 card/AVIF、thumb/WebP、thumb/AVIF。
+# 数据由 media.variants 生成（全部 READY）；取不到再回退原图。
+_CARD_VARIANT_RANK = {
+    ("card", "WEBP"): 0,
+    ("card", "AVIF"): 1,
+    ("thumb", "WEBP"): 2,
+    ("thumb", "AVIF"): 3,
+}
+
+
+def _primary_images(spu_ids, *, prefer_variant: bool = False) -> dict:
+    """批量取商品主图：优先主图角色，其次任意排序最小的图片。
+
+    ``prefer_variant=True`` 时优先返回 ``media_variant`` 里的小图
+    （card 640px → thumb 320px，WebP 优先），没有派生图再回退原图。
+    派生图用一次 ``IN`` 批量取，整页只多 1 条 SQL，绝不逐商品查。
+    """
 
     if not spu_ids:
         return {}
@@ -69,8 +84,33 @@ def _primary_images(spu_ids) -> dict:
         .order_by("object_id", "sort_order", "pk")
     )
     result = {}
+    assets = {}
     for usage in usages:
-        result.setdefault(usage.object_id, media_url(usage.asset.relative_path))
+        if usage.object_id in result:
+            continue
+        result[usage.object_id] = media_url(usage.asset.relative_path)
+        assets[usage.object_id] = usage.asset
+
+    if prefer_variant and assets:
+        # 单页固定 1 条查询；按 (preset, format) 偏好取每张主图的最佳派生图。
+        variants = MediaVariant.objects.filter(
+            asset_id__in=[asset.pk for asset in assets.values()],
+            status=MediaVariant.Status.READY,
+            preset__in=("card", "thumb"),
+            format__in=(MediaVariant.Format.WEBP, MediaVariant.Format.AVIF),
+        ).values_list("asset_id", "preset", "format", "relative_path")
+        best = {}
+        for asset_id, preset, fmt, relative_path in variants:
+            rank = _CARD_VARIANT_RANK.get((preset, fmt))
+            if rank is None:
+                continue
+            current = best.get(asset_id)
+            if current is None or rank < current[0]:
+                best[asset_id] = (rank, relative_path)
+        for spu_id, asset in assets.items():
+            hit = best.get(asset.pk)
+            if hit is not None:
+                result[spu_id] = media_url(hit[1])
     return result
 
 

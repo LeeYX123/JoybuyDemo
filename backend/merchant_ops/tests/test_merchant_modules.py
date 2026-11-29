@@ -17,6 +17,7 @@ from accounts_buyers.models import BuyerAccount
 from accounts_staff.models import StaffAccount
 from accounts_staff.services import create_staff_session
 from catalog.models import LocalCategory, Spu, SpuDetail, SpuTranslation
+from media.models import MediaAsset, MediaUsage, MediaVariant
 from merchant_ops.models import (
     AfterSale,
     MerchantActivity,
@@ -175,6 +176,63 @@ class CatalogListingTests(MerchantModuleTestBase):
         rows = {item["id"]: item for item in response.json()["items"]}
         self.assertFalse(rows[str(product.public_id)]["listed"])
         self.assertTrue(rows[str(listed_product.public_id)]["listed"])
+
+    def test_catalog_and_listings_prefer_card_variant_image(self):
+        """商品卡图片：优先 card 派生小图，无派生图回退原图，无图空串。"""
+        from django.contrib.contenttypes.models import ContentType
+
+        product = self.make_product()
+        plain = self.make_product()
+        now = timezone.now()
+        asset = MediaAsset.objects.create(
+            sha256="a" * 64,
+            kind=MediaAsset.Kind.PRODUCT,
+            relative_path="products/original/aa/bb/orig.webp",
+            mime_type="image/webp",
+            first_seen_at=now,
+            last_seen_at=now,
+        )
+        MediaUsage.objects.create(
+            asset=asset,
+            content_type=ContentType.objects.get_for_model(Spu),
+            object_id=product.pk,
+            role="gallery",
+        )
+        MediaVariant.objects.create(
+            asset=asset,
+            preset="card",
+            format=MediaVariant.Format.WEBP,
+            width=640,
+            relative_path="products/derived/card/cc/dd/card.webp",
+            status=MediaVariant.Status.READY,
+        )
+        Offer.objects.create(
+            merchant=self.shop,
+            sku=product.skus.first(),
+            market=self.market,
+            currency=self.currency,
+            current_price=Decimal("20.00"),
+            cost_price=Decimal("10.00"),
+            status=Offer.Status.ACTIVE,
+            listed_at=now,
+        )
+
+        pool = self.get("/api/v1/merchant/catalog/products?page_size=8")
+        self.assertEqual(pool.status_code, 200)
+        rows = {item["id"]: item for item in pool.json()["items"]}
+        self.assertEqual(
+            rows[str(product.public_id)]["image_url"],
+            "/media/products/derived/card/cc/dd/card.webp",
+        )
+        self.assertEqual(rows[str(plain.public_id)]["image_url"], "")
+
+        listings = self.get("/api/v1/merchant/listings?page_size=8")
+        self.assertEqual(listings.status_code, 200)
+        listed = {item["product_id"]: item for item in listings.json()["items"]}
+        self.assertEqual(
+            listed[str(product.public_id)]["image_url"],
+            "/media/products/derived/card/cc/dd/card.webp",
+        )
 
     def test_product_detail_returns_crawler_content_and_specs(self):
         """查看详情：图文区块 / 规格表 / SKU 规格来自 SpuDetail 与 Sku。"""
