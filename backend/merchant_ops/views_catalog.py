@@ -56,6 +56,42 @@ def _category_payload(category: LocalCategory | None) -> dict | None:
     }
 
 
+# 规格标签截断长度：列表一行放得下的上限（含省略号）。
+SKU_SPEC_LABEL_MAX_LEN = 120
+
+
+def _sku_spec_label(specification) -> str:
+    """把 ``sku.specification`` 拼成一行可读标签（2026-11-29）。
+
+    管理端商家商品列表原本只回 SPU 标题，同一商品的多个规格（一个规格一条
+    offer）在列表里看起来一模一样，运营会误判成重复上架。这里按 JSON 键顺序
+    输出 ``Type: Wi-Fi · Colour: Starlight · ...``；空值跳过，过长截断。
+    """
+    if not isinstance(specification, dict):
+        return ""
+    parts = []
+    for key, value in specification.items():
+        if value is None:
+            continue
+        text = str(value).strip()
+        if not text:
+            continue
+        parts.append(f"{key}: {text}")
+    label = " · ".join(parts)
+    if len(label) > SKU_SPEC_LABEL_MAX_LEN:
+        label = label[: SKU_SPEC_LABEL_MAX_LEN - 1] + "…"
+    return label
+
+
+def _sku_payload(sku: Sku) -> dict:
+    specification = sku.specification if isinstance(sku.specification, dict) else {}
+    return {
+        "id": str(sku.public_id),
+        "specification": specification,
+        "label": _sku_spec_label(specification),
+    }
+
+
 # 派生图偏好顺序：卡片用 card/WebP（640px），其次 card/AVIF、thumb/WebP、thumb/AVIF。
 # 数据由 media.variants 生成（全部 READY）；取不到再回退原图。
 _CARD_VARIANT_RANK = {
@@ -817,6 +853,35 @@ class AdminProductPoolActionsView(OpsAPIView):
 # --------------------------------------------------------------------------
 
 
+def _admin_listing_item(offer: Offer) -> dict:
+    sku_payload = _sku_payload(offer.sku)
+    return {
+        "id": str(offer.public_id),
+        "merchant": {
+            "id": str(offer.merchant.public_id),
+            "name": offer.merchant.display_name,
+        },
+        "product": {
+            "id": str(offer.sku.spu.public_id),
+            "name": _title_for(offer.sku.spu),
+            "category": _category_payload(offer.sku.spu.local_category),
+            "images": list(offer.sku.spu.image_urls or []),
+            "description": offer.sku.spu.description,
+            "specs": list(offer.sku.spu.specs or []),
+        },
+        "status": "LISTED" if offer.status == Offer.Status.ACTIVE else "REMOVED",
+        # 2026-11-29：一个规格一条记录，必须带出 SKU 规格否则同名多行不可区分。
+        "sku": sku_payload,
+        "spec_label": sku_payload["label"],
+        "cost": money_str(offer.cost_price) if offer.cost_price is not None else None,
+        "price": money_str(offer.current_price),
+        "currency": offer.currency.code,
+        "listed_at": iso(offer.listed_at),
+        "removed_at": iso(offer.removed_at),
+        "removed_by_platform": offer.removed_by_platform,
+    }
+
+
 class AdminMerchantListingsView(OpsAPIView):
     permission_classes = [StaffRbacPermission]
     required_permissions = ["catalog.listings.manage"]
@@ -838,6 +903,10 @@ class AdminMerchantListingsView(OpsAPIView):
         "currency_id",
         "merchant_id",
         "sku_id",
+        # 2026-11-29 规格可辨识：列表要显示 SKU 规格标签，public_id/specification
+        # 必须进 .only()，否则每行再回查一次 SKU（查询数会增加）。
+        "sku__public_id",
+        "sku__specification",
         "merchant__public_id",
         "merchant__display_name",
         "sku__spu_id",
@@ -888,33 +957,7 @@ class AdminMerchantListingsView(OpsAPIView):
         rows, meta = paginate(self._queryset(request), request, default_size=12)
         return Response(
             {
-                "items": [
-                    {
-                        "id": str(offer.public_id),
-                        "merchant": {
-                            "id": str(offer.merchant.public_id),
-                            "name": offer.merchant.display_name,
-                        },
-                        "product": {
-                            "id": str(offer.sku.spu.public_id),
-                            "name": _title_for(offer.sku.spu),
-                            "category": _category_payload(offer.sku.spu.local_category),
-                            "images": list(offer.sku.spu.image_urls or []),
-                            "description": offer.sku.spu.description,
-                            "specs": list(offer.sku.spu.specs or []),
-                        },
-                        "status": "LISTED" if offer.status == Offer.Status.ACTIVE else "REMOVED",
-                        "cost": money_str(offer.cost_price)
-                        if offer.cost_price is not None
-                        else None,
-                        "price": money_str(offer.current_price),
-                        "currency": offer.currency.code,
-                        "listed_at": iso(offer.listed_at),
-                        "removed_at": iso(offer.removed_at),
-                        "removed_by_platform": offer.removed_by_platform,
-                    }
-                    for offer in rows
-                ],
+                "items": [_admin_listing_item(offer) for offer in rows],
                 **meta,
             }
         )

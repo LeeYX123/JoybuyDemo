@@ -81,6 +81,18 @@ function formatTime(value) {
   return value.replace('T', ' ').slice(0, 16)
 }
 
+// 2026-11-29：详情抽屉优先展示本行 SKU 规格（一个规格一条记录的真正内容），
+// 旧数据没有 SKU 规格时回退到商品池的 specs。
+function specEntries(row) {
+  const specification = row?.sku?.specification || {}
+  const entries = Object.entries(specification).map(([name, value]) => ({
+    name,
+    value: value === null || value === '' ? '—' : String(value),
+  }))
+  if (entries.length) return entries
+  return (row?.product?.specs || []).map((spec) => ({ name: spec.name, value: spec.value }))
+}
+
 function goPage(page) {
   state.page = page
   load()
@@ -107,6 +119,9 @@ onMounted(load)
       <div>
         <h1>商家商品管理</h1>
         <p>定位指定商家的指定商品并从该店下架；状态只作用于店铺关系，不改商品池主档。</p>
+        <p class="cell-sub" style="font-size: 12px; margin-top: 4px">
+          同一商品的不同规格各自是一条记录（每行对应一个 SKU）：标题相同是正常的，请看商品名下方的规格信息。
+        </p>
       </div>
     </div>
 
@@ -166,7 +181,12 @@ onMounted(load)
                 <!-- 2026-11-27 全站编号改造：商家编号 JYM+10 位整号展示。 -->
                 <span class="cell-sub">{{ row.merchant.id }}</span>
               </td>
-              <td>{{ row.product.name }}</td>
+              <td>
+                {{ row.product.name }}
+                <!-- 2026-11-29：一个 SKU 规格一条记录，同名商品靠规格行区分（不是重复上架）。 -->
+                <span v-if="row.spec_label" class="cell-sub">{{ row.spec_label }}</span>
+                <span v-else class="cell-sub">该 SKU 无规格信息</span>
+              </td>
               <td class="num">{{ row.cost ? `¥ ${row.cost}` : '—' }}</td>
               <td class="num">¥ {{ row.price }}</td>
               <td><StatusTag :value="row.status" /></td>
@@ -229,6 +249,10 @@ onMounted(load)
           <dd>{{ detail.product.name }}</dd>
         </div>
         <div>
+          <dt>规格</dt>
+          <dd>{{ detail.spec_label || '该 SKU 无规格信息' }}</dd>
+        </div>
+        <div>
           <dt>品类</dt>
           <dd>
             {{ detail.product.category?.name_zh || detail.product.category?.name || '未分类' }}
@@ -262,7 +286,7 @@ onMounted(load)
       <h3 class="section-title">商品描述</h3>
       <p style="white-space: pre-wrap">{{ detail.product.description || '暂无描述。' }}</p>
       <h3 class="section-title">规格</h3>
-      <table v-if="detail.product.specs?.length" class="data-table">
+      <table v-if="specEntries(detail).length" class="data-table">
         <thead>
           <tr>
             <th>规格名称</th>
@@ -270,7 +294,7 @@ onMounted(load)
           </tr>
         </thead>
         <tbody>
-          <tr v-for="spec in detail.product.specs" :key="spec.name">
+          <tr v-for="spec in specEntries(detail)" :key="spec.name">
             <td>{{ spec.name }}</td>
             <td>{{ spec.value }}</td>
           </tr>
@@ -288,8 +312,10 @@ onMounted(load)
       @confirm="confirmRemove"
     >
       <p>
-        将从「{{ removeTarget.merchant.name }}」下架商品「{{ removeTarget.product.name }}」。
-        该操作只影响这家店，不会改动商品池可售状态，也不会影响其他商家。
+        将从「{{ removeTarget.merchant.name }}」下架商品「{{ removeTarget.product.name }}」{{
+          removeTarget.spec_label ? `（规格：${removeTarget.spec_label}）` : ''
+        }}。
+        该操作只影响这家店的这一个规格，不会改动商品池可售状态，也不会影响其他商家。
       </p>
     </AppModal>
   </section>

@@ -1426,6 +1426,91 @@ class ReferralApiTests(CommerceTestBase):
         self.assertEqual(MerchantActivity.objects.filter(is_referral=True).count(), 1)
 
 
+class AdminMerchantListingsSpecLabelTests(CommerceTestBase):
+    """2026-11-29：一个 SKU 规格一条记录，列表必须能区分同名商品的规格。"""
+
+    def make_variant_offer(self, spu, specification, signature):
+        sku = spu.skus.create(specification=specification, specification_signature=signature)
+        return Offer.objects.create(
+            merchant=self.merchant,
+            sku=sku,
+            market=self.market,
+            currency=self.currency,
+            current_price=Decimal("749.00"),
+            cost_price=Decimal("599.20"),
+            local_inventory=10,
+            status=Offer.Status.ACTIVE,
+            listed_at=timezone.now(),
+        )
+
+    def test_listing_exposes_sku_specification_and_label(self):
+        spu = self.make_product()
+        starlight = self.make_variant_offer(
+            spu,
+            {"Type": "Wi-Fi", "Colour": "Starlight", "Series": "11 inch", "Storage": "128GB"},
+            "starlight-128",
+        )
+        blue = self.make_variant_offer(
+            spu,
+            {"Type": "Wi-Fi", "Colour": "Blue", "Series": "11 inch", "Storage": "128GB"},
+            "blue-128",
+        )
+
+        response = self.client.get(
+            f"/api/v1/admin/merchant-listings?merchant={self.merchant.public_id}"
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        items = {item["id"]: item for item in response.json()["items"]}
+        self.assertEqual(len(items), 2)
+
+        starlight_item = items[str(starlight.public_id)]
+        blue_item = items[str(blue.public_id)]
+        # 同一个 SPU 标题完全相同，靠规格区分。
+        self.assertEqual(starlight_item["product"]["name"], blue_item["product"]["name"])
+        self.assertNotEqual(starlight_item["spec_label"], blue_item["spec_label"])
+        self.assertEqual(starlight_item["sku"]["id"], str(starlight.sku.public_id))
+        self.assertEqual(
+            starlight_item["sku"]["specification"],
+            {"Type": "Wi-Fi", "Colour": "Starlight", "Series": "11 inch", "Storage": "128GB"},
+        )
+        self.assertEqual(
+            starlight_item["sku"]["label"],
+            "Type: Wi-Fi · Colour: Starlight · Series: 11 inch · Storage: 128GB",
+        )
+        # 顶层 spec_label 与 sku.label 同源，列表直接显示。
+        self.assertEqual(starlight_item["spec_label"], starlight_item["sku"]["label"])
+
+    def test_spec_label_skips_blank_values_and_truncates(self):
+        from merchant_ops.views_catalog import SKU_SPEC_LABEL_MAX_LEN, _sku_spec_label
+
+        self.assertEqual(_sku_spec_label({}), "")
+        self.assertEqual(_sku_spec_label(None), "")
+        self.assertEqual(
+            _sku_spec_label({"Colour": "Blue", "Empty": "", "None": None, "Storage": "128GB"}),
+            "Colour: Blue · Storage: 128GB",
+        )
+        long_label = _sku_spec_label({f"Field{index:02d}": "x" * 20 for index in range(10)})
+        self.assertTrue(long_label.endswith("…"))
+        self.assertLessEqual(len(long_label), SKU_SPEC_LABEL_MAX_LEN)
+
+    def test_listing_query_count_does_not_grow_with_rows(self):
+        """规格字段必须在 .only()/select_related 里取到，不能每行回查 SKU。"""
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        spu = self.make_product()
+        self.make_variant_offer(spu, {"Colour": "Blue"}, "blue")
+        with CaptureQueriesContext(connection) as single_ctx:
+            self.assertEqual(self.client.get("/api/v1/admin/merchant-listings").status_code, 200)
+
+        self.make_variant_offer(spu, {"Colour": "Purple"}, "purple")
+        self.make_variant_offer(spu, {"Colour": "Gray"}, "gray")
+        with CaptureQueriesContext(connection) as many_ctx:
+            self.assertEqual(self.client.get("/api/v1/admin/merchant-listings").status_code, 200)
+
+        self.assertEqual(len(single_ctx), len(many_ctx))
+
+
 class WalletServiceTests(CommerceTestBase):
     def test_idempotency_key_prevents_double_entry(self):
         first = record_wallet_entry(
