@@ -48,11 +48,11 @@ const segments = computed(() => {
 
 function applyPriceFilter(event) {
   event.preventDefault()
-  const form = new FormData(event.target)
+  // 输入框 name 改为随机值，价格筛选改读 data-price 稳定钩子。
   navigateToQuery({
     category: activeSlug.value,
-    min_price: form.get('min_price') || undefined,
-    max_price: form.get('max_price') || undefined,
+    min_price: event.target.querySelector('[data-price="min"]')?.value || undefined,
+    max_price: event.target.querySelector('[data-price="max"]')?.value || undefined,
   })
 }
 
@@ -95,7 +95,7 @@ useHead(() => ({ title: 'Bestsellers | Joybuy' }))
             <h2>{{ t('promo.price') }}</h2>
             <div class="bestseller__price-inputs">
               <input
-                name="min_price"
+                data-price="min"
                 type="number"
                 min="0"
                 step="0.01"
@@ -105,7 +105,7 @@ useHead(() => ({ title: 'Bestsellers | Joybuy' }))
               />
               <span aria-hidden="true">–</span>
               <input
-                name="max_price"
+                data-price="max"
                 type="number"
                 min="0"
                 step="0.01"

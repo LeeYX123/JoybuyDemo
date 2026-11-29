@@ -150,7 +150,6 @@ function subscribe() {
                 v-model="email"
                 class="footer-middle__input"
                 type="email"
-                name="email"
                 :placeholder="t('footer.emailPlaceholder')"
                 v-bind="noAutofill"
               />

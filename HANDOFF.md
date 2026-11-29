@@ -2,6 +2,30 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+## 0dn. 购物端输入框无痕化 + 去掉「保存密码」气泡（2026-11-29，✅ dev 有头验证完成，未部署）
+
+**变更点**：**登录/注册页豁免已取消**——购物端全站输入框（含登录、注册、改密）统一无痕化；登录/注册/改密不再弹 Chrome 保存密码气泡。
+
+**盘点**：源码 `input/textarea` 共 71 处，其中文本类 **53 处**；53/53 已接 `noAutofill/noAutofillSearch`（file/hidden/radio/checkbox 不属 autofill 范畴，radio/checkbox 保留语义 name 以维持分组）。逐页清单见 `var/storefront_no_autofill_20261129/inventory.json`：头部搜索、订阅邮箱（v-if=false）、登录/注册 5、改密 3、地址抽屉邮编、客服/商家聊天、商品/促销价格、移动地址 7、移动申请开店 5、移动结算 3、地址簿 7、开店申请 5、购物车数量、结算 5、商家搜索。
+
+**手段**：
+- `utils/noAutofill.js`：`autocomplete=off|new-password` + `data-lpignore/data-1p-ignore/data-form-type=other` + `spellcheck/autocapitalize/autocorrect=off`。
+- **name 改为客户端插件补**：`plugins/no-autofill.client.js` 挂载 + MutationObserver 插入时写 `f_<8位随机>`；SSR 模板不输出 name，避免水文随机值与 hydrate 不一致。插件同时做焦点级拦截（capture mousedown/focusin 空值临时 readOnly，setTimeout(0) 恢复，跳过 file/hidden/checkbox/radio/button/select/已有值）。
+- **密码框**：AuthForm 登录/注册密码 + ChangePasswordModal 旧/新/确认共 5 处改 `type=text` + `data-role=password` + `-webkit-text-security:disc` + `new-password`；非 WebKit 由插件 `CSS.supports` 检测后回退 `type=password`。登录/注册 3 步与改密弹窗移除 `<form>`，按钮 `type=button @click`，Enter 用 `@keydown.enter.prevent`；登录/注册成功跳转前清空密码，改密成功清空三字段。
+- 原依赖 name 的逻辑同步改：头部搜索 `@submit.prevent` 拼 `/search?q=`；ProductListing/best-seller 价格筛选改读 `[data-price="min|max"]`。
+
+**有头验证（内置有头 Chromium，真实买家会话）**：
+- `/auth/login` 密码屏：`#auth-password` type=text、text-security=disc、new-password、name=f_*；页面 `input[type=password]=0`、`.auth-form form=0`；提交后进 `/account`，截图无保存密码气泡。注册页同样 0 个 type=password/auth form。改密旧/新/确认同值提交成功、字段清空、会话保持。
+- 属性审计：1440 20 字段、390 14 字段，0 失败；覆盖首页/搜索/结算/地址簿+新增/改密/登录/注册/商家搜索/购物车/客服聊天。焦点探针 readOnly=true→30ms false，中文键入与 Tab 正常。
+- 搜索跳转 `/search?q=Swanson`；价格 5–9 → `&min_price=5&max_price=9`；加购 1 件 + 选已保存地址走到支付方式页（未下单，测试购物车项已移除）；空地址 Save 弹窗保留且 5 个 required `:invalid`。
+- login/register/home/search/checkout/merchants 无失败资源、无 Nuxt error page/hydration 错误；`nuxt build` exit 0。
+- 测试：`auth-form.test.js` 9/9（helper 改点 `.auth-submit`，新增密码框 type=text/data-role 断言）、`AppHeader.test.js` 21/21；全量 storefront 376/379，3 个**与本轮无关的既有失败**（MerchantChatPanel 期望无 product 键、AppFooter 期望 7 个支付 icon 实际 11）。
+
+**局限**：Chrome 原生保存密码/自动填充面板是浏览器 UI，不可程序化断言，靠「无 type=password + 无 form + 跳转清空 + 截图」判定；非 WebKit 回退必须用 type=password，本环境无法验 Firefox；购物端聊天当前无图片粘贴功能（源码无 paste handler），本轮未新增，商家端聊天粘贴未动。
+
+**产物**：`var/storefront_no_autofill_20261129/`（README、inventory.json、5 张截图）。
+**提交**：路径限定 commit + push，**未部署**。
+
 ## 0dm. 商家端输入框「无痕输入」防御：Chrome 缓存/历史建议不再弹（2026-11-29，✅ dev 有头验证完成，未部署）
 
 **任务**：用户真实 Chrome 里点输入框仍弹表单历史/自动填充建议；上一轮（`8206761`）只加 `autocomplete` 不够。

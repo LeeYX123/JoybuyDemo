@@ -87,6 +87,9 @@ async function submit() {
     // 改密成功：旧会话已全部撤销、响应已写回新会话 cookie；刷新共享会话，
     // 当前浏览器保持登录态。
     await refresh()
+    oldPassword.value = ''
+    newPassword.value = ''
+    confirmPassword.value = ''
     succeeded.value = true
     emit('success')
     setTimeout(() => {
@@ -111,39 +114,45 @@ async function submit() {
           {{ t('account.changePassword.success') }}
         </p>
 
-        <form v-else class="pwd-modal__form" novalidate @submit.prevent="submit">
+        <div v-else class="pwd-modal__form">
           <label class="pwd-modal__field">
             <span>{{ t('account.changePassword.old') }}</span>
             <input
               v-model="oldPassword"
-              type="password"
+              type="text"
+              data-role="password"
               v-bind="noAutofill"
               :placeholder="t('account.changePassword.oldPlaceholder')"
               data-testid="pwd-old"
               required
+              @keydown.enter.prevent="submit"
             />
           </label>
           <label class="pwd-modal__field">
             <span>{{ t('account.changePassword.new') }}</span>
             <input
               v-model="newPassword"
-              type="password"
+              type="text"
+              data-role="password"
               v-bind="noAutofill"
               minlength="8"
               :placeholder="t('account.changePassword.newPlaceholder')"
               data-testid="pwd-new"
               required
+              @keydown.enter.prevent="submit"
             />
           </label>
           <label class="pwd-modal__field">
             <span>{{ t('account.changePassword.confirm') }}</span>
             <input
               v-model="confirmPassword"
-              type="password"
+              type="text"
+              data-role="password"
               v-bind="noAutofill"
               :placeholder="t('account.changePassword.confirmPlaceholder')"
               data-testid="pwd-confirm"
               required
+              @keydown.enter.prevent="submit"
             />
           </label>
 
@@ -161,15 +170,16 @@ async function submit() {
               {{ t('account.changePassword.cancel') }}
             </button>
             <button
-              type="submit"
+              type="button"
               class="pwd-modal__save"
               :disabled="!canSubmit"
               data-testid="pwd-save"
+              @click="submit"
             >
               {{ submitting ? t('account.changePassword.saving') : t('account.changePassword.save') }}
             </button>
           </div>
-        </form>
+        </div>
 
         <button
           class="pwd-modal__x"
@@ -236,6 +246,11 @@ async function submit() {
   border: 1px solid var(--colour-border, #d9dbe0);
   border-radius: 6px;
   font: inherit;
+}
+
+/* 改密密码框：type=text + text-security，避免 Chrome 保存密码气泡。 */
+.pwd-modal__field input[data-role='password'] {
+  -webkit-text-security: disc;
 }
 
 .pwd-modal__error {

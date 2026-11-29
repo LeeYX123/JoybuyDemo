@@ -1,18 +1,25 @@
-// 全站输入框关闭浏览器自动填充 / 保存 / 历史记忆（商城端登录与注册页除外）。
+// 全站输入框关闭浏览器自动填充 / 保存 / 历史记忆（2026-11-29 起登录/注册页也纳入）。
 //
-// 背景（HANDOFF「全站输入框禁用自动填充」）：
+// 背景（HANDOFF「购物端输入框无痕化」）：
 // - Chrome 对地址、姓名、电话、邮箱等字段有强启发式，`autocomplete="off"` 常被忽略；
 //   `autocomplete="new-password"` 是 Chrome 明确尊重的令牌，对非密码字段同样抑制
-//   autofill 建议，因此个人资料/地址/凭证类统一用它；
+//   autofill 建议，因此个人资料/地址/联系方式/凭证类统一用它；
 // - 搜索、日期、数量等非个人字段用 `off`，避免保留历史但仍不影响语义；
-// - 规范未定义的随机 token 会被浏览器按默认（开启）处理，实测不建议使用，故不采用。
-//
-// 登录/注册页 `components/AuthForm.vue` 按需求保留浏览器正常行为，不要引用本模块。
+// - `name` 由 plugins/no-autofill.client.js 在客户端挂载/插入时统一补成
+//   `f_<8位随机>`：不放进 SSR 模板，避免服务端随机值与客户端 hydrate 值不一致。
+// - data-lpignore / data-1p-ignore / data-form-type=other 防第三方密码管理器。
 
 const COMMON = {
   spellcheck: 'false',
   autocapitalize: 'off',
   autocorrect: 'off',
+  'data-lpignore': 'true',
+  'data-1p-ignore': 'true',
+  'data-form-type': 'other',
+}
+
+export function randomFieldName() {
+  return 'f_' + Math.random().toString(36).slice(2, 10)
 }
 
 // 个人资料 / 地址 / 联系方式 / 密码类：Chrome 会忽略 off，用 new-password 抑制。

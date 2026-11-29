@@ -4,6 +4,7 @@ import { navigateTo, useHead, useRoute } from '#imports'
 import { useLocale } from '../composables/useLocale'
 import { useMarketLocale } from '../composables/useMarketLocale'
 import { useBuyerAuth } from '../composables/useBuyerAuth'
+import { noAutofill } from '../utils/noAutofill'
 
 // 登录/注册页：1:1 复刻 joybuy.co.uk（实测见 var/auth_page_20261124/，方案见 docs/17）。
 // 三态状态机，对应真站 email-first：
@@ -207,6 +208,8 @@ async function submitPassword() {
       applyBackendError(response, 'auth.error.generic')
       return
     }
+    // 保存密码气泡的另一道防线：跳转前清空密码值。
+    password.value = ''
     navigateTo(nextPath.value)
   } finally {
     submitting.value = false
@@ -228,6 +231,7 @@ async function submitRegister() {
       applyBackendError(response, 'auth.error.generic')
       return
     }
+    password.value = ''
     navigateTo(nextPath.value)
   } finally {
     submitting.value = false
@@ -267,12 +271,7 @@ useHead({ title: () => title.value })
       </p>
 
       <!-- 第一屏：只收邮箱/手机号 -->
-      <form
-        v-if="step === 'identifier'"
-        class="auth-form"
-        novalidate
-        @submit.prevent="submitIdentifier"
-      >
+      <div v-if="step === 'identifier'" class="auth-form">
         <div class="auth-field">
           <label class="auth-field__label" for="auth-identifier">
             {{ t('auth.identifierLabel') }}
@@ -282,9 +281,9 @@ useHead({ title: () => title.value })
               id="auth-identifier"
               v-model="identifier"
               type="text"
-              name="identifier"
-              autocomplete="username"
+              v-bind="noAutofill"
               :placeholder="t('auth.identifierPlaceholder')"
+              @keydown.enter.prevent="submitIdentifier"
             />
           </div>
           <p v-if="identifierError" class="auth-field__error" role="alert">
@@ -294,10 +293,10 @@ useHead({ title: () => title.value })
 
         <p v-if="formError" class="auth-form-error" role="alert">{{ formError }}</p>
 
-        <button class="auth-submit" type="submit" :disabled="submitting">
+        <button class="auth-submit" type="button" :disabled="submitting" @click="submitIdentifier">
           {{ submitting ? t('auth.submitting') : t('auth.continue') }}
         </button>
-      </form>
+      </div>
 
       <!-- 批次 CA：删除迎新横幅后保留注册入口（需求：注册路径不能丢） -->
       <p v-if="step === 'identifier'" class="auth-switch">
@@ -380,12 +379,7 @@ useHead({ title: () => title.value })
       </template>
 
       <!-- 第二屏：已有账号 → 密码 -->
-      <form
-        v-if="step === 'password'"
-        class="auth-form"
-        novalidate
-        @submit.prevent="submitPassword"
-      >
+      <div v-if="step === 'password'" class="auth-form">
         <div class="auth-field">
           <label class="auth-field__label" for="auth-locked-identifier">
             {{ t('auth.identifierLabel') }}
@@ -397,6 +391,7 @@ useHead({ title: () => title.value })
               type="text"
               readonly
               aria-readonly="true"
+              v-bind="noAutofill"
             />
             <button
               class="auth-field__edit"
@@ -425,9 +420,11 @@ useHead({ title: () => title.value })
             <input
               id="auth-password"
               v-model="password"
-              type="password"
-              name="password"
-              autocomplete="current-password"
+              type="text"
+              class="auth-password-input"
+              data-role="password"
+              v-bind="noAutofill"
+              @keydown.enter.prevent="submitPassword"
             />
           </div>
           <p v-if="passwordError" class="auth-field__error" role="alert">{{ passwordError }}</p>
@@ -435,18 +432,13 @@ useHead({ title: () => title.value })
 
         <p v-if="formError" class="auth-form-error" role="alert">{{ formError }}</p>
 
-        <button class="auth-submit" type="submit" :disabled="submitting">
+        <button class="auth-submit" type="button" :disabled="submitting" @click="submitPassword">
           {{ submitting ? t('auth.submitting') : t('auth.submitSignIn') }}
         </button>
-      </form>
+      </div>
 
       <!-- 第三屏：新账号 → 创建账户 -->
-      <form
-        v-if="step === 'register'"
-        class="auth-form"
-        novalidate
-        @submit.prevent="submitRegister"
-      >
+      <div v-if="step === 'register'" class="auth-form">
         <div class="auth-field">
           <label class="auth-field__label" for="auth-register-email">
             {{ t('auth.emailLabel') }}
@@ -459,10 +451,10 @@ useHead({ title: () => title.value })
               id="auth-register-email"
               v-model="identifier"
               type="email"
-              name="email"
-              autocomplete="email"
+              v-bind="noAutofill"
               :readonly="emailLocked"
               :aria-readonly="emailLocked ? 'true' : 'false'"
+              @keydown.enter.prevent="submitRegister"
             />
             <button
               v-if="emailLocked"
@@ -495,9 +487,11 @@ useHead({ title: () => title.value })
             <input
               id="auth-register-password"
               v-model="password"
-              type="password"
-              name="password"
-              autocomplete="new-password"
+              type="text"
+              class="auth-password-input"
+              data-role="password"
+              v-bind="noAutofill"
+              @keydown.enter.prevent="submitRegister"
             />
           </div>
           <p v-if="passwordError" class="auth-field__error" role="alert">{{ passwordError }}</p>
@@ -505,10 +499,10 @@ useHead({ title: () => title.value })
 
         <p v-if="formError" class="auth-form-error" role="alert">{{ formError }}</p>
 
-        <button class="auth-submit" type="submit" :disabled="submitting">
+        <button class="auth-submit" type="button" :disabled="submitting" @click="submitRegister">
           {{ submitting ? t('auth.submitting') : t('auth.submitCreateAccount') }}
         </button>
-      </form>
+      </div>
 
       <button class="auth-feedback" type="button">
         <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
@@ -622,6 +616,12 @@ useHead({ title: () => title.value })
   font: inherit;
   font-size: 16px;
   outline: none;
+}
+
+/* 密码框默认 type=text，用 text-security 保持圆点：Chrome 不会把它识别为
+   可保存的 password 字段，也不会在提交时弹「保存密码」气泡。 */
+.auth-field__box input[data-role='password'] {
+  -webkit-text-security: disc;
 }
 
 .auth-field__box--locked input {

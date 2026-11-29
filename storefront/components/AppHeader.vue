@@ -42,6 +42,13 @@ function searchMerchants() {
   navigateTo(query ? `/merchants?q=${encodeURIComponent(query)}` : '/merchants')
 }
 
+// 商品搜索不再依赖 <input name="q"> 原生 GET（name 改为客户端随机值防历史），
+// 由 submit handler 自己拼 /search?q=。
+function submitProductSearch() {
+  const query = searchInput.value?.value?.trim() || ''
+  navigateTo(query ? `/search?q=${encodeURIComponent(query)}` : '/search')
+}
+
 // The product detail page has its own top nav (breadcrumb); the global
 // category trigger and row both stay hidden there (real-site behaviour).
 // 需求 17.1（纠正 16.1）：【分类】按钮（含下拉面板）与一级品类行拆成两个条件——
@@ -385,14 +392,13 @@ const brandLogoUrl = '/images/logo.png'
           />
         </div>
 
-        <form class="search" role="search" action="/search" method="get">
+        <form class="search" role="search" @submit.prevent="submitProductSearch">
           <label class="visually-hidden" for="site-search">{{ t('header.searchLabel') }}</label>
           <input
             id="site-search"
             ref="searchInput"
             class="search__input"
             type="search"
-            name="q"
             :placeholder="t('header.searchPlaceholder')"
             v-bind="noAutofillSearch"
           />

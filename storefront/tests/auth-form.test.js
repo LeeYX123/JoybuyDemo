@@ -72,7 +72,9 @@ function mountForm(mode = 'login', providers = []) {
 
 async function submitIdentifier(wrapper, value = 'buyer@example.test') {
   await wrapper.find('#auth-identifier').setValue(value)
-  await wrapper.find('form').trigger('submit')
+  // 2026-11-29：登录/注册不再用 <form> 提交（避免 Chrome 保存密码气泡），
+  // 改为按钮 @click；测试同步改为点击 .auth-submit。
+  await wrapper.find('.auth-submit').trigger('click')
   await flushPromises()
 }
 
@@ -106,6 +108,12 @@ describe('AuthForm email-first', () => {
 
     expect(auth.lookupIdentifier).toHaveBeenCalledWith('buyer@example.test')
     expect(wrapper.find('#auth-password').exists()).toBe(true)
+    const pwd = wrapper.find('#auth-password')
+    // 2026-11-29：密码框 type=text + text-security，避免 Chrome 保存密码气泡。
+    expect(pwd.attributes('type')).toBe('text')
+    expect(pwd.attributes('data-role')).toBe('password')
+    expect(pwd.attributes('autocomplete')).toBe('new-password')
+    // name 由 plugins/no-autofill.client.js 在客户端补随机值，SSR 模板不输出。
     expect(wrapper.find('#auth-locked-identifier').attributes('readonly')).toBeDefined()
     expect(wrapper.text()).toContain('Sign in')
   })
@@ -119,6 +127,10 @@ describe('AuthForm email-first', () => {
     expect(wrapper.text()).toContain('Create your Joybuy account')
     expect(wrapper.find('#auth-register-email').exists()).toBe(true)
     expect(wrapper.find('#auth-register-password').exists()).toBe(true)
+    const pwd = wrapper.find('#auth-register-password')
+    expect(pwd.attributes('type')).toBe('text')
+    expect(pwd.attributes('data-role')).toBe('password')
+    expect(pwd.attributes('autocomplete')).toBe('new-password')
     expect(wrapper.text()).toContain('Create account')
   })
 

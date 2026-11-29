@@ -141,8 +141,11 @@ onBeforeUnmount(() => document.removeEventListener('click', onDocClick))
 
 function applyPriceFilter(event) {
   event.preventDefault()
-  const form = new FormData(event.target)
-  updateQuery({ min_price: form.get('min_price'), max_price: form.get('max_price') })
+  // 输入框 name 改为随机值，价格筛选改读 data-price 稳定钩子。
+  updateQuery({
+    min_price: event.target.querySelector('[data-price="min"]')?.value,
+    max_price: event.target.querySelector('[data-price="max"]')?.value,
+  })
 }
 
 function goToPage(page) {
@@ -184,7 +187,7 @@ useHead(() => ({ title: heading.value }))
             <h2 class="filter-card__title">{{ t('listing.price') }}</h2>
             <form class="filter-card__price" @submit="applyPriceFilter">
               <input
-                name="min_price"
+                data-price="min"
                 type="number"
                 min="0"
                 step="0.01"
@@ -194,7 +197,7 @@ useHead(() => ({ title: heading.value }))
               />
               <span aria-hidden="true">–</span>
               <input
-                name="max_price"
+                data-price="max"
                 type="number"
                 min="0"
                 step="0.01"
