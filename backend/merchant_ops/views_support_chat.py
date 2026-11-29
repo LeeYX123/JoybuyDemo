@@ -12,6 +12,8 @@
 复用 ``views_merchant_chat`` 的 ``after`` 解析与正文校验，避免两套口径漂移。
 """
 
+from datetime import timedelta
+
 from django.db.models import F
 from django.utils import timezone
 from rest_framework.response import Response
@@ -23,6 +25,29 @@ from merchant_ops.crisp_inbound import pull_support_chat
 from merchant_ops.crisp_mirror import merchant_chat_buyer_name, queue_support_chat_mirror
 from merchant_ops.models import SupportChatMessage, SupportChatThread
 from merchant_ops.views_merchant_chat import _parse_after, _validated_body
+
+# 文档 04 C09：距「上一条消息」超过该时长，买家打开客服即开新会话（只前进
+# ``session_started_at``，不物理删除历史；管理端仍能查到全部消息）。
+SESSION_IDLE = timedelta(hours=24)
+
+
+def rotate_session_if_idle(thread: SupportChatThread) -> bool:
+    """上一条消息超过 24 小时则开启新会话；返回是否发生了轮换。
+
+    幂等：轮换后 ``session_started_at`` 已晚于最后一条消息，再次调用不会重复前推
+    （除非此间又产生了新消息，而新消息会把 ``last_message_at`` 刷新，也就不会再命中）。
+    """
+
+    if thread.last_message_at is None:
+        return False
+    if timezone.now() - thread.last_message_at <= SESSION_IDLE:
+        return False
+    if thread.session_started_at and thread.session_started_at > thread.last_message_at:
+        return False
+    now = timezone.now()
+    SupportChatThread.objects.filter(pk=thread.pk).update(session_started_at=now, updated_at=now)
+    thread.session_started_at = now
+    return True
 
 
 def require_support_buyer(request):
@@ -53,6 +78,8 @@ def buyer_thread_payload(thread: SupportChatThread) -> dict:
         "id": str(thread.public_id),
         "status": thread.status,
         "last_message_at": iso(thread.last_message_at),
+        # 前端只渲染本会话消息；为空表示从未开过新会话（= 全量历史）。
+        "session_started_at": iso(thread.session_started_at),
         "buyer_unread": thread.buyer_unread,
         "created_at": iso(thread.created_at),
     }
@@ -146,11 +173,15 @@ def buyer_thread(request) -> SupportChatThread:
 
 
 class BuyerSupportChatThreadView(BuyerCsrfAPIView):
-    """POST 取（或首次创建）我的平台客服会话。"""
+    """POST 取（或首次创建）我的平台客服会话；空闲超 24h 时顺带开启新会话。"""
 
     def post(self, request):
         buyer = require_support_buyer(request)
         thread, created = SupportChatThread.objects.get_or_create(buyer=buyer)
+        if not created and rotate_session_if_idle(thread):
+            # 新会话不继承上一会话的买家未读数（对方仍在管理端可见全部消息）。
+            SupportChatThread.objects.filter(pk=thread.pk).update(buyer_unread=0)
+            thread.buyer_unread = 0
         return Response(
             {"thread": buyer_thread_payload(thread)},
             status=201 if created else 200,
@@ -158,7 +189,11 @@ class BuyerSupportChatThreadView(BuyerCsrfAPIView):
 
 
 class BuyerSupportChatMessagesView(BuyerCsrfAPIView):
-    """GET 消息（``after`` 增量，读后清零未读）/ POST 发消息。"""
+    """GET 消息（``after`` 增量，读后清零未读）/ POST 发消息。
+
+    文档 04 C09：只返回当前会话（``session_started_at`` 之后）的消息；该字段为空
+    时返回全部历史，兼容升级前的老会话。
+    """
 
     def get(self, request):
         require_support_buyer(request)
@@ -168,6 +203,12 @@ class BuyerSupportChatMessagesView(BuyerCsrfAPIView):
         pull_support_chat(thread)
         after = _parse_after(request.query_params.get("after"), BuyerApiError)
         queryset = thread.messages.all()
+        if thread.session_started_at and after is None:
+            queryset = queryset.filter(created_at__gte=thread.session_started_at)
+        elif thread.session_started_at and after is not None:
+            # 轮询游标可能停留在上一会话；两者取更晚者，既不回灌历史也不漏新消息。
+            if after < thread.session_started_at:
+                after = thread.session_started_at
         if after is not None:
             queryset = queryset.filter(created_at__gt=after)
         messages = list(queryset)

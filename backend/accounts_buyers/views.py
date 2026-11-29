@@ -44,6 +44,7 @@ from accounts_buyers.services import (
     revoke_buyer_session,
     set_buyer_session_cookie,
 )
+from common.session_broadcast import created_at_ms, set_logout_at_cookie
 from merchants.models import MerchantApplication
 
 logger = logging.getLogger(__name__)
@@ -341,6 +342,8 @@ class BuyerLogoutView(BuyerCsrfAPIView):
         revoke_buyer_session(getattr(request, "buyer_session", None))
         response = Response(status=204)
         delete_buyer_session_cookie(response)
+        # C01：同域 `logout_at` 时间戳——商家端下一次初始化会据此同步失效。
+        set_logout_at_cookie(response, request)
         return response
 
 
@@ -418,14 +421,73 @@ class BuyerChangePasswordView(BuyerCsrfAPIView):
         return response
 
 
+class BuyerDisplayNameView(BuyerCsrfAPIView):
+    """PATCH /api/v1/account/profile：账户页【编辑名称】（迭代文档04 C05）。
+
+    只允许改展示名 `display_name`，邮箱/密码等敏感字段一律不接受：
+    * 请求体出现 `display_name` 以外的任何键 → 400，避免借改名接口越权；
+    * 展示名去首尾空格后 1–30 字符，不允许换行/制表等控制字符。
+
+    改名后购物端重新拉一次 `/auth/buyer/session` 即可同步顶部问候、账户页，
+    评论署名读的是 `reviewer.display_name`（实时关联），无需额外同步。
+    """
+
+    MAX_LENGTH = 30
+
+    def patch(self, request):
+        account = getattr(request, "buyer_account", None)
+        if account is None:
+            raise BuyerApiError(
+                business_code="AUTH_REQUIRED", message="Sign in required.", status_code=401
+            )
+
+        payload = request.data or {}
+        unexpected = sorted(set(payload) - {"display_name"})
+        if unexpected:
+            raise BuyerApiError(
+                business_code="DISPLAY_NAME_FIELD_NOT_ALLOWED",
+                message="只能修改名称，邮箱与密码不可通过该接口变更。",
+                status_code=400,
+            )
+
+        raw = payload.get("display_name")
+        if not isinstance(raw, str):
+            raise BuyerApiError(
+                business_code="DISPLAY_NAME_INVALID", message="请输入有效的名称。", status_code=400
+            )
+        name = raw.strip()
+        if not name:
+            raise BuyerApiError(
+                business_code="DISPLAY_NAME_REQUIRED", message="名称不能为空。", status_code=400
+            )
+        if len(name) > self.MAX_LENGTH:
+            raise BuyerApiError(
+                business_code="DISPLAY_NAME_TOO_LONG",
+                message=f"名称最多 {self.MAX_LENGTH} 个字符。",
+                status_code=400,
+            )
+        if any(ord(char) < 32 for char in name):
+            raise BuyerApiError(
+                business_code="DISPLAY_NAME_INVALID", message="请输入有效的名称。", status_code=400
+            )
+
+        account.display_name = name
+        account.save(update_fields=["display_name", "updated_at"])
+        return Response({"account": _account_payload(account)})
+
+
 class BuyerSessionView(BuyerCsrfAPIView):
     def get(self, request):
         account = getattr(request, "buyer_account", None)
+        session = getattr(request, "buyer_session", None)
         response = Response(
             {
                 "authenticated": account is not None,
                 "account": _account_payload(account) if account else None,
                 "csrf_token": get_token(request),
+                # C01：本端登录时间（本会话创建时间的毫秒值），前端与同域
+                # `logout_at` 对比即可判断是否已被另一端退出。
+                "session_started_at": created_at_ms(session.created_at) if session else 0,
             }
         )
         # 2026-11-27：会话是逐请求的私人数据（管理端审核通过后必须立即可见）。

@@ -70,6 +70,9 @@ class MerchantWalletEntry(models.Model):
         related_name="wallet_entries",
     )
     note = models.CharField(max_length=255, blank=True, default="")
+    # S08（2026-11-29）：充值单号（RC+日期+序号），两端（管理端资金流水 / 商家端
+    # 资金明细）显示同一个号、可按号搜；仅充值类写入，其余流水为空。
+    serial = models.CharField(max_length=32, unique=True, null=True, blank=True)
     idempotency_key = models.CharField(max_length=120, unique=True, null=True, blank=True)
     occurred_at = models.DateTimeField()
     created_by = models.ForeignKey(
@@ -165,6 +168,65 @@ class MerchantWithdrawal(models.Model):
             self.State.APPROVED,
             self.State.TRANSFERRING,
         }
+
+
+class MerchantFinanceNode(models.Model):
+    """资金流水的状态时间节点（迭代04 M09）。
+
+    管理端「资金流水 → 详情」按业务类型展示节点：提现（申请/审核/转账/到账，
+    打回与转账失败是终态节点）、充值（申请/入账）、回款/发货/返佣/调整（发生
+    时间）。节点挂在**资金流水行**上（一行 = 一个抽屉），历史单据由数据迁移
+    按已有时刻回填。
+
+    时间允许人工修改（拍板：多角色可改），但必须写 ``AuditLog``，且不允许
+    时序倒挂（后一节点不得早于前一节点）。``source`` 记录该节点是否被改过，
+    ``operator`` 是产生该节点的操作人（商家申请时为空）。
+    """
+
+    class Source(models.TextChoices):
+        PROVISIONED = "PROVISIONED", "系统生成"
+        EDITED = "EDITED", "人工修改"
+
+    public_id = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    wallet_entry = models.ForeignKey(
+        "merchant_ops.MerchantWalletEntry",
+        on_delete=models.CASCADE,
+        related_name="finance_nodes",
+    )
+    # 提现类节点额外指向提现单，便于跨视图核对；非提现流水为空。
+    withdrawal = models.ForeignKey(
+        "merchant_ops.MerchantWithdrawal",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="finance_nodes",
+    )
+    node_code = models.CharField(max_length=32)
+    label = models.CharField(max_length=32)
+    occurred_at = models.DateTimeField()
+    operator = models.ForeignKey(
+        "accounts_staff.StaffAccount",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="merchant_finance_nodes",
+    )
+    source = models.CharField(max_length=16, choices=Source.choices, default=Source.PROVISIONED)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "merchant_finance_node"
+        ordering = ["occurred_at", "pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["wallet_entry", "node_code"],
+                name="mfinance_node_entry_code_uniq",
+            )
+        ]
+        indexes = [
+            models.Index(fields=["wallet_entry", "occurred_at"], name="mfinance_node_entry_idx")
+        ]
 
 
 class MerchantDepositEntry(models.Model):
@@ -695,6 +757,10 @@ class SupportChatThread(models.Model):
     buyer_unread = models.PositiveIntegerField(default=0)
     support_unread = models.PositiveIntegerField(default=0)
     last_message_at = models.DateTimeField(null=True, blank=True)
+    # 文档 04 C09：买家侧「新会话」起点。距上一条消息超过 24 小时打开客服时，
+    # 只把该时间前推到 now（买家看到空对话区 + 欢迎语），历史消息一条不删，
+    # 管理端仍按线程读全量消息。
+    session_started_at = models.DateTimeField(null=True, blank=True)
     # 批次 AA：Crisp 入站同步的节流时间与毫秒游标（见 ``crisp_inbound``）。
     last_inbound_at = models.DateTimeField(null=True, blank=True)
     inbound_cursor_ms = models.BigIntegerField(null=True, blank=True)

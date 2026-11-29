@@ -138,9 +138,8 @@ function installEmptyThreadFetch() {
   globalThis.$fetch = fetchMock
 }
 
-// 批次 AB：面板首页是会话列表，消息流在会话视图里。
+// 文档 04 C09：点【客服】直接进对话，没有会话列表首屏。
 async function enterConversation() {
-  await wrapper.find('[data-testid="support-chat-list-item"]').trigger('click')
   await flushPromises()
   await flushPromises()
 }
@@ -155,7 +154,7 @@ describe('SupportChatLauncher', () => {
     expect(requests).toHaveLength(0)
   })
 
-  it('shows header, the service card, then the conversation first screen', async () => {
+  it('shows header and the conversation first screen directly', async () => {
     installEmptyThreadFetch()
     await mountLauncher()
     await openPanel()
@@ -169,17 +168,21 @@ describe('SupportChatLauncher', () => {
     expect(wrapper.find('.support-chat__title').text()).toBe('Customer Service')
     expect(wrapper.find('[data-testid="support-chat-close"]').exists()).toBe(true)
 
-    // 列表卡片：标题 + 摘要（无消息时回退到接待语）+ 时间。
-    const card = wrapper.find('[data-testid="support-chat-list-item"]')
-    expect(card.exists()).toBe(true)
-    expect(card.text()).toContain('Customer Service')
-    expect(card.text()).toContain('7*24 online support.')
-    expect(card.find('.support-chat__item-time').text()).not.toBe('')
+    // C09：列表卡片/返回入口不存在，打开即对话。
+    expect(wrapper.find('[data-testid="support-chat-list-item"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="support-chat-list"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="support-chat-back"]').exists()).toBe(false)
 
     await enterConversation()
 
     // 会话首屏：欢迎语 + 三条 FAQ + 输入框（placeholder 为需求指定文案）。
-    expect(wrapper.find('[data-testid="support-chat-welcome"]').text()).toContain('Black Friday')
+    // C10：默认语去掉黑五前缀。
+    expect(wrapper.find('[data-testid="support-chat-welcome"]').text()).toContain(
+      'Welcome to Joybuy',
+    )
+    expect(wrapper.find('[data-testid="support-chat-welcome"]').text()).not.toContain(
+      'Black Friday',
+    )
     expect(wrapper.findAll('[data-testid="support-chat-faq"]')).toHaveLength(3)
     expect(wrapper.find('[data-testid="support-chat-input"]').attributes('placeholder')).toBe(
       'Type your question',
@@ -236,9 +239,9 @@ describe('SupportChatLauncher', () => {
     expect(wrapper.findAll('.support-chat__bubble')).toHaveLength(0)
     expect(wrapper.findAll('[data-testid="support-chat-faq"]')).toHaveLength(3)
 
-    await wrapper.find('[data-testid="support-chat-back"]').trigger('click')
+    await wrapper.find('[data-testid="support-chat-close"]').trigger('click')
     await flushPromises()
-    await enterConversation()
+    await openPanel()
     expect(wrapper.findAll('.support-chat__bubble')).toHaveLength(1)
   })
 
@@ -319,8 +322,7 @@ describe('SupportChatLauncher', () => {
   it('closes on Escape and stops polling', async () => {
     await mountLauncher()
     await openPanel()
-    // 批次 AB：轮询进入会话视图才启用，所以先点进会话。
-    await enterConversation()
+    // C09：打开面板即对话视图，轮询随之启动。
 
     const stop = vi.spyOn(globalThis, 'clearInterval')
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))

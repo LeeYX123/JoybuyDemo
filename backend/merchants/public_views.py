@@ -1,16 +1,29 @@
 """购物端公开商家接口（WP-42，文档「三、购物端 → 搜索结果页（搜商家）」）。
 
 原站 joybuy.co.uk 不支持搜商家，这是本项目新增页面：
-- ``GET /api/v1/merchants/search?q=``  按商家店铺名称匹配（不做 ID 搜索）；
+- ``GET /api/v1/merchants/search?q=``  按商家名称 / 商家 ID（JYM…）/ slug 检索；
+- ``GET /api/v1/merchants/search?browse=1``  商家目录页（无 q 的 /merchants）取全量；
 - ``GET /api/v1/merchants/<slug>/``    商家主页头 + 该店当前上架的全部商品。
 
 两个接口都只读、无需登录；总关注/总曝光度为**总数**（不是今日）。
+
+2026-11-29（需求 04 C06 缺陷修复）：
+- 空 ``q`` **不再**返回全量商家，返回空列表由前端显示空态提示；
+- 支持商家 ID（``public_id``，``JYM…``）模糊匹配；
+- 按相关度排序（名称整串 > 名称前缀 > 名称包含 > 商家 ID > slug），同档按关注数降序。
 """
 
-from catalog.models import Sku, Spu
 from django.db.models import Exists, OuterRef, Q
 from django.http import JsonResponse
+
+from catalog.models import Sku, Spu
+from catalog.search_normalize import merchant_relevance_score, normalize_query
 from offers.models import Offer
+
+# 搜商家结果条数上限（结果页无分页，与旧行为一致）。
+MERCHANT_SEARCH_LIMIT = 20
+# 商家目录页（/merchants 无 q）取多少家：可搜商家有数百家，不一次性全渲染。
+MERCHANT_BROWSE_LIMIT = 100
 
 # 商家页商品卡兜底图（本地资源，storefront/public/images/categories/）。
 # 需求 20.2：不得返回空字符串，否则前端 <img v-if> 不渲染形成白块。
@@ -58,6 +71,7 @@ def _gallery_paths(spu_ids) -> dict[int, str]:
         return {}
 
     from django.contrib.contenttypes.models import ContentType
+
     from media.models import MediaUsage
     from media.storage import media_url
 
@@ -112,7 +126,9 @@ def _product_payload(offer: Offer, *, image: str, family=None, stats=None) -> di
         "sold_amount": stats.get("sold_amount"),
         # 批次 DB（2026-11-27）：族信息只做增量字段，老前端忽略也不影响。
         "family_key": family["family_key"] if family else "",
-        "family_representative_public_id": str(family["representative_public_id"]) if family else "",
+        "family_representative_public_id": str(family["representative_public_id"])
+        if family
+        else "",
     }
 
 
@@ -171,7 +187,9 @@ def _dedupe_by_family(offers, family_by_spu, *, limit=50):
                 break
             continue
         existing_offer, _family = current
-        existing_rep = family is not None and existing_offer.sku.spu_id == family["representative_spu_id"]
+        existing_rep = (
+            family is not None and existing_offer.sku.spu_id == family["representative_spu_id"]
+        )
         candidate_rep = family is not None and spu_id == family["representative_spu_id"]
         if candidate_rep and not existing_rep:
             picks[key] = (offer, family)
@@ -197,14 +215,53 @@ def _listed_offers(merchant):
 
 
 def merchant_search(request):
-    query = (request.GET.get("q") or "").strip()
-    merchants_qs = (
-        _searchable_merchants()
-        .filter(Q(display_name__icontains=query) | Q(slug__icontains=query))
-        .order_by("-followers", "display_name")[:20]
+    """搜商家（C06）：按内容过滤 + 相关度排序；空输入返回空列表（不返回全量）。
+
+    ``browse=1`` 是商家目录页（``/merchants`` 无 q）专用的全量入口——目录页与
+    搜索语义分开，搜索接口本身的空 q 恒为空，符合「空输入不返回全部商家」。
+    """
+
+    raw_query = (request.GET.get("q") or "").strip()
+    normalized = normalize_query(raw_query)
+    browse = (request.GET.get("browse") or "").strip().lower() in {"1", "true", "yes"}
+    merchants = _searchable_merchants()
+
+    if not normalized:
+        if not browse:
+            # 空输入 / 只有标点：空态（前端显示「输入商家名称或 ID」提示）。
+            return JsonResponse({"items": []})
+        directory = merchants.order_by("-followers", "display_name", "pk")[:MERCHANT_BROWSE_LIMIT]
+        return JsonResponse({"items": [_merchant_header(merchant) for merchant in directory]})
+
+    candidates = merchants.filter(
+        Q(display_name__icontains=normalized)
+        | Q(public_id__icontains=normalized)
+        | Q(slug__icontains=normalized)
+    )
+    ranked = []
+    for merchant in candidates:
+        score = merchant_relevance_score(
+            query=normalized,
+            display_name=merchant.display_name,
+            public_id=merchant.public_id,
+            slug=merchant.slug,
+        )
+        if score:
+            ranked.append((score, merchant))
+    ranked.sort(
+        key=lambda item: (
+            -item[0],
+            -item[1].followers,
+            item[1].display_name.casefold(),
+            item[1].pk,
+        )
     )
     return JsonResponse(
-        {"items": [_merchant_header(merchant) for merchant in merchants_qs]}
+        {
+            "items": [
+                _merchant_header(merchant) for _score, merchant in ranked[:MERCHANT_SEARCH_LIMIT]
+            ]
+        }
     )
 
 
@@ -253,18 +310,25 @@ def merchant_detail(request, slug):
 
 
 def _searchable_merchants():
-    """可被搜到的商家：排除技术收纳桶与未接单商家，且必须在售至少一件商品。"""
+    """购物端可见商家：排除技术收纳桶，且必须在售至少一件商品。
+
+    状态口径（文档 04 M06-3）：封店商家**仍可被买家浏览与购买**——不得因
+    ``SUSPENDED`` 隐藏店铺页或拦截下单（封店只限制新增上架，见
+    ``listing_services``）。因此这里放行 ACTIVE + SUSPENDED；未接单
+    （DRAFT/PENDING_*/REJECTED）仍不可见。
+    """
 
     from merchants.models import Merchant
 
-    has_active_offer = Offer.objects.filter(
-        merchant=OuterRef("pk"), status=Offer.Status.ACTIVE
-    )
+    has_active_offer = Offer.objects.filter(merchant=OuterRef("pk"), status=Offer.Status.ACTIVE)
     return (
         Merchant.objects.annotate(listed=Exists(has_active_offer))
         .filter(
             listed=True,
-            onboarding_status=Merchant.OnboardingStatus.ACTIVE,
+            onboarding_status__in=(
+                Merchant.OnboardingStatus.ACTIVE,
+                Merchant.OnboardingStatus.SUSPENDED,
+            ),
         )
         .exclude(merchant_type=Merchant.Type.IMPORT_FALLBACK)
     )

@@ -1,4 +1,6 @@
 <script setup>
+import { useRoute } from '#imports'
+
 import { useBuyerAuth } from '../../composables/useBuyerAuth'
 import { useLocale } from '../../composables/useLocale'
 import { useUiToast } from '../../composables/useUiToast'
@@ -7,10 +9,14 @@ import { useUiToast } from '../../composables/useUiToast'
 const { isAuthenticated, logout } = useBuyerAuth()
 const { t } = useLocale()
 const { show } = useUiToast()
+const route = useRoute()
 
 async function onSignOut() {
+  // C02：退出后直达登录页（带 ?next= 回来源页）。
+  const next = route.fullPath || '/account'
   try {
     await logout()
+    await navigateTo(`/auth/login?next=${encodeURIComponent(next)}`)
   } catch {
     show(t('auth.error.generic'), { type: 'error' })
   }

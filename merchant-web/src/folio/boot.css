@@ -147,6 +147,41 @@ html[data-folio-guest] body > header {
     margin-inline: auto;
   }
 }
+/* ---------------------------------------------------------------------------
+ * S13（2026-11-29）订单管理表：列宽等分（操作列固定），商品名单行省略 + title 悬停，
+ * 行高统一（不因商品名过长整行换行把行撑高）。
+ * ------------------------------------------------------------------------- */
+.orders-table {
+  table-layout: fixed;
+  width: 100%;
+}
+.orders-table th,
+.orders-table td {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* 操作列固定宽度（两个按钮：查看详情 + 发货），其余 7 列按 1/7 均分。 */
+.orders-table th:last-child,
+.orders-table td:last-child {
+  width: 148px;
+  overflow: visible;
+  white-space: nowrap;
+}
+.orders-table .cell-ellipsis {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---------------------------------------------------------------------------
+ * S04 + 文档 04 C04（2026-11-29）左上角 Logo：三端统一文本 logo。
+ * 静态稿原本是一个汉字「寰」，切英文态会被本地化层翻成字母「J」= 换图；
+ * 现在桌面/手机两版统一写死字母「J」（不参与翻译），尺寸/圆角/字号与
+ * 购物端 AppHeader、管理端 AdminLayout 完全一致：
+ * 36×36 / radius 8 / font 22 / 700 / grid 居中 / 底色 var(--red)（见各 HTML 内联 .logo）。
+ * ------------------------------------------------------------------------- */
+
 .review-product-art .product-thumb {
   display: block;
   width: 100%;
@@ -161,4 +196,14 @@ html[data-folio-guest] body > header {
   object-fit: contain;
   border-radius: 6px;
   margin: 0 auto;
+}
+
+/* S04（2026-11-29）：中文名「Joybuy商家端」在 216px 侧栏里会折成两行。
+   品牌名不换行，并把这一个名称的字号/字距略收紧，中英两态都保持单行。 */
+.brand strong {
+  white-space: nowrap;
+}
+.brand .brand-name {
+  font-size: 17px;
+  letter-spacing: 0;
 }

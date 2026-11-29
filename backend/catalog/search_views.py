@@ -55,11 +55,19 @@ def serialize_category(category: LocalCategory, locale=None) -> dict:
             localized_name = category.name_en
         elif locale.language_code == "zh" and category.name_zh:
             localized_name = category.name_zh
+        elif getattr(category, f"name_{locale.language_code}", "") or "":
+            # 2026-11-28：ja/ko/de/fr/nl 各自有本地化列，统一按语言取。
+            localized_name = getattr(category, f"name_{locale.language_code}")
     return {
         "public_id": str(category.public_id),
         "name": localized_name,
         "name_en": category.name_en,
         "name_zh": category.name_zh,
+        "name_ja": category.name_ja,
+        "name_ko": category.name_ko,
+        "name_de": category.name_de,
+        "name_fr": category.name_fr,
+        "name_nl": category.name_nl,
         "slug": category.slug,
         "depth": category.depth,
     }

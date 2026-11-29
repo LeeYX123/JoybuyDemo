@@ -22,6 +22,12 @@ urlpatterns = [
         views.BuyerChangePasswordView.as_view(),
         name="buyer-change-password",
     ),
+    # 编辑名称（迭代文档04 C05）：PATCH，只接受 display_name。
+    path(
+        "api/v1/account/profile",
+        views.BuyerDisplayNameView.as_view(),
+        name="buyer-profile",
+    ),
     path(
         "api/v1/auth/buyer/merchant-handoff",
         views.BuyerMerchantHandoffView.as_view(),

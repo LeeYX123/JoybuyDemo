@@ -19,6 +19,8 @@
   --colour-border-strong: #b9c1cb;
 
   /* Brand */
+  /* 文档 04 C04：三端 logo 底色统一走主题变量 --red（值等于品牌红）。 */
+  --red: #c8102e;
   --colour-accent: #c8102e;
   --colour-accent-dark: #9f0c24;
   --colour-accent-soft: #fdecee;

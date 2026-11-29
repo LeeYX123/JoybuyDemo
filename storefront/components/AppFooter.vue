@@ -21,13 +21,13 @@ const { t } = useLocale()
 // 需求 16.5（批次 S）：三栏内容按本轮口径调整 ——
 // 了解 Joybuy 去掉 JoyPlus（页面保留，页脚不再链接）；我们的政策补销售条款与无障碍
 // 声明（共 5 项，与 help 中心左栏一致）；帮助中心只保留支付和发票、退货和退款两项。
+// 迭代文档04 C08：Joybuy 新闻整页删除（路由 404），页脚入口一并移除。
 const columns = computed(() => [
   {
     title: t('footer.colKnow'),
     links: [
       { label: t('footer.linkContactUs'), to: '/pages/contact-us' },
       { label: t('footer.linkAboutUs'), to: '/pages/about-us' },
-      { label: t('footer.linkNews'), to: '/pages/joybuy-news' },
     ],
   },
   {

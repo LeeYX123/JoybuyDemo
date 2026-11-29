@@ -120,6 +120,17 @@ function imgOf(item) {
 function productHref(item) {
   return item?.href || `/p/${item?.spu_public_id || item?.public_id || ''}`
 }
+
+// 需求 04 C13：搜索无结果 → 明确空态 + 建议词（与桌面版同一套文案/关键词）。
+const suggestionWords = computed(() =>
+  String(t('listing.searchSuggestions'))
+    .split('|')
+    .map((word) => word.trim())
+    .filter(Boolean),
+)
+const searchEmpty = computed(
+  () => props.mode === 'search' && !!searchText.value && !error.value && status.value !== 'pending',
+)
 </script>
 
 <template>
@@ -150,6 +161,19 @@ function productHref(item) {
         </NuxtLink>
       </li>
     </ul>
+
+    <!-- C13：搜索无结果 → 明确空态 + 建议词（不铺无关商品）。 -->
+    <div v-else-if="searchEmpty" class="m-list__state m-list__state--search" role="status">
+      <p class="m-list__state-title">{{ t('listing.searchEmptyTitle', { query: searchText }) }}</p>
+      <p class="m-list__state-hint">{{ t('listing.searchEmptyHint') }}</p>
+      <ul class="m-list__suggestions">
+        <li v-for="word in suggestionWords" :key="word">
+          <NuxtLink class="m-list__suggestion" :to="`/s?k=${encodeURIComponent(word)}`">
+            {{ word }}
+          </NuxtLink>
+        </li>
+      </ul>
+    </div>
 
     <p v-else-if="status !== 'pending'" class="m-list__state" role="status">
       {{ t('listing.emptyResults') }}
@@ -293,6 +317,42 @@ function productHref(item) {
   color: #7a7d85;
   font-size: 15px;
   text-align: center;
+}
+
+/* C13 搜索空态：标题 + 提示 + 建议词（点开直接换检索词）。 */
+.m-list__state-title {
+  margin: 0 0 8px;
+  color: #1a1a1a;
+  font-size: 16px;
+  font-weight: var(--font-weight-bold);
+  overflow-wrap: anywhere;
+}
+
+.m-list__state-hint {
+  margin: 0;
+}
+
+.m-list__suggestions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin: 16px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.m-list__suggestion {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  padding: 0 12px;
+  border: 1px solid #c7c9cf;
+  border-radius: 8px;
+  background: #ffffff;
+  color: #1a1a1a;
+  font-size: 14px;
+  text-decoration: none;
 }
 
 /* Pager: prev/next capsules + x/y position. */

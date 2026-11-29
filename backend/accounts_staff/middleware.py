@@ -1,6 +1,7 @@
 from django.conf import settings
 
-from accounts_staff.services import resolve_staff_session
+from accounts_staff.services import resolve_staff_session, revoke_staff_session
+from common.session_broadcast import session_invalidated_by_logout
 
 # 员工鉴权端点只存在于这两个扁平前缀下（2026-11-29 已核对 config/urls.py 与
 # merchant_ops/urls.py：其余前缀都是公开接口或买家会话接口）。
@@ -47,6 +48,15 @@ class StaffSessionMiddleware:
         token = request.COOKIES.get(cookie_name) if cookie_name else None
         if token:
             session = resolve_staff_session(token)
+            # C01：商家端会话（STAFF cookie）额外做跨端退出同步。管理端会话
+            # （ADMIN cookie）与购物端/商家端退出广播隔离，不参与该判定。
+            if (
+                session
+                and cookie_name == settings.STAFF_SESSION_COOKIE_NAME
+                and session_invalidated_by_logout(request, session.created_at)
+            ):
+                revoke_staff_session(session)
+                session = None
             if session:
                 request.staff_session = session
                 request.staff_account = session.staff

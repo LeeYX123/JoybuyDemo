@@ -4,17 +4,30 @@ Reads only the flattened ``ProductSearchDocument`` table so every list
 query is fully indexed (docs/03 §5). Text search uses MySQL FULLTEXT with
 a fallback to prefix LIKE for short queries; sorting and pagination are
 stable (price/rating tiebreak on spu id) and depth-capped.
+
+2026-11-29（需求 04 C13）：检索词先过 ``catalog.search_normalize`` 统一
+归一化（小写 / 去标点 / 单复数 / 空格差异），再用 ``relevance_score``
+给候选行打分；0 分（与检索词无关）的商品不进结果、不进 total，
+``sort=relevance`` 按分数排序（同分再按评分、spu id 兜底）。
 """
 
 import hashlib
-import re
 from decimal import Decimal, InvalidOperation
 
-from django.db.models import Q
-from django.db.models.functions import Coalesce
+from django.db.models import Q, Value
+from django.db.models.functions import Coalesce, Lower, Replace
 from django.utils import timezone
 
 from catalog.models import ProductSearchDocument
+from catalog.search_normalize import (
+    COMPACT_DROP_CHARS,
+    MIN_SPLIT_PART,
+    compact_text,
+    normalize_query,
+    query_terms,
+    relevance_score,
+    split_variants,
+)
 
 SORT_CHOICES = (
     "relevance",
@@ -37,18 +50,45 @@ RECOMMENDATION_PAGE_SIZE = 24
 MIN_FULLTEXT_TOKEN = 3
 
 
-def _search_terms(text: str) -> list[str]:
-    """把用户输入拆成安全的检索词：去掉 BOOLEAN MODE 运算符，避免语法/语义注入。"""
-
-    return [term for term in re.sub(r'[+\-<>()~*"@]', " ", text or "").split() if term]
-
-
 def _term_filter(terms: list[str]) -> Q:
-    """逐词 LIKE（AND）：标题或品牌包含每个词。用于短词与全文检索的兜底。"""
+    """逐词 LIKE（AND）：标题或品牌包含每个词。用于短词与全文检索的兜底。
+
+    ``terms`` 是 ``catalog.search_normalize.query_terms`` 归一化后的检索词
+    （已小写、去标点、单复数归一），所以「iPhones」也能命中标题里的「iPhone」。
+    """
 
     combined = Q()
     for term in terms:
         combined &= Q(title__icontains=term) | Q(brand_name__icontains=term)
+    return combined
+
+
+def _compact_expression(field: str):
+    """SQL 侧等价于 ``search_normalize.compact_text``：LOWER + 逐个 REPLACE。
+
+    字符集必须与 ``COMPACT_DROP_CHARS`` 完全一致，否则「SQL 过滤命中但打分
+    0 分」会被误删（打分在 Python 侧用同一份常量）。
+    """
+
+    expression = Lower(field)
+    for char in COMPACT_DROP_CHARS:
+        expression = Replace(expression, Value(char), Value(""))
+    return expression
+
+
+def _split_filter(terms: list[str]) -> Q:
+    """连写检索词的 SQL 兜底：单段长词的两段拆法各要求两段都命中。
+
+    ``iphonecase`` → 只要标题/品牌里同时有 ``iphone`` 与 ``case`` 即进候选，
+    打分阶段再由 ``relevance_score`` 归到 LEVEL_SPLIT（45 分，低于整串包含）。
+    """
+
+    combined = Q()
+    if len(terms) != 1 or len(terms[0]) < MIN_SPLIT_PART * 2:
+        return combined
+    for left, right in split_variants(terms[0]):
+        combined |= Q(title__icontains=left) & Q(title__icontains=right)
+        combined |= Q(brand_name__icontains=left) & Q(brand_name__icontains=right)
     return combined
 
 
@@ -210,6 +250,44 @@ def _localized_item_titles(
     )
 
 
+def _ranked_pks(queryset, normalized_query: str) -> list[int]:
+    """给候选行打分并排出「相关度排序」的 pk 列表（0 分直接丢弃）。
+
+    打分用 ``search_normalize.relevance_score``（与 S11 / 搜商家同一口径）；
+    只取轻量列（不 select_related spu），排序完再按 pk 回表，避免把整页
+    关联对象拉进内存。同分兜底：评分高 → 评分条数多 → pk 升序（确定性）。
+    """
+
+    rows = queryset.values_list(
+        "pk", "title", "brand_name", "local_category__name", "rating_average", "rating_count"
+    )
+    scored = []
+    for pk, title, brand_name, category_name, rating_average, rating_count in rows.iterator(
+        chunk_size=2000
+    ):
+        score = relevance_score(
+            query=normalized_query,
+            title=title or "",
+            brand_name=brand_name or "",
+            category_name=category_name or "",
+        )
+        if score:
+            scored.append((pk, score, rating_average or 0, rating_count or 0))
+    scored.sort(key=lambda item: (-item[1], -item[2], -item[3], item[0]))
+    return [item[0] for item in scored]
+
+
+def _rows_in_order(queryset, pks: list[int]) -> list[ProductSearchDocument]:
+    """按给定 pk 顺序回表取整行（select_related 仍生效，固定 1 条查询）。"""
+
+    if not pks:
+        return []
+    rows = list(queryset.filter(pk__in=pks))
+    position = {pk: index for index, pk in enumerate(pks)}
+    rows.sort(key=lambda row: position[row.pk])
+    return rows
+
+
 def search_documents(
     *,
     market,
@@ -229,6 +307,11 @@ def search_documents(
     ``localize_locale``（请求 locale）传入时，本页 ``items[].title`` 在读取时
     按该 locale 批量替换（``spu_market_content`` → ``spu_translation``），
     搜索索引本身不变；没有译文的商品保留英文原值。
+
+    ``query`` 非空时：归一化检索词 → 候选过滤（FULLTEXT / LIKE / 去空格 /
+    连写拆词）→ ``relevance_score`` 打分（0 分剔除，不进 ``total``）。
+    打分与匹配都基于索引快照标题（en-GB），与卡片展示用的本地化标题无关；
+    ``sort=relevance`` 按分数排序，其余排序仍在数据库里做。
     """
 
     if sort not in SORT_CHOICES:
@@ -247,32 +330,41 @@ def search_documents(
         is_family_representative=True,
     ).select_related("spu", "spu__detail", "local_category")
     query = (query or "").strip()
+    # 边界：原串截断到 100 字符（防超长输入打爆 LIKE / MATCH），归一化在
+    # search_normalize 里做（小写 / 去标点 / 单复数 / 压空格）。
+    cleaned = " ".join(query.split())[:100]
+    normalized = normalize_query(cleaned)
+    ranked_pks = None
     if query:
-        cleaned = " ".join(query.split())[:100]
-        terms = _search_terms(cleaned)
+        terms = query_terms(normalized)
         from django.db import connection
         from django.db.models.expressions import RawSQL
 
-        if connection.vendor == "mysql" and terms:
-            # 短词（< innodb_ft_min_token_size）不能进 BOOLEAN MODE：带 + 号会让
-            # 整条 MATCH 返回空（「iPhone 17」曾因此搜不到任何商品）。它们改用
-            # LIKE；长词仍走全文索引，索引结果为空时再整体 LIKE 兜底。
-            long_terms = [term for term in terms if len(term) >= MIN_FULLTEXT_TOKEN]
-            like_filter = _term_filter(terms)
-            if long_terms:
-                boolean = " ".join(f"+{term}*" for term in long_terms)
-                relevance = RawSQL(
-                    "(MATCH(title) AGAINST (%s IN BOOLEAN MODE)"
-                    " + MATCH(brand_name) AGAINST (%s IN BOOLEAN MODE))",
-                    (boolean, boolean),
-                )
-                matched = queryset.alias(relevance=relevance).filter(relevance__gt=0)
-                queryset = matched if matched.exists() else queryset.filter(like_filter)
+        if terms:
+            # 空格差异兜底：compact_text 口径的 SQL 等价（LOWER + REPLACE），
+            # 「iPhone18」「iphonecase」这类连写词靠它命中「iPhone 18」「iPhone Case」。
+            queryset = queryset.annotate(compact_title=_compact_expression("title"))
+            compact_q = Q(compact_title__contains=compact_text(normalized))
+            like_filter = _term_filter(terms) | compact_q | _split_filter(terms)
+            if connection.vendor == "mysql":
+                # 短词（< innodb_ft_min_token_size）不能进 BOOLEAN MODE：带 + 号会让
+                # 整条 MATCH 返回空（「iPhone 17」曾因此搜不到任何商品）。它们改用
+                # LIKE；长词仍走全文索引，索引结果为空时再整体 LIKE/compact 兜底。
+                long_terms = [term for term in terms if len(term) >= MIN_FULLTEXT_TOKEN]
+                if long_terms:
+                    boolean = " ".join(f"+{term}*" for term in long_terms)
+                    relevance = RawSQL(
+                        "(MATCH(title) AGAINST (%s IN BOOLEAN MODE)"
+                        " + MATCH(brand_name) AGAINST (%s IN BOOLEAN MODE))",
+                        (boolean, boolean),
+                    )
+                    matched = queryset.alias(relevance=relevance).filter(relevance__gt=0)
+                    queryset = matched if matched.exists() else queryset.filter(like_filter)
+                else:
+                    queryset = queryset.filter(like_filter)
             else:
+                # Non-MySQL backends (local SQLite checks) fall back to contains.
                 queryset = queryset.filter(like_filter)
-        elif terms:
-            # Non-MySQL backends (local SQLite checks) fall back to contains.
-            queryset = queryset.filter(_term_filter(terms))
         else:
             # 输入只有运算符（如 "+"）：没有任何有效检索词，返回空结果而不是全部商品。
             queryset = queryset.none()
@@ -293,6 +385,11 @@ def search_documents(
     if parsed_max is not None:
         queryset = queryset.filter(min_price__lte=parsed_max)
 
+    if normalized:
+        # 相关度打分必须在类目 / 品牌 / 价格筛选之后：0 分商品既不进结果，
+        # 也不进 total（需求 04 C13「无关商品不得进入首屏」）。
+        ranked_pks = _ranked_pks(queryset, normalized)
+
     # 价格排序口径与卡片价一致（Q4）：族内最高价优先，缺失回退 min_price。
     price_order = Coalesce("family_max_price", "min_price")
     orderings = {
@@ -302,11 +399,23 @@ def search_documents(
         "rating_desc": ("-rating_average", "-rating_count", "pk"),
         "newest": ("-published_at", "-pk"),
     }
-    queryset = queryset.order_by(*orderings[sort])
 
-    total = queryset.count()
     offset = (page - 1) * PAGE_SIZE
-    rows = list(queryset[offset : offset + PAGE_SIZE])
+    if ranked_pks is not None:
+        # 有检索词：候选集已被相关度过滤，total 是「相关商品数」而不是候选数。
+        total = len(ranked_pks)
+        if sort == "relevance":
+            page_pks = ranked_pks[offset : offset + PAGE_SIZE]
+            rows = _rows_in_order(queryset, page_pks)
+        else:
+            # 价格/评分/最新排序仍在数据库里做（NULL 位置与旧行为一致），
+            # 只是先把无关商品从候选集里剔除。
+            page_qs = queryset.filter(pk__in=ranked_pks).order_by(*orderings[sort])
+            rows = list(page_qs[offset : offset + PAGE_SIZE])
+    else:
+        queryset = queryset.order_by(*orderings[sort])
+        total = queryset.count()
+        rows = list(queryset[offset : offset + PAGE_SIZE])
     image_paths = _first_gallery_images(rows)
     localized_titles = _localized_item_titles(
         rows,

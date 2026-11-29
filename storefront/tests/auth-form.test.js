@@ -11,6 +11,11 @@ vi.mock('#imports', () => ({
   navigateTo: vi.fn(),
   useHead: vi.fn(),
   useRoute: () => ({ query: route.query }),
+  // C03：登录页与 SupportChatLauncher 共享 useState 的 open 状态；测试里用可写
+  // 普通对象代替（组件只读写 .value）。
+  useState: (_key, initializer) => ({
+    value: typeof initializer === 'function' ? initializer() : initializer,
+  }),
   // 组件在 SSR 阶段 await 一次渠道拉取；测试里直接同步执行 handler。
   useAsyncData: async (_key, handler) => ({ data: await handler() }),
 }))

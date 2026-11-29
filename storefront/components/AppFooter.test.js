@@ -3,8 +3,8 @@ import { describe, expect, it } from 'vitest'
 
 import AppFooter from './AppFooter.vue'
 
-// 需求 12.1（批次 E）→ 需求 16.5（批次 S）：页脚 1:1 复刻真站 footer_jdiFooter——
-// 三列 10 链接（Get to know us 3 / Our policies 5 / Let us help you 2），
+// 需求 12.1（批次 E）→ 需求 16.5（批次 S）→ 文档 04 C08：页脚 1:1 复刻真站 footer_jdiFooter，
+// 三列 9 链接（Get to know us 2 / Our policies 5 / Let us help you 2；Joybuy 新闻已整页删除），
 // 全部指向本地内容页 /pages/<slug>；© 行与演示声明保留。
 const NuxtLinkStub = {
   name: 'NuxtLinkStub',
@@ -21,7 +21,7 @@ describe('AppFooter', () => {
     const wrapper = mountFooter()
     const titles = wrapper.findAll('.footer-column__title').map((node) => node.text())
     expect(titles).toEqual(['Get to know us', 'Our policies', 'Let us help you'])
-    expect(wrapper.findAll('.footer-column__link').length).toBe(10)
+    expect(wrapper.findAll('.footer-column__link').length).toBe(9)
   })
 
   it('links every footer entry to its local content page slug', () => {
@@ -30,7 +30,6 @@ describe('AppFooter', () => {
     expect(hrefs).toEqual([
       '/pages/contact-us',
       '/pages/about-us',
-      '/pages/joybuy-news',
       '/pages/cookie-policy',
       '/pages/privacy-policy',
       '/pages/terms-conditions',
@@ -61,7 +60,9 @@ describe('AppFooter', () => {
     expect(wrapper.find('.footer-top__slogan').exists()).toBe(false)
     expect(wrapper.find('.footer-middle').exists()).toBe(false)
     expect(wrapper.find('.footer-middle__qr').exists()).toBe(false)
-    expect(wrapper.findAll('.footer-support__icon').length).toBe(7)
+    // 2026-11-28 起 We support 行是 11 个官方品牌 logo（8 卡组织 + Google Pay/
+    // PayPal/Klarna，见 AppFooter.paymentBrands）；旧断言 7 已过期。
+    expect(wrapper.findAll('.footer-support__icon').length).toBe(11)
   })
 
   it('states the demo nature in the legal block', () => {
@@ -82,7 +83,8 @@ describe('AppFooter', () => {
     const wrapper = mountFooter()
     const lists = wrapper.findAll('.footer-column__list')
     expect(lists.length).toBe(3)
-    // 每栏条目数与 16.5 口径一致（3 / 5 / 2），条目仍为链接元素。
-    expect(lists.map((list) => list.findAll('.footer-column__link').length)).toEqual([3, 5, 2])
+    // 每栏条目数与 16.5 → 文档 04 C08 口径一致（2 / 5 / 2，Joybuy 新闻入口已删），
+    // 条目仍为链接元素。
+    expect(lists.map((list) => list.findAll('.footer-column__link').length)).toEqual([2, 5, 2])
   })
 })

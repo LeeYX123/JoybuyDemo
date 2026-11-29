@@ -1,23 +1,24 @@
 <script setup>
 // 全站【客服】入口（需求 21 / 批次 Y；需求 23.3 / 批次 AB 按真站重做）。
 //
-// 右下角图标 + 文字按钮，点击展开浮层面板：先看到会话列表（现阶段只有一条
-// 【客户服务】），点进去是会话视图 —— 居中客服头像 + 欢迎语 + 三条常见问题
-// （点击即作为消息发送）+【发送订单】+ 输入框（发送图标在框内右侧）。
+// 迭代文档04 C09（2026-11-29）：点右下角【客服】直接进入会话视图 —— 不再有
+// 会话列表页（列表 UI/入口/返回按钮一并移除）；打开即对话（头像 + 欢迎语 +
+// 三条常见问题 +【发送订单】+ 输入框）。
+// 24 小时清空：后端在「距上一条消息 > 24h」时开启新会话（只前推
+// SupportChatThread.session_started_at，不删历史；管理端仍可查全量），前端
+// GET /messages 只拿到当前会话消息，自然就是空对话区 + 欢迎语。
 //
 // 真站实测（var/cs_sync_panel_20261123/findings.md C2/C3）：面板 375 宽、
 // 80% 高（max 720）、right 84 / bottom 104.5、#F5F6FA 底、8px 圆角、
 // #F0F1F2 边框、0 2px 16px rgba(0,0,0,.078)、z-index 1200；header 60px 白底，
-// 左【清除】16 / 中【客服】24px700 / 右【×】16；列表项 padding 12×16、头像 60
-// 圆、标题 16/600 #1A1A1A、时间 12 #505259、摘要 14/500 两行截断、
-// 未读 16px #E1251B、hover rgba(0,16,71,.102)。
+// 左【清除】16 / 中【客服】24px700 / 右【×】16。
 // 会话内首屏真站未实测（需登录），按需求 23.3 + 用户描述实现（推定）。
 //
 // 数据仍走买家 ↔ 平台客服接口 /api/v1/account/support-chat/*（批次 X）；
-// 订单来自 /api/v1/orders。保留未登录引导、5s 轮询（进入会话视图才启用）、
+// 订单来自 /api/v1/orders。保留未登录引导、5s 轮询（打开面板即启用）、
 // 2000 字上限、乐观发送、失败重试、发送中禁用。
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { navigateTo, useRoute } from '#imports'
+import { navigateTo, useRoute, useState } from '#imports'
 
 import { useBuyerAuth } from '../composables/useBuyerAuth'
 import { useLocale } from '../composables/useLocale'
@@ -44,9 +45,10 @@ const { t, localeCode } = useLocale()
 const { isAuthenticated } = useBuyerAuth()
 const route = useRoute()
 
-const open = ref(false)
-// 'list' = 会话列表（默认首屏），'conversation' = 会话视图。
-const view = ref('list')
+// 开合状态放在 useState：全站唯一实例（布局里只挂一次），登录页【修改密码】
+// 弹框的【联系客服】需要直接唤起这一个实例，不能再 new 一个挂件（C03）。
+const open = useState('support-chat-open', () => false)
+// 文档 04 C09：不再有会话列表，打开面板即直入对话视图。
 const threadId = ref('')
 const messages = ref([])
 const loading = ref(false)
@@ -56,14 +58,9 @@ const sending = ref(false)
 const composeError = ref('')
 const draft = ref('')
 
-// 列表卡片元信息：最后一条正文/时间、未读数（来自 POST /thread 的 payload）。
-const lastPreview = ref('')
-const lastMessageAt = ref('')
-const unreadCount = ref(0)
 // 轮询游标独立于 messages：点【清除】清屏后游标不回退，否则下一轮又会把
 // 后端历史拉回来。
 const cursor = ref('')
-const cleared = ref(false)
 
 // 【发送订单】弹层。
 const ordersOpen = ref(false)
@@ -82,15 +79,10 @@ let pollInFlight = false
 const faqs = computed(() => [t('support.faq1'), t('support.faq2'), t('support.faq3')])
 
 const showFaq = computed(
-  () =>
-    view.value === 'conversation' &&
-    !messages.value.length &&
-    !loading.value &&
-    !loadError.value &&
-    !authRequired.value,
+  () => !messages.value.length && !loading.value && !loadError.value && !authRequired.value,
 )
 
-const canClear = computed(() => view.value === 'conversation' && messages.value.length > 0)
+const canClear = computed(() => messages.value.length > 0)
 
 const canSend = computed(
   () =>
@@ -102,8 +94,6 @@ const canSend = computed(
     !authRequired.value &&
     Boolean(threadId.value),
 )
-
-const listPreview = computed(() => lastPreview.value || t('support.listPreview'))
 
 function loginUrl() {
   const next = route.fullPath || '/'
@@ -241,40 +231,18 @@ function syncCursor() {
   if (bestValue) cursor.value = bestValue
 }
 
-// 未读数只取 POST /thread（get-or-create）那一刻的值：GET /messages 会顺手
-// 把买家未读清零，用它的 payload 覆盖会把列表红点抹掉。
-function applyThreadMeta(thread, { withUnread = false } = {}) {
-  if (!thread) return
-  if (thread.last_message_at) lastMessageAt.value = thread.last_message_at
-  if (withUnread && Number.isFinite(Number(thread.buyer_unread))) {
-    unreadCount.value = Number(thread.buyer_unread) || 0
-  }
-}
-
-function applyPreviewFromMessages() {
-  const last = [...messages.value]
-    .reverse()
-    .find((message) => message.created_at && !message.pending && !message.failed)
-  if (last) {
-    lastPreview.value = last.body
-    lastMessageAt.value = last.created_at
-  }
-}
-
 async function init() {
   threadId.value = ''
   messages.value = []
   cursor.value = ''
-  cleared.value = false
-  lastPreview.value = ''
-  lastMessageAt.value = ''
-  unreadCount.value = 0
   loading.value = true
   loadError.value = false
   authRequired.value = false
   composeError.value = ''
   try {
     // 幂等 get-or-create：同一买家永远拿到同一个平台客服会话。
+    // 文档 04 C09：后端在这里判断「距上一条消息 > 24h」并开新会话，
+    // 因此随后 GET /messages 只会返回当前会话（或无消息 → 欢迎语）。
     const created = await postJson('/thread', {})
     if (created?.error) {
       if (!handleAccessError(created)) loadError.value = true
@@ -286,38 +254,21 @@ async function init() {
       return
     }
     threadId.value = id
-    applyThreadMeta(created.thread, { withUnread: true })
     const payload = await getJson('/messages')
     if (payload?.error) {
       if (!handleAccessError(payload)) loadError.value = true
       return
     }
     messages.value = (payload?.messages || []).map((raw) => serverMessage(raw))
-    applyThreadMeta(payload?.thread)
-    applyPreviewFromMessages()
     syncCursor()
+    startPolling()
+    await scrollToBottom()
+    await nextTick()
+    inputEl.value?.focus?.()
   } catch {
     loadError.value = true
   } finally {
     loading.value = false
-  }
-}
-
-// 重新拉整段历史（【清除】后从列表再次进入会话时用，Q4：只清显示不删库）。
-async function reloadHistory() {
-  if (!threadId.value) return
-  try {
-    const payload = await getJson('/messages')
-    if (payload?.error) {
-      handleAccessError(payload)
-      return
-    }
-    messages.value = (payload?.messages || []).map((raw) => serverMessage(raw))
-    applyThreadMeta(payload?.thread)
-    applyPreviewFromMessages()
-    syncCursor()
-  } catch {
-    // 拉取失败保持当前视图，下一次轮询/重进再试。
   }
 }
 
@@ -348,8 +299,6 @@ async function deliver(message) {
       }
       pruneDuplicateMessages()
       bumpCursor(raw.created_at || message.created_at)
-      lastPreview.value = message.body
-      lastMessageAt.value = raw.created_at || message.created_at || lastMessageAt.value
     } else if (!message.serverId) {
       message.pending = false
     }
@@ -422,16 +371,11 @@ async function poll() {
     const incoming = payload?.messages || []
     if (mergeMessages(incoming)) {
       const last = incoming[incoming.length - 1]
-      if (last) {
-        bumpCursor(last.created_at)
-        lastPreview.value = last.body || lastPreview.value
-        lastMessageAt.value = last.created_at || lastMessageAt.value
-      }
+      if (last) bumpCursor(last.created_at)
       await scrollToBottom()
     } else if (incoming.length) {
       bumpCursor(incoming[incoming.length - 1].created_at)
     }
-    if (payload?.thread) applyThreadMeta(payload.thread)
   } catch {
     // 轮询失败静默，下一轮再试。
   } finally {
@@ -470,35 +414,15 @@ function formatTime(value) {
   }
 }
 
-// ---------------------------- 视图切换 ----------------------------
-
-async function enterConversation() {
-  if (authRequired.value || loadError.value) return
-  view.value = 'conversation'
-  composeError.value = ''
-  if (cleared.value) await reloadHistory()
-  cleared.value = false
-  startPolling()
-  await scrollToBottom()
-  await nextTick()
-  inputEl.value?.focus?.()
-}
-
-function backToList() {
-  stopPolling()
-  applyPreviewFromMessages()
-  view.value = 'list'
-}
+// ---------------------------- 会话 ----------------------------
 
 // Q4：【清除】只清用户侧显示——本地把已渲染消息清空，游标不回退（轮询不会
-// 把历史重新拉回来）；不调后端、不删数据库。后端当前没有买家侧清除接口。
-// 从列表再次进入会话时会重新拉历史。
+// 把历史重新拉回来）；不调后端、不删数据库。重新打开面板时会重新拉当前会话。
+// C09 的 24h 清空由后端判定「新会话」，与本按钮互不影响。
 function clearConversation() {
   if (!canClear.value) return
   messages.value = []
-  lastPreview.value = ''
   composeError.value = ''
-  cleared.value = true
 }
 
 // ---------------------------- 发送订单 ----------------------------
@@ -619,14 +543,14 @@ function onComposerKeydown(event) {
 
 function onVisibilityChange() {
   if (typeof document !== 'undefined' && !document.hidden && open.value) {
-    if (view.value === 'conversation') poll()
+    poll()
   }
 }
 
 watch(open, async (isOpen) => {
   if (typeof document === 'undefined') return
   if (isOpen) {
-    view.value = 'list'
+    // 文档 04 C09：打开即对话（无列表首屏）。init 内会按 24h 判定新会话。
     await nextTick()
     closeButton.value?.focus?.()
     init()
@@ -636,10 +560,6 @@ watch(open, async (isOpen) => {
   threadId.value = ''
   messages.value = []
   cursor.value = ''
-  cleared.value = false
-  lastPreview.value = ''
-  lastMessageAt.value = ''
-  unreadCount.value = 0
   loading.value = false
   loadError.value = false
   authRequired.value = false
@@ -650,7 +570,6 @@ watch(open, async (isOpen) => {
   selectedOrders.value = []
   ordersError.value = false
   ordersLoading.value = false
-  view.value = 'list'
 })
 
 onMounted(() => {
@@ -753,8 +672,9 @@ onBeforeUnmount(() => {
           </button>
         </header>
 
-        <!-- 会话列表：现阶段只有一条【客户服务】，结构预留多会话。 -->
-        <div v-if="view === 'list'" class="support-chat__body" data-testid="support-chat-list">
+        <!-- 文档 04 C09：无会话列表，打开即对话视图；加载/未登录/失败态也
+             直接占位在对话区上方（同一实例，不新开页面）。 -->
+        <div class="support-chat__body">
           <p v-if="loading" class="support-chat__status" role="status">
             {{ t('support.loading') }}
           </p>
@@ -770,199 +690,141 @@ onBeforeUnmount(() => {
               {{ t('support.retry') }}
             </button>
           </div>
-          <ul v-else class="support-chat__list" :aria-label="t('support.listAria')">
-            <li class="support-chat__item-box">
-              <button
-                class="support-chat__item"
-                type="button"
-                data-testid="support-chat-list-item"
-                @click="enterConversation"
-              >
-                <span class="support-chat__item-avatar" aria-hidden="true">
-                  <svg viewBox="0 0 24 24" width="32" height="32">
+          <div v-else class="support-chat__conversation" data-testid="support-chat-conversation">
+            <div
+              ref="listEl"
+              class="support-chat__messages"
+              role="log"
+              aria-live="polite"
+              :aria-label="t('support.messagesAria')"
+            >
+              <div class="support-chat__welcome" data-testid="support-chat-welcome">
+                <span class="support-chat__welcome-avatar" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="34" height="34">
                     <path
                       d="M4 13a8 8 0 0 1 16 0v3.5A2.5 2.5 0 0 1 17.5 19H16v-6h4M4 13v3.5A2.5 2.5 0 0 0 6.5 19H8v-6H4"
                       fill="none"
                       stroke="currentColor"
-                      stroke-width="1.6"
+                      stroke-width="1.5"
                       stroke-linecap="round"
                       stroke-linejoin="round"
                     />
                   </svg>
                 </span>
-                <span class="support-chat__item-main">
-                  <span class="support-chat__item-head">
-                    <span class="support-chat__item-title">{{ t('support.listTitle') }}</span>
-                    <span
-                      v-if="unreadCount"
-                      class="support-chat__unread"
-                      :aria-label="t('support.unreadAria', { count: unreadCount })"
-                    >
-                      {{ unreadCount > 99 ? '99+' : unreadCount }}
-                    </span>
-                    <span class="support-chat__item-time">{{ formatTime(lastMessageAt) }}</span>
-                  </span>
-                  <span class="support-chat__item-summary">{{ listPreview }}</span>
-                </span>
-              </button>
-            </li>
-          </ul>
-        </div>
+                <p class="support-chat__welcome-text">{{ t('support.welcome') }}</p>
+                <div v-if="showFaq" class="support-chat__faqs">
+                  <button
+                    v-for="faq in faqs"
+                    :key="faq"
+                    class="support-chat__faq"
+                    type="button"
+                    data-testid="support-chat-faq"
+                    :disabled="sending"
+                    @click="sendText(faq)"
+                  >
+                    {{ faq }}
+                  </button>
+                </div>
+              </div>
 
-        <!-- 会话视图：居中头像 + 欢迎语 + 三条 FAQ（点击即发送）+ 发送订单 + 输入框。 -->
-        <div v-else class="support-chat__conversation" data-testid="support-chat-conversation">
-          <button
-            class="support-chat__back"
-            type="button"
-            data-testid="support-chat-back"
-            @click="backToList"
-          >
-            <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
-              <path
-                d="M10 3 5 8l5 5"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.5"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              />
-            </svg>
-            <span>{{ t('support.back') }}</span>
-          </button>
-
-          <div
-            ref="listEl"
-            class="support-chat__messages"
-            role="log"
-            aria-live="polite"
-            :aria-label="t('support.messagesAria')"
-          >
-            <div class="support-chat__welcome" data-testid="support-chat-welcome">
-              <span class="support-chat__welcome-avatar" aria-hidden="true">
-                <svg viewBox="0 0 24 24" width="34" height="34">
-                  <path
-                    d="M4 13a8 8 0 0 1 16 0v3.5A2.5 2.5 0 0 1 17.5 19H16v-6h4M4 13v3.5A2.5 2.5 0 0 0 6.5 19H8v-6H4"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="1.5"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                  />
-                </svg>
-              </span>
-              <p class="support-chat__welcome-text">{{ t('support.welcome') }}</p>
-              <div v-if="showFaq" class="support-chat__faqs">
-                <button
-                  v-for="faq in faqs"
-                  :key="faq"
-                  class="support-chat__faq"
-                  type="button"
-                  data-testid="support-chat-faq"
-                  :disabled="sending"
-                  @click="sendText(faq)"
+              <div
+                v-for="message in messages"
+                :key="message.key"
+                class="support-chat__row"
+                :class="{ 'support-chat__row--mine': message.mine }"
+              >
+                <div
+                  class="support-chat__bubble"
+                  :class="{
+                    'support-chat__bubble--mine': message.mine,
+                    'support-chat__bubble--pending': message.pending,
+                    'support-chat__bubble--failed': message.failed,
+                  }"
                 >
-                  {{ faq }}
+                  <p class="support-chat__text">{{ message.body }}</p>
+                  <p class="support-chat__meta">
+                    <span>{{ formatTime(message.created_at) }}</span>
+                    <button
+                      v-if="message.failed"
+                      class="support-chat__retry support-chat__retry--inline"
+                      type="button"
+                      @click="retry(message)"
+                    >
+                      {{ t('support.sendFailed') }}
+                    </button>
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <footer class="support-chat__compose">
+              <div class="support-chat__toolbar">
+                <button
+                  class="support-chat__order-btn"
+                  type="button"
+                  data-testid="support-chat-order-open"
+                  :disabled="loading || sending || !threadId"
+                  @click="openOrders"
+                >
+                  <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+                    <path
+                      d="M3 1.5h10v13l-2.5-1.6L8 14.5 5.5 12.9 3 14.5v-13Z"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.3"
+                      stroke-linejoin="round"
+                    />
+                    <path
+                      d="M5.5 5h5M5.5 7.8h5"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.3"
+                    />
+                  </svg>
+                  <span>{{ t('support.sendOrder') }}</span>
                 </button>
               </div>
-            </div>
-
-            <div
-              v-for="message in messages"
-              :key="message.key"
-              class="support-chat__row"
-              :class="{ 'support-chat__row--mine': message.mine }"
-            >
-              <div
-                class="support-chat__bubble"
-                :class="{
-                  'support-chat__bubble--mine': message.mine,
-                  'support-chat__bubble--pending': message.pending,
-                  'support-chat__bubble--failed': message.failed,
-                }"
-              >
-                <p class="support-chat__text">{{ message.body }}</p>
-                <p class="support-chat__meta">
-                  <span>{{ formatTime(message.created_at) }}</span>
-                  <button
-                    v-if="message.failed"
-                    class="support-chat__retry support-chat__retry--inline"
-                    type="button"
-                    @click="retry(message)"
-                  >
-                    {{ t('support.sendFailed') }}
-                  </button>
-                </p>
+              <label class="visually-hidden" :for="INPUT_ID">{{ t('support.messageAria') }}</label>
+              <div class="support-chat__field">
+                <textarea
+                  :id="INPUT_ID"
+                  ref="inputEl"
+                  v-model="draft"
+                  class="support-chat__input"
+                  v-bind="noAutofill"
+                  data-testid="support-chat-input"
+                  rows="1"
+                  :maxlength="MAX_LENGTH"
+                  :placeholder="t('support.placeholder')"
+                  @keydown="onComposerKeydown"
+                ></textarea>
+                <!-- 发送图标在输入框内右侧（需求 23.3）。 -->
+                <button
+                  class="support-chat__send"
+                  type="button"
+                  data-testid="support-chat-send"
+                  :aria-label="t('support.send')"
+                  :title="t('support.send')"
+                  :disabled="!canSend"
+                  @click="send"
+                >
+                  <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true">
+                    <path
+                      d="M3 10 17 3l-4.2 14-3.1-5.1L3 10Z"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.5"
+                      stroke-linejoin="round"
+                    />
+                  </svg>
+                </button>
               </div>
-            </div>
+              <p v-if="draft.length > MAX_LENGTH - 200" class="support-chat__count">
+                {{ draft.length }}/{{ MAX_LENGTH }}
+              </p>
+              <p v-if="composeError" class="support-chat__error" role="alert">{{ composeError }}</p>
+            </footer>
           </div>
-
-          <footer class="support-chat__compose">
-            <div class="support-chat__toolbar">
-              <button
-                class="support-chat__order-btn"
-                type="button"
-                data-testid="support-chat-order-open"
-                :disabled="loading || sending || !threadId"
-                @click="openOrders"
-              >
-                <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
-                  <path
-                    d="M3 1.5h10v13l-2.5-1.6L8 14.5 5.5 12.9 3 14.5v-13Z"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="1.3"
-                    stroke-linejoin="round"
-                  />
-                  <path
-                    d="M5.5 5h5M5.5 7.8h5"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="1.3"
-                  />
-                </svg>
-                <span>{{ t('support.sendOrder') }}</span>
-              </button>
-            </div>
-            <label class="visually-hidden" :for="INPUT_ID">{{ t('support.messageAria') }}</label>
-            <div class="support-chat__field">
-              <textarea
-                :id="INPUT_ID"
-                ref="inputEl"
-                v-model="draft"
-                class="support-chat__input"
-                v-bind="noAutofill"
-                data-testid="support-chat-input"
-                rows="1"
-                :maxlength="MAX_LENGTH"
-                :placeholder="t('support.placeholder')"
-                @keydown="onComposerKeydown"
-              ></textarea>
-              <!-- 发送图标在输入框内右侧（需求 23.3）。 -->
-              <button
-                class="support-chat__send"
-                type="button"
-                data-testid="support-chat-send"
-                :aria-label="t('support.send')"
-                :title="t('support.send')"
-                :disabled="!canSend"
-                @click="send"
-              >
-                <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true">
-                  <path
-                    d="M3 10 17 3l-4.2 14-3.1-5.1L3 10Z"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="1.5"
-                    stroke-linejoin="round"
-                  />
-                </svg>
-              </button>
-            </div>
-            <p v-if="draft.length > MAX_LENGTH - 200" class="support-chat__count">
-              {{ draft.length }}/{{ MAX_LENGTH }}
-            </p>
-            <p v-if="composeError" class="support-chat__error" role="alert">{{ composeError }}</p>
-          </footer>
         </div>
 
         <!-- 【发送订单】弹层：最近 3 笔订单，可多选，拼成一条文本消息发送。 -->
@@ -1173,107 +1035,6 @@ onBeforeUnmount(() => {
   background: #f5f6fa;
 }
 
-.support-chat__list {
-  margin: 0;
-  padding: 8px 0 0;
-  list-style: none;
-}
-
-.support-chat__item-box {
-  margin-bottom: 8px;
-  background: #fff;
-}
-
-.support-chat__item {
-  display: flex;
-  width: 100%;
-  box-sizing: border-box;
-  padding: 12px 16px;
-  border: 0;
-  background: #fff;
-  color: inherit;
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-}
-
-.support-chat__item:hover {
-  background: rgb(0 16 71 / 10.2%);
-}
-
-.support-chat__item-avatar {
-  display: inline-flex;
-  width: 60px;
-  height: 60px;
-  flex: none;
-  align-items: center;
-  justify-content: center;
-  margin: 3px 8px 0 0;
-  border-radius: 100%;
-  background: #eef0f6;
-  color: #1a1a1a;
-  overflow: hidden;
-}
-
-.support-chat__item-main {
-  display: block;
-  flex: 1;
-  min-width: 0;
-}
-
-.support-chat__item-head {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-}
-
-.support-chat__item-title {
-  flex: 1;
-  min-width: 0;
-  color: #1a1a1a;
-  font-size: 16px;
-  font-weight: 600;
-  line-height: 22px;
-  overflow: visible;
-
-  white-space: normal;
-  word-break: break-word;
-}
-
-.support-chat__item-time {
-  flex: none;
-  color: #505259;
-  font-size: 12px;
-  font-weight: 400;
-  line-height: 22px;
-  white-space: nowrap;
-}
-
-.support-chat__unread {
-  flex: none;
-  width: 16px;
-  height: 16px;
-  margin-top: 3px;
-  border-radius: 100%;
-  background: #e1251b;
-  color: #fff;
-  font-size: 10px;
-  line-height: 16px;
-  text-align: center;
-}
-
-.support-chat__item-summary {
-  display: block;
-  min-height: 40px;
-  margin: 4px 0;
-  color: #505259;
-  font-size: 14px;
-  font-weight: 500;
-  line-height: 20px;
-  overflow: visible;
-  word-break: break-word;
-}
-
 .support-chat__status {
   margin: 16px 0;
   color: #505259;
@@ -1341,26 +1102,6 @@ onBeforeUnmount(() => {
   flex-direction: column;
   min-height: 0;
   background: #fff;
-}
-
-.support-chat__back {
-  display: inline-flex;
-  height: 34px;
-  flex: none;
-  align-items: center;
-  gap: 2px;
-  padding: 0 12px 0 8px;
-  border: 0;
-  border-bottom: 1px solid #f5f6fa;
-  background: #fff;
-  color: #505259;
-  font: inherit;
-  font-size: 13px;
-  cursor: pointer;
-}
-
-.support-chat__back:hover {
-  color: #1a1a1a;
 }
 
 .support-chat__messages {
@@ -1736,8 +1477,6 @@ onBeforeUnmount(() => {
 
 .support-chat__launcher:focus-visible,
 .support-chat__icon-btn:focus-visible,
-.support-chat__item:focus-visible,
-.support-chat__back:focus-visible,
 .support-chat__faq:focus-visible,
 .support-chat__order-btn:focus-visible,
 .support-chat__send:focus-visible,

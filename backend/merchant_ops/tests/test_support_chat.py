@@ -240,6 +240,71 @@ class BuyerSupportChatMessageTests(SupportChatTestBase):
         self.assertEqual(SupportChatThread.objects.count(), 2)
 
 
+class BuyerSupportChatSessionTests(SupportChatTestBase):
+    """文档 04 C09：距上一条消息 > 24h 打开即新会话（只前推 session_started_at）。"""
+
+    def _age_last_message(self, thread, hours):
+        old = timezone.now() - timedelta(hours=hours)
+        SupportChatMessage.objects.filter(thread=thread).update(created_at=old)
+        SupportChatThread.objects.filter(pk=thread.pk).update(last_message_at=old)
+        return old
+
+    def test_idle_over_24h_starts_new_session_and_keeps_history(self):
+        thread = self._create_thread()
+        self.assertEqual(self._send_buyer_message(thread, "25 小时前的旧消息").status_code, 201)
+        self._age_last_message(thread, 25)
+
+        # 再次打开客服（POST /thread）→ 开启新会话。
+        self._login_buyer()
+        opened = self._post_json(BUYER_THREAD_URL, {})
+        self.assertEqual(opened.status_code, 200, opened.content)
+        self.assertIsNotNone(opened.json()["thread"]["session_started_at"])
+
+        # 对话区为空（前端据空列表显示欢迎语）。
+        empty = self.client.get(BUYER_MESSAGES_URL)
+        self.assertEqual(empty.status_code, 200)
+        self.assertEqual(empty.json()["messages"], [])
+
+        # 历史一条不删，管理端仍能查。
+        self.assertEqual(SupportChatMessage.objects.filter(thread=thread).count(), 1)
+        self._login_staff()
+        admin_view = self.client.get(admin_messages_url(thread))
+        self.assertEqual(admin_view.status_code, 200)
+        self.assertEqual(
+            [row["body"] for row in admin_view.json()["messages"]], ["25 小时前的旧消息"]
+        )
+
+        # 新会话里发消息 → 买家只看到新消息。
+        self.assertEqual(self._send_buyer_message(thread, "新会话的消息").status_code, 201)
+        current = self.client.get(BUYER_MESSAGES_URL)
+        self.assertEqual([row["body"] for row in current.json()["messages"]], ["新会话的消息"])
+
+    def test_recent_message_keeps_history(self):
+        thread = self._create_thread()
+        self.assertEqual(self._send_buyer_message(thread, "2 小时前的消息").status_code, 201)
+        self._age_last_message(thread, 2)
+
+        self._login_buyer()
+        opened = self._post_json(BUYER_THREAD_URL, {})
+        self.assertEqual(opened.status_code, 200, opened.content)
+        self.assertIsNone(opened.json()["thread"]["session_started_at"])
+
+        payload = self.client.get(BUYER_MESSAGES_URL)
+        self.assertEqual([row["body"] for row in payload.json()["messages"]], ["2 小时前的消息"])
+
+    def test_new_session_is_not_rotated_twice_without_new_messages(self):
+        thread = self._create_thread()
+        self._send_buyer_message(thread, "旧消息")
+        self._age_last_message(thread, 30)
+
+        self._login_buyer()
+        first = self._post_json(BUYER_THREAD_URL, {})
+        started = first.json()["thread"]["session_started_at"]
+        second = self._post_json(BUYER_THREAD_URL, {})
+        # 幂等：没有新消息时反复打开不会把会话起点再次后移。
+        self.assertEqual(second.json()["thread"]["session_started_at"], started)
+
+
 class AdminSupportChatTests(SupportChatTestBase):
     def test_buyer_session_cannot_access_admin_api(self):
         self._create_thread()

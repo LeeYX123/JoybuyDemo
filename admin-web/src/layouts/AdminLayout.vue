@@ -4,6 +4,11 @@ import { RouterView, useRoute, useRouter } from 'vue-router'
 
 import { useStaffAuth } from '@/composables/useStaffAuth'
 import {
+  refreshMerchantApplicationBadge,
+  useMerchantApplicationBadge,
+  useMerchantApplicationBadgePolling,
+} from '@/composables/useMerchantApplicationBadge'
+import {
   refreshWithdrawalBadge,
   useWithdrawalBadge,
   useWithdrawalBadgePolling,
@@ -17,10 +22,15 @@ const router = useRouter()
 // 另有 45s 低频轮询兜底（页面不可见时不轮询）。
 const { badge: withdrawalBadge } = useWithdrawalBadge()
 useWithdrawalBadgePolling()
+// 【商家管理】徽标 = 待审核（PENDING）入驻申请条数（文档 04 M04，0 不显示）。
+// 与资金徽标同一套 .admin-nav__badge 样式；审核成功后由商家管理页回调刷新。
+const { badge: merchantApplicationBadge } = useMerchantApplicationBadge()
+useMerchantApplicationBadgePolling()
 watch(
   () => route.fullPath,
   () => {
     refreshWithdrawalBadge()
+    refreshMerchantApplicationBadge()
   },
 )
 
@@ -115,7 +125,7 @@ async function signOut() {
   <div class="admin-shell">
     <aside class="admin-side">
       <div class="admin-brand">
-        <span class="admin-brand__mark" aria-hidden="true">寰</span>
+        <span class="admin-brand__mark" aria-hidden="true">J</span>
         <div>
           <b>寰球优选</b>
           <small>PLATFORM CONSOLE</small>
@@ -129,6 +139,14 @@ async function signOut() {
               <path :d="ICONS[item.icon]" />
             </svg>
             {{ item.label }}
+            <span
+              v-if="item.to === '/merchants' && merchantApplicationBadge.pending > 0"
+              class="admin-nav__badge"
+              :title="`待审核入驻申请 ${merchantApplicationBadge.pending} 条`"
+              :aria-label="`待审核入驻申请 ${merchantApplicationBadge.pending} 条`"
+            >
+              {{ merchantApplicationBadge.pending > 99 ? '99+' : merchantApplicationBadge.pending }}
+            </span>
             <span
               v-if="item.to === '/finance' && withdrawalBadge.pending > 0"
               class="admin-nav__badge"

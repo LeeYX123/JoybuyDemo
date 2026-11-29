@@ -10,16 +10,20 @@ from rest_framework.response import Response
 
 from accounts_staff.services import delete_staff_session_cookie, revoke_staff_session
 from accounts_staff.views import StaffCsrfAPIView, _staff_payload
+from common.session_broadcast import created_at_ms, set_logout_at_cookie
 
 
 class MerchantSessionView(StaffCsrfAPIView):
     def get(self, request):
         staff = getattr(request, "staff_account", None)
+        session = getattr(request, "staff_session", None)
         return Response(
             {
                 "authenticated": staff is not None,
                 "staff": _staff_payload(staff) if staff else None,
                 "csrf_token": get_token(request),
+                # C01：本端登录时间，供商家端初始化时与同域 logout_at 对比。
+                "session_started_at": created_at_ms(session.created_at) if session else 0,
             }
         )
 
@@ -31,4 +35,6 @@ class MerchantLogoutView(StaffCsrfAPIView):
         revoke_staff_session(getattr(request, "staff_session", None))
         response = Response(status=204)
         delete_staff_session_cookie(response)
+        # C01：同域 `logout_at` 时间戳——购物端下一次初始化会据此同步失效。
+        set_logout_at_cookie(response, request)
         return response

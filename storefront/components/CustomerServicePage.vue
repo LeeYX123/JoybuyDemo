@@ -29,7 +29,13 @@ const props = defineProps({
 const { locale, t } = useLocale()
 
 const page = computed(() => helpPageBySlug[props.slug] || null)
-const cs = computed(() => (page.value && page.value.customerService) || null)
+// 2026-11-28：多语内容优先取 page.localized[locale].customerService。
+const cs = computed(() => {
+  if (!page.value) return null
+  const localized = page.value.localized?.[locale.value]
+  if (localized?.customerService) return localized.customerService
+  return page.value.customerService || null
+})
 const category = computed(() => cs.value.category[locale.value] || cs.value.category.en)
 // 批次 0am：行带真站文章 slug，详情页路由 /help/<slug>（真站 URL 形态）。
 const articles = computed(() =>
@@ -38,6 +44,8 @@ const articles = computed(() =>
 const categories = computed(() =>
   cs.value.categories.map((c) => ({ label: c[locale.value] || c.en, slug: c.slug || null })),
 )
+// 文档 04 C11：支付和发票页移除右侧【24/7 客服】整块（数据开关，退货页保留）。
+const hideServiceAside = computed(() => Boolean(page.value?.hideServiceAside))
 const CONTACT_EMAIL = 'Joybuyfumi@gmail.com'
 </script>
 
@@ -64,7 +72,7 @@ const CONTACT_EMAIL = 'Joybuyfumi@gmail.com'
       <span class="cs-page__breadcrumb-current">{{ category }}</span>
     </nav>
 
-    <div class="cs-page__header">
+    <div class="cs-page__header" :class="{ 'cs-page__header--solo': hideServiceAside }">
       <div class="cs-page__main">
         <h1 class="cs-page__title">{{ category }}</h1>
 
@@ -95,7 +103,7 @@ const CONTACT_EMAIL = 'Joybuyfumi@gmail.com'
         </div>
       </div>
 
-      <aside class="cs-page__aside">
+      <aside v-if="!hideServiceAside" class="cs-page__aside">
         <p class="cs-page__service-title">{{ t('help.csServiceTitle') }}</p>
         <div class="cs-page__search">
           <input
@@ -209,6 +217,11 @@ const CONTACT_EMAIL = 'Joybuyfumi@gmail.com'
 .cs-page__main {
   flex: 1;
   min-width: 0;
+}
+
+/* 文档 04 C11：右侧客服块移除后主栏独占整行（无 319px 空洞、无横向留白）。 */
+.cs-page__header--solo .cs-page__main {
+  width: 100%;
 }
 
 /* 真站标题卡：24px/700/32，白底 radius 8，padding 16px 24px。 */

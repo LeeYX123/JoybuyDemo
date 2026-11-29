@@ -1,29 +1,40 @@
 <script setup>
-// 搜商家结果页（WP-42，文档「三、购物端 → 搜索结果页（搜商家）」）。
-// 原站 joybuy.co.uk 不支持搜商家；按商家店铺名称匹配，点击进入商家页。
+// 商家目录 / 搜商家结果页（WP-42；需求 04 C06 / C07）。
+// C07：页面不再自带搜索框（搜索统一由顶部搜索框的【商家】按钮承担）。
+// - 无 q：商家目录（browse=1，取全量可搜商家）；
+// - 带 q：按商家名称 / 商家 ID（JYM…）/ slug 检索，展示「清除筛选」回目录；
+// - q 为空串/只有标点：空态提示，不回落到全量（C06「空输入不返回全部商家」）。
 import { useLocale } from '../../composables/useLocale'
-import { noAutofillSearch } from '../../utils/noAutofill'
 
 const route = useRoute()
 const { t } = useLocale()
 
-const query = computed(() => String(route.query.q || ''))
+// 有 q 参数即视为「搜索态」（包括 q= 空串，此时显示输入提示）。
+const hasQueryParam = computed(() => route.query.q !== undefined)
+const query = computed(() => String(route.query.q || '').trim())
+const searchMode = computed(() => hasQueryParam.value && query.value.length > 0)
 
 // SSR 直连后端（apiBaseInternal），客户端走 devProxy（与 useSearch 同一模式）。
 const config = useRuntimeConfig()
 const searchUrl = computed(() => {
-  const qs = `q=${encodeURIComponent(query.value)}`
+  const qs = searchMode.value ? `q=${encodeURIComponent(query.value)}` : 'browse=1'
   return import.meta.server
     ? `${config.apiBaseInternal}/merchants/search?${qs}`
     : `/api/v1/merchants/search?${qs}`
 })
 
-const { data, status, error } = await useFetch(searchUrl, { key: 'merchant-search' })
+const { data, status, error } = await useFetch(searchUrl, {
+  // 缓存键必须随 q 变化：从 /merchants?q=H 点「清除筛选」到 /merchants 时，
+  // 固定 key 会复用上一页的搜索结果（只显示 20 条而不是目录全量）。
+  key: computed(() => `merchant-search-${searchMode.value ? `q:${query.value}` : 'browse'}`),
+})
 
 const merchants = computed(() => data.value?.items || [])
 
 useHead(() => ({
-  title: query.value ? `${t('merchant.searchTitle')}: ${query.value}` : t('merchant.searchTitle'),
+  title: searchMode.value
+    ? `${t('merchant.searchTitle')}: ${query.value}`
+    : t('merchant.searchTitle'),
 }))
 </script>
 
@@ -31,22 +42,22 @@ useHead(() => ({
   <div class="merchant-search">
     <div class="merchant-search__inner">
       <h1 class="merchant-search__title">{{ t('merchant.searchTitle') }}</h1>
-      <form
-        class="merchant-search__bar"
-        @submit.prevent="navigateTo(`/merchants?q=${encodeURIComponent(query)}`)"
-      >
-        <input
-          v-model="query"
-          type="search"
-          v-bind="noAutofillSearch"
-          :placeholder="t('merchant.searchPlaceholder')"
-        />
-        <button type="submit" class="merchant-search__btn">{{ t('merchant.searchButton') }}</button>
-      </form>
+
+      <!-- 搜索态：结果说明 + 清除筛选（回 /merchants 目录全量）。 -->
+      <p v-if="searchMode" class="merchant-search__filterbar">
+        <span>{{ t('merchant.filtering', { query }) }}</span>
+        <NuxtLink class="merchant-search__clear" to="/merchants">
+          {{ t('merchant.clearFilter') }}
+        </NuxtLink>
+      </p>
 
       <p v-if="status === 'pending'" class="merchant-search__hint">{{ t('common.loading') }}</p>
       <p v-else-if="error" class="merchant-search__hint merchant-search__hint--error">
         {{ error.message }}
+      </p>
+      <!-- 空输入（q= 空串 / 只有标点）：给输入提示，不返回全量商家。 -->
+      <p v-else-if="hasQueryParam && !searchMode" class="merchant-search__hint">
+        {{ t('merchant.emptyQueryHint') }}
       </p>
       <p v-else-if="!merchants.length" class="merchant-search__hint">
         {{ t('merchant.noResults') }}
@@ -90,30 +101,26 @@ useHead(() => ({
   margin: 0 0 16px;
 }
 
-.merchant-search__bar {
+/* 搜索态说明行：结果口径 + 清除筛选（回到目录全量）。 */
+.merchant-search__filterbar {
   display: flex;
-  gap: 8px;
-  margin-bottom: 24px;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin: 0 0 20px;
+  color: #707070;
+  font-size: 14px;
 }
 
-.merchant-search__bar input {
-  flex: 1;
-  height: 40px;
-  border: 1px solid #d5d9de;
-  border-radius: 8px;
-  padding: 0 12px;
-  font: inherit;
+.merchant-search__clear {
+  color: #e1251b;
+  text-decoration: none;
+  border-bottom: 1px solid transparent;
 }
 
-.merchant-search__btn {
-  height: 40px;
-  padding: 0 20px;
-  border: 0;
-  border-radius: 8px;
-  background: #e1251b;
-  color: #fff;
-  font: inherit;
-  cursor: pointer;
+.merchant-search__clear:hover,
+.merchant-search__clear:focus-visible {
+  border-bottom-color: currentColor;
 }
 
 .merchant-search__hint {

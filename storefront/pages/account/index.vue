@@ -1,11 +1,12 @@
 <script setup>
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { NuxtLink } from '#components'
-import { useFetch, useHead, useRequestHeaders, useRuntimeConfig } from '#imports'
+import { useFetch, useHead, useRequestHeaders, useRoute, useRuntimeConfig } from '#imports'
 
 import { useBuyerAuth } from '../../composables/useBuyerAuth'
 import { useLocale } from '../../composables/useLocale'
 import { useMobileView } from '../../composables/useMobileView'
+import EditDisplayNameModal from '../../components/account/EditDisplayNameModal.vue'
 
 // 需求 22.3-2（2026-11-22 真站 /profile 实测）：用户中心是**纵向堆叠**结构
 // （无左侧导航）：用户信息行 → 订单状态条 → 权益 tile 网格；内容区 1264px、
@@ -16,7 +17,10 @@ import { useMobileView } from '../../composables/useMobileView'
 const { isAuthenticated, account, logout } = useBuyerAuth()
 const { t } = useLocale()
 const { isMobileHost } = useMobileView()
+const route = useRoute()
 const config = useRuntimeConfig()
+// C05：编辑名称弹框开合。
+const showNameModal = ref(false)
 
 const ordersUrl = computed(() =>
   import.meta.server ? `${config.apiBaseInternal}/orders` : '/api/v1/orders',
@@ -85,8 +89,10 @@ const displayName = computed(
 )
 
 async function signOut() {
+  // C02：退出后直达登录页并带 ?next=（登录后回来源页）。
+  const next = route.fullPath || '/account'
   await logout()
-  await navigateTo('/auth/login')
+  await navigateTo(`/auth/login?next=${encodeURIComponent(next)}`)
 }
 
 useHead(() => ({ title: t('account.myAccount') }))
@@ -122,7 +128,8 @@ useHead(() => ({ title: t('account.myAccount') }))
             </span>
             <div class="profile-me__body">
               <!-- 需求 B（2026-11-28）：用户名右侧显示注册邮箱（EMAIL 账号=注册
-                   邮箱，OAuth 账号=绑定邮箱；FACEBOOK 无邮箱时不显示）。 -->
+                   邮箱，OAuth 账号=绑定邮箱；FACEBOOK 无邮箱时不显示）。
+                   C05：注册邮箱右侧【编辑名称】——只改名称，不改邮箱/密码。 -->
               <div class="profile-me__name-row">
                 <h1 id="profile-title" class="profile-me__name" data-testid="account-profile-name">
                   {{ displayName }}
@@ -134,6 +141,14 @@ useHead(() => ({ title: t('account.myAccount') }))
                 >
                   {{ t('account.emailLabel') }}: {{ account.email }}
                 </span>
+                <button
+                  class="profile-me__edit-name"
+                  type="button"
+                  data-testid="account-edit-name"
+                  @click="showNameModal = true"
+                >
+                  {{ t('account.editName') }}
+                </button>
               </div>
               <div class="profile-me__links">
                 <NuxtLink
@@ -295,6 +310,13 @@ useHead(() => ({ title: t('account.myAccount') }))
       </section>
     </AppContainer>
   </div>
+
+  <!-- C05：编辑名称弹框（桌面）；手机版由 MobileAccount 自己挂同一份组件。 -->
+  <EditDisplayNameModal
+    :open="showNameModal"
+    :initial-name="displayName || ''"
+    @close="showNameModal = false"
+  />
 </template>
 
 <style scoped>
@@ -381,6 +403,19 @@ useHead(() => ({ title: t('account.myAccount') }))
   color: var(--colour-muted, #7a7d85);
   font-size: 13px;
   word-break: break-all;
+}
+
+/* C05：注册邮箱右侧【编辑名称】——文本链接，视觉与邮箱行同高。 */
+.profile-me__edit-name {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--colour-text, #1a1a1a);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  text-decoration: underline;
+  cursor: pointer;
 }
 
 .profile-me__links {

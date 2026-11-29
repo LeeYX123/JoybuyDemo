@@ -44,8 +44,52 @@ describe('messages locale parity', () => {
     }
   })
 
+  // 迭代文档04 C03（登录页密码态返回/修改密码弹框）+ C05（账户页编辑名称）。
+  it('contains the C03/C05 keys in every locale', () => {
+    const doc04Keys = [
+      'auth.backToPrevious',
+      'auth.changePassword',
+      'auth.changePasswordHint',
+      'auth.close',
+      'auth.contactSupport',
+      'account.editName',
+      'account.editNameTitle',
+      'account.editNameLabel',
+      'account.editNamePlaceholder',
+      'account.editNameSave',
+      'account.editNameSaving',
+      'account.editNameCancel',
+      'account.editNameSuccess',
+      'account.editNameErrorEmpty',
+      'account.editNameErrorTooLong',
+      'account.editNameErrorGeneric',
+    ]
+    for (const locale of LOCALES) {
+      for (const key of doc04Keys) {
+        expect(messages[locale][key], `${locale}:${key}`).toBeTruthy()
+      }
+    }
+  })
+
   it('uses distinct copy for the change-password modal per locale', () => {
     const titles = LOCALES.map((locale) => messages[locale]['account.changePassword.title'])
     expect(new Set(titles).size).toBe(LOCALES.length)
+  })
+
+  // 迭代文档04 C06（搜商家空态/清除筛选）+ C13（商品搜索空态 + 建议词）。
+  it('contains the C06/C07/C13 keys in every locale', () => {
+    const doc04StorefrontKeys = [
+      'merchant.clearFilter',
+      'merchant.emptyQueryHint',
+      'merchant.filtering',
+      'listing.searchEmptyTitle',
+      'listing.searchEmptyHint',
+      'listing.searchSuggestions',
+    ]
+    for (const locale of LOCALES) {
+      for (const key of doc04StorefrontKeys) {
+        expect(messages[locale][key], `${locale}:${key}`).toBeTruthy()
+      }
+    }
   })
 })

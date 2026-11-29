@@ -7,9 +7,15 @@
 // 本页替换规则（需求 16.5 帮助中心口径）：联系行真站邮箱 → Joybuyfumi@gmail.com；
 // 本页可见内容无真站域名网址、无区域类表述需要替换（16.5 第一条规则不适用）。
 // 批次 S 的移动 help 文章聚合正文已整体移除（不再有 blocks 字段）。
+import { translations as localizedContent } from './payment-and-invoice.i18n.js'
 export const paymentAndInvoicePage = {
   slug: 'payment-and-invoice',
   title: { en: 'Payment and Invoice', zh: '支付和发票' },
+  // 多语内容（ja/ko/de/fr/nl）
+  localized: localizedContent,
+  // 文档 04 C11：本页右侧【24/7 客服】整块（标题 + 搜索 + 在线咨询）移除，
+  // 主栏独占整行。用数据开关控制而不是在组件里写死 slug，退货页不受影响。
+  hideServiceAside: true,
   customerService: {
     // 真站面包屑当前项 = 标题卡文案（EN Checkout & Payments / ZH 下单支付）。
     category: { en: 'Checkout & Payments', zh: '下单支付' },
@@ -37,15 +43,8 @@ export const paymentAndInvoicePage = {
         slug: 'payment-declined',
       },
     ],
-    // 真站「Browse by categories」chips，顺序按真站（不含本分类；第 3 位为互链的退货分类）。
-    categories: [
-      { en: 'My Orders', zh: '我的订单' },
-      { en: 'Delivery & Tracking', zh: '配送与包裹追踪' },
-      { en: 'Returns & Refunds', zh: '退货与退款', slug: 'returns-and-refunds' },
-      { en: 'Pickup Service', zh: '自提服务' },
-      { en: 'Installation & Recycling', zh: '安装与回收' },
-      { en: 'Promotions & Deals', zh: '促销与优惠' },
-      { en: 'Account Settings', zh: '账户设置' },
-    ],
+    // 文档 04 C12：「类目查询」下方只保留【退货与退款】（其余条目全部移除）；
+    // 唯一保留项保留 slug，点击正常跳转 /pages/returns-and-refunds。
+    categories: [{ en: 'Returns & Refunds', zh: '退货与退款', slug: 'returns-and-refunds' }],
   },
 }

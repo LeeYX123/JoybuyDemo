@@ -231,6 +231,87 @@ class PublicMerchantApiTests(TestCase):
         response = self.client.get("/api/v1/merchants/search", data={"q": "店"})
         self.assertEqual([item["slug"] for item in response.json()["items"]], ["public-shop"])
 
+    # --- 需求 04 C06：按内容过滤 / 支持商家 ID / 相关度排序 -----------------
+
+    def _extra_merchant(self, slug, display_name, *, followers=0):
+        from catalog.models import Sku, Spu, SpuTranslation
+
+        merchant = Merchant.objects.create(
+            slug=slug,
+            display_name=display_name,
+            onboarding_status=Merchant.OnboardingStatus.ACTIVE,
+            followers=followers,
+        )
+        spu = Spu.objects.create(status=Spu.Status.ACTIVE)
+        SpuTranslation.objects.create(spu=spu, locale="zh-CN", title=f"{display_name} 商品")
+        sku = Sku.objects.create(spu=spu, specification={}, specification_signature=f"sig-{slug}")
+        Offer.objects.create(
+            merchant=merchant,
+            sku=sku,
+            market=self.market,
+            currency=self.currency,
+            current_price="9.90",
+            list_price="9.90",
+            status=Offer.Status.ACTIVE,
+            listed_at=timezone.now(),
+        )
+        return merchant
+
+    def test_empty_query_returns_empty_list_not_everything(self):
+        """GWT：空输入（含只有标点/空格）不返回全量商家。"""
+
+        for query in ("", "   ", "++ --"):
+            response = self.client.get("/api/v1/merchants/search", data={"q": query})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["items"], [], msg=repr(query))
+
+    def test_partial_query_only_returns_matching_merchants(self):
+        """GWT：输入 H 只返回名称/ID/slug 含 H 的商家，而不是全量。"""
+
+        self._extra_merchant("delta-mart", "Delta Mart")
+        self._extra_merchant("harbour-shop", "Harbour Goods", followers=5)
+
+        response = self.client.get("/api/v1/merchants/search", data={"q": "H"})
+        items = response.json()["items"]
+        self.assertTrue(items)
+        self.assertLess(len(items), 3)  # 不是全量
+        for item in items:
+            haystack = f"{item['name']} {item['id']} {item['slug']}".lower()
+            self.assertIn("h", haystack)
+        # 名称前缀命中的 Harbour 排在「其余」之前。
+        self.assertEqual(items[0]["slug"], "harbour-shop")
+
+    def test_full_merchant_id_hits_exactly(self):
+        """GWT：输入完整商家 ID（JYM…）精准命中；ID 大小写不敏感。"""
+
+        exact_id = self.merchant.public_id
+        for query in (exact_id, exact_id.lower(), exact_id[:8]):
+            response = self.client.get("/api/v1/merchants/search", data={"q": query})
+            slugs = [item["slug"] for item in response.json()["items"]]
+            self.assertIn("public-shop", slugs, msg=query)
+        exact = self.client.get("/api/v1/merchants/search", data={"q": exact_id}).json()["items"]
+        self.assertEqual([item["id"] for item in exact], [exact_id])
+
+    def test_relevance_order_name_exact_then_prefix(self):
+        """相关度：名称整串恰等 > 名称前缀 > 名称包含，同档按关注数降序。"""
+
+        self._extra_merchant("shop-zeta", "Zeta", followers=1)
+        self._extra_merchant("shop-zeta-plus", "Zeta Plus", followers=99)
+        self._extra_merchant("shop-myzeta", "My Zeta Shop", followers=50)
+
+        items = self.client.get("/api/v1/merchants/search", data={"q": "Zeta"}).json()["items"]
+        self.assertEqual(
+            [item["slug"] for item in items],
+            ["shop-zeta", "shop-zeta-plus", "shop-myzeta"],
+        )
+
+    def test_browse_returns_directory_without_query(self):
+        """/merchants 无 q（browse=1）仍能取全量目录；搜索接口的空 q 保持为空。"""
+
+        response = self.client.get("/api/v1/merchants/search", data={"browse": "1"})
+        slugs = [item["slug"] for item in response.json()["items"]]
+        self.assertIn("public-shop", slugs)
+
     def test_detail_returns_products(self):
         from catalog.models import Spu, SpuTranslation
 

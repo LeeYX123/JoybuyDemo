@@ -28,18 +28,21 @@
   border-bottom: 1px solid var(--side-brand-bottom);
 }
 
+/* 文档 04 C04 三端统一 logo：红底白字、8px 圆角、36×36、字号 22、700、
+   grid 居中；底色走主题变量 --red（main.css）。与购物端 / 商家端图形一致。 */
 .admin-brand__mark {
   display: grid;
   place-items: center;
-  width: 34px;
-  height: 34px;
-  flex: 0 0 34px;
-  border-radius: 7px;
-  background: var(--side-brand-mark);
+  width: 36px;
+  height: 36px;
+  flex: 0 0 36px;
+  border-radius: 8px;
+  background: var(--red);
   box-shadow: 0 4px 12px #0002;
   color: #ffffff;
-  font-size: 20px;
+  font-size: 22px;
   font-weight: 700;
+  line-height: 1;
 }
 
 .admin-brand b {

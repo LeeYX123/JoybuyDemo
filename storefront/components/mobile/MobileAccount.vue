@@ -5,6 +5,7 @@ import { useBuyerAuth } from '../../composables/useBuyerAuth'
 import { useLocale } from '../../composables/useLocale'
 import { useMarketLocale } from '../../composables/useMarketLocale'
 import ChangePasswordModal from '../account/ChangePasswordModal.vue'
+import EditDisplayNameModal from '../account/EditDisplayNameModal.vue'
 
 // Mobile account hub (docs/19 §3, user-provided real-site screenshots
 // 2026-11-24): user card, order stat tiles, favourites cards, activities &
@@ -28,6 +29,8 @@ const displayName = computed(
 // GOOGLE/FACEBOOK 账号没有平台密码，隐藏。
 const showChangePassword = computed(() => (account.value?.auth_provider || 'EMAIL') === 'EMAIL')
 const showPwdModal = ref(false)
+// C05：编辑名称弹框（与桌面 /account 共用同一份组件）。
+const showNameModal = ref(false)
 
 const orderTiles = computed(() => [
   {
@@ -114,11 +117,20 @@ function iconFor(name) {
           </svg>
         </span>
         <!-- 需求 B（2026-11-28）：用户名右侧显示注册邮箱（窄屏自动换行；
-             FACEBOOK 无邮箱的账号不显示该行）。 -->
+             FACEBOOK 无邮箱的账号不显示该行）。
+             C05：注册邮箱右侧【编辑名称】——只改名称，不改邮箱/密码。 -->
         <div class="m-acct__user-text">
           <span class="m-acct__username">{{ displayName }}</span>
           <span v-if="account?.email" class="m-acct__useremail" data-testid="m-account-email">
             {{ t('account.emailLabel') }}: {{ account.email }}
+            <button
+              class="m-acct__edit-name"
+              type="button"
+              data-testid="m-account-edit-name"
+              @click="showNameModal = true"
+            >
+              {{ t('account.editName') }}
+            </button>
           </span>
         </div>
       </section>
@@ -452,6 +464,12 @@ function iconFor(name) {
 
     <!-- 需求 C：修改密码弹窗（Teleport 到 body；EMAIL 账号才可打开）。 -->
     <ChangePasswordModal :open="showPwdModal" @close="showPwdModal = false" />
+    <!-- C05：编辑名称弹窗。 -->
+    <EditDisplayNameModal
+      :open="showNameModal"
+      :initial-name="displayName"
+      @close="showNameModal = false"
+    />
   </div>
 </template>
 
@@ -501,6 +519,20 @@ function iconFor(name) {
   color: #7a7d85;
   font-size: 12px;
   word-break: break-all;
+}
+
+/* C05：注册邮箱右侧【编辑名称】。 */
+.m-acct__edit-name {
+  margin-left: 6px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #1a1a1a;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  text-decoration: underline;
+  cursor: pointer;
 }
 
 .m-acct__signin {

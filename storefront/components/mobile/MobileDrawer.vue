@@ -1,5 +1,6 @@
 <script setup>
 import { computed } from 'vue'
+import { useRoute } from '#imports'
 
 import { useBuyerAuth } from '../../composables/useBuyerAuth'
 import { useLocale } from '../../composables/useLocale'
@@ -24,6 +25,7 @@ const emit = defineEmits(['close'])
 const { t } = useLocale()
 const { isAuthenticated, account, logout } = useBuyerAuth()
 const { isConsoleEntry: sellerApproved } = useMerchantEntry()
+const route = useRoute()
 
 const accountName = computed(() => account.value?.display_name || account.value?.email || '')
 const applyShopHref = computed(() => ({
@@ -32,8 +34,11 @@ const applyShopHref = computed(() => ({
 }))
 
 async function onSignOut() {
+  // C02：退出后直达登录页（带 ?next= 回来源页），不留在原页面。
+  const next = route.fullPath || '/'
   try {
     await logout()
+    await navigateTo(`/auth/login?next=${encodeURIComponent(next)}`)
   } finally {
     emit('close')
   }

@@ -1,6 +1,6 @@
 <script setup>
-import { computed, ref, watch } from 'vue'
-import { navigateTo, useHead, useRoute } from '#imports'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { navigateTo, useHead, useRoute, useState } from '#imports'
 import { useLocale } from '../composables/useLocale'
 import { useMarketLocale } from '../composables/useMarketLocale'
 import { useBuyerAuth } from '../composables/useBuyerAuth'
@@ -39,6 +39,13 @@ const submitting = ref(false)
 const formError = ref('')
 const identifierError = ref('')
 const passwordError = ref('')
+
+// 需求 C03：密码态的【返回上一页】【修改密码】。修改密码不走自助表单（真站
+// 口径：联系客服），弹框里的【联系客服】直接唤起右下角同一个
+// SupportChatLauncher 实例（双方共享 useState 的 open 状态，不新建挂件）。
+const supportChatOpen = useState('support-chat-open', () => false)
+const changePasswordOpen = ref(false)
+const changePasswordDialog = ref(null)
 
 const EMAIL_PATTERN = /^[^@\s]+@[^@\s]+\.[^@\s]+$/
 // 后端 normalize_identifier 只认 E.164 电话（+ 开头 8~15 位）
@@ -245,6 +252,51 @@ function changeIdentifier() {
   emailLocked.value = false
   password.value = ''
 }
+
+/**
+ * C03 密码态【返回上一页】：回到账号输入态，保留已填账号、清空密码，
+ * 地址栏回到 `/auth/login?next=…`（保留原 next，登录后仍能回来源页）。
+ */
+function backToIdentifier() {
+  changeIdentifier()
+  const next = route.query.next
+  const query = typeof next === 'string' && next.startsWith('/') ? { next } : {}
+  navigateTo({ path: '/auth/login', query }, { replace: true })
+}
+
+function openChangePasswordHint() {
+  changePasswordOpen.value = true
+}
+
+function closeChangePasswordHint() {
+  changePasswordOpen.value = false
+}
+
+/** 弹框【联系客服】：关弹框并唤起右下角客服（同一实例）。 */
+function contactSupport() {
+  changePasswordOpen.value = false
+  supportChatOpen.value = true
+}
+
+function onDialogKeydown(event) {
+  if (!changePasswordOpen.value || event.key !== 'Escape') return
+  event.preventDefault()
+  closeChangePasswordHint()
+}
+
+watch(changePasswordOpen, async (value) => {
+  if (!value) return
+  await nextTick()
+  changePasswordDialog.value?.focus?.()
+})
+
+onMounted(() => {
+  if (typeof document !== 'undefined') document.addEventListener('keydown', onDialogKeydown)
+})
+
+onBeforeUnmount(() => {
+  if (typeof document !== 'undefined') document.removeEventListener('keydown', onDialogKeydown)
+})
 
 useHead({ title: () => title.value })
 </script>
@@ -504,20 +556,84 @@ useHead({ title: () => title.value })
         </button>
       </div>
 
-      <button class="auth-feedback" type="button">
-        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
-          <path
-            d="M12 3.6c-4.7 0-8.5 3.2-8.5 7.1 0 2.2 1.2 4.2 3.1 5.5v3.2l2.9-1.7c.8.2 1.6.3 2.5.3 4.7 0 8.5-3.2 8.5-7.3s-3.8-7.1-8.5-7.1Z"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.4"
-            stroke-linejoin="round"
-          />
-          <path d="M12 7.4v3.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
-          <circle cx="12" cy="13.6" r="0.85" fill="currentColor" />
-        </svg>
-        <span>{{ t('auth.feedback') }}</span>
-      </button>
+      <!-- C03：密码态左侧【返回上一页】、右侧【修改密码】；情绪入口仍居中。
+           非密码态两侧按钮不渲染，意见反馈保持居中。 -->
+      <div class="auth-footer-links">
+        <button
+          v-if="step === 'password'"
+          class="auth-side-link auth-footer-links__start"
+          type="button"
+          data-testid="auth-back"
+          @click="backToIdentifier"
+        >
+          {{ t('auth.backToPrevious') }}
+        </button>
+
+        <button class="auth-feedback auth-footer-links__main" type="button">
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+            <path
+              d="M12 3.6c-4.7 0-8.5 3.2-8.5 7.1 0 2.2 1.2 4.2 3.1 5.5v3.2l2.9-1.7c.8.2 1.6.3 2.5.3 4.7 0 8.5-3.2 8.5-7.3s-3.8-7.1-8.5-7.1Z"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.4"
+              stroke-linejoin="round"
+            />
+            <path d="M12 7.4v3.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+            <circle cx="12" cy="13.6" r="0.85" fill="currentColor" />
+          </svg>
+          <span>{{ t('auth.feedback') }}</span>
+        </button>
+
+        <button
+          v-if="step === 'password'"
+          class="auth-side-link auth-footer-links__end"
+          type="button"
+          data-testid="auth-change-password"
+          @click="openChangePasswordHint"
+        >
+          {{ t('auth.changePassword') }}
+        </button>
+      </div>
+
+      <Teleport to="body">
+        <div
+          v-if="changePasswordOpen"
+          class="auth-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="auth-pwd-title"
+          data-testid="auth-change-password-modal"
+        >
+          <div class="auth-modal__backdrop" @click="closeChangePasswordHint"></div>
+          <div
+            ref="changePasswordDialog"
+            class="auth-modal__card"
+            tabindex="-1"
+            @keydown.esc.prevent="closeChangePasswordHint"
+          >
+            <h2 id="auth-pwd-title" class="auth-modal__title">{{ t('auth.changePassword') }}</h2>
+            <p class="auth-modal__text">{{ t('auth.changePasswordHint') }}</p>
+            <div class="auth-modal__actions">
+              <button
+                class="auth-modal__ghost"
+                type="button"
+                data-testid="auth-change-password-close"
+                @click="closeChangePasswordHint"
+              >
+                {{ t('auth.close') }}
+              </button>
+              <button
+                class="auth-modal__primary"
+                type="button"
+                data-testid="auth-contact-support"
+                @click="contactSupport"
+              >
+                {{ t('auth.contactSupport') }}
+              </button>
+            </div>
+          </div>
+        </div>
+      </Teleport>
 
       <p class="auth-agreement">
         {{ t('auth.agreePrefix') }}
@@ -779,6 +895,116 @@ useHead({ title: () => title.value })
   flex: none;
   pointer-events: none;
   color: #1a1a1a;
+}
+
+/* C03：密码态一行三段（左【返回上一页】/ 中【意见反馈】/ 右【修改密码】）。
+   非密码态只有中间一项，单独居中。 */
+.auth-footer-links {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  margin-top: 24px;
+}
+
+.auth-footer-links__start {
+  grid-column: 1;
+  justify-self: start;
+}
+
+.auth-footer-links__main {
+  grid-column: 2;
+  justify-self: center;
+  /* 行间距由 .auth-footer-links 统一给，避免与原 .auth-feedback 的自动
+     外边距叠加。 */
+  margin: 0;
+}
+
+.auth-footer-links__end {
+  grid-column: 3;
+  justify-self: end;
+}
+
+.auth-side-link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #1a1a1a;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 36px;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.auth-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 1300;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.auth-modal__backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgb(0 0 0 / 45%);
+}
+
+.auth-modal__card {
+  position: relative;
+  width: min(400px, 100%);
+  padding: 24px;
+  border-radius: 12px;
+  background: #fff;
+  box-shadow: rgb(0 0 0 / 18%) 0 12px 40px 0;
+  outline: none;
+}
+
+.auth-modal__title {
+  margin: 0 0 12px;
+  color: #1a1a1a;
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 26px;
+}
+
+.auth-modal__text {
+  margin: 0 0 20px;
+  color: #505259;
+  font-size: 14px;
+  line-height: 22px;
+}
+
+.auth-modal__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 12px;
+}
+
+.auth-modal__ghost,
+.auth-modal__primary {
+  min-height: 40px;
+  padding: 0 16px;
+  border-radius: 6px;
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.auth-modal__ghost {
+  border: 1px solid #9a9ca3;
+  background: #fff;
+  color: #1a1a1a;
+}
+
+.auth-modal__primary {
+  border: 0;
+  background: #1a1a1a;
+  color: #fff;
+  font-weight: 600;
 }
 
 .auth-feedback {

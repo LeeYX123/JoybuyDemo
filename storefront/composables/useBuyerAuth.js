@@ -41,6 +41,11 @@ export function useBuyerAuth() {
   // 从任何调用方 await 到「首个调用者」发起的那次请求。
   const nuxtApp = useNuxtApp()
   const csrfCookie = useCookie('csrftoken')
+  // C01：商家端/购物端任一端退出都会写同域 `logout_at`（服务端毫秒时间戳）。
+  // 初始化时对比本会话的 `session_started_at`（/session 下发），早于退出时间
+  // 即视为已被另一端退出——不渲染登录态。后端 middleware 也会做同一判定，
+  // 这里是前端侧的兜底自检（SSR 与 SPA 都读得到该 cookie）。
+  const logoutAtCookie = useCookie('logout_at')
   // 共享的会话数据（服务端 → payload → 客户端水合；客户端刷新时原地更新）。
   const session = useState(SESSION_DATA_KEY, () => null)
   // useState 在单个请求/单个 SPA 生命周期内是共享的：只有第一个调用者发起
@@ -53,6 +58,29 @@ export function useBuyerAuth() {
     return import.meta.server
       ? `${config.apiBaseInternal}/auth/buyer${path}`
       : `/api/v1/auth/buyer${path}`
+  }
+
+  // C01：本会话创建时间早于最近一次（任一端）退出时间 → 已退出。
+  // 同一毫秒按已退出处理，与后端 middleware 的判定口径保持一致。
+  function invalidatedByCrossEndLogout(payload) {
+    const logoutAt = Number(logoutAtCookie.value || 0)
+    const startedAt = Number(payload?.session_started_at || 0)
+    return Boolean(logoutAt) && startedAt > 0 && startedAt <= logoutAt
+  }
+
+  function applySession(payload) {
+    if (payload?.authenticated && invalidatedByCrossEndLogout(payload)) {
+      // 另一端退出：本地立即降级为未登录（服务端会话已被 middleware 撤销）。
+      session.value = {
+        authenticated: false,
+        account: null,
+        csrf_token: payload?.csrf_token || '',
+        session_started_at: 0,
+      }
+      return session.value
+    }
+    session.value = payload ?? null
+    return session.value
   }
 
   // 只读一次：SSR 需要它把会话写进 payload（头部/心形首屏即为正确状态），
@@ -71,8 +99,7 @@ export function useBuyerAuth() {
         })
         // 写共享状态（useAsyncData 的 handler 在 Nuxt 请求上下文内运行，
         // useState 可用；SSR 时该值随 payload 序列化到客户端）。
-        session.value = response ?? null
-        return response ?? null
+        return applySession(response)
       },
       { dedupe: 'defer' },
     )
@@ -110,7 +137,7 @@ export function useBuyerAuth() {
       credentials: 'include',
       ignoreResponseError: true,
     })
-    session.value = response ?? null
+    applySession(response)
     lastSessionSyncAt = Date.now()
     return response
   }

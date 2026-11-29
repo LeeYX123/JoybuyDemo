@@ -102,6 +102,19 @@ const heading = computed(() => {
   return searchText.value ? `Search: ${searchText.value}` : 'Browse all products'
 })
 
+// 需求 04 C13：搜不到时给明确空态 + 建议词（不展示无关/随机商品）。
+// 建议词是「检索关键词」而非界面文案，保留索引语言（英文标题）以便点开必有着落；
+// 提示语本身按 locale 本地化（listing.searchEmptyHint）。
+const suggestionWords = computed(() =>
+  String(t('listing.searchSuggestions'))
+    .split('|')
+    .map((word) => word.trim())
+    .filter(Boolean),
+)
+const searchEmpty = computed(
+  () => props.mode === 'search' && !!searchText.value && !error.value && status.value !== 'pending',
+)
+
 const sortOptions = computed(() => [
   { value: 'relevance', label: t('listing.relevance') },
   { value: 'price_desc', label: t('listing.priceHighLow') },
@@ -283,6 +296,21 @@ useHead(() => ({ title: heading.value }))
               <ProductCard :product="item" />
             </li>
           </ul>
+
+          <!-- C13：搜索无结果 → 明确空态 + 建议词（不铺无关商品）。 -->
+          <div v-else-if="searchEmpty" class="listing-state listing-state--search" role="status">
+            <p class="listing-state__title">
+              {{ t('listing.searchEmptyTitle', { query: searchText }) }}
+            </p>
+            <p class="listing-state__hint">{{ t('listing.searchEmptyHint') }}</p>
+            <ul class="listing-suggestions">
+              <li v-for="word in suggestionWords" :key="word">
+                <NuxtLink class="listing-suggestion" :to="`/s?k=${encodeURIComponent(word)}`">
+                  {{ word }}
+                </NuxtLink>
+              </li>
+            </ul>
+          </div>
 
           <div v-else-if="status !== 'pending'" class="listing-state" role="status">
             <p>
@@ -616,6 +644,48 @@ useHead(() => ({ title: heading.value }))
   border-radius: var(--radius-lg);
   color: var(--colour-muted);
   text-align: center;
+}
+
+/* C13 搜索空态：标题 + 提示 + 建议词（可点，直接换检索词）。 */
+.listing-state--search .listing-state__title {
+  margin: 0 0 var(--space-2);
+  color: var(--colour-text);
+  font-size: 1.0625rem;
+  font-weight: var(--font-weight-bold);
+  overflow-wrap: anywhere;
+}
+
+.listing-state--search .listing-state__hint {
+  margin: 0;
+}
+
+.listing-suggestions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--space-2);
+  margin: var(--space-4) 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.listing-suggestion {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  padding: 0 var(--space-3);
+  border: 1px solid var(--colour-border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--colour-surface);
+  color: var(--colour-text);
+  font-size: var(--font-size-sm);
+  text-decoration: none;
+}
+
+.listing-suggestion:hover,
+.listing-suggestion:focus-visible {
+  border-color: #1a1a1a;
+  background: var(--colour-hover);
 }
 
 /* 需求 14.7：底部分页对齐真站（真站 MUI Pagination，2026-11-20 实测）：
