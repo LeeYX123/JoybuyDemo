@@ -86,6 +86,12 @@ urlpatterns = [
         views_shop_application.AdminMerchantApplicationActionsView.as_view(),
         name="admin-merchant-application-actions",
     ),
+    # 文档 04 M04：侧边导航「商家管理」徽标的轻量待审计数。
+    path(
+        "api/v1/admin/merchant-applications/counts",
+        views_shop_application.AdminMerchantApplicationsCountView.as_view(),
+        name="admin-merchant-applications-counts",
+    ),
     path(
         "api/v1/admin/merchants",
         views_merchants.AdminMerchantsView.as_view(),
@@ -241,6 +247,16 @@ urlpatterns = [
         "api/v1/admin/finance/ledger/export",
         views_finance.AdminWalletLedgerExportView.as_view(),
         name="admin-wallet-ledger-export",
+    ),
+    path(
+        "api/v1/admin/finance/ledger/<uuid:public_id>/nodes",
+        views_finance.AdminWalletLedgerNodesView.as_view(),
+        name="admin-wallet-ledger-nodes",
+    ),
+    path(
+        "api/v1/admin/finance/ledger/<uuid:public_id>/nodes/<str:node_code>",
+        views_finance.AdminWalletLedgerNodeUpdateView.as_view(),
+        name="admin-wallet-ledger-node-update",
     ),
     path(
         "api/v1/admin/finance/merchants",

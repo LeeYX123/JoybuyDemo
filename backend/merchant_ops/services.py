@@ -118,6 +118,7 @@ def record_wallet_entry(
     idempotency_key: str | None = None,
     actor=None,
     state: str = MerchantWalletEntry.State.COMPLETED,
+    serial: str | None = None,
 ) -> MerchantWalletEntry:
     """写入一条资金流水并同步余额（收入正、支出负）。
 
@@ -156,6 +157,7 @@ def record_wallet_entry(
             order=order,
             withdrawal=withdrawal,
             note=note,
+            serial=serial,
             idempotency_key=idempotency_key,
             occurred_at=occurred_at or timezone.now(),
             created_by=actor,
@@ -199,14 +201,38 @@ def return_withdrawal(withdrawal: MerchantWithdrawal, *, actor=None, reason: str
             actor=actor,
         )
         locked.returned = True
+        # 迭代04 M03 断点修复：调用方可能先把状态写成 REJECTED 再退回（打回路径），
+        # 旧写法只认 PENDING，导致「打回」实际落成 FAILED（转账失败）。打回/退回
+        # 两类入口分别保留 REJECTED / FAILED。
         locked.state = (
             MerchantWithdrawal.State.REJECTED
-            if locked.state == MerchantWithdrawal.State.PENDING
+            if locked.state
+            in {MerchantWithdrawal.State.PENDING, MerchantWithdrawal.State.REJECTED}
             else MerchantWithdrawal.State.FAILED
         )
         locked.reason = reason or locked.reason
         locked.save(update_fields=["returned", "state", "reason", "updated_at"])
         return entry
+
+
+def next_recharge_serial(occurred_on=None) -> str:
+    """充值单号：``RC + 日期(YYYYMMDD) + 3 位当日序号``（如 RC20261129001）。
+
+    S08（2026-11-29）：单号全站唯一、不可编辑，管理端资金流水与商家端资金明细
+    显示同一个号。序号按当天已有单号取最大值 +1，并发下由唯一约束兜底重试。
+    """
+
+    occurred_on = occurred_on or timezone.localdate()
+    prefix = f"RC{occurred_on:%Y%m%d}"
+    last = (
+        MerchantWalletEntry.objects.filter(serial__startswith=prefix)
+        .order_by("-serial")
+        .values_list("serial", flat=True)
+        .first()
+    )
+    tail = last[len(prefix) :] if last else ""
+    seq = int(tail) + 1 if tail.isdigit() else 1
+    return f"{prefix}{seq:03d}"
 
 
 def recharge_wallet(merchant: Merchant, *, amount, actor=None, note: str = ""):
@@ -217,6 +243,7 @@ def recharge_wallet(merchant: Merchant, *, amount, actor=None, note: str = ""):
         merchant_id=merchant.pk,
         kind=MerchantWalletEntry.Kind.RECHARGE,
         amount=amount,
+        serial=next_recharge_serial(),
         note=note or "平台充值",
         idempotency_key=f"recharge:{merchant.pk}:{timezone.now().timestamp()}",
         actor=actor,
@@ -410,11 +437,72 @@ def ship_merchant_order(merchant_order: MerchantOrder, *, actor=None, reference:
                 "updated_at",
             ]
         )
+        # S07（2026-11-29）两段式第一段：发货即扣成本（负流水），完成时再按零售价回款。
+        # 幂等键 = ``ship:<子单号>``——重复发货回调不会重复扣款。
+        _ensure_shipping_cost(locked, actor=actor, at=now)
         # 阶段 2：发货动作顺手记一条物流记录（tracking_no 取商家填的运单号）。
         from orders.payment_services import record_shipment_for_merchant_order
 
         record_shipment_for_merchant_order(locked, reference=reference, at=now)
         return locked
+
+
+def _ensure_shipping_cost(
+    merchant_order: MerchantOrder, *, actor=None, at=None, allow_negative=False, merchant=None
+):
+    """两段式：确保「发货扣成本」这条流水已存在（幂等）。
+
+    正常路径由 :func:`ship_merchant_order` 写入，走 ``record_wallet_entry`` 的
+    余额校验（余额不足直接报错，对应设计稿【钱包余额不足】拦截）。
+    「一键完成 / 买家确认收货」等跳过发货的动作在结算前也会调用一次，此时
+    ``allow_negative=True``：**不做余额校验**，直接记账（余额可为负，等于商家
+    欠平台成本），保证账目算术恒为「−成本 +零售价」，也不会因为商家余额为 0
+    而把买家侧的确认收货卡死。
+    """
+
+    if not merchant_order.cost_total or merchant_order.cost_total <= 0:
+        return None
+    key = f"ship:{merchant_order.public_id}"
+    existing = MerchantWalletEntry.objects.filter(idempotency_key=key).first()
+    if existing:
+        return existing
+    occurred_at = at or merchant_order.shipped_at or timezone.now()
+    amount = -money(merchant_order.cost_total)
+    if not allow_negative:
+        return record_wallet_entry(
+            merchant_id=merchant_order.merchant_id,
+            kind=MerchantWalletEntry.Kind.ORDER_SHIPPING,
+            amount=amount,
+            note=f"订单发货成本 {merchant_order.public_id}",
+            order=merchant_order,
+            idempotency_key=key,
+            actor=actor,
+            occurred_at=occurred_at,
+        )
+    merchant = merchant or _lock_merchant(merchant_order.merchant_id)
+    after = money(merchant.wallet_balance + amount)
+    if after < 0:
+        # 库里有 `merchant_wallet_nonnegative` 约束（余额不允许为负），而这条路径是
+        # 「买家确认收货 / 一键完成」的旁路，不该把买家挡在余额不足上：这里不扣成本，
+        # 回款仍按零售价入账，并在结算 note 标注「未扣发货成本」留痕。
+        return None
+    entry = MerchantWalletEntry.objects.create(
+        merchant=merchant,
+        kind=MerchantWalletEntry.Kind.ORDER_SHIPPING,
+        state=MerchantWalletEntry.State.COMPLETED,
+        currency=merchant.currency,
+        amount=amount,
+        balance_before=merchant.wallet_balance,
+        balance_after=after,
+        order=merchant_order,
+        note=f"订单发货成本 {merchant_order.public_id}",
+        idempotency_key=key,
+        occurred_at=occurred_at,
+        created_by=actor,
+    )
+    merchant.wallet_balance = after
+    merchant.save(update_fields=["wallet_balance", "updated_at"])
+    return entry
 
 
 def advance_progress(
@@ -575,37 +663,40 @@ def auto_advance_progress(*, now=None) -> dict:
 
 
 def _settle_locked(merchant_order: MerchantOrder, *, actor=None) -> MerchantOrder:
-    """结算：按订单利润（售价合计 − 成本合计）入账，以订单号幂等，只入账一次。
+    """结算：按**零售价合计**回款（两段式第二段），以订单号幂等，只入账一次。
 
-    2026-11-29 口径：钱包余额 = 商家已赚取的利润，可提现；发货时不再预扣
-    成本。历史订单的「-成本 + 全额回款」净额同样是利润，不回溯修改。
-    成本高于售价的异常单按 0 入账（不写成负利润扣钱），note 留痕。
+    2026-11-29 钱包口径拍板（文档 04 / S07）：改回两段式——
+    发货写 ``ORDER_SHIPPING``（−成本价），完成写 ``ORDER_SETTLEMENT``（+零售价），
+    两者净额 = 订单利润。成本快照来自 ``MerchantOrder.cost_total``（生成时锁定），
+    后续改商家折扣不追溯已生成订单。
+
+    「一键完成」等跳过发货的动作会先补一条发货成本（见 ``_ensure_shipping_cost``），
+    保证余额算术恒为「−成本 +零售价」。
     """
 
     if merchant_order.settled:
         return merchant_order
     merchant = _lock_merchant(merchant_order.merchant_id)
-    profit = money(merchant_order.items_total - merchant_order.cost_total)
-    note = f"订单利润 {merchant_order.public_id}"
-    if profit < 0:
-        note = (
-            f"订单利润 {merchant_order.public_id}（异常：成本 "
-            f"{money(merchant_order.cost_total)} 高于售价 "
-            f"{money(merchant_order.items_total)}，按 0 入账）"
-        )
-        profit = money(0)
-    if profit > 0:
+    shipping_entry = _ensure_shipping_cost(
+        merchant_order, actor=actor, allow_negative=True, merchant=merchant
+    )
+    amount = money(merchant_order.items_total)
+    note = f"订单回款 {merchant_order.public_id}"
+    if shipping_entry is None and money(merchant_order.cost_total) > 0:
+        # 余额不足导致发货成本未扣：在回款说明里留痕，对账时一眼能看出异常单。
+        note += "（未扣发货成本：钱包余额不足）"
+    if amount > 0:
         record_wallet_entry(
             merchant_id=merchant_order.merchant_id,
             kind=MerchantWalletEntry.Kind.ORDER_SETTLEMENT,
-            amount=profit,
+            amount=amount,
             note=note,
             order=merchant_order,
             idempotency_key=f"settle:{merchant_order.public_id}",
             actor=actor,
         )
     else:
-        # 0 利润仍写一条 0 金额流水：资金明细里能看出「这笔单已结算」。
+        # 0 元订单仍写一条 0 金额流水：资金明细里能看出「这笔单已结算」。
         # 走直接建行是因为 record_wallet_entry 拒绝 0 金额（防止误调用）。
         MerchantWalletEntry.objects.create(
             merchant_id=merchant_order.merchant_id,

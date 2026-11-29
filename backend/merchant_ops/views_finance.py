@@ -18,8 +18,16 @@ from merchant_ops.api_utils import (
     parse_amount,
     require,
 )
+from merchant_ops.finance_nodes import (
+    ordered_nodes,
+    parse_client_datetime,
+    provision_entry_nodes,
+    serialize_node,
+    sync_bound_fields,
+)
 from merchant_ops.models import (
     MerchantDepositEntry,
+    MerchantFinanceNode,
     MerchantWalletEntry,
     MerchantWithdrawal,
 )
@@ -31,6 +39,62 @@ from merchant_ops.services import (
     return_withdrawal,
 )
 from merchants.models import Merchant
+from notifications.models import MerchantNotification
+
+# 提现原因（打回/转账失败）长度口径：迭代04 M03「必填 1–100 字」。
+WITHDRAWAL_REASON_MAX = 100
+
+
+def _clean_withdrawal_reason(raw, *, label: str) -> str:
+    text = (raw or "").strip()
+    if not text:
+        raise StaffApiError(
+            business_code="REASON_REQUIRED",
+            message=f"请填写{label}。",
+            status_code=400,
+        )
+    if len(text) > WITHDRAWAL_REASON_MAX:
+        raise StaffApiError(
+            business_code="REASON_TOO_LONG",
+            message=f"{label}不能超过 {WITHDRAWAL_REASON_MAX} 个字。",
+            status_code=400,
+        )
+    return text
+
+
+def _withdrawal_reserve_entry(withdrawal: MerchantWithdrawal):
+    """提现申请时占用余额的那条负向流水（状态节点的宿主行）。"""
+
+    return (
+        MerchantWalletEntry.objects.filter(
+            withdrawal=withdrawal,
+            kind=MerchantWalletEntry.Kind.WITHDRAWAL,
+            amount__lt=0,
+        )
+        .order_by("pk")
+        .first()
+    )
+
+
+def _provision_withdrawal_nodes(withdrawal: MerchantWithdrawal, *, operator=None) -> None:
+    entry = _withdrawal_reserve_entry(withdrawal)
+    if entry is not None:
+        provision_entry_nodes(entry, operator=operator)
+
+
+def _notify_withdrawal_merchant(
+    withdrawal: MerchantWithdrawal, *, title: str, content: str, actor=None
+) -> None:
+    """提现打回/转账失败给商家发站内信（复用商家端通知中心通道）。"""
+
+    MerchantNotification.objects.create(
+        merchant=withdrawal.merchant,
+        kind=MerchantNotification.Kind.NORMAL,
+        title=title[:200],
+        content=content,
+        created_by=actor,
+    )
+
 
 TRANSITIONS = {
     "PENDING": {"approve", "reject"},
@@ -91,6 +155,8 @@ def _ledger_payload(entry: MerchantWalletEntry) -> dict:
         "balance_before": money_str(entry.balance_before),
         "balance_after": money_str(entry.balance_after),
         "order_id": str(entry.order.public_id) if entry.order_id else None,
+        # S08：充值单号（RC…）；非充值流水为空串。
+        "serial": entry.serial or "",
         "note": entry.note,
         "occurred_at": iso(entry.occurred_at),
     }
@@ -228,8 +294,10 @@ class AdminWithdrawalActionsView(OpsAPIView):
                 ]
             )
         elif action == "reject":
+            # 迭代04 M03：打回必须填写原因（1–100 字），否则直接 REJECTED 并退回余额。
+            withdraw_reason = _clean_withdrawal_reason(payload.get("reason"), label="打回原因")
             withdrawal.state = MerchantWithdrawal.State.REJECTED
-            withdrawal.reason = (payload.get("reason") or "").strip()
+            withdrawal.reason = withdraw_reason
             withdrawal.reviewed_by = request.staff_account
             withdrawal.save(update_fields=["state", "reason", "reviewed_by", "updated_at"])
             return_withdrawal(withdrawal, actor=request.staff_account, reason=withdrawal.reason)
@@ -246,19 +314,29 @@ class AdminWithdrawalActionsView(OpsAPIView):
             withdrawal.save(update_fields=["state", "paid_at", "reference", "updated_at"])
         elif action == "mark_failed":
             withdrawal.state = MerchantWithdrawal.State.FAILED
-            # 2026-11-28 用户要求：转账失败必须填写原因（商家端资金明细/处理明细要看得到）。
-            failure_reason = (payload.get("reason") or "").strip()
-            if not failure_reason:
-                raise StaffApiError(
-                    business_code="REASON_REQUIRED",
-                    message="请填写转账失败原因。",
-                    status_code=400,
-                )
-            withdrawal.reason = failure_reason[:255]
+            # 迭代04 M03：转账失败必填原因（1–100 字），商家端资金明细状态格要能看全。
+            failure_reason = _clean_withdrawal_reason(payload.get("reason"), label="转账失败原因")
+            withdrawal.reason = failure_reason
             withdrawal.save(update_fields=["state", "reason", "updated_at"])
             return_withdrawal(withdrawal, actor=request.staff_account, reason=withdrawal.reason)
 
         withdrawal.refresh_from_db()
+        # 状态时间节点：审核/转账/到账/打回/失败事件即时入节点表（M09）。
+        _provision_withdrawal_nodes(withdrawal, operator=request.staff_account)
+        if action in {"reject", "mark_failed"}:
+            # 迭代04 M03：打回与转账失败给商家发站内通知（复用通知中心通道）。
+            _notify_withdrawal_merchant(
+                withdrawal,
+                title="提现申请已打回" if action == "reject" else "提现转账失败",
+                content=(
+                    f"提现申请 {withdrawal.public_id.hex[:8].upper()}，"
+                    f"金额 $ {money_str(withdrawal.amount)}，"
+                    + ("已被平台打回。" if action == "reject" else "转账失败。")
+                    + f"原因：{withdrawal.reason}。"
+                    + "冻结金额已退回钱包余额。"
+                ),
+                actor=request.staff_account,
+            )
         record_audit(
             request=request,
             actor=request.staff_account,
@@ -289,6 +367,8 @@ class AdminWalletRechargeView(OpsAPIView):
             actor=request.staff_account,
             note=(payload.get("note") or "").strip() or "平台充值",
         )
+        # M09：充值流水落地即生成「申请 / 入账」两个节点，时间可后续编辑。
+        provision_entry_nodes(entry, operator=request.staff_account)
         record_audit(
             request=request,
             actor=request.staff_account,
@@ -314,11 +394,155 @@ class AdminWalletLedgerView(OpsAPIView):
         kind = (request.query_params.get("kind") or "").strip().upper()
         if kind and kind != "ALL":
             queryset = queryset.filter(kind=kind)
-        merchant_id = (request.query_params.get("merchant") or "").strip()
-        if merchant_id:
-            queryset = queryset.filter(merchant__public_id=merchant_id)
+        # 迭代04 M08：商家搜索框支持「商家 ID / 商家名称」模糊匹配，与类型筛选取交集。
+        # 关系字段是单条外键（非多对多），直接 LIKE 过滤不会放大行数，无需 distinct。
+        merchant_query = (
+            request.query_params.get("merchant") or request.query_params.get("merchant_q") or ""
+        ).strip()
+        if merchant_query:
+            queryset = queryset.filter(
+                Q(merchant__public_id__icontains=merchant_query)
+                | Q(merchant__display_name__icontains=merchant_query)
+                | Q(merchant__slug__icontains=merchant_query)
+            )
+        # S08：按充值单号搜（管理端「资金流水」搜索框直接粘单号即可命中）。
+        serial_query = (request.query_params.get("q") or "").strip()
+        if serial_query:
+            queryset = queryset.filter(
+                Q(serial__icontains=serial_query)
+                | Q(note__icontains=serial_query)
+                | Q(order__public_id__icontains=serial_query)
+            )
         rows, meta = paginate(queryset.order_by("-occurred_at", "-pk"), request)
         return Response({"items": [_ledger_payload(row) for row in rows], **meta})
+
+
+class AdminWalletLedgerNodesView(OpsAPIView):
+    """资金流水详情抽屉：状态时间节点（迭代04 M09）。
+
+    读取时对历史流水做一次幂等补齐（数据迁移已回填，这里兜底新代码路径）。
+    """
+
+    permission_classes = [StaffRbacPermission]
+    required_permissions = ["finance.manage"]
+    view_permissions = ["finance.view"]
+
+    def get(self, request, public_id):
+        entry = (
+            MerchantWalletEntry.objects.select_related("merchant", "withdrawal", "order")
+            .filter(public_id=public_id)
+            .first()
+        )
+        if entry is None:
+            raise StaffApiError(
+                business_code="LEDGER_ENTRY_NOT_FOUND",
+                message="资金流水不存在。",
+                status_code=404,
+            )
+        nodes = provision_entry_nodes(entry)
+        return Response(
+            {
+                "entry": _ledger_payload(entry),
+                "nodes": [serialize_node(node) for node in nodes],
+            }
+        )
+
+
+class AdminWalletLedgerNodeUpdateView(OpsAPIView):
+    """修改单个状态节点时间：写审计 + 禁止时序倒挂 + 同步业务时间字段。"""
+
+    permission_classes = [StaffRbacPermission]
+    required_permissions = ["finance.manage"]
+    view_permissions = ["finance.view"]
+
+    def patch(self, request, public_id, node_code):
+        entry = (
+            MerchantWalletEntry.objects.select_related("merchant", "withdrawal")
+            .filter(public_id=public_id)
+            .first()
+        )
+        if entry is None:
+            raise StaffApiError(
+                business_code="LEDGER_ENTRY_NOT_FOUND",
+                message="资金流水不存在。",
+                status_code=404,
+            )
+        provision_entry_nodes(entry)
+        node = entry.finance_nodes.filter(node_code=str(node_code).strip().upper()).first()
+        if node is None:
+            raise StaffApiError(
+                business_code="FINANCE_NODE_NOT_FOUND",
+                message="该资金流水没有这个时间节点。",
+                status_code=404,
+            )
+
+        payload = request.data or {}
+        new_time = parse_client_datetime(payload.get("occurred_at"), field="节点时间")
+        if new_time is None:
+            raise StaffApiError(
+                business_code="DATETIME_REQUIRED",
+                message="节点时间不能为空。",
+                status_code=400,
+            )
+
+        # 时序倒挂拦截：与排序后的前后节点比较（比不了就说明节点顺序本身异常）。
+        siblings = ordered_nodes(entry)
+        codes = [item.node_code for item in siblings]
+        index = codes.index(node.node_code)
+        previous = siblings[index - 1] if index > 0 else None
+        following = siblings[index + 1] if index + 1 < len(siblings) else None
+        if previous is not None and new_time < previous.occurred_at:
+            raise StaffApiError(
+                business_code="NODE_OUT_OF_ORDER",
+                message="时间不能早于上一节点",
+                status_code=400,
+            )
+        if following is not None and new_time > following.occurred_at:
+            raise StaffApiError(
+                business_code="NODE_OUT_OF_ORDER",
+                message="时间不能晚于下一节点",
+                status_code=400,
+            )
+
+        old_time = node.occurred_at
+        before_state = {
+            "field": node.node_code,
+            "label": node.label,
+            "occurred_at": iso(old_time),
+            "entry_occurred_at": iso(entry.occurred_at),
+        }
+        node.occurred_at = new_time
+        node.operator = request.staff_account
+        node.source = MerchantFinanceNode.Source.EDITED
+        node.save(update_fields=["occurred_at", "operator", "source", "updated_at"])
+        field_changes = sync_bound_fields(entry, node, new_time, old_time=old_time)
+
+        record_audit(
+            request=request,
+            actor=request.staff_account,
+            action="FINANCE_NODE_TIME_UPDATED",
+            target_type="merchant_wallet_entry",
+            target_id=str(entry.public_id),
+            reason="",
+            before_state=before_state,
+            after_state={
+                "field": node.node_code,
+                "label": node.label,
+                "occurred_at": iso(new_time),
+                "entry_occurred_at": iso(entry.occurred_at),
+                "synced_fields": field_changes,
+            },
+            tenant_type="merchant",
+            tenant_id=str(entry.merchant.public_id),
+        )
+        entry.refresh_from_db()
+        return Response(
+            {
+                "node": serialize_node(node),
+                "nodes": [serialize_node(item) for item in ordered_nodes(entry)],
+                "entry": _ledger_payload(entry),
+            }
+        )
 
 
 class AdminWalletLedgerExportView(OpsAPIView):

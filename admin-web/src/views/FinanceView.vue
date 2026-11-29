@@ -1,5 +1,5 @@
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 
 import AppDrawer from '@/components/AppDrawer.vue'
 import AppModal from '@/components/AppModal.vue'
@@ -9,6 +9,7 @@ import StatusTag from '@/components/StatusTag.vue'
 import { adminWrite } from '@/composables/useAdminApi'
 import { refreshWithdrawalBadge } from '@/composables/useWithdrawalBadge'
 import { apiRequest } from '@/lib/api'
+import { formatUsd } from '@/lib/money'
 
 const TABS = [
   { key: 'withdrawals', label: '提现审核' },
@@ -19,10 +20,21 @@ const WITHDRAWAL_STATES = [
   { key: 'PENDING', label: '待审核' },
   { key: 'APPROVED', label: '审核通过' },
   { key: 'TRANSFERRING', label: '转账中' },
-  { key: 'PAID', label: '已到账' },
+  // 迭代04 M03：管理端与商家端统一显示【转账成功】（旧文案「已到账」作废）。
+  { key: 'PAID', label: '转账成功' },
   { key: 'REJECTED', label: '已打回' },
   { key: 'FAILED', label: '转账失败' },
 ]
+
+// 提现状态标签只在资金审核页覆盖 PAID 文案，不动全局 StatusTag（返佣等仍用「已到账」）。
+const WITHDRAWAL_TAG_LABELS = {
+  PENDING: '待审核',
+  APPROVED: '审核通过',
+  TRANSFERRING: '转账中',
+  PAID: '转账成功',
+  REJECTED: '已打回',
+  FAILED: '转账失败',
+}
 
 const LEDGER_KINDS = [
   { key: 'RECHARGE', label: '充值入账' },
@@ -37,6 +49,8 @@ const state = reactive({
   tab: 'withdrawals',
   wdState: 'PENDING',
   ledgerKind: '',
+  // 资金流水页的商家筛选（商家 public_id，服务端按 ID / 名称模糊匹配）。
+  ledgerMerchant: '',
   q: '',
   page: 1,
   items: [],
@@ -57,9 +71,25 @@ const rechargeOpen = ref(false)
 const rechargeBusy = ref(false)
 const rechargeError = ref('')
 const rechargeForm = reactive({ merchantId: '', amount: '', note: '' })
+// 二次确认（迭代04 M07）：确认框展示商家名称、充值金额、充值后余额预估。
+const rechargeConfirmOpen = ref(false)
+const rechargeMerchant = ref(null)
 
-// 2026-11-28 可搜索下拉框：充值选商家改为 AppPicker 远程搜索（名称/编号均可查）。
-function fetchRechargeMerchants(q) {
+// 资金流水页商家筛选的已选项（保留名称 + 全 ID 供列表头部展示）。
+const ledgerMerchantOption = ref(null)
+
+// 资金流水详情抽屉（迭代04 M09）：状态时间节点 + 时间可编辑。
+const ledgerDetail = ref(null)
+const ledgerNodes = ref([])
+const ledgerNodesLoading = ref(false)
+const ledgerNodesError = ref('')
+const editingNodeCode = ref('')
+const editingNodeTime = ref('')
+const nodeSaving = ref(false)
+const nodeError = ref('')
+
+// 2026-11-28 可搜索下拉框：充值选商家 / 资金流水筛商家共用（名称/编号均可查）。
+function fetchMerchants(q) {
   return apiRequest(`/finance/merchants?q=${encodeURIComponent(q)}`)
 }
 
@@ -82,6 +112,7 @@ async function load(resetPage = false) {
     if (state.tab === 'ledger') {
       path = '/finance/ledger'
       if (state.ledgerKind) params.set('kind', state.ledgerKind)
+      if (state.ledgerMerchant) params.set('merchant', state.ledgerMerchant)
     } else if (state.wdState) {
       params.set('state', state.wdState)
     }
@@ -100,6 +131,8 @@ function switchTab(key) {
   state.tab = key
   state.q = ''
   state.page = 1
+  state.ledgerMerchant = ''
+  ledgerMerchantOption.value = null
   load()
 }
 
@@ -136,10 +169,17 @@ async function refreshAfterAction() {
 async function submitAction() {
   if (!actionTarget.value) return
   const needsReason = ['reject', 'mark_failed'].includes(actionKind.value)
-  if (needsReason && !actionForm.reason.trim()) {
-    actionError.value =
-      actionKind.value === 'mark_failed' ? '请填写转账失败原因。' : '请填写打回原因。'
-    return
+  if (needsReason) {
+    const reason = actionForm.reason.trim()
+    if (!reason) {
+      actionError.value =
+        actionKind.value === 'mark_failed' ? '请填写转账失败原因。' : '请填写打回原因。'
+      return
+    }
+    if (reason.length > 100) {
+      actionError.value = '原因不能超过 100 个字。'
+      return
+    }
   }
   actionBusy.value = true
   actionError.value = ''
@@ -162,29 +202,171 @@ async function submitAction() {
   }
 }
 
-async function submitRecharge() {
-  rechargeBusy.value = true
+// ---------------------------------------------------------------------------
+// M07 钱包充值：表单 → 二次确认（商家名称 / 充值金额 / 充值后余额预估）→ 提交
+// ---------------------------------------------------------------------------
+
+const rechargeAmount = computed(() => Number(rechargeForm.amount))
+const rechargeAmountValid = computed(
+  () =>
+    rechargeForm.amount !== '' &&
+    Number.isFinite(rechargeAmount.value) &&
+    rechargeAmount.value > 0 &&
+    /^\d+(\.\d{1,2})?$/.test(String(rechargeForm.amount).trim()),
+)
+const rechargeAfterBalance = computed(() => {
+  if (!rechargeMerchant.value || !rechargeAmountValid.value) return null
+  const before = Number(rechargeMerchant.value.wallet_balance || 0)
+  return before + rechargeAmount.value
+})
+
+function onRechargeMerchantChange(option) {
+  rechargeMerchant.value = option
+  rechargeError.value = ''
+}
+
+function openRechargeConfirm() {
   rechargeError.value = ''
   if (!rechargeForm.merchantId) {
     rechargeError.value = '请先选择一个商家。'
-    rechargeBusy.value = false
     return
   }
+  if (!rechargeMerchant.value) {
+    rechargeError.value = '请从下拉候选中选择商家（不要只输入文字）。'
+    return
+  }
+  if (!rechargeAmountValid.value) {
+    rechargeError.value = '充值金额必须大于 0，且最多两位小数。'
+    return
+  }
+  rechargeConfirmOpen.value = true
+}
+
+function cancelRechargeConfirm() {
+  if (rechargeBusy.value) return
+  rechargeConfirmOpen.value = false
+}
+
+async function submitRecharge() {
+  if (rechargeBusy.value) return
+  // 二次确认框里的信息必须与实际提交一致：提交前再校验一次。
+  if (!rechargeForm.merchantId || !rechargeAmountValid.value) {
+    rechargeConfirmOpen.value = false
+    rechargeError.value = '商家或充值金额已变更，请重新确认。'
+    return
+  }
+  rechargeBusy.value = true
+  rechargeError.value = ''
   try {
     await adminWrite('/finance/recharges', {
       merchant_id: rechargeForm.merchantId,
       amount: rechargeForm.amount,
       note: rechargeForm.note,
     })
+    rechargeConfirmOpen.value = false
     rechargeOpen.value = false
     rechargeForm.merchantId = ''
     rechargeForm.amount = ''
     rechargeForm.note = ''
+    rechargeMerchant.value = null
     await Promise.all([load(), loadSummary()])
   } catch (error) {
     rechargeError.value = error.message
   } finally {
     rechargeBusy.value = false
+  }
+}
+
+// ---------------------------------------------------------------------------
+// M08 资金流水商家筛选
+// ---------------------------------------------------------------------------
+
+function onLedgerMerchantChange(option) {
+  ledgerMerchantOption.value = option || null
+  state.ledgerMerchant = option ? String(option.id) : ''
+  load(true)
+}
+
+function clearLedgerMerchant() {
+  ledgerMerchantOption.value = null
+  state.ledgerMerchant = ''
+  load(true)
+}
+
+// ---------------------------------------------------------------------------
+// M09 资金流水详情：状态时间节点展示 / 编辑
+// ---------------------------------------------------------------------------
+
+function toLocalInput(value) {
+  if (!value) return ''
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return ''
+  const pad = (number) => String(number).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(
+    date.getHours(),
+  )}:${pad(date.getMinutes())}`
+}
+
+async function openLedgerDetail(row) {
+  ledgerDetail.value = { ...row }
+  ledgerNodes.value = []
+  ledgerNodesError.value = ''
+  editingNodeCode.value = ''
+  nodeError.value = ''
+  ledgerNodesLoading.value = true
+  try {
+    const payload = await apiRequest(`/finance/ledger/${row.id}/nodes`)
+    ledgerNodes.value = payload.nodes || []
+    ledgerDetail.value = payload.entry || ledgerDetail.value
+  } catch (error) {
+    ledgerNodesError.value = error.message
+  } finally {
+    ledgerNodesLoading.value = false
+  }
+}
+
+function closeLedgerDetail() {
+  ledgerDetail.value = null
+  ledgerNodes.value = []
+  editingNodeCode.value = ''
+  nodeError.value = ''
+}
+
+function startEditNode(node) {
+  editingNodeCode.value = node.code
+  editingNodeTime.value = toLocalInput(node.occurred_at)
+  nodeError.value = ''
+}
+
+function cancelEditNode() {
+  editingNodeCode.value = ''
+  editingNodeTime.value = ''
+  nodeError.value = ''
+}
+
+async function saveNodeTime(node) {
+  if (!ledgerDetail.value || !editingNodeTime.value) {
+    nodeError.value = '请选择节点时间。'
+    return
+  }
+  nodeSaving.value = true
+  nodeError.value = ''
+  try {
+    const payload = await adminWrite(
+      `/finance/ledger/${ledgerDetail.value.id}/nodes/${node.code}`,
+      { occurred_at: editingNodeTime.value },
+      'PATCH',
+    )
+    ledgerNodes.value = payload.nodes || ledgerNodes.value
+    ledgerDetail.value = payload.entry || ledgerDetail.value
+    editingNodeCode.value = ''
+    editingNodeTime.value = ''
+    // 列表时间列同步用新值（后端已回写 occurred_at）。
+    await load()
+  } catch (error) {
+    nodeError.value = error.message
+  } finally {
+    nodeSaving.value = false
   }
 }
 
@@ -206,6 +388,8 @@ function resetFilters() {
   state.q = ''
   state.wdState = ''
   state.ledgerKind = ''
+  state.ledgerMerchant = ''
+  ledgerMerchantOption.value = null
   load(true)
 }
 
@@ -237,16 +421,18 @@ onMounted(() => {
         <div class="stat-card__label">待审提现</div>
         <div class="stat-card__value">{{ summary?.pending_withdrawal_count ?? '—' }}</div>
         <div class="stat-card__hint">
-          申请金额合计 ¥ {{ summary?.pending_withdrawal_amount ?? '0.00' }}
+          申请金额合计 {{ formatUsd(summary?.pending_withdrawal_amount ?? '0.00') }}
         </div>
       </div>
       <div class="stat-card">
         <div class="stat-card__label">累计充值成功</div>
-        <div class="stat-card__value">¥ {{ summary?.recharge_total ?? '0.00' }}</div>
+        <div class="stat-card__value">{{ formatUsd(summary?.recharge_total ?? '0.00') }}</div>
       </div>
       <div class="stat-card">
         <div class="stat-card__label">累计提现到账</div>
-        <div class="stat-card__value">¥ {{ summary?.withdrawal_paid_total ?? '0.00' }}</div>
+        <div class="stat-card__value">
+          {{ formatUsd(summary?.withdrawal_paid_total ?? '0.00') }}
+        </div>
       </div>
     </div>
 
@@ -279,6 +465,15 @@ onMounted(() => {
           />
         </template>
         <template v-else>
+          <!-- M08：商家搜索框在【全部类型】左侧，与类型筛选取交集。 -->
+          <AppPicker
+            v-model="state.ledgerMerchant"
+            input-id="ledger-merchant"
+            :fetcher="fetchMerchants"
+            placeholder="按商家 ID / 名称搜索"
+            :option-meta="(option) => `余额 ${formatUsd(option.wallet_balance)}`"
+            @change="onLedgerMerchantChange"
+          />
           <select v-model="state.ledgerKind" @change="load(true)">
             <option value="">全部类型</option>
             <option v-for="item in LEDGER_KINDS" :key="item.key" :value="item.key">
@@ -288,6 +483,11 @@ onMounted(() => {
         </template>
         <button type="button" class="btn" @click="load(true)">查询</button>
         <button type="button" class="btn" @click="resetFilters">重置</button>
+        <div v-if="state.tab === 'ledger' && ledgerMerchantOption" class="filter-chip">
+          <span>已选商家：{{ ledgerMerchantOption.name }}</span>
+          <span class="mono">{{ ledgerMerchantOption.id }}</span>
+          <button type="button" class="btn btn--sm" @click="clearLedgerMerchant">清除</button>
+        </div>
       </div>
 
       <p v-if="state.error" class="notice notice--error" style="margin: 16px 20px">
@@ -322,14 +522,14 @@ onMounted(() => {
                   <span class="cell-sub">{{ row.chain.address }}</span>
                 </span>
               </td>
-              <td class="num">¥ {{ row.amount }}</td>
+              <td class="num">{{ formatUsd(row.amount) }}</td>
               <td class="num">
-                ¥ {{ row.fee }}
-                <span class="cell-sub">到账 ¥ {{ row.net_amount }}</span>
+                {{ formatUsd(row.fee) }}
+                <span class="cell-sub">到账 {{ formatUsd(row.net_amount) }}</span>
               </td>
               <td>
-                <StatusTag :value="row.state" />
-                <span v-if="row.reason" class="cell-sub">{{ row.reason }}</span>
+                <StatusTag :value="row.state" :labels="WITHDRAWAL_TAG_LABELS" />
+                <span v-if="row.reason" class="cell-sub state-reason">{{ row.reason }}</span>
               </td>
               <td>{{ formatTime(row.created_at) }}</td>
               <td>
@@ -402,6 +602,7 @@ onMounted(() => {
               <th>变动后</th>
               <th>备注</th>
               <th>发生时间</th>
+              <th>操作</th>
             </tr>
           </thead>
           <tbody>
@@ -413,18 +614,25 @@ onMounted(() => {
                 class="num"
                 :style="{ color: Number(row.amount) < 0 ? 'var(--red)' : 'var(--green)' }"
               >
-                ¥ {{ row.amount }}
+                {{ formatUsd(row.amount) }}
               </td>
-              <td class="num">¥ {{ row.balance_before }}</td>
-              <td class="num">¥ {{ row.balance_after }}</td>
+              <td class="num">{{ formatUsd(row.balance_before) }}</td>
+              <td class="num">{{ formatUsd(row.balance_after) }}</td>
               <td>{{ row.note || '—' }}</td>
               <td>{{ formatTime(row.occurred_at) }}</td>
+              <td>
+                <div class="row-actions">
+                  <button type="button" class="btn btn--sm" @click="openLedgerDetail(row)">
+                    详情
+                  </button>
+                </div>
+              </td>
             </tr>
             <tr v-if="!state.loading && state.items.length === 0">
-              <td colspan="8" class="data-table__empty">暂无资金流水。</td>
+              <td colspan="9" class="data-table__empty">暂无资金流水。</td>
             </tr>
             <tr v-if="state.loading">
-              <td colspan="8" class="data-table__empty">加载中…</td>
+              <td colspan="9" class="data-table__empty">加载中…</td>
             </tr>
           </tbody>
         </table>
@@ -448,7 +656,7 @@ onMounted(() => {
     >
       <p v-if="actionError" class="notice notice--error">{{ actionError }}</p>
       <p>
-        {{ actionTarget.merchant.name }} · 申请金额 ¥ {{ actionTarget.amount }}
+        {{ actionTarget.merchant.name }} · 申请金额 {{ formatUsd(actionTarget.amount) }}
         <template v-if="actionTarget.method === 'BANK'"
           >（{{ actionTarget.bank.account }}）</template
         >
@@ -468,19 +676,20 @@ onMounted(() => {
         </div>
         <div v-if="actionKind === 'reject' || actionKind === 'mark_failed'" class="field">
           <label for="wd-reason">
-            {{ actionKind === 'reject' ? '打回原因' : '转账失败原因' }}（必填）
+            {{ actionKind === 'reject' ? '打回原因' : '转账失败原因' }}（必填，1–100 字）
           </label>
           <input
             id="wd-reason"
             v-model="actionForm.reason"
             type="text"
-            maxlength="255"
+            maxlength="100"
             required
             placeholder="例如：收款账户状态异常，请核对后重新提交"
           />
           <span class="field__hint">
-            {{ actionKind === 'reject' ? '打回' : '转账失败' }}会立即把 ¥
-            {{ actionTarget.amount }} 退回商家钱包余额，原因会同时记入审计日志与商家端资金明细。
+            {{ actionKind === 'reject' ? '打回' : '转账失败' }}会立即把
+            {{ formatUsd(actionTarget.amount) }}
+            退回商家钱包余额，原因会同时记入审计日志与商家端资金明细。
           </span>
         </div>
       </div>
@@ -502,15 +711,15 @@ onMounted(() => {
         </div>
         <div>
           <dt>状态</dt>
-          <dd><StatusTag :value="detail.state" /></dd>
+          <dd><StatusTag :value="detail.state" :labels="WITHDRAWAL_TAG_LABELS" /></dd>
         </div>
         <div>
           <dt>申请金额</dt>
-          <dd>¥ {{ detail.amount }}</dd>
+          <dd>{{ formatUsd(detail.amount) }}</dd>
         </div>
         <div>
           <dt>手续费 / 到账</dt>
-          <dd>¥ {{ detail.fee }} / ¥ {{ detail.net_amount }}</dd>
+          <dd>{{ formatUsd(detail.fee) }} / {{ formatUsd(detail.net_amount) }}</dd>
         </div>
         <div>
           <dt>收款方式</dt>
@@ -540,13 +749,98 @@ onMounted(() => {
       </template>
     </AppDrawer>
 
+    <!-- 资金流水详情（迭代04 M09）：状态时间节点 + 时间可编辑（写审计）。 -->
+    <AppDrawer v-if="ledgerDetail" title="资金流水详情" wide @close="closeLedgerDetail">
+      <dl class="detail-grid">
+        <div>
+          <dt>业务单号</dt>
+          <dd class="mono">{{ ledgerDetail.id }}</dd>
+        </div>
+        <div>
+          <dt>商家</dt>
+          <dd>
+            {{ ledgerDetail.merchant.name }}
+            <span class="cell-sub mono">{{ ledgerDetail.merchant.id }}</span>
+          </dd>
+        </div>
+        <div>
+          <dt>类型</dt>
+          <dd><StatusTag :value="ledgerDetail.kind" /></dd>
+        </div>
+        <div>
+          <dt>金额</dt>
+          <dd>{{ formatUsd(ledgerDetail.amount) }}</dd>
+        </div>
+        <div>
+          <dt>变动前 / 变动后</dt>
+          <dd>
+            {{ formatUsd(ledgerDetail.balance_before) }} /
+            {{ formatUsd(ledgerDetail.balance_after) }}
+          </dd>
+        </div>
+        <div v-if="ledgerDetail.order_id">
+          <dt>关联订单</dt>
+          <dd class="mono">{{ ledgerDetail.order_id }}</dd>
+        </div>
+        <div>
+          <dt>备注</dt>
+          <dd>{{ ledgerDetail.note || '—' }}</dd>
+        </div>
+        <div>
+          <dt>发生时间</dt>
+          <dd>{{ formatTime(ledgerDetail.occurred_at) }}</dd>
+        </div>
+      </dl>
+
+      <h3 class="section-title">状态时间节点</h3>
+      <p v-if="ledgerNodesLoading" class="inline-loading">加载中…</p>
+      <p v-else-if="ledgerNodesError" class="notice notice--error">{{ ledgerNodesError }}</p>
+      <template v-else>
+        <p v-if="nodeError" class="notice notice--error">{{ nodeError }}</p>
+        <ul class="node-list">
+          <li v-for="node in ledgerNodes" :key="node.code" class="node-item">
+            <div class="node-item__main">
+              <span class="node-item__label">{{ node.label }}</span>
+              <span class="mono">{{ formatTime(node.occurred_at) }}</span>
+              <span class="cell-sub">操作人：{{ node.operator?.name || '—' }}</span>
+              <span v-if="node.edited" class="tag">时间已修改</span>
+            </div>
+            <div v-if="editingNodeCode === node.code" class="node-item__edit">
+              <input v-model="editingNodeTime" type="datetime-local" step="60" />
+              <button
+                type="button"
+                class="btn btn--sm btn--primary"
+                :disabled="nodeSaving"
+                @click="saveNodeTime(node)"
+              >
+                {{ nodeSaving ? '保存中…' : '保存' }}
+              </button>
+              <button
+                type="button"
+                class="btn btn--sm"
+                :disabled="nodeSaving"
+                @click="cancelEditNode"
+              >
+                取消
+              </button>
+            </div>
+            <button v-else type="button" class="btn btn--sm" @click="startEditNode(node)">
+              ✎ 修改时间
+            </button>
+          </li>
+        </ul>
+        <p class="field__hint">
+          修改时间会写入审计日志（字段、原值、新值、操作人、IP、时间）；节点顺序不可倒挂，后一节点不能早于前一节点。
+        </p>
+      </template>
+    </AppDrawer>
+
     <AppModal
       v-if="rechargeOpen"
       title="新建钱包充值"
       confirm-text="确认充值"
       :busy="rechargeBusy"
       @cancel="rechargeOpen = false"
-      @confirm="submitRecharge"
     >
       <p v-if="rechargeError" class="notice notice--error">{{ rechargeError }}</p>
       <div class="form-grid">
@@ -555,13 +849,14 @@ onMounted(() => {
           <AppPicker
             v-model="rechargeForm.merchantId"
             input-id="recharge-merchant"
-            :fetcher="fetchRechargeMerchants"
+            :fetcher="fetchMerchants"
             placeholder="输入店铺名称或编号"
-            :option-meta="(option) => `余额 ¥ ${option.wallet_balance}`"
+            :option-meta="(option) => `余额 ${formatUsd(option.wallet_balance)}`"
+            @change="onRechargeMerchantChange"
           />
         </div>
         <div class="field">
-          <label for="recharge-amount">充值金额</label>
+          <label for="recharge-amount">充值金额（$）</label>
           <input
             id="recharge-amount"
             v-model="rechargeForm.amount"
@@ -569,12 +864,141 @@ onMounted(() => {
             min="0.01"
             step="0.01"
           />
+          <span v-if="rechargeForm.amount !== '' && !rechargeAmountValid" class="field__hint">
+            充值金额必须大于 0，且最多两位小数。
+          </span>
         </div>
         <div class="field">
           <label for="recharge-note">备注（选填）</label>
           <input id="recharge-note" v-model="rechargeForm.note" type="text" maxlength="255" />
         </div>
       </div>
+      <template #footer>
+        <button type="button" class="btn" :disabled="rechargeBusy" @click="rechargeOpen = false">
+          取消
+        </button>
+        <button
+          type="button"
+          class="btn btn--primary"
+          :disabled="!rechargeAmountValid || rechargeBusy"
+          @click="openRechargeConfirm"
+        >
+          确认充值
+        </button>
+      </template>
+    </AppModal>
+
+    <!-- M07 二次确认：确认框信息与实际提交一致，取消不发请求。 -->
+    <AppModal
+      v-if="rechargeConfirmOpen"
+      title="确认充值"
+      confirm-text="确认充值"
+      :busy="rechargeBusy"
+      @cancel="cancelRechargeConfirm"
+      @confirm="submitRecharge"
+    >
+      <p v-if="rechargeError" class="notice notice--error">{{ rechargeError }}</p>
+      <dl class="detail-grid">
+        <div>
+          <dt>商家名称</dt>
+          <dd>
+            {{ rechargeMerchant?.name || '—' }}
+            <span class="cell-sub mono">{{ rechargeMerchant?.id }}</span>
+          </dd>
+        </div>
+        <div>
+          <dt>充值金额</dt>
+          <dd>{{ formatUsd(rechargeAmount) }}</dd>
+        </div>
+        <div>
+          <dt>当前余额</dt>
+          <dd>{{ formatUsd(rechargeMerchant?.wallet_balance) }}</dd>
+        </div>
+        <div>
+          <dt>充值后余额预估</dt>
+          <dd>{{ formatUsd(rechargeAfterBalance) }}</dd>
+        </div>
+      </dl>
+      <p class="field__hint">确认后立即入账并生成一条充值流水，不可撤销。</p>
     </AppModal>
   </section>
 </template>
+
+<style scoped>
+/* M08 已选商家筛选条（名称 + 全 ID + 清除）。 */
+.filter-chip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 5px 10px;
+  border: 1px solid var(--panel-subtle-border);
+  border-radius: 3px;
+  background: #ffffff;
+  font-size: 12px;
+  color: #263b59;
+}
+
+.filter-chip .mono {
+  color: #7b8aa0;
+}
+
+/* 提现失败/打回原因：整段展示、折行不截断（商家端同源文案）。 */
+.state-reason {
+  display: block;
+  margin-top: 4px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* M09 状态时间节点列表。 */
+.node-list {
+  margin: 12px 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid var(--panel-subtle-border);
+  border-radius: 3px;
+}
+
+.node-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 11px 14px;
+  border-top: 1px solid #e7edf5;
+  font-size: 12px;
+}
+
+.node-item:first-child {
+  border-top: 0;
+}
+
+.node-item__main {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.node-item__label {
+  min-width: 64px;
+  font-weight: 600;
+  color: #203555;
+}
+
+.node-item__edit {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.node-item__edit input {
+  min-height: 33px;
+  padding: 6px 10px;
+  border: 1px solid #d7e0ec;
+  border-radius: 3px;
+}
+</style>
