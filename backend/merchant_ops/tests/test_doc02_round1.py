@@ -379,8 +379,13 @@ class Doc02DelistTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["total"], 0)
 
-    def test_complete_all_nodes_from_pending_skips_shipping_cost(self):
-        """待处理一键完成：回款但不扣发货成本（没发货）。"""
+    def test_complete_all_nodes_from_pending_keeps_two_stage_balance(self):
+        """待处理一键完成：按零售价回款；余额不足时成本不扣但要在 note 留痕（S07）。
+
+        2026-11-29 口径改回两段式：结算金额 = 零售合计（不再是利润），发货成本
+        在发货时扣。跳过发货直接完成的旁路会尝试补扣（余额不足则不扣、留痕），
+        本用例锁定这条旁路的金额与文案。
+        """
         from merchant_ops.models import MerchantWalletEntry
 
         buyer_order = Order.objects.create(
@@ -403,7 +408,9 @@ class Doc02DelistTests(TestCase):
         suborder.refresh_from_db()
         self.assertEqual(suborder.status, MerchantOrder.Status.COMPLETED)
         self.assertTrue(suborder.settled)
-        # 没有发货扣款流水（ORDER_SHIPPING）；结算只入账利润（10 − 5 = 5）。
+        # 两段式：正常路径发货扣成本、完成按零售价回款。
+        # 余额为 0 时不扣成本（库里有 merchant_wallet_nonnegative 约束），
+        # 回款仍按零售价入账并在 note 留痕「未扣发货成本」。
         self.assertFalse(
             MerchantWalletEntry.objects.filter(
                 order=suborder, kind=MerchantWalletEntry.Kind.ORDER_SHIPPING
@@ -412,5 +419,6 @@ class Doc02DelistTests(TestCase):
         settlement = MerchantWalletEntry.objects.get(
             order=suborder, kind=MerchantWalletEntry.Kind.ORDER_SETTLEMENT
         )
-        self.assertEqual(settlement.amount, Decimal("5.00"))
-        self.assertIn("利润", settlement.note)
+        self.assertEqual(settlement.amount, Decimal("10.00"))
+        self.assertIn("回款", settlement.note)
+        self.assertIn("未扣发货成本", settlement.note)

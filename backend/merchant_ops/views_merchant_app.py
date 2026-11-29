@@ -15,7 +15,7 @@ from merchant_ops.merchant_context import (
     merchant_payload,
     merchant_permission_codes,
 )
-from merchant_ops.models import AfterSale
+from merchant_ops.models import AfterSale, MerchantWalletEntry
 from merchants.services import update_merchant_profile
 from notifications.models import MerchantNotification
 from orders.models import MerchantOrder, Order
@@ -118,8 +118,17 @@ class MerchantOverviewView(MerchantAPIView):
             state__in=[AfterSale.State.PENDING, AfterSale.State.PROCESSING],
         ).count()
 
-        shipped_today = MerchantOrder.objects.filter(merchant=merchant, shipped_at__date=today)
-        profit_today = sum((order.items_total - order.cost_total) for order in shipped_today)
+        # S07（2026-11-29）两段式：今日新增收益 = 今日回款（结算零售额）− 当日结算订单成本。
+        settled_today = MerchantWalletEntry.objects.filter(
+            merchant=merchant,
+            kind=MerchantWalletEntry.Kind.ORDER_SETTLEMENT,
+            occurred_at__date=today,
+        ).select_related("order")
+        revenue_today = sum((entry.amount for entry in settled_today), 0)
+        settled_cost_today = sum(
+            (entry.order.cost_total or 0 for entry in settled_today if entry.order_id), 0
+        )
+        profit_today = revenue_today - settled_cost_today
 
         # 订单品类占比饼图：按已付款订单量统计，不按金额（文档 M01 §8 拍板 9）。
         category_share = list(

@@ -71,6 +71,8 @@ def _ledger_payload(entry: MerchantWalletEntry) -> dict:
         "balance_after": money_str(entry.balance_after),
         "order_id": str(entry.order.public_id) if entry.order_id else None,
         "withdrawal_id": str(entry.withdrawal.public_id) if entry.withdrawal_id else None,
+        # S08：充值单号（RC…），与管理端资金流水同一个号；其它类型为空串。
+        "serial": entry.serial or "",
         "note": entry.note,
         "occurred_at": iso(entry.occurred_at),
         "order_snapshot": _order_snapshot(entry),
@@ -152,6 +154,12 @@ def _ledger_queryset(request):
     kind = (request.query_params.get("kind") or "").strip().upper()
     if kind and kind != "ALL" and kind in LEDGER_KINDS:
         queryset = queryset.filter(kind=kind)
+    # S08：按充值单号 / 订单号搜资金明细。
+    search_query = (request.query_params.get("q") or "").strip()
+    if search_query:
+        queryset = queryset.filter(
+            Q(serial__icontains=search_query) | Q(order__public_id__icontains=search_query)
+        )
     start = (request.query_params.get("start") or "").strip()
     end = (request.query_params.get("end") or "").strip()
     if start:
@@ -174,12 +182,23 @@ class MerchantWalletView(MerchantAPIView):
             income=Sum("amount", filter=Q(amount__gt=0)),
             expense=Sum("amount", filter=Q(amount__lt=0)),
         )
-        # 设计稿钱包指标卡：今日回款（当天订单利润入账合计）与店铺总收益（已发货订单累计毛利）。
-        settlement_today = MerchantWalletEntry.objects.filter(
-            merchant=merchant,
-            kind=MerchantWalletEntry.Kind.ORDER_SETTLEMENT,
-            occurred_at__date=timezone.localdate(),
-        ).aggregate(total=Sum("amount"))["total"] or 0
+        # 设计稿钱包指标卡（S07 两段式口径）：
+        #   今日回款   = 当日 ORDER_SETTLEMENT 合计（= 当日回款订单的零售价合计）
+        #   今日新增收益 = 今日回款 − 当日回款订单的成本合计
+        #   店铺总收益 = 已发货订单累计毛利（零售合计 − 成本合计）
+        today = timezone.localdate()
+        today_settlements = list(
+            MerchantWalletEntry.objects.filter(
+                merchant=merchant,
+                kind=MerchantWalletEntry.Kind.ORDER_SETTLEMENT,
+                occurred_at__date=today,
+            ).select_related("order")
+        )
+        settlement_today = sum((row.amount for row in today_settlements), 0)
+        settled_cost_today = sum(
+            (row.order.cost_total or 0 for row in today_settlements if row.order_id), 0
+        )
+        profit_today = settlement_today - settled_cost_today
         shipped_orders = MerchantOrder.objects.filter(
             merchant=merchant, shipped_at__isnull=False
         ).only("items_total", "cost_total")
@@ -199,6 +218,8 @@ class MerchantWalletView(MerchantAPIView):
                     "expense": money_str(abs(totals["expense"] or 0)),
                 },
                 "settlement_today": money_str(settlement_today),
+                # 今日新增收益 = 今日回款 − 当日回款订单成本（两段式口径）。
+                "profit_today": money_str(profit_today),
                 "shipping_profit_total": money_str(profit_total),
                 "entries": [_ledger_payload(entry) for entry in entries],
                 "withdrawals": [_withdrawal_payload(item) for item in withdrawals],

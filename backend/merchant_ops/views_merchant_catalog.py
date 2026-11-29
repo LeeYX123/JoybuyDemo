@@ -21,6 +21,11 @@ from merchant_ops.api_utils import money_str, paginate, require
 from merchant_ops.listing_services import list_spu_for_merchant
 from merchant_ops.localization import pick_title, request_locale
 from merchant_ops.merchant_context import MerchantAPIView
+from merchant_ops.search_utils import (
+    normalise_search_text,
+    title_match_spu_ids,
+    title_search_rank,
+)
 from merchant_ops.services import compute_listing_cost
 from merchant_ops.views_catalog import (
     _category_payload,
@@ -127,9 +132,8 @@ def _grouped_listing_queryset(request):
         queryset = queryset.filter(sku__spu__status=Spu.Status.ACTIVE)
     query = (request.query_params.get("q") or "").strip()
     if query:
-        condition = Q(
-            sku__spu_id__in=SpuTranslation.objects.filter(title__icontains=query).values("spu_id")
-        )
+        # S11：标题搜索走归一化容错（与平台商品池同口径）。
+        condition = Q(sku__spu_id__in=title_match_spu_ids(query))
         try:
             import uuid as uuid_module
 
@@ -381,24 +385,33 @@ class MerchantCatalogProductsView(MerchantAPIView):
             else:
                 queryset = queryset.filter(merchant_category=category)
 
+        # S09（2026-11-29）：上架中心不展示「未分类」商品（主类目为空的 SPU）。
+        # 与 M10 不冲突——管理端商品池仍可见并标【未分类】，只是商家不能上架。
+        queryset = queryset.exclude(Q(merchant_category__isnull=True) | Q(merchant_category=""))
+
         query = (request.query_params.get("q") or "").strip()
+        ordering = ("-created_at", "-pk")
         if query:
             # 2026-11-28：标题匹配改子查询，不再 JOIN translations + DISTINCT。
             # 原写法要无条件 ``.distinct()`` 去重，COUNT 变成
             # ``SELECT COUNT(*) FROM (SELECT DISTINCT 全列 … JOIN …)``——prod 实测
             # q=coffee 353ms、q=co 492ms（8,151 命中）。子查询不产生重复行。
-            condition = Q(
-                pk__in=SpuTranslation.objects.filter(title__icontains=query).values("spu_id")
-            ) | Q(model_number__icontains=query)
+            # S11（2026-11-29）：归一化容错（iPhone18 / iPhone 18 / iPhone-18 同结果）
+            # + 相关度排序（整词/前缀 > 子串 > 仅归一化命中）。
+            compact = normalise_search_text(query)
+            condition = Q(pk__in=title_match_spu_ids(query)) | Q(model_number__icontains=query)
+            if compact and compact != query.lower():
+                condition |= Q(model_number__icontains=compact)
             try:
                 import uuid as uuid_module
 
                 condition |= Q(public_id=uuid_module.UUID(query))
             except ValueError:
                 pass
-            queryset = queryset.filter(condition)
+            queryset = queryset.filter(condition).annotate(_search_rank=title_search_rank(query))
+            ordering = ("_search_rank", "-created_at", "-pk")
 
-        rows, meta = paginate(queryset.order_by("-created_at", "-pk"), request, default_size=8)
+        rows, meta = paginate(queryset.order_by(*ordering), request, default_size=8)
         # prefer_variant：卡片优先 card 640px 派生图；整页只多 1 条批量查询。
         images = _primary_images([spu.pk for spu in rows], prefer_variant=True)
         # 2026-11-29 多规格一致化：卡片徽标要「可上架规格数」。平台已下架的规格
@@ -582,11 +595,8 @@ class MerchantListingsView(MerchantAPIView):
         if query:
             # 2026-11-28：改子查询，不再 JOIN sku__spu__translations + DISTINCT。
             # 原写法 COUNT 退化成 ``SELECT COUNT(*) FROM (SELECT DISTINCT offer 全列 …)``。
-            condition = Q(
-                sku__spu_id__in=SpuTranslation.objects.filter(title__icontains=query).values(
-                    "spu_id"
-                )
-            )
+            # S11：标题搜索走归一化容错（与平台商品池同口径）。
+            condition = Q(sku__spu_id__in=title_match_spu_ids(query))
             try:
                 import uuid as uuid_module
 
