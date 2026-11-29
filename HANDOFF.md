@@ -2,6 +2,122 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+## 0dq. 购物端订单详情按设计稿复刻（桌面详情区域；2026-11-29，✅ dev 有头验证完成，未部署）
+
+**任务**：用户给出 `商城端/商城订单详情-网页版.html`，要求按其中「详情区域」改造
+`http://127.0.0.1:3000/account/orders/JYO20261129ORL6LM`。参考稿自带的「拾物商城 / 我的订单」页头
+属于站点 chrome，不复刻；购物端自有的顶部导航/页脚保留，`← 我的订单` 返回链也保留（站点导航，
+设计稿没有，为避免丢导航能力未删，用户如需去掉可一行删除）。
+
+**改的文件**：
+- `storefront/pages/account/orders/[id].vue` —— 桌面模板整体重写（手机 `MobileOrderDetail` 分支原样保留）。
+  新结构：标题区（`订单详情` h1 + `订单号 + 整号 + 复制` / `下单时间`）→ 状态卡（状态 h2 + 说明 +
+  【确认收货】+ 三节点进度）→ 左「商品清单」/ 右「收货信息 + 付款明细」→ 原生 `<dialog>` 二次确认。
+- `storefront/utils/orderDetail.js`（新增）—— 纯函数：状态文案 key、支付方式人话、三节点进度与时间、
+  商品小计（按分取整）。抽出来是为了能单测。
+- `storefront/tests/order-detail.test.js`（新增，6 例）：状态映射 / 支付方式（BALANCE→余额支付、VISA→Visa、
+  GOOGLE_PAY→Google Pay、未知码原样）/ 三态进度与 `current` 唯一时间 / 无 shipments 不留时间 /
+  `formatStepTime` = `MM-DD HH:mm` / 小计无浮点尾差。
+- `storefront/locales/messages.js` —— 7 语言各 +19 个 `orders.*` 键（详情标题、订单号、复制/已复制/已选中、
+  进度 aria、四个状态说明、商品清单/收货信息/付款明细、商品金额/实付款、银行卡/银联、确认弹窗说明与取消）。
+- `backend/orders/order_views.py::order_detail` —— items 改为复用 `_order_items_payload(order, images)`
+  （与列表同一取图口径），补 `spu_public_id` / `image_path`；桌面商品清单缩略图与手机详情图都吃这个字段。
+  **字段是纯新增，无迁移、无表结构改动。**
+
+**版式（实测 vs 设计稿，1440×900，逐项对齐）**：内容宽 **1120**（x=160）｜状态卡 padding 24/28、圆角 12、
+3px 品牌色顶边、h2 24px｜两栏 `765 / 335`、gap 20｜panel padding 20/22、圆角 10、h2 18px｜h1 32/40 700｜
+实付款 24/38.4 品牌色 700｜三节点等分 354px、当前节点红点 + 4px `--colour-accent-soft` 光环、已完成段连线转红｜
+商品行 grid `60px 1fr auto`、缩略图 58×58 圆角 7。颜色全部走 tokens（品牌 `--colour-accent` #c8102e，
+设计稿 #be123c 属同色系），按钮按设计稿用 7px 圆角矩形（非全站胶囊）。
+
+**dev 有头验证（截图 + `report.json` 在 `backend/var/order_detail_20261129/shots/`）**：
+- 三态（同账号 237 待发货 / 236 已完成，账号 81 的 226 已发货）：
+  `TO_SHIP → current:待发货 11-29 14:05`；`SHIPPED → done/current:已发货 11-28 23:58`；
+  `COMPLETED → done/done/current:已完成 11-29 14:13`（时间取 paid_at / 最早 shipped_at / 最晚 delivered_at，
+  且只有 current 节点带 `<time>`，与设计稿一致）。三态均 `overflowX=0`、console 0、pageerror 0、5xx 0。
+- 标题区复制：剪贴板读回 `JYO20261129ORL6LM`，feedback 显示「已复制」；无剪贴板权限时退化为选中订单号（设计稿同款兜底）。
+- 【确认收货】走原生 `<dialog>`：打开 `{open:true, title:确认收货}`，点「取消」关闭且 **`POST confirm-receipt` 计数 = 0**
+  （未产生任何写数据）。
+- 390 窄屏：单列堆叠、`scrollWidth=clientWidth`、价格列 `53.4px` 且 `scrollWidth=clientWidth`（不裁切；
+  全页截图里价格被右上角浮动客服按钮压住属截图假象，DOM 无溢出）。
+- 中文/英文双语页末文案核对（商品金额/实付款/付款明细 vs Items total/Amount paid/Payment summary）均正确。
+
+**针对性验证命令与结果**（按验证纪律只做与本改动相关的）：
+- `cd storefront && ../node_modules/.bin/vitest run tests/order-detail.test.js tests/messages-parity.test.js`
+  → **9 passed**（6 + 3，parity 证明 7 语言键集合一致）。
+- `npx prettier --check "storefront/pages/account/orders/[id].vue" storefront/utils/orderDetail.js storefront/tests/order-detail.test.js`
+  → 全部通过（**messages.js 未跑 --write**，见坑 3）。
+- `npx eslint "storefront/pages/account/orders/[id].vue" storefront/utils/orderDetail.js storefront/tests/order-detail.test.js` → 0 问题。
+- `python -m ruff check backend/orders/order_views.py` → All checks passed（`ruff format --check` 只报 line 123
+  一处 HEAD 既有超长行，不是本次改动，未动）。
+- `manage.py test orders.tests.test_doc02_round1 orders.tests.test_payment_refund_shipment_ids --noinput`
+  → 12 例中 **3 例失败**（`AdminRefundApiTests` 401），已用 `git stash` 对照 HEAD 版本复跑 **同样 3 例失败**
+  → **与本改动无关的既有失败**，如实记录未修。
+
+**踩坑（勿重犯）**：
+1. 进度条连线用 `.order-steps__item:not(:last-child)::after` 上灰线，具体度 (0,2,1) 高于
+   `.order-steps__item--done::after` (0,1,1) —— 直接写 `--done::after` 会被灰线压掉（第一版就是这样，截图里已完成段仍是灰的）。
+   必须写成 `--done:not(:last-child)::after`。
+2. Vue 模板里 `<strong>{{name}}</strong>\n<span>{{phone}}</span>` 之间的换行空白会被编译器 condense 掉，
+   姓名与电话会贴成一串（"电动121651858221"）。用 flex + `gap` 给间距，别靠模板空格。
+3. `prettier --write storefront/locales/messages.js` 会顺带把 7 行**历史超长行**重排（HEAD 本身就不符合 printWidth），
+   污染 diff。做法：`git checkout HEAD -- messages.js` 后用脚本按语言块**纯插入**（本次 140 行全为新增，0 删除）。
+4. `order_detail` 原本 inline 写 items，列表才有 `image_path`；不改后端就只能出占位图（手机详情也一直拿不到图）。
+5. 后端是 `--noreload` 启动，改 `order_views.py` 必须重启 `manage.py runserver`（本轮已重启过一次；
+   之后**并行会话在 20:43:25 又重启了一次**（PID 49676）把我那个实例顶掉，属正常，不影响结论——
+   已用临时会话实测该实例返回 `items[0].image_path` 且商城 SSR 渲染出 `order-item__thumb` 真实图）。
+
+**数据足迹**：只读浏览，无下单/无改单；为验证「已发货 / 已完成」两态临时 mint 了 2 个 `buyer_session`
+（630 账号 403、631 账号 81，`user_agent=order-detail-local-verify`），**用后已删除**；收尾时又 mint 了 1 个
+（646）用于确认重启后的后端已含本次改动，同样**已删除，库内残留 0**。
+
+**产物**：`backend/var/order_detail_20261129/`（`mint_session.py`、`verify.mjs`、`shot.mjs`、`shots/` 含
+`final_zh_1440.png` / `final_en_1440.png` / `toShip_1440.png` / `shipped_1440.png` / `completed_1440.png` /
+`toShip_390.png` / `interaction_dialog.png` / `interaction_copied.png` / `reference_1440.png` / `report.json`）。
+
+## 0dp. 产线部署 `fb794e6`（C4 修复复测：整批下架=商家侧下架、整批上架全量恢复且不覆盖价格；2026-11-29）
+
+> - **产线 HEAD = `fb794e6`**（`7f59f59` → `fb794e6`，后端 4 文件：`listing_services.py` / `views_catalog.py` / 2 个测试文件）。**零迁移**（`migrate --plan` = No planned migration operations）；前端无改动未重建；`restart joybuy-api` 后 active、无 traceback；health/www/merchant/admin/m 全 200。
+> - **前置清理（重要坑）**：上一轮在服务器上跑对齐脚本时，`backend/var/multi_sku_align_20261129/` 下的**受版本控制产物**（`partial_listings.csv`/`report_summary.json`/`verify_after.json`）被覆盖，阻塞 `git pull`。处理：**先把整个目录归档到 `/srv/backups/multi_sku_align_prod_artifacts_20261129/`**（含 `report_summary.json`、`created_offers.json`、`apply_summary.json`、`backup_before.json`），再 `git checkout -- backend/var/multi_sku_align_20261129/` 还原入库版本后 pull。
+> - **C4 复测（产线，可还原对象 = CHiQ × SPU `461edb0b…`，5 规格；先 `sku_snap.py snapshot` 存 Offer 全字段）**：
+>   1. **整批下架 = 商家侧下架**：`POST /admin/merchant-listings/<spu>/actions {action:unlist, merchant_id}` → 200；`listed_spec_count 0/5`，**variants 状态全部 `UNLISTED`（未上架）而非 `PLATFORM_REMOVED`**，商家 `/store` 该 SPU 消失。✅
+>   2. **整批上架全量恢复**：同入口 `{action:list}` → 200，`listed 0→5/5`、商家在售 5；**与快照逐字段核对：`current_price` / `list_price` 差异 0 条**（成交价未被 retail 覆盖）。✅
+>      *代码层证据（`fb794e6` diff）*：删除了无条件的 `existing.current_price = spu.retail_price` / `list_price = retail` / `cost_price = listing_cost`，改为仅 `if existing.cost_price is None: existing.cost_price = listing_cost`。
+>      *唯一字段变化*：`pk=23987` 的 `cost_price` 由 `NULL → 299.00`（空值补齐，非覆盖已有值），恢复快照后回到 `NULL`。
+>   3. **隔离验证**：池内对该 SPU 的 1 个规格 `POST /admin/skus/<sku>/actions {action:unpublish}` → 该规格 `PLATFORM_REMOVED`；回商家商品管理【上架】→ 200，`skipped(REMOVED_BY_PLATFORM)=1`、`listed=4`，该规格**仍为 `PLATFORM_REMOVED` 未被复活**，管理端 `listed_spec_count 4/5`。✅
+>   4. **三端抽验**：商家端 `/catalog` 徽标 4 == 详情 4 行；`/store` 只列在售；购物端该 SPU PDP 200（规格按钮 5）；管理端商品池表头仍含「规格」（一行一规格保留）。✅
+> - **还原**：`sku_snap.py restore snap_c4_SPU17919.json` → 5 条 Offer 全部还原；**与快照逐字段差异 0**（status/removed_by_platform/current_price/list_price/cost_price/removed_at/listed_at）。产线订单 47、提现单 3×TRANSFERRING 未变；临时会话 494/495 已删，`deploy-verify-c4` 残留 0。
+> - **C4 复测结论：PASS（4/4 组、含脚本 5 项断言全绿）**，上轮上报的 C4 缺陷已闭环。
+
+
+## 0do. 多规格一致化三端联调 + 产线部署 `7f59f59` + 产线数据对齐（含自营，2026-11-29）
+
+> - **部署**：产线 HEAD `3f01b7f` → **`7f59f59`**，带上 `3af22f3`（后端：商品池规格级 + 管理端整批 + 商家端字段 + 对齐脚本）、`fe1e163`（商家端上架中心规格徽标/详情表、店铺管理只列在售）、`7f59f59`（管理端 UI）+ 3 个 HANDOFF 提交。**零迁移**（`migrate --plan` = No planned migration operations）；**storefront 无改动未重建**；重建 admin-web（`--base=/admin18vm6u4b83sf/`）+ merchant-web → `restart joybuy-api`（后端有改动）；nginx 零改动。重启后 active、health/www/merchant/admin 全 200、无 traceback。
+> - **DB 备份（对齐前）**：`/srv/backups/joybuy_pre_sku_align_20261129.sql.gz`（230,463,885 B，gzip -t 通过），**SHA256 `7890447052c60fc88aaebba615cb36f274701bb97a622b4663de8c2b5f7489a9`**。
+> - **产线数据对齐（用户两次拍板：先只补真实商家，后「自营一并补齐」）**：
+>   * **DRY_RUN（`report_partial.py`）**：真实商家 **234 对 / 958 条缺口**（82 商家、232 SPU；类型 SOURCE_VIRTUAL 230 对、STANDARD 4 对）；**IMPORT_FALLBACK（自营）81 对 / 273 条**（被脚本默认排除，本次按要求纳入）。
+>   * **`align_partial.py --apply --include-import-fallback`**：`pairs_processed=315`、`offers_created=1231`（= 958 + 273）、`offers_revived=0`、`skipped=[]`、`recheck_failed=[]`。
+>   * **`verify_after.py` 复核**：`pairs_checked=11022`、`pairs_equal=11022`、**`partial_pairs=0`**、`over_listed_pairs=0`、`out_of_scope_partial_pairs=0`、`passed=true`。
+>   * 回滚：`backend/var/multi_sku_align_20261129/rollback_align.py --apply`（快照 `backup_before.json`）。
+>   * **dev 侧同步**：`align_partial.py --apply --include-import-fallback` → 92 对、新建 314 + 复活 2 条；`verify_after.py` → partial=0、out_of_scope=0、passed=true。
+> - **A–F 验收（dev 三端联调，实测数据对象 = CHiQ 的 5 规格 SPU `461edb0b…`，快照/还原法）**：
+>   * **A 商家上架中心**：A1 PASS（一卡；徽标 5 == 详情 5 行）、A2 PASS（列 = 规格/零售价/成本价）、A3 PASS（先置 INACTIVE 后点【上架】：在售 0→5，toast「已上架 5 个规格」）、A4 PASS（1 个规格平台已下架 → toast「已上架 4 个规格，跳过 1 个平台已下架规格」，在售 0→4）、A5 PASS（无下架按钮；`POST /merchant/listings/unpublish` → 403 `UNLIST_VIA_SUPPORT`）。
+>   * **B 店铺管理**：B1 PASS（`listed_count` 5 == 详情 `variants` 5，只列在售）、B2 PASS（平台下架 1 个规格后 5→4、variants 4）、B3 PASS（全部下架后 `/store` 搜索结果 0 张卡）。
+>   * **C 管理端商家商品管理**：C1 PASS（商家×SPU 唯一 1 行）、C2 PASS（详情 variants 3–5 条且带状态枚举 `LISTED`/`PLATFORM_REMOVED`）、C3 PASS（整批下架：`listed_spec_count` 0/5、商家端 /store 卡片 0）、**C4 FAIL（见下）**。
+>   * **D 商品池**：D1 PASS（该 SPU 池内 5 行 = 5 SKU，表头含「商品/规格/…」可区分规格）、D2/D3 PASS（规格级下架：商家在售 5→4、PDP 规格按钮 6→5、管理端该规格状态 `PLATFORM_REMOVED`；价格区间 299~299 未变——**该 SPU 全规格同价，区间重算无法在该样本观测**）、D4 PASS（规格级恢复 → 在售回到 5）、D5 PASS（5 规格全下架 → PDP 仍 200 + 「暂不可售」+ 加购 disabled）。
+>   * **E 购物端**：E1 PASS（搜索该 SPU 只 1 张卡）、E2 PASS（PDP 可购 SKU 数 == 商家在售数，规格轴无「不含在售」的死值）、E3 未单独验证（从店铺页 `from=merchant` 进入的商家轴过滤属既有口径，本次未单独跑；E2 已覆盖「只出现在售规格」机制）。
+>   * **F 数据对齐**：dev `verify_after.py` PASS（partial=0）。
+> - **❗ C4 缺陷（如实上报，未修）**：管理端「商家商品管理」的【下架】把该商家该 SPU 全部规格标记 `removed_by_platform=True`；随后的【上架】走 `list_spu_for_merchant`，该函数**对 `removed_by_platform=True` 的 Offer 一律跳过**（"商家不能自行复活平台下架"），因此**整批下架后无法用同一【上架】入口恢复**（实测 `listed=0`、商家端仍 0），与验收 C4「上架后全部可售规格恢复在售」及前端文案「报价记录保留可恢复」不符。当前恢复只能走：商品池**规格级 publish**（已验证可恢复）或整品恢复。建议二选一：①管理端 SPU 级 `list` 对「本商家且 `removed_by_platform`」的 Offer 允许复活；②前端把该按钮改成「恢复」并走规格级 publish 循环。
+> - **产线验证（5/5 PASS，截图 `var/multi_sku_dev_verify/prod_shots/`）**：
+>   * V1 购物端：3 个被补齐（自营）SPU 的 PDP 全 200，可购 SKU 分别 65/65、18/18、14/14（规格不再缺值）。
+>   * V2 商家端：`/catalog` 一卡 + 徽标 3 == 详情 3 行；`/store` `listed_count` 3 == `variants` 3（只列在售）。
+>   * V3 管理端商品池：该 SPU 池内 3 行 == 3 SKU；规格级下架 → 商家在售 3→2；规格级恢复 → 3。
+>   * V4 管理端商家商品管理：商家×SPU 1 行，详情 variants 3/3 全带状态。
+>   * V5 回归：`/`、`/api/v1/health`、`/search`、`/cart`、`/checkout`、`/account`、m 站、admin、merchant 全 200；console error 0。
+> - **数据足迹**：本次仅新增 Offer 1231 条（对齐授权范围）+ 审计日志若干（可保留）；未建订单/提现（产线订单 45→47 为其他会话业务，非本次）；测试用临时 staff 会话（dev 640/641、prod 492/493）已删除，`deploy-verify*` 残留 0；dev 测试对象已按快照还原。
+> - **坑**：①`POST /admin/merchant-listings/<spu>/actions` 必须带 `merchant_id`，否则 400 `FIELD_REQUIRED`；②商品池行对象里 SKU 主键字段是 **`sku_id`**（不是 `sku.public_id`）；③商品池 `q` 是模糊匹配（会返回多 SPU 多行），核对应按 `item.id === spu_public_id` 精确过滤；④商家端详情接口的「在售数」需用 `/merchant/listings?group=spu` 的 `listed_count`（`catalog/products/<spu>` 只有 `listed: bool`）。
+
+
 ## 0dn. 产线部署 `3f01b7f`：购物端输入框无痕化 + 移除登录「保存密码」提示（2026-11-29，纯前端）
 
 > - **产线 HEAD = `3f01b7f`**（pull --ff-only）。改动仅 storefront（`AuthForm` / `ChangePasswordModal` / `AppHeader` / `AppFooter` / `ProductListing` / `promo/best-seller` / `utils/noAutofill.js` / 新增 `plugins/no-autofill.client.js` / `tests/auth-form.test.js`）+ HANDOFF，**无 backend、零迁移**（`migrate --plan` = No planned migration operations）；admin-web / merchant-web 未重建；nginx 零改动。
@@ -9396,3 +9512,61 @@ backend / merchant-web / storefront（工作区里 backend/catalog、storefront�
 1. 未部署；未跑全量（符合验证纪律）。
 2. 购物端/商家端的同批验收由各自代理负责（本次只做管理端，只读核对了购物端 PDP 与商家端接口）。
 3. 若后续要给管理端加「按规格搜索/筛选」，后端需要新增 sku 级筛选参数（现在只有 q/category/status/activity）。
+
+## 多规格一致化 · 修复 C4：整批下架后整批上架不回来（2026-11-29，✅ 完成，未部署）
+
+**缺陷**：管理端「商家商品管理」整批下架后，同一入口【上架】`listed=0`。根因是实现与 Q4 口径不符：
+整批 `unlist` 把 Offer 置成 `removed_by_platform=True`（平台下架语义），而整批 `list` 复用商家上架、
+一律跳过 `removed_by_platform=True`（该规则本意是「商家不能复活商品池的平台下架」），
+于是管理端把自己的下架当成平台下架跳过。
+
+**修复（零迁移，2 处语义 + 1 处价格口径）**
+1. `POST /admin/merchant-listings/<spu>/actions {action:'unlist',merchant_id}`：
+   `INACTIVE` + **`removed_by_platform=False`** + `removed_at=now`（Q4：商家侧下架、记录保留可恢复）。
+2. `{action:'list'}` 逻辑不变：复用 `list_spu_for_merchant`，商家侧下架的 Offer 正常复活；
+   **仍跳过 `removed_by_platform=True`**（商品池整品/规格级平台下架不受影响，隔离保留）。
+3. `merchant_ops/listing_services.list_spu_for_merchant` 复活分支：**保留原有 `current_price/
+   list_price/cost_price` 快照**（只有 cost 为空的历史行补算一次），不再用 `spu.retail_price`
+   重写成交价 → 满足 C4「价格/成本未被覆盖」。新建 Offer 仍按零售价 + `compute_listing_cost` 快照。
+4. 单条 `action=remove`（按 Offer id）：一并改为商家侧下架（`removed_by_platform=False`），
+   与整批同语义，可被整批上架恢复；不破坏池隔离（池动作仍置 True）。管理端新前端已移除该入口
+   （见上一条「旧视图已删除」），保留只为兼容旧书签/旧调用。
+5. 聚合语义：`variants[].status` 在两种下架下分别为 `UNLISTED`（商家侧下架/未上架，`removed_by_platform=false`）
+   与 `PLATFORM_REMOVED`（商品池平台下架，`removed_by_platform=true`），行级 `status` 两种都是 `REMOVED`
+   （在售数 0）；management 详情靠 variants 区分，无需新增枚举（避免破坏前端已接的三种状态文案）。
+
+**验证（针对性）**
+- `manage.py test merchant_ops.tests.test_multi_sku_consistency --keepdb` → **19/19 OK**，新增 3 例：
+  ① 整批 unlist → 3 条全部 `INACTIVE + removed_by_platform=False + removed_at`，聚合 `REMOVED` / variants 全 `UNLISTED`；
+     再整批 list → **`listed=3`、`skipped=[]`、全部 ACTIVE**，Offer 价格/成本（含自定义 15.00/18.00/12.00）前后逐字段相同；
+  ② 商品池规格级下架 sku1（`removed_by_platform=True`）→ 整批 unlist（只命中 sku0）→ 整批 list：
+     **`listed=1`，`skipped=[{sku1, REMOVED_BY_PLATFORM}]`**，sku1 仍 INACTIVE+平台下架；聚合 `PARTIAL`，
+     variants = sku0 `LISTED` / sku1 `PLATFORM_REMOVED`（隔离用例通过）；
+  ③ 单条 remove → 商家侧下架（False）→ 整批 list 复活。
+- `... test_admin_commerce test_merchant_modules test_admin_picker_search --keepdb` → **135/135 OK**
+  （更新了 `test_listing_remove_is_idempotent` / `test_admin_can_still_unlist_after_merchant_self_unpublish_removed`
+  对 `removed_by_platform` 的断言为 False）。
+- `ruff check` / `ruff format --check` 对改动文件通过；`manage.py check` 0 issue。
+
+**坑（本条补充）**
+1. 平台下架 vs 商家侧下架只靠 `Offer.removed_by_platform` 区分：商品池（整品/规格级）动作置 True，
+   管理端商家商品管理的整批/单条下架置 False。**不要把 merchant-listings 的下架改回 True**，
+   否则 C4 立刻回归。
+2. 整批上架复活时**不要**再用 `spu.retail_price` 重写 `current_price`/`cost_price`（会覆盖历史成交价，
+   正是 C4 验收点）；价格刷新只发生在「新建 Offer」与商品池 publish 路径（既有口径）。
+3. 本次改动在 `backend/merchant_ops/{views_catalog.py,listing_services.py}` 与两个测试文件；
+   HANDOFF 因多代理并发编辑仍未纳入路径限定提交。
+4. commit：`fb794e6`（本条修复；已 push origin/main）。
+
+## 账号地址弹框去校验（2026-11-29 20:30，✅ 完成，commit 9d414b0）
+
+用户反馈：/account/addresses【添加新地址】弹框仍提示英国邮编格式错误。
+与 checkout 口径对齐：前端 validate() 仅必填非空（收件人/电话/行1/城市），
+移除电话/邮编格式正则；邮编选填（标签 * 移除）；后端 _address_payload
+required 去掉 postcode（is_serviceable 已全放开）。
+**坑**：①验证时 Django 8000 端口被旧进程占用，POST 仍报 Missing: postcode
+——kill 后重启才生效，多 agent 并行时务必核对端口进程新旧；②Playwright
+fill() 与 no-autofill 插件 readOnly 护盾冲突（首字符被吞/值不落地），
+e2e 要用 click+keyboard.type 逐字输入（真实用户键入正常，但首字符在
+护盾 tick 内可能被吞——属于 no-autofill 工作流已知取舍，不属本任务）。
+验证：checkout 测试 OK；E2E 邮编留空保存成功（弹框关闭、地址卡出现）。
