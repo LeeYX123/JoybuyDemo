@@ -508,46 +508,11 @@ class CatalogListingTests(MerchantModuleTestBase):
         miss = self.get("/api/v1/merchant/listings?group=spu&q=不存在的商品").json()
         self.assertEqual(miss["total"], 0)
 
-    def test_unpublish_product_unlists_every_offer(self):
+    def test_merchant_unpublish_is_rejected(self):
+        """商家端不允许自行下架（2026-11-29 用户口径）：一律 403 + 报价不变。"""
         product = self.make_multisku_product(sku_count=3)
         self.post("/api/v1/merchant/listings", {"product_id": str(product.public_id)})
-
-        response = self.post(
-            "/api/v1/merchant/listings/unpublish", {"product_id": str(product.public_id)}
-        )
-        self.assertEqual(response.status_code, 200, response.content)
-        payload = response.json()
-        self.assertEqual(payload["unlisted"], 3)
-        self.assertEqual(payload["remaining_active"], 0)
-        self.assertEqual(
-            Offer.objects.filter(
-                merchant=self.shop, sku__spu=product, status=Offer.Status.ACTIVE
-            ).count(),
-            0,
-        )
-        inactive = Offer.objects.filter(
-            merchant=self.shop, sku__spu=product, status=Offer.Status.INACTIVE
-        )
-        self.assertEqual(inactive.count(), 3)
-        self.assertTrue(all(offer.removed_at for offer in inactive))
-        # 商家自行下架不标记平台下架，之后仍可重新上架。
-        self.assertTrue(all(not offer.removed_by_platform for offer in inactive))
-
-        # 幂等：再下架一次 200 + 0 条，不重复写时间。
-        again = self.post(
-            "/api/v1/merchant/listings/unpublish", {"product_id": str(product.public_id)}
-        )
-        self.assertEqual(again.status_code, 200, again.content)
-        self.assertEqual(again.json()["unlisted"], 0)
-
-        # 全部下架后 status=ALL 下该商品为 UNLISTED。
-        row = self.get("/api/v1/merchant/listings?group=spu&status=ALL").json()["items"][0]
-        self.assertEqual(row["status"], "UNLISTED")
-        self.assertEqual(row["sku_count"], 0)
-
-    def test_unpublish_only_touches_own_shop(self):
-        product = self.make_multisku_product(sku_count=2)
-        self.post("/api/v1/merchant/listings", {"product_id": str(product.public_id)})
+        # 别家店同款商品的在售报价也不能被这个被拒的请求影响。
         Offer.objects.create(
             merchant=self.other_shop,
             sku=product.skus.first(),
@@ -559,25 +524,74 @@ class CatalogListingTests(MerchantModuleTestBase):
             listed_at=timezone.now(),
         )
 
-        response = self.post(
-            "/api/v1/merchant/listings/unpublish", {"product_id": str(product.public_id)}
+        def snapshot():
+            return {
+                str(offer.public_id): (offer.status, offer.removed_at, offer.removed_by_platform)
+                for offer in Offer.objects.filter(sku__spu=product).order_by("pk")
+            }
+
+        before = snapshot()
+        for payload in (
+            {"product_id": str(product.public_id)},
+            # 不存在的商品也走同一条拒绝分支，不泄露商品是否存在。
+            {"product_id": "00000000-0000-0000-0000-000000000000"},
+            {},
+        ):
+            response = self.post("/api/v1/merchant/listings/unpublish", payload)
+            self.assertEqual(response.status_code, 403, response.content)
+            error = response.json()["error"]
+            self.assertEqual(error["code"], "UNLIST_VIA_SUPPORT")
+            self.assertEqual(error["message"], "下架商品需联系平台客服处理。")
+
+        self.assertEqual(snapshot(), before)
+        self.assertEqual(
+            Offer.objects.filter(
+                merchant=self.shop, sku__spu=product, status=Offer.Status.ACTIVE
+            ).count(),
+            3,
         )
-        self.assertEqual(response.status_code, 200, response.content)
-        self.assertEqual(response.json()["unlisted"], 2)
         self.assertEqual(
             Offer.objects.filter(
                 merchant=self.other_shop, sku__spu=product, status=Offer.Status.ACTIVE
             ).count(),
             1,
         )
+        # 列表状态照旧显示「已上架」（状态展示不变，只是不再提供下架动作）。
+        row = self.get("/api/v1/merchant/listings?group=spu").json()["items"][0]
+        self.assertEqual(row["status"], "LISTED")
+        self.assertEqual(row["sku_count"], 3)
 
-    def test_unpublish_unknown_product_returns_404(self):
-        response = self.post(
-            "/api/v1/merchant/listings/unpublish",
-            {"product_id": "00000000-0000-0000-0000-000000000000"},
+    def test_unpublish_permission_check_precedes_fixed_rejection(self):
+        """先做权限判定再固定拒绝：无 merchant.listings.manage 的角色报权限错。"""
+        product = self.make_multisku_product(sku_count=1)
+        self.post("/api/v1/merchant/listings", {"product_id": str(product.public_id)})
+        role = MerchantRole.objects.create(
+            code="listing_viewer_test", name="只看商品", description="无商品管理权限"
         )
-        self.assertEqual(response.status_code, 404)
-        self.assertEqual(response.json()["error"]["code"], "PRODUCT_NOT_FOUND")
+        viewer = StaffAccount.objects.create(
+            email="viewer@joybuy.test", display_name="只读成员", status="ACTIVE"
+        )
+        viewer.set_password("Viewer#2026pass")
+        viewer.save()
+        MerchantMembership.objects.create(
+            merchant=self.shop, staff=viewer, role=role, status="ACTIVE"
+        )
+        token, _session = create_staff_session(
+            staff=viewer, ip_address="127.0.0.1", user_agent="test", totp_verified=True
+        )
+        self.client.cookies["joybuy_staff_session"] = token
+
+        response = self.post(
+            "/api/v1/merchant/listings/unpublish", {"product_id": str(product.public_id)}
+        )
+        self.assertEqual(response.status_code, 403, response.content)
+        self.assertEqual(response.json()["error"]["code"], "MERCHANT_PERMISSION_DENIED")
+        self.assertEqual(
+            Offer.objects.filter(
+                merchant=self.shop, sku__spu=product, status=Offer.Status.ACTIVE
+            ).count(),
+            1,
+        )
 
 
 class MerchantOrderTests(MerchantModuleTestBase):

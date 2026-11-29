@@ -348,6 +348,22 @@ class ProductPoolApiTests(CommerceTestBase):
         self.assertEqual(offer.status, Offer.Status.INACTIVE)
         self.assertTrue(offer.removed_by_platform)
 
+    def test_admin_can_still_unlist_after_merchant_self_unpublish_removed(self):
+        """对照：商家端已不能自助下架，平台管理端对同一条报价仍可下架。"""
+        spu = self.make_product()
+        offer = self.make_offer(spu)
+
+        response = self.post_json(
+            f"/api/v1/admin/merchant-listings/{offer.public_id}/actions",
+            {"action": "remove", "reason": "商家申请下架"},
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()["listing"]["status"], "REMOVED")
+        offer.refresh_from_db()
+        self.assertEqual(offer.status, Offer.Status.INACTIVE)
+        self.assertTrue(offer.removed_by_platform)
+        self.assertIsNotNone(offer.removed_at)
+
     def test_category_filter_includes_child_categories(self):
         """筛选只选父类目时，必须同时命中挂在其子类目上的商品。"""
         parent = LocalCategory.objects.create(

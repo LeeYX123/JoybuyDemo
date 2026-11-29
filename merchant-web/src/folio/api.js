@@ -1169,8 +1169,10 @@ async function refreshWallet() {
 // 商家端「店铺管理」= 商家商品管理：按商品（SPU）一行（2026-11-29 用户口径）
 //
 // 与购物端店铺页同口径：一套商品一行，规格（SKU）收进详情抽屉里看；
-// 「上架」= 该商品全部在售规格一起上（POST /merchant/listings），
-// 「下架」= 本店该商品全部规格一起下（POST /merchant/listings/unpublish）。
+// 「上架」= 该商品全部在售规格一起上（POST /merchant/listings）。
+// 商家端不提供下架：用户口径「商家端不允许下架商品，上架之后想下架只能找系统
+// 客服」——卡片/详情里没有下架入口，详情只给「联系平台客服」的说明；后端
+// /merchant/listings/unpublish 同样固定 403 UNLIST_VIA_SUPPORT。
 // 数据来自 GET /merchant/listings?group=spu（见 loadListingsPage 的 group 参数）。
 // ---------------------------------------------------------------------------
 const SHOP_ITEM_STATUS_LABEL = {
@@ -1228,9 +1230,7 @@ function shopCardHtml(item, index) {
     // 未上架 / 部分上架：一次补齐该商品全部在售规格（后端幂等，已上架的会跳过）。
     buttons.push(action('上架商品', `listProductFromShop('${item.product_id}')`, true)) // eslint-disable-line no-undef
   }
-  if (skuCount > 0) {
-    buttons.push(action('下架商品', `unlistProduct('${item.product_id}')`)) // eslint-disable-line no-undef
-  }
+  // 商家端不提供「下架」：上架后想下架只能联系平台客服（2026-11-29 用户口径）。
   const flag = platformRemoved ? ` ${tag('平台已下架')}` : '' // eslint-disable-line no-undef
   return `<article class="card product"><button class="product-image" onclick="productDetail(${index})" aria-label="查看${esc(item.name || '商品')}详情">${shopThumbHtml(item)}</button><div class="body"><button class="product-name" onclick="productDetail(${index})">${esc(item.name || '平台商品')}</button><p class="small">${esc(item.merchant_category_label || '平台商品')}　·　${skuCount} 个规格　${tag(statusLabel)}${flag}</p><div class="product-prices"><div><label>成本价</label><b>${priceRangeText(item.cost_min, item.cost_max)}</b></div><div><label>零售价</label><b class="red">${priceRangeText(item.price_min, item.price_max)}</b></div></div><div class="actions">${buttons.join('')}</div></div></article>`
 }
@@ -1266,12 +1266,10 @@ function openShopProductDetail(index) {
   if (item.status !== 'LISTED') {
     buttons.push(action('上架全部规格', `listProductFromShop('${item.product_id}')`, true)) // eslint-disable-line no-undef
   }
-  if (num(item.sku_count) > 0) {
-    buttons.push(action('下架该商品', `unlistProduct('${item.product_id}')`)) // eslint-disable-line no-undef
-  }
+  // 商家端没有「下架该商品」：下架需联系平台客服（2026-11-29 用户口径）。
   // 注意：base-3 的 modal 会跑 compactCopy()，它会把 <div class="rule"> 整块按白名单
   // 过滤掉（规格表会被吃掉）。规格区因此用 <p class="small"> + .tablewrap，不用 .rule。
-  const body = `<div class="product-detail-art">${shopThumbHtml(item)}</div><h3>${esc(item.name || '平台商品')}</h3><div class="info"><div><label>商品ID</label>${esc(item.product_id)}</div><div><label>商品品类</label>${esc(item.merchant_category_label || '—')}</div><div><label>零售价</label><b class="red">${priceRangeText(item.price_min, item.price_max)}</b></div><div><label>上架规格</label>${num(item.sku_count)} / ${num(item.total_sku_count)} 个</div></div><p class="small" style="margin-top:14px"><b>本店规格（${variants.length} 个）</b></p>${shopVariantTableHtml(variants)}${hasPlatformRemoved ? '<p class="small red" style="margin-top:8px">含平台已下架规格，不可重新上架。</p>' : ''}<p class="small" style="margin-top:10px">上架时该商品全部在售规格一起上架；下架时全部规格一起停止销售。</p>`
+  const body = `<div class="product-detail-art">${shopThumbHtml(item)}</div><h3>${esc(item.name || '平台商品')}</h3><div class="info"><div><label>商品ID</label>${esc(item.product_id)}</div><div><label>商品品类</label>${esc(item.merchant_category_label || '—')}</div><div><label>零售价</label><b class="red">${priceRangeText(item.price_min, item.price_max)}</b></div><div><label>上架规格</label>${num(item.sku_count)} / ${num(item.total_sku_count)} 个</div></div><p class="small" style="margin-top:14px"><b>本店规格（${variants.length} 个）</b></p>${shopVariantTableHtml(variants)}${hasPlatformRemoved ? '<p class="small red" style="margin-top:8px">含平台已下架规格，不可重新上架。</p>' : ''}<p class="small" style="margin-top:10px">上架时该商品全部在售规格一起上架。</p><p class="small" style="margin-top:6px">如需下架商品，请联系平台客服。</p>`
   modal(esc(`商品详情 · ${item.name || ''}`), body, buttons.join('')) // eslint-disable-line no-undef
 }
 
@@ -1446,27 +1444,9 @@ function overrideActions() {
     }
   }
 
-  // 下架：按 SPU 一次性下架本店该商品的全部在售 Offer（与「全规格上架」对称）。
-  window.unlistProduct = function (productId) {
-    const item = shopItemByProductId(productId)
-    if (!item) { toast('商品数据缺失，无法下架'); return } // eslint-disable-line no-undef
-    modal( // eslint-disable-line no-undef
-      esc(`确认下架 · ${item.name || ''}`),
-      `<p class="small">下架后，本店该商品的 <b>全部 ${num(item.sku_count)} 个在售规格</b>将同时停止销售；平台已下架的规格不受影响。下架后可随时重新上架。</p>`,
-      action('确认下架', `confirmShopUnpublish('${item.product_id}')`, true), // eslint-disable-line no-undef
-    )
-  }
-  window.confirmShopUnpublish = async function (productId) {
-    try {
-      const payload = await merchantWrite('/merchant/listings/unpublish', { product_id: productId })
-      closeModal() // eslint-disable-line no-undef
-      toast(num(payload.unlisted) ? `已下架 ${num(payload.unlisted)} 个规格` : '该商品当前没有在售规格') // eslint-disable-line no-undef
-      await refreshShopListings()
-    } catch (error) {
-      closeModal() // eslint-disable-line no-undef
-      toast(error.message || '下架失败，请稍后重试') // eslint-disable-line no-undef
-    }
-  }
+  // 商家端不提供自助下架（2026-11-29 用户口径）：原来的 unlistProduct /
+  // confirmShopUnpublish（POST /merchant/listings/unpublish）整块删除。后端该路由
+  // 现在固定 403 UNLIST_VIA_SUPPORT，商家需要下架只能联系平台客服处理。
 
   // 5) 钱包密码 → POST /merchant/wallet/password（弹层结构沿用原码）
   // 0mf-d：若本次设置是由「申请提现」在未设密码时引导出来的（__wpinThenWithdraw

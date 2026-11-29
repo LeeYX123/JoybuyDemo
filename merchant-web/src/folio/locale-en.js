@@ -715,6 +715,10 @@ export const PHRASES = {
     'Source products from the platform catalog to expand your global range.',
   '管理本店已上架商品，查看商品信息与销售价格。':
     'Manage listed products, details and prices.',
+  '如需下架商品，请联系平台客服。':
+    'To unlist a product, please contact platform support.',
+  '上架时该商品全部在售规格一起上架。':
+    'All in-stock variants of this product are listed together.',
   '优质商品常态曝光，持续为店铺引入全球客流。':
     'Quality products get steady exposure and global traffic.',
   '连接全球生意，从掌握每一个经营信号开始。':

@@ -741,75 +741,25 @@ class MerchantListingsView(MerchantAPIView):
 
 
 class MerchantListingsUnpublishView(MerchantAPIView):
-    """按 SPU 一次性下架本店该商品的全部在售 Offer（2026-11-29 用户口径）。
+    """商家自助下架入口已关闭（2026-11-29 用户口径）：一律拒绝。
 
-    「上架」是全部规格一起上（见 ``MerchantListingsView.post``），「下架」对称地
-    全部规格一起下——商家商品中心一套商品一行，没有「只下某个规格」的入口。
-    平台下架（``removed_by_platform``）的关系本来就非 ACTIVE，不会被改动，也不会
-    被复活。权限与留痕沿用上架：``merchant.listings.manage`` + 每条 offer 一条
-    ``MERCHANT_PRODUCT_UNLISTED`` 审计。允许下架不受 ``can_operate`` 限制——
-    收缩动作（停止销售）不应因保证金/店铺状态被卡住。
+    用户口径：「商家端不允许下架商品，他上架之后，要是想下架，只能找系统客服。」
+    因此这里不再是「按 SPU 下架本店全部在售 Offer」的动作，而是固定返回
+    ``UNLIST_VIA_SUPPORT``（403 + 「下架商品需联系平台客服处理。」）。保留路由
+    与视图，是为了让旧页面缓存、书签和直接接口调用同样下不掉东西；商家端前端
+    已移除全部「下架商品 / 下架该商品」入口，详情里给出「联系平台客服」提示。
+
+    校验顺序：``MerchantAPIView.initial`` 先做员工会话 → 店铺上下文 →
+    ``merchant.listings.manage`` 权限判定（未登录 / 无权仍是各自的既有错误码），
+    全部通过后才走到这里的固定拒绝。管理端的下架能力（商品池 unpublish、
+    单商家报价 remove）不受影响。
     """
 
     permission_any = ("merchant.listings.manage",)
 
     def post(self, request):
-        merchant = request.merchant
-        product_id = require(request.data or {}, "product_id", label="商品ID")
-        try:
-            spu = Spu.objects.get(public_id=product_id)
-        except (Spu.DoesNotExist, ValueError, TypeError) as exc:
-            raise StaffApiError(
-                business_code="PRODUCT_NOT_FOUND",
-                message="商品不存在。",
-                status_code=404,
-            ) from exc
-
-        removed: list[dict] = []
-        with transaction.atomic():
-            # 锁住本店该 SPU 的既有关系，避免与并发的上架请求交错。
-            offers = list(
-                Offer.objects.select_for_update()
-                .select_related("sku")
-                .filter(merchant=merchant, sku__spu=spu, status=Offer.Status.ACTIVE)
-                .order_by("pk")
-            )
-            now = timezone.now()
-            for offer in offers:
-                offer.status = Offer.Status.INACTIVE
-                offer.removed_at = now
-                offer.save(update_fields=["status", "removed_at", "updated_at"])
-                removed.append({"offer_id": str(offer.public_id), "sku_id": str(offer.sku.public_id)})
-                record_audit(
-                    request=request,
-                    actor=request.staff_account,
-                    action="MERCHANT_PRODUCT_UNLISTED",
-                    target_type="offer",
-                    target_id=str(offer.public_id),
-                    reason="",
-                    before_state={"status": "LISTED"},
-                    after_state={
-                        "status": "REMOVED",
-                        "merchant": str(merchant.public_id),
-                        "product": str(spu.public_id),
-                        "sku": str(offer.sku.public_id),
-                    },
-                    tenant_type="MERCHANT",
-                    tenant_id=str(merchant.public_id),
-                )
-        if removed:
-            # 下架后购物端该商家此商品不再展示：即时刷新搜索文档（与平台下架同口径）。
-            from catalog.search_services import refresh_spu_search_documents
-
-            refresh_spu_search_documents(spu)
-        remaining = Offer.objects.filter(
-            merchant=merchant, sku__spu=spu, status=Offer.Status.ACTIVE
-        ).count()
-        return Response(
-            {
-                "product_id": str(spu.public_id),
-                "unlisted": len(removed),
-                "remaining_active": remaining,
-                "offers": removed,
-            }
+        raise StaffApiError(
+            business_code="UNLIST_VIA_SUPPORT",
+            message="下架商品需联系平台客服处理。",
+            status_code=403,
         )
