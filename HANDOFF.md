@@ -115,6 +115,14 @@
 **产物**：`var/merchant_thumbs_20261129/`（README、`verification.json`、桌面/手机截图）。
 **提交**：独立 `GIT_INDEX_FILE` 路径限定 commit（仅 `backend/merchant_ops/**`、`merchant-web/src/folio/**`、`HANDOFF.md`），**未部署**。
 
+**追加修复（2026-11-29 同日，用户反馈“文字不见了”排查）**：
+- 用户侧“只剩图片”无法复现（1440/1366/1024/1920 + 390 文案都在），判断为浏览器缓存热更新中间态；但实测发现两个真实缺口，已修：
+  1. **`/store` 店铺管理未接真实图**：`base-3` 的 `const beforeNewCatalogue=catalogue` 捕获的是已加载完的 base-3 包装函数，内部调 base-2 `catalogue`（活定义）。base-2 在 base-3 之前渲染，不能依赖 base-3 的 helper → 把 `productThumb(p)` 定义移到 **base-2**，base-2 卡片改用 `productThumb(p)`，base-3 删重复定义。修复后 `/store` 有图商品 `img.product-thumb` + `naturalWidth=640`，无图仍 SVG。
+  2. **图片可能压住 `.body`**：`.product-image` 固定高 grid 里，普通流 `img height:100%` 被正方形图按宽度撑成 193.3px（容器 184px），底边压 `.body` 18.3px。`boot.css` 改 `position:absolute; inset:0` 后：1440 `/store` img.bottom=body.top=640、`/catalog` 602；1024 为 691/686；390 店铺管理横排 `img.right=101 < body.left=111`、交集 0，390 上架中心 404.1/404.1。
+- 无图降级：`productThumb([... ,'']) === art('bag')` → true；`Addis ... Metallic Grey` 回退 SVG，`.body` innerText 完整（名称/品类/SKU/成本价/零售价/按钮）逐字不变。
+- 图片 404：dev 缺文件返回 200+占位 SVG（已知坑），故用真实 404 `/media/products/` → HTTP 404、`naturalWidth=0`、`.body` 文案逐字不变、无遮挡。
+- 桌面 1440 交互（store→Listing Center→搜索→开/关详情）console error 0、失败资源 0、`/media/` 全 200；`npm run build` exit 0。数据见 `var/merchant_thumbs_20261129/followup_store_fix.json`。
+
 ## 0pi. 管理端「商家商品管理」/listings 慢：三段诊断 + SQL 修复（2026-11-29，✅ 已上产线，commit `70fda3a`）
 
 - **用户报障**：管理端 `127.0.0.1:5173/listings`（`admin-web/src/views/MerchantListingsView.vue` → `GET /api/v1/admin/merchant-listings`）打开还是很慢；要求先分清「SQL 慢」还是「页面/数据加载慢」。

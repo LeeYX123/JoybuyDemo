@@ -1,9 +1,6 @@
 // Wallet security, store identity and dedicated platform support.
 let pendingListing=null;
-// 商品真实图（2026-11-29）：products 第 6 位 p[5] 是后端 image_url（/media/...，
-// 优先 card 派生小图）。有图渲染 <img loading="lazy">，无图回退静态稿 art() SVG，
-// 保证任何商品都不会出现破图。图片填充由 boot.css 的 .product-thumb 规则控制。
-function productThumb(p){const src=p&&typeof p[5]==='string'?p[5]:'';return src?`<img class="product-thumb" src="${esc(src)}" alt="" loading="lazy" decoding="async">`:art(p[4])}
+// productThumb(p) 定义在 base-2（店铺管理/上架中心先于 base-3 渲染，不能放这里）。
 listProduct=function(i){if(listed.includes(i)){toast('该商品已上架');return}let p=products[i];if(!p)return;pendingListing=i;document.getElementById('overlay').innerHTML=`<div class="modalback" onclick="if(event.target===this)cancelListing()"><div class="modal" role="dialog" aria-modal="true" aria-label="确认上架商品"><h2>确认上架商品</h2><div class="review-product"><div class="review-product-art">${productThumb(p)}</div><div><h3>${esc(p[0])}</h3><p class="small">${esc(p[1])}</p></div></div><div class="info"><div><label>成本价</label><b>${money(p[3])}</b></div><div><label>零售价</label><b class="red">${money(p[2])}</b></div></div><div class="rule">确认将该商品上架至您的店铺？上架后可在「店铺管理」中查看。</div><div class="actions">${action('取消','cancelListing()')}${action('确认上架',`confirmListing(${i})`,true)}</div></div></div>`};
 function cancelListing(){pendingListing=null;closeModal()}
 function confirmListing(i){if(pendingListing!==i)return;pendingListing=null;if(!listed.includes(i)){listed.push(i);persistV2()}closeModal();render();toast('商品已上架至您的店铺')}
