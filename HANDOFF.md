@@ -944,6 +944,32 @@ prettier（admin-web 4 文件 + merchant lib）全过。
 - 产物 `var/new_nodes_20261127/`（`migrate.py`、`plan.json`、`backup_before.json`、`rollback.py`、`report`/logs）。回滚：`PYTHONIOENCODING=utf-8 ./.venv/Scripts/python.exe var/new_nodes_20261127/rollback.py --apply`（先迁回商品再删节点，删前校验无引用）。
 - 坑：`json.dump` 不能序列化 `UUID`（`Spu.public_id`），首跑在写备份时抛错但事务已干净回滚（自增跳号 → 实际 id 240/241）；脚本里已改 `str(public_id)`，勿回退。
 
+## 0d1j. 商家上架=整套规格 / PDP 商家规格过滤 / 钱包=累计利润（2026-11-29，✅ 已提交 e9569ec 并推送）
+
+### 1. 商家上架改为「一套直上」
+- `merchant_ops/views_merchant_catalog.py::MerchantListingsView.post`：从「只取第一个 ACTIVE SKU」改为**遍历全部 ACTIVE SKU**，一个事务内逐个建/复活 Offer（同 market/currency、`current_price=list_price=retail`、`cost_price=compute_listing_cost`）。
+  - 平台已下架（`removed_by_platform=True`）→ 跳过，`reason=REMOVED_BY_PLATFORM`，不复活；
+  - 已 ACTIVE → 跳过，`reason=ALREADY_LISTED`（**幂等，200；原 409 `PRODUCT_ALREADY_LISTED` 已废弃**）；
+  - 商家自己下架的 INACTIVE → 原地复活；
+  - 响应：`{listed, skipped[], offers[], listing, offer}`（后两个保留兼容）。
+- 店铺页 `/merchants/<slug>` **本来就是每 SPU 一张卡**（`_dedupe_by_family` key=spu），无需改。
+
+### 2. PDP 商家流程只显示该商家在售规格
+- `p/[id].vue`：`fromMerchant && 商家上下文` 时 `purchasableSkus` 只保留「该商家有 ACTIVE Offer」的 SKU（基集另设 `candidateSkus` 防 computed 成环）；单规格时规格轴隐藏；直达 PDP 不变。
+- **修掉真 bug**：`selectVariant` 原先先改 `selectedSkuId` 再读 `offer.value`，computed 已按新 SKU 重算 → 「切规格保持同商家」失效、静默回落自营。改为先取 `currentOffer = offer.value`。
+- 实测：iPad 7 SKU 一次上架 7/7；重复上架 0 新增；管理端下架 1 个 SKU 后规格轴 4 色→3 色；店铺→PDP 切 Purple 256GB 仍停电子星星 $749；下单 `JYO20261129ORL6LM` 子单归属 1042。
+
+### 3. 钱包语义改为「累计可提现利润」
+- `services.py::ship_merchant_order`：**删除全部钱包扣款**（`ORDER_SHIPPING`、`INSUFFICIENT_WALLET_BALANCE` 来源），发货只推进状态/时间线/Shipment。
+- `_settle_locked`：入账 `items_total − cost_total`（note「订单利润」），**0 利润写 0 金额流水**（可追溯已结算）、**负利润钳 0** 并记异常、`settled` 幂等保留；全仓 `ORDER_SETTLEMENT` 只有这一个写入口（`views_merchant_wallet.py:176` 是只读聚合）。
+- 历史流水不回溯（旧单「-成本 +全额」净额同为利润）。提现逻辑不变。
+- 文案：`base-3` 钱包页说明改为「余额=已赚取利润（售价−成本），可提现」；`base-2::confirmShip`（**桌面/手机真正生效的发货弹层**）去掉余额不足拦截与「本次扣款」。坑：`head()` 副标题在 base-3 被丢弃；新增 `.rule` 文案必须加入 `compactCopy` 白名单，否则静默消失。
+- 实测：1042 余额 0 发货成功、0 流水；结算后余额 **249.80**（849−599.2）、1 条 `ORDER_SETTLEMENT 249.80`、重复结算幂等；提现 249.80 通过 / 250 拒绝；老单与商户 11/5 余额不变；单测 55 OK。
+
+### 待拍板
+1. **存量「商家只上部分规格」补全**：246 组（85 商家 / 246 SPU / 缺 992 条 Offer，平台下架 0），真实商户仅 3 组（merchant-3 ×2、merchant-2 ×1）。脚本 `backend/var/merchant_listing_backfill_20261129/`（DRY_RUN + 每条可回滚），**本批未执行**。
+2. **商家端「商品管理」仍按 Offer 一行**（iPad 显示 7 行 / 实际 5 个 SPU）：建议后端加 `?group=spu` 聚合 + folio 换数据源，单独一批做。
+
 ## 0d1i. PDP 从商家页进入隐藏商家轴 + 自营商家改名「Joybuy自营」（2026-11-29，✅ 已提交 1a09994 / 0813ed0 并推送）
 
 ### 1. 商家轴按来源隐藏
