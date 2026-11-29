@@ -771,10 +771,44 @@ class AdminMerchantListingsView(OpsAPIView):
     required_permissions = ["catalog.listings.manage"]
     view_permissions = ["catalog.listings.view"]
 
+    # 2026-11-29 性能：列表按 updated_at DESC 排序，必须让 MySQL 走
+    # ``offer_updated_id_idx`` 反向扫描。实测「一次 SELECT 六张表全部列」时优化器
+    # 放弃该索引改走全表 filesort（dev 单条 SQL 443ms，占接口 439ms 的 98%）；
+    # 只取页面真正用到的列后同一 SQL 走索引 5ms。
+    list_fields = (
+        "id",
+        "public_id",
+        "status",
+        "cost_price",
+        "current_price",
+        "listed_at",
+        "removed_at",
+        "removed_by_platform",
+        "currency_id",
+        "merchant_id",
+        "sku_id",
+        "merchant__public_id",
+        "merchant__display_name",
+        "sku__spu_id",
+        "sku__spu__public_id",
+        "sku__spu__description",
+        "sku__spu__image_urls",
+        "sku__spu__specs",
+        "sku__spu__local_category_id",
+        "sku__spu__local_category__public_id",
+        "sku__spu__local_category__name",
+        "sku__spu__local_category__name_zh",
+        "sku__spu__local_category__name_en",
+        "sku__spu__local_category__path",
+        "currency__code",
+    )
+
     def _queryset(self, request):
-        queryset = Offer.objects.select_related(
-            "merchant", "sku__spu__local_category", "currency"
-        ).prefetch_related("sku__spu__translations")
+        queryset = (
+            Offer.objects.select_related("merchant", "sku__spu__local_category", "currency")
+            .only(*self.list_fields)
+            .prefetch_related("sku__spu__translations")
+        )
         merchant_query = (request.query_params.get("merchant") or "").strip()
         if merchant_query:
             # 商家 ID 已改为 MER+6 位数字，不再是 UUID：ID 精确匹配或店名模糊匹配。
