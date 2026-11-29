@@ -2,6 +2,26 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+## 0dm. 商家端输入框「无痕输入」防御：Chrome 缓存/历史建议不再弹（2026-11-29，✅ dev 有头验证完成，未部署）
+
+**任务**：用户真实 Chrome 里点输入框仍弹表单历史/自动填充建议；上一轮（`8206761`）只加 `autocomplete` 不够。
+
+**盘点（改动前）**：源码共 **37** 处 `<input>/<textarea>`，13 处已走 `inputGuard()`，**24 处漏网**：`base-1` 2 处搜索框；`base-2` 订单搜索 + 旧提现 account/name/amount + rejectReason/afterReply/chatInput/reviewReply（8）；`base-3` 店铺头像 file、old/new/confirmWpin、withdrawPassword、聊天图片 file、withdrawMethod hidden、resetPass/resetPassAgain、opsFundSearch、fundFrom/fundTo、售后凭证 file（13）；`api.js` withdrawWpin（1）。完整清单在 `var/merchant_no_autofill_20261129/inventory.json`。
+
+**手段**：
+- `inputGuard(auto='off')` **移到 base-1**（base-1 最早加载且末尾先 render，模板已调用；base-2 的原定义删除）。统一输出 `autocomplete=off|new-password` + `name=f_<8位随机>` + `data-lpignore/data-1p-ignore/data-form-type=other` + `spellcheck/autocapitalize/autocorrect=off`。37/37 全部接入（银行/姓名/PIN 用 `new-password`，金额/日期/搜索/数量用 `off`）。
+- **焦点级拦截**（base-1）：`document` capture 监听 `mousedown` + `focusin`；空值 text/textarea 聚焦瞬间 `readOnly=true`，`setTimeout(0)` 恢复；跳过 file/hidden/checkbox/radio/button/range/color、已有 value、原生 readonly。不影响键入/IME/粘贴/Ctrl+Enter。
+- **清缓存**：`wipeDemoStorage()` 的 `DEMO_STORAGE_KEYS` 已覆盖 grep 到的全部演示键（walletSecurityV1/shopProfileV1/supportMessagesV1/shipmentDatesV1/followerStateV1 等 + confirmation 前缀）；只保留 `joybuy.merchant.shop/locale/language` 三个 UI 偏好（非输入缓存）。
+
+**验证（ZCode 有头 Chromium，真实商家会话「电子星星」）**：
+- 属性层：1440 遍历 11 路由 + 6 弹层共 **20 字段 0 失败**；390 检查 store/catalog/orders/messages + 提现/店铺资料共 **14 字段 0 失败**；无 `${inputGuard` 字面量泄漏。
+- 行为层：focusin 探针 `readOnly=true` → 30ms 后 false；中文键入成功；Tab 正常。聊天 `Ctrl+Enter` 触发 `sendChat` 1 次；粘贴 120×120 PNG 成功上传（`/media/reviews/...png` 200、1599B）；提现金额 0 触发校验错误；`closeModal()` 后弹层清空。
+- console/资源：1440 catalog/store/messages/withdraw、390 catalog/store/messages 全部 error 0 / 失败资源 0 / 无 boot error；`npm run build` exit 0。
+- **局限**：Chrome 原生 Autofill/历史下拉是浏览器 UI，不能程序化断言；用“输入并提交搜索 → 整页重载 → 聚焦空输入框”的截图人工判定无下拉。用户本机已保存的 Chrome Autofill 数据可能不同；网页无权清空浏览器历史，本方案是随机 name + 聚焦 readonly 的标准防御。
+
+**产物**：`var/merchant_no_autofill_20261129/`（README、inventory.json、3 张聚焦截图）。
+**提交**：路径限定 commit + push，**未部署**。
+
 ## 0dl. 产线部署 `ca84f66`：商家端商品卡图片区域方形化（184×184 + contain，2026-11-29，纯 CSS）
 
 > - **产线 HEAD = `ca84f66`**（pull --ff-only 到部署时刻最新 origin/main）。改动仅 3 个 CSS（`boot.css` 桌面 ≥781px `.product-image` 184×184 + `object-fit:contain`；`merchant-mobile.css` / `joyplay-mobile.css` 手机方图对齐）+ HANDOFF，**无 backend 改动、无迁移**（`migrate --plan` = No planned migration operations）；nginx 零改动。
