@@ -123,6 +123,12 @@
 - 图片 404：dev 缺文件返回 200+占位 SVG（已知坑），故用真实 404 `/media/products/` → HTTP 404、`naturalWidth=0`、`.body` 文案逐字不变、无遮挡。
 - 桌面 1440 交互（store→Listing Center→搜索→开/关详情）console error 0、失败资源 0、`/media/` 全 200；`npm run build` exit 0。数据见 `var/merchant_thumbs_20261129/followup_store_fix.json`。
 
+**追加：图片展示区域方形化（2026-11-29 同日，用户要求“不要这么宽、100% 显示”）**：
+- 桌面 `boot.css` `@media (min-width:781px)`：`.products .product .product-image` 固定 **184×184**、`margin-inline:auto`；`img.product-thumb` `object-fit: contain`（不再裁切）。不动 `.products` 列数/间距、`.product` 宽度、`.body`。
+- 手机：店铺管理缩略图 74×82 → **74×74**（`merchant-mobile.css` + `joyplay-mobile.css`）；上架中心 `.merchant-catalogue .product-image` 明确 `aspect-ratio:1`（原本经 concept CSS 已是方图），图片同样 contain。
+- 四档实测（容器宽=高、卡片宽与改动前一致、卡片高度未变）：1440 `/store`/`/catalog` 184×184、卡片 271.3×422.4；1366 184×184、卡片 252.8（catalog 高 442.8）；1024 184×184、卡片 229.7；390 店铺管理 74×74（卡片 358×208.8）、上架中心 163.5×163.5（卡片 165.5×465）。`img.object-fit=contain`，img 底边=body 顶边/无交集。
+- 截图：`desktop_store.png`、`desktop_catalog.png`、`mobile390_store.png`、`mobile390_catalog.png`；数据见 `followup_store_fix.json` 的 square 段（另见 `square_image.json`）。
+
 ## 0pi. 管理端「商家商品管理」/listings 慢：三段诊断 + SQL 修复（2026-11-29，✅ 已上产线，commit `70fda3a`）
 
 - **用户报障**：管理端 `127.0.0.1:5173/listings`（`admin-web/src/views/MerchantListingsView.vue` → `GET /api/v1/admin/merchant-listings`）打开还是很慢；要求先分清「SQL 慢」还是「页面/数据加载慢」。

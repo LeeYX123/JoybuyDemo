@@ -123,21 +123,29 @@ html[data-folio-guest] body > header {
 }
 
 /* ---------------------------------------------------------------------------
- * 商品真实图（2026-11-29）：卡片 .product-image 容器尺寸完全沿用静态稿，
- * 有 image_url 时 <img> 裁切填充；无图仍是静态稿 art() SVG（不出现破图）。
- * 桌面与手机共用（手机尺寸覆盖见 merchant-mobile.css 的 .product-image）。
+ * 商品真实图（2026-11-29）：展示区域改为正方形居中，图片 100% 完整显示
+ * （object-fit: contain，不裁切）；无图仍是静态稿 art() SVG（不出现破图）。
+ * 桌面 184×184；手机差异见 merchant-mobile.css / joyplay-mobile.css。
  * ------------------------------------------------------------------------- */
 .product-image .product-thumb {
-  /* 绝对定位填充容器：静态稿 .product-image 是固定高 grid，<img> 若用
-     普通流 height:100% 会被 grid 自动行高按正方形撑出容器（实测 193px > 184px），
-     底边压到 .body 顶部。absolute + inset:0 让图片严格等于容器盒，文字永不被盖。 */
+  /* 绝对定位填充容器：静态稿 .product-image 是 grid，<img> 若用普通流
+     height:100% 会被 grid 自动行高按正方形撑出容器。absolute + inset:0 让图片
+     严格等于容器盒（正方形），文字永不被盖。 */
   position: absolute;
   inset: 0;
   display: block;
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
   border-radius: inherit;
+}
+@media (min-width: 781px) {
+  /* 只缩小图片展示区域：184×184 水平居中；不动卡片宽度/网格列数/卡片高度。 */
+  .products .product .product-image {
+    width: 184px;
+    height: 184px;
+    margin-inline: auto;
+  }
 }
 .review-product-art .product-thumb {
   display: block;
