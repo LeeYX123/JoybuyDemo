@@ -9107,3 +9107,190 @@ README、6 张截图（桌面上架中心卡片/详情、桌面店铺卡片/详�
 1. 后端并行代理落地契约字段后，重跑本页验收：徽标应直接来自 `listable_sku_count`，平台下架
    一个规格后徽标 -1、详情少一行（本前端无需再改代码即可支持，前提是详情 `skus[]` 带标记或已过滤）。
 2. 未部署；未跑全量（符合验证纪律）。
+
+## 多规格商品一致化 · 后端 + 存量对齐脚本（2026-11-29，✅ 完成，未部署）
+
+**任务**：按 `docs/22-multi-sku-consistency.md`（第 3 节契约 / 第 4 节验收 / Q1–Q19）实现后端部分：
+商品池规格级 + 规格级下架/恢复（A）、管理端商家商品 SPU 聚合 + 整批上架/下架（B）、商家端补字段
+（C）、存量数据对齐脚本（D）。**零迁移**（未改 schema）、**未碰** merchant-web/admin-web/storefront、
+未动用 `catalog/models.py` 的未提交 i18n 改动。前端由另一代理并行完成（其 HANDOFF 条目在上面）。
+
+### 改动的文件
+- `backend/merchant_ops/listing_services.py`（新增）：整批上架唯一实现
+  `list_spu_for_merchant(merchant, spu, *, request=None, actor=None, market=None)` +
+  `default_market()`。商家端 `POST /merchant/listings` 与管理端 action=list 共用，价格/跳过口径不分叉。
+- `backend/merchant_ops/views_catalog.py`：
+  - `AdminProductPoolView` 列表改规格级（`_PoolRowQueryset` + `_apply_pool_filters`）；
+  - 新增 `AdminSkuActionsView` + `_activate_sku_offers_on_publish`；
+  - 新增 `GET /admin/merchant-listings?group=spu` 聚合（`_admin_grouped_listing_queryset` /
+    `_admin_spu_listing_payload`）；
+  - `AdminMerchantListingActionsView` 增加 action=list/unlist（同一 path，SPU public_id）。
+- `backend/merchant_ops/views_merchant_catalog.py`：`MerchantCatalogProductsView` 补
+  `sku_total/listable_sku_count`（每页固定 +1 条批量 SQL）；`MerchantCatalogProductDetailView`
+  `skus[]` 增量 `price/cost/listed/removed_by_platform/listable` + `sku_total/listable_sku_count`；
+  `listings?group=spu` 的 variants 只回在售 + `listed_count`；`post` 改为调用共享服务。
+- `backend/merchant_ops/urls.py`：新增 `api/v1/admin/skus/<uuid:sku_public_id>/actions`。
+- `backend/merchant_ops/tests/test_multi_sku_consistency.py`（新增，16 用例）；
+  `backend/merchant_ops/tests/test_merchant_modules.py`（更新 group=spu 隐藏已下架规格的断言）。
+- `backend/var/multi_sku_align_20261129/`：`report_partial.py` / `align_partial.py` /
+  `rollback_align.py` / `verify_after.py` + DRY_RUN 产物 `report_summary.json` / `partial_listings.csv`。
+
+### 接口契约（供前端对接，字段均为增量，旧字段/旧路径未删）
+**A1 `GET /api/v1/admin/products`（现在一行 = 一个规格）**
+- 保留：`id`（= **SPU** public_id，商品选择器/详情链接仍用）、`name/category/cost/price/images/specs/
+  description/status/sku_count/created_at/...`。`stores` 现在 = **该规格**的去重商家在售数。
+- 新增：`sku_id`（SKU public_id，可为 null）、`spec_label`（`_sku_spec_label`）、
+  `sku{id,specification,label,status}`（无规格 SPU 为 null）、`pool_status`
+  （`LISTED`=有商家在售 / `PLATFORM_REMOVED`=平台下架且无在售 / `UNLISTED`=无人上架）、
+  `sku_status`、`active_offer_count`、`platform_removed_offer_count`。
+- 行来源 = 匹配 SPU 的**全部 SKU**（含 `Sku.status=INACTIVE` 的停用规格）**+** 没有任何 SKU 的
+  SPU 占位行（`sku_id=null`，避免管理端手工新建商品「保存即不见」）。排序 `-spu_id, sku_id`。
+- `q/category/status/activity/page/page_size` 语义不变（`status` 过滤 `Spu.status`）。
+
+**A2 `POST /api/v1/admin/skus/<sku_public_id>/actions`**（权限 `catalog.pool.manage`）
+- body `{action:"unpublish"|"publish", reason?}`。
+- unpublish：该 SKU **所有商家** ACTIVE Offer → `INACTIVE` + `removed_by_platform=True` +
+  `removed_at=now`；刷新该 SPU 搜索文档。
+- publish：该 SKU `removed_by_platform=True` 的 Offer → ACTIVE，清下架标记；价格沿用整品恢复
+  既有口径（`current_price/list_price=spu.retail_price`、`cost_price=compute_listing_cost`）；
+  **封店/关店商家（onboarding != ACTIVE）的报价跳过**并在 `skipped_offers` 计数。
+- `Sku.status` 两种动作都不变（Q16）。回包
+  `{"sku":{id,specification,label,status,product{id},action,changed_offers,skipped_offers,
+  removed_search_documents}}`；错误 `SKU_NOT_FOUND`(404)/`ACTION_UNSUPPORTED`(400)。
+- 整品 `POST /admin/products/<spu>/actions` 完全未改。
+
+**B1 `GET /api/v1/admin/merchant-listings?group=spu`**（一行 = 商家 × SPU）
+- 行：`id`（`"merchantPk:spuPk"` 合成键）、`merchant{id,name}`、
+  `product{id,public_id,name,image,category,images}`、`listed_spec_count`（该商家该 SPU 在售 Offer 数）、
+  `total_spec_count`（SPU 的 ACTIVE SKU 数）、`status`（`LISTED` / `PARTIAL` / `REMOVED`）、
+  `price_min/max`、`cost_min/max`、`listed_at`、`updated_at`、`variants[]`：
+  `{offer_id(可 null), sku_id, spec_label, specification, status(LISTED|PLATFORM_REMOVED|UNLISTED),
+  price, cost, removed_by_platform, listed_at, removed_at}`（**全部在售规格**，含未上架/平台下架标记）。
+- 筛选：`q`（商家名/编号 + 商品标题/UUID）、`merchant`、`product`、`status=LISTED|REMOVED`、
+  `page/page_size`。**不带 `group=spu` 时行为与原来逐 Offer 完全一致**（含 `action=remove`）。
+
+**B2 `POST /api/v1/admin/merchant-listings/<spu_public_id>/actions`**（权限 `catalog.listings.manage`）
+- body `{action:"list"|"unlist", merchant_id, reason?}`；`merchant_id` 为 JYM 商家编号（大小写不敏感）。
+- list：复用 `list_spu_for_merchant`（与商家端同口径：全部可售规格、跳过平台已下架、成本价快照），
+  回包 `{action,merchant,product,listed,skipped:[{sku_id,reason(ALREADY_LISTED|REMOVED_BY_PLATFORM)}]}`。
+- unlist：该商家该 SPU 全部 ACTIVE Offer → 平台下架（记录保留可恢复），刷新文档；回包
+  `{action,merchant,product,removed_offers,removed_search_documents}`。
+- 旧 `action=remove`（按 **Offer** public_id 单条下架）未改；路由共用同一 path，按 `action` 分派。
+
+**C1 `GET /api/v1/merchant/catalog/products`**
+- 新增 `sku_total`（该 SPU 的 ACTIVE SKU 数）、`listable_sku_count`（其中未被本店平台下架的规格数）。
+  每页固定 +1 条 `IN` 聚合 SQL；其余字段与耗时不变（见下表）。前端徽标直接用 `listable_sku_count`。
+
+**C2 `GET /api/v1/merchant/catalog/products/<uuid>`**（前端契约缺口补齐）
+- 新增 `sku_total`、`listable_sku_count`；`skus[]` 在原 `id/specification/status` 基础上增量
+  `price`（本店 Offer 价，无 Offer 回退零售价）、`cost`、`listed`、`removed_by_platform`、`listable`。
+  一条批量 Offer 查询（替代原来的 `.exists()`，查询数不增）。
+
+**C3 `GET /api/v1/merchant/listings?group=spu`**
+- `variants` **只返回在本店在售的规格**（Q9：已下架/平台下架在商家端完全隐藏）；
+  新增 `listed_count`（= `sku_count`）；`total_sku_count` 仍为 SPU 的 ACTIVE SKU 数。
+
+### 性能（dev MySQL；同一数据量 23,307 SPU / 36,387 SKU / 35,807 Offer；3 次取最小值）
+| 接口 | 改前 SQL/耗时 | 改后 SQL/耗时 | 说明 |
+|---|---|---|---|
+| `admin/products?page=1` | 11 / 51.8ms | 11 / **83.5ms** | 规格级 UNION 行源 + 分拆 COUNT；无 N+1 |
+| `admin/products?status=ACTIVE` | 8 / 25.2ms | 11 / **113.8ms** | 同上 |
+| `admin/products?q=women` | 8 / 69.2ms | 11 / **164.9ms** | 标题子查询在两段 UNION 各执行一次 |
+| `admin/merchant-listings?page=1`（旧行为） | 3 / 9.3ms | 3 / **8.0ms** | 未变 |
+| `admin/merchant-listings?group=spu` | —（新增） | 10 / **151.6ms** | total=22,627 个商家×SPU |
+| `merchant/catalog/products?page=1` | 7 / 30.3ms | **7 / 17.7ms** | 仅 +1 条聚合 |
+| `merchant/catalog/products?q=air` | 6 / 135.1ms | **7 / 92.5ms** | 同上 |
+| `merchant/listings?group=spu` | 9 / 192.4ms | 8 / **168.6ms** | variants 变少 |
+| `merchant/listings?page=1`（逐 Offer） | — | 5 / 49.6ms | 未变 |
+
+说明：池列表耗时上升来自「一行一规格」必须跨表取 SKU（`ORDER BY spu_id` 走主键，已比按
+`spu.created_at` 排序快约 1.7 倍），并额外带回无规格 SPU 占位行（UNION ALL）。仍全部是固定条数
+SQL（与 `page_size` 无关），未出现 N+1。`catalog/products` 的第 8→7 条差异是进程级 ContentType
+缓存，稳态就是「基线 + 1 条」。
+
+### 验证（按验证纪律仅做针对性验证，未跑全量）
+- `backend> ../.venv/Scripts/python.exe manage.py test merchant_ops.tests.test_multi_sku_consistency --keepdb`
+  → **16/16 OK**（覆盖：池规格行/占位行、规格级上下架+文档刷新+`Sku.status` 不变、管理端聚合与
+  variants 状态、整批 list/unlist + skipped + 不波及其他商家、catalog 新字段与 N+1 等查询数、
+  merchant variants 只含在售、详情规格标记、对齐脚本 report/apply/rollback/verify 临时数据）。
+- `... test_admin_commerce test_admin_picker_search test_merchant_modules --keepdb` → **135/135 OK**。
+- `... test_multi_sku_consistency test_merchant_modules --keepdb` → **67/67 OK**。
+- `manage.py check` → 0 issue；`ruff check` + `ruff format --check` 对全部本次改动文件通过。
+- `test_doc02_round1` 有 **9 个既有失败**（`STAFF_AUTH_REQUIRED` / 缺少 `ban_check`），与该模块
+  使用 `joybuy_staff_session` 访问 `/api/v1/admin/*` 有关：2026-11-29 已提交的
+  `accounts_staff/middleware.py` 把管理端 cookie 硬隔离为 `joybuy_admin_session`。**本次改动不涉及
+  鉴权，属历史欠债**，未在这些用例上「顺手修」（避免越界改别人的测试口径）。
+
+### 对齐脚本 DRY_RUN 实际结果（2026-11-29 11:22，dev 库）
+- 命令：`../.venv/Scripts/python.exe -I var/multi_sku_align_20261129/report_partial.py`
+- 真实商家范围内（接单中、非 IMPORT_FALLBACK）：**partial_pairs = 0**，missing_offers = 0
+  （前一批 246 对 / 992 条已于 2026-11-29 06:23 补齐，本轮复核仍为 0）。
+- 范围外单独计数：**92 对 / 316 条缺失 Offer，全部是 `IMPORT_FALLBACK`（Joybuy 自营，merchant_id=1）**。
+  默认不补（自营规格覆盖由平台兜底逻辑决定，沿用上一批脚本口径）；需要连自营一起补时加
+  `--include-import-fallback`（report/align/verify 三个脚本都支持）。
+- 方向分布（`direction`）：`backfill_missing_offers=0`、`shrink_listed_offers=0`（Q13=A 只有补齐方向）。
+- `verify_after.py` → `pairs_checked=10,559, pairs_equal=10,559, partial_pairs=0, over_listed_pairs=0,
+  passed=true`（out_of_scope_partial_pairs=92，即上述自营，按商家类型单独列出）。
+- apply/rollback 未在 dev 执行（范围内为 0 对，无对象可补）；其行为已由单测用临时数据验证
+  （create/revive/prestate 还原/删除新建行/复核等式），测后由 TestCase 自动回滚清理。
+
+### 下一步 / 遗留
+1. 前端代理已按其条目完成 folio 适配；本条目补齐了它列出的两个契约缺口（列表 `sku_total/
+   listable_sku_count`、详情 `skus[]` 的价与平台下架标记），可重跑其验收 A/B。
+2. 产线对齐：先在生产跑 `report_partial.py`（只读）确认条数，再 `align_partial.py --apply`
+   （自动写 `backup_before.json`）→ `verify_after.py`；回滚用 `rollback_align.py --apply`。
+   **本轮未部署、未连生产库**。
+3. 管理端/商家端前端若尚未接线，按上面契约字段对接；`id` 仍是 SPU public_id，规格级动作要用 `sku_id`。
+
+### 坑（不得再踩）
+1. `test_doc02_round1` 的 9 个失败是管理端 cookie 隔离造成的既有问题（`joybuy_admin_session`），
+   不要为了让它绿而放宽 `accounts_staff/middleware.py`；要修就改用例 cookie（属另一任务）。
+2. 商品池行源是 `Sku` ∪「无 SKU 的 `Spu` 占位行」的 UNION ALL：**新增任何筛选都必须同时作用到
+   两段**（`_apply_pool_filters(sku_level=True/False)`），否则 total 与页内容不一致。
+   `_PoolRowQueryset.count()` 分拆两段 COUNT（避免 MySQL 物化 3.7 万行），别改回 `union.count()`。
+3. 池列表排序用 `-spu_id, sku_id`（不是 `-spu.created_at`）：爬虫导入时两者同序，但按 created_at
+   排序会跨表 filesort（dev 60ms vs 35ms）。要改排序必须重新量 SQL 耗时。
+4. `GET /admin/products` 的 `id` 必须保持 SPU public_id（管理端商品选择器、`/products/<id>` 详情、
+   MerchantListings 的商品筛选都依赖它）；规格级键是 `sku_id`，不要对调。
+5. 平台下架的表示始终是 **Offer.removed_by_platform + INACTIVE**，`Sku.status` 不变（Q16）；
+   商家端任何「上架」都不能复活平台下架的规格（共享服务已跳过并回 `REMOVED_BY_PLATFORM`）。
+6. 规格级 publish 会**重置成交价为 `spu.retail_price`**（沿用既有整品恢复口径），这是有意行为；
+   数据补齐脚本**绝不能**调用 `_activate_offers_on_publish` 或任何 publish 路径，否则覆盖成交价。
+7. 对齐脚本默认排除 `IMPORT_FALLBACK`；如果用户要求「自营也要全规格在售」，用
+   `--include-import-fallback` 重跑，并注意自营 Offer 的零售价/成本价会被按当前 SPU 零售价重建。
+8. `rollback_align.py` 依赖同目录 `created_offers.json`（apply 台账）+ `backup_before.json`
+   （prestate）；先删这两个文件再回滚会无法还原。新建 Offer 若已被订单/流水 PROTECT 引用，
+   回滚会改为「平台下架留痕」并写入 `protected_kept_inactive`，不会强删。
+9. 本地 `test_joybuy` 测试库已存在，跑测试要加 `--keepdb`（或 `--noinput` 重建）；不要回答交互式
+   提示，非交互环境下会 EOF。
+10. 本次未部署；未跑全量（符合验证纪律）。commit `3af22f3`（已 push origin/main；
+    本次改动限定在 `backend/merchant_ops/*` 与 `backend/var/multi_sku_align_20261129/`，
+    HANDOFF 因与另一代理并发编辑，本次未纳入该提交）。
+
+### 复验（后端并行实现落地后，同日 19:30+，✅ 端到端通过）
+
+上一节末尾「与后端契约的差异」写于后端字段落地**之前**（当时 8000 是 `--noreload` 旧代码）。
+并行代理随后在工作区改完了 `backend/merchant_ops/views_merchant_catalog.py`（**未提交**），
+8000 重启后前端**一行未改**即通过全部验收项。以下为最新口径：
+
+- 重启过程：本地 8000 原进程（venv `manage.py runserver 0.0.0.0:8000 --noreload`）已被并行
+  会话在 19:30 重启；本次先 Stop 掉自己拉起的重复实例，**只保留一个监听**（现 PID 56956，
+  `backend/manage.py runserver ... --noreload`）。**再出现两个监听要立刻杀掉一个**
+  （Windows 下两个 runserver 会同时 LISTENING，请求随机落到任一进程）。
+- 后端实际下发（`var/merchant_multisku_20261129/backend_contract_probe.py` 进程内复核 + curl）：
+  * `GET /merchant/catalog/products`：新增 `sku_total`、`listable_sku_count`（= ACTIVE 规格 −
+    本店平台已下架规格，一次 IN 聚合）。
+  * `GET /merchant/catalog/products/<uuid>`：新增 `sku_total`、`listable_sku_count`，`skus[]`
+    每项带 `price / cost / listed / removed_by_platform / listable`（仍是最多 50 条）。
+  * `GET /merchant/listings?group=spu`：新增 `listed_count`，`variants` **只返回在售**（全 LISTED）。
+- 端到端复验（真实字段，未再拦截响应）：
+  * 上架中心首屏：徽标 `1/1/2/1/2/1/1/1`，**详情请求数 0**（徽标直接读 `listable_sku_count`，
+    兜底预热自动失效）；JUDYDOLL 乳霜 N14 徽标 12、详情 12 行、分规格 `price/cost` 真实取值。
+  * 平台下架一个规格（`offer_platform_removed.py apply`）后：上架中心徽标 **3→2**、详情 **2 行**
+    （`removed_by_platform=true` 的行被前端剔除）；店铺管理卡片 **3→2**、状态「部分上架」、详情 2 行。
+    `restore` 后恢复 3/3（`listable_sku_count=3`）。→ **A1/A4 与 B2 全部满足**。
+  * 桌面 1440 / 手机 390 两页：翻页、开详情、关详情、打开上架确认再取消，console.error /
+    unhandledrejection **0**（真实字段下重跑）。
+- 截图已按真实字段重拍（`var/merchant_multisku_20261129/*.png`）。店铺管理详情的「成本价」列
+  在 `Offer.cost_price` 为空时显示 `—`（不拿整品成本冒充分规格成本）。
+- 注意：后端该文件仍是**未提交**状态（属并行代理），本次提交只含商家端前端 + HANDOFF。
