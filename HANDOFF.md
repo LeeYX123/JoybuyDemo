@@ -2,6 +2,61 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+## 0d3b. 购物端头部品牌区去掉红底白字【J】方块，只保留 Joybuy logo 图（2026-11-30，✅ 代码 + 针对性验证完成，**未部署**）
+
+**任务**：用户要求「购物端左上角去掉红底白字 J 方块，只保留 Joybuy 的 logo 图」。**只动购物端**，
+商家端/管理端页面内 logo（C04）保持不动。
+
+### 改动（1 个源文件）
+
+`storefront/components/AppHeader.vue`（仅此一处，`grep -rn "brand__mark" storefront` 已无残留）：
+- 删 `<NuxtLink class="brand">` 内 `<span class="brand__mark" aria-hidden="true">J</span>` + 其上方 3 行
+  「文档 04 C04 三端统一文本 logo」注释（未留悬空注释）；保留本地 `${brandLogoUrl} = '/images/logo.png'` 的
+  `<img class="brand__logo" width="110" height="30">` 及其注释。
+- 删 `.brand__mark { ... }` 整块 CSS（红底 `var(--red)` / 36×36 / 8px 圆角 / 字号 22 / 700 / grid 居中）
+  及块上方同源的 C04 注释。
+- `.brand` 的 `gap: 10px` 与 `.brand__logo` 的 110×30 **未改**；页面无其它布局调整。
+- 测试**无需改**：`storefront/tests` 无 `brand__mark` / `J` 断言；`storefront/components/AppHeader.test.js`
+  只断言 `.brand__logo` 的 `src === '/images/logo.png'`。
+
+### 针对性验证（按验证纪律仅做了与本轮相关的）
+
+| 项 | 命令 / 方式 | 结果 |
+|---|---|---|
+| 单测 | 仓库根 `./node_modules/.bin/vitest run --config storefront/vitest.config.js storefront/components/AppHeader.test.js` | **21 tests passed**（主仓 vitest 在根 node_modules，storefront/node_modules 下没有 vitest） |
+| lint | `storefront/node_modules/.bin/eslint components/AppHeader.vue` | exit 0，无输出 |
+| 构建 | `node storefront/node_modules/nuxt/bin/nuxt.mjs build storefront` | **exit 0**（Build complete；构建后 3000 端口 dev 仍 200） |
+| 浏览器 | `node var/storefront_brand_20261130/check-headers.mjs`（Playwright，结果 `var/storefront_brand_20261130/verify.json`） | 5/5 用例通过，见下 |
+
+浏览器 5 用例（1440 桌面：首页 / `/search?q=iphone` / PDP；390 手机：`m.localhost:3000` 首页 / 同 PDP）：
+
+- 品牌容器子元素全部只有 **1 个 `IMG`**（桌面 `a.brand` → `IMG.brand__logo`；手机 `.m-header__logo` → `IMG`），
+  `brandTextContent` 为空、`hasBrandMark=false`（DOM 无 `.brand__mark`）。
+- logo `/images/logo.png` 200、`loaded=true`、桌面 110×30、手机 88×24（均与改前一致）；
+  桌面 `logo.centerY = navCenterY = 80`（Categories 按钮/搜索框同中线），手机两者均 28 → **无错位**。
+- `consoleErrors`/`pageErrors` 全部 0，`failedResources`（≥400）0，无 Nuxt 错误页。
+- 截图目录 `var/storefront_brand_20261130/`：`desktop_home_header.png`（另 `_full.png` 整屏）、
+  `desktop_search_header.png`、`desktop_pdp_header.png`、`mobile_home_header.png`、`mobile_pdp_header.png`。
+
+### 关键事实 / 踩坑（新会话必读）
+
+1. **手机站并不复用 AppHeader**（与任务描述相反）：`layouts/mobile.vue` 用的是
+   `components/mobile/MobileHeader.vue`，它本来就只有 `<img src="/images/logo.png" width="88" height="24">`，
+   从来没有 J 方块 → m 站无需任何改动，实测确认 390 宽 `m.localhost:3000` 头部只有图。
+2. 因此本轮购物端**主动偏离 C04 页面内 logo 口径**（C04 要求三端页面内都是红底白字 J）；商家端/管理端仍保留 C04
+   页面内 logo。后续若有人再统一 C04，请先找用户确认购物端是否要恢复，别直接加回 `.brand__mark`。
+3. 本仓库页面内 logo 与 favicon（S04）是两条线：S04 favicon 未动，`storefront/public/favicon.svg` 仍在（当前工作区
+   有并行会话对 favicon 的增删，与本任务无关）。
+4. 窄屏访问桌面 host 会 **auto-switch 到 `m.localhost`**，Playwright 直接 `goto` 会被 `ERR_ABORTED`（重定向打断）；
+   要测桌面窄屏加 `?nomobile=1`，要测手机站直接访问 `http://m.localhost:3000/`。dev 用 `m.localhost`（不要用
+   127.0.0.1，IP 字面量不触发 m 站）。
+5. `nuxt build` 与并行会话的 3000 dev 共用 `.nuxt/.output`，本轮构建后 dev 仍正常返回 200；若见 dev 掉线先重启再判。
+
+### 交付状态
+
+- 提交范围：`storefront/components/AppHeader.vue` + `HANDOFF.md`（独立 `GIT_INDEX_FILE`，只 commit/push 这两个路径），
+  端口/产线**未部署**。
+
 ## 0d3. 文档04 四、商家端 14 项（S01–S14）（2026-11-30，✅ 代码 + 针对性验证完成，**未 commit / 未部署**）
 
 **任务**：按 `功能需求迭代文档04.md` 第四章实现商家端 S01–S14。S07（钱包两段式）按拍板第 5 条从

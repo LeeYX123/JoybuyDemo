@@ -359,10 +359,6 @@ const brandLogoUrl = '/images/logo.png'
     <div class="site-header__inner">
       <div class="site-header__top">
         <NuxtLink class="brand" to="/" :aria-label="t('header.joybuyHome')">
-          <!-- 文档 04 C04：三端统一的文本 logo（红底白字 J，36×36 / 8px 圆角 /
-               字号 22 / 700 / grid 居中），图形与商家端、管理端一致，不随语言
-               切换换图（商家端英文态原本就把「寰」译为 J，口径同源）。 -->
-          <span class="brand__mark" aria-hidden="true">J</span>
           <!-- Real Joybuy wordmark asset, hosted locally (no CDN). Bound at
                runtime so the bundler does not turn it into a module import. -->
           <img class="brand__logo" :src="brandLogoUrl" alt="" width="110" height="30" />
@@ -887,23 +883,6 @@ const brandLogoUrl = '/images/logo.png'
   height: 52px;
   text-decoration: none;
   flex-shrink: 0;
-}
-
-/* 文档 04 C04 三端统一 logo：红底白字、8px 圆角、36×36、字号 22、700、
-   grid 居中；底色走主题变量 --red（tokens.css）。 */
-.brand__mark {
-  display: grid;
-  place-items: center;
-  flex: 0 0 36px;
-  width: 36px;
-  height: 36px;
-  border-radius: 8px;
-  background: var(--red);
-  color: #fff;
-  font-size: 22px;
-  font-weight: 700;
-  line-height: 1;
-  user-select: none;
 }
 
 /* 110x30 wordmark, sampled from the real header logo. */
