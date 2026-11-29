@@ -7,7 +7,7 @@ from accounts_staff.models import StaffAccount
 from merchants.models import Merchant, MerchantMembership, MerchantSourceMapping
 
 IMPORT_FALLBACK_SLUG = "joybuy-self-operated-import"
-IMPORT_FALLBACK_NAME = "Joybuy 自营导入"
+IMPORT_FALLBACK_NAME = "Joybuy自营"
 
 
 def get_import_fallback_merchant() -> Merchant:

@@ -8,7 +8,7 @@ Everything goes through the existing domain services:
 - ``catalog.override_services.apply_source_field_values`` so crawler values
   only ever touch the SOURCE layer — approved local overrides keep winning;
 - ``merchants.services.resolve_import_merchant`` for seller mapping with the
-  "Joybuy 自营导入" fallback.
+  "Joybuy自营" fallback.
 
 Repeated imports never duplicate entities; they refresh observations and
 append price snapshots.

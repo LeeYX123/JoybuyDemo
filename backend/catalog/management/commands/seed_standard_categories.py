@@ -216,7 +216,6 @@ class Command(BaseCommand):
 
     def _assign_demo_products(self) -> int:
         from catalog.models import Spu
-        from catalog.product_services import merchant_category_from_local
         from catalog.search_services import rebuild_search_document
         from offers.models import Market
 
@@ -238,9 +237,7 @@ class Command(BaseCommand):
                 category = fallback
             if spu.local_category_id != category.pk:
                 spu.local_category = category
-                # 本地类目变了，商家端父品类必须按根域重算（2026-11-29 防复发）。
-                spu.merchant_category = merchant_category_from_local(category)
-                spu.save(update_fields=["local_category", "merchant_category", "updated_at"])
+                spu.save(update_fields=["local_category", "updated_at"])
                 assigned += 1
             rebuild_search_document(spu, market=market)
         return assigned

@@ -82,7 +82,7 @@ WP-07 新增 `merchants` 领域模块，提供：
 - `merchant_owner`、`merchant_catalog_manager`、`merchant_viewer` 三个系统角色；
 - 成员管理、商品管理和订单查看三个租户权限；
 - 来源卖家到本地虚拟商家的幂等映射服务；
-- 缺失来源卖家时使用固定系统商家“Joybuy 自营导入”。
+- 缺失来源卖家时使用固定系统商家“Joybuy自营”。
 
 租户权限必须同时满足：商家处于 `ACTIVE`、成员关系处于 `ACTIVE`，且该商家内的角色拥有所需权限。平台全局角色不会隐式获得店铺身份；平台侧未来管理 API 使用独立的 `merchants.manage` 权限。
 

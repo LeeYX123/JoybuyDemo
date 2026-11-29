@@ -548,11 +548,10 @@ function reviewFromNotification(n) {
 // ---------------------------------------------------------------------------
 // 状态对象映射（渲染函数消费的同构字段）
 // ---------------------------------------------------------------------------
-function ensureProductIndex(built, { id, name, category, price, cost, image }) {
+function ensureProductIndex(built, { id, name, category, price, cost }) {
   if (id && built.byId.has(id)) return built.byId.get(id)
   const idx = built.products.length
-  // 第 6 位（p[5]）是商品真实图 URL（后端 image_url，/media/...）；空串时静态稿回退 art() SVG。
-  built.products.push([name || '平台商品', category || '家居生活', num(price), num(cost), artTypeOf(name), image || ''])
+  built.products.push([name || '平台商品', category || '家居生活', num(price), num(cost), artTypeOf(name)])
   built.ids.push(id || '')
   if (id) built.byId.set(id, idx)
   return idx
@@ -623,7 +622,6 @@ function buildProductRow(it, mode) {
     category: it.merchant_category_label || (it.category && it.category.name_zh) || '家居生活',
     price: it.price,
     cost: it.cost,
-    image: it.image_url || it.image || '',
     listed: mode === 'shop' ? true : Boolean(it.listed),
   }
 }

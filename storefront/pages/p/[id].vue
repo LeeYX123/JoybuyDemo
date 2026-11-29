@@ -190,7 +190,12 @@ watch(requestedOfferId, (value) => {
 })
 const offer = computed(() => resolveActiveOffer(selectedSku.value, activeOfferId.value))
 const skuMerchants = computed(() => merchantOffers(selectedSku.value))
-const hasMerchantAxis = computed(() => skuMerchants.value.length > 1)
+// 从商家店铺页进来（?offer=<offer>&from=merchant）时**不显示商家轴**：链接本身
+// 已经锁定该商家的 offer，再让买家切到别家会与「联系商家」上下文打架。URL 的
+// offer / from=merchant 语义不变（价格/库存/加购/联系商家仍按该 offer 走）；
+// 直达 PDP（无 from=merchant）仍展示多商家轴。桌面与手机共用这一份收口列表。
+const merchantAxisOffers = computed(() => (fromMerchant.value ? [] : skuMerchants.value))
+const hasMerchantAxis = computed(() => merchantAxisOffers.value.length > 1)
 const familyMemberList = computed(() => familyMembers(data.value))
 const hasFamilyAxis = computed(() => familyMemberList.value.length > 1)
 const familyAxisName = computed(
@@ -743,7 +748,7 @@ useHead(() => ({ title: displayTitle.value || 'Product' }))
     :specification-tables="specificationTables"
     :family-members="familyMemberList"
     :family-axis-name="familyAxisName"
-    :merchants="skuMerchants"
+    :merchants="merchantAxisOffers"
     @select-variant="selectVariant"
     @change-quantity="changeQuantity"
     @add-to-cart="onAddToCart"
@@ -1020,12 +1025,13 @@ useHead(() => ({ title: displayTitle.value || 'Product' }))
             </div>
 
             <!-- 批次 DB（Q9/Q10）：商家轴。同一规格可能多个商家在售，切换只改
-                 价格/库存/加购 offer 与 URL，不重新拉整页数据。 -->
+                 价格/库存/加购 offer 与 URL，不重新拉整页数据。
+                 from=merchant 进来时整块不显示（merchantAxisOffers 为空）。 -->
             <div v-if="hasMerchantAxis" class="detail__axis detail__axis--merchant">
               <h2 class="detail__axis-name">{{ t('detail.sellerAxis') }}</h2>
               <div class="detail__axis-values">
                 <button
-                  v-for="entry in skuMerchants"
+                  v-for="entry in merchantAxisOffers"
                   :key="entry.public_id"
                   type="button"
                   class="detail__variant detail__variant--merchant"

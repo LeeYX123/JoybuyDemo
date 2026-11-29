@@ -157,12 +157,6 @@ class Offer(models.Model):
                 fields=["merchant", "status", "listed_at", "id"],
                 name="offer_mch_status_listed_idx",
             ),
-            # 2026-11-29 管理端「商家商品管理」列表性能：列表按 updated_at DESC, id DESC
-            # 排序（全表 3.4 万行）。缺它时 MySQL 每页都要把整表塞进临时表 filesort
-            # （dev EXPLAIN ANALYZE 单条 SQL 443ms，占接口 439ms 的 98%）；本索引可
-            # 反向扫描直接取前 12 行。status tab（ACTIVE 84% / INACTIVE 15%）扫描
-            # 极少行即可凑够一页，故不另建 status 前缀索引（省一份写成本）。
-            models.Index(fields=["updated_at", "id"], name="offer_updated_id_idx"),
         ]
 
     @property

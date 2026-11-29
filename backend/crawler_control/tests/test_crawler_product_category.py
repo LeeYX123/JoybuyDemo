@@ -635,28 +635,6 @@ class MerchantCategoryAndRetailPriceTests(CrawlerControlTestBase):
         self.assertEqual(second.spu.local_category_id, self.local_child.pk)
         self.assertEqual(second.spu.merchant_category, "ELECTRONICS")
 
-    def test_reimport_recomputes_stale_merchant_category_when_local_category_is_assigned(self):
-        """本地类目本轮才补上时，旧的 merchant_category 是过期快照，必须按根域重算。
-
-        2026-11-29 商家端「电子产品 › 维生素&补充剂」错配就是历史批量改类目只改
-        local_category、把 merchant_category 留在旧值造成的；根部修复要求导入侧
-        在补本地类目时同步重算。
-        """
-
-        first = self._import(self._payload("mc-stale"))
-        spu = first.spu
-        self.assertIsNone(spu.local_category_id)
-        spu.merchant_category = "HOME"
-        spu.save(update_fields=["merchant_category", "updated_at"])
-
-        payload = self._payload("mc-stale")
-        payload["source_category_id"] = "l3-phones"
-        second = self._import(payload)
-        second.spu.refresh_from_db()
-
-        self.assertEqual(second.spu.local_category_id, self.local_child.pk)
-        self.assertEqual(second.spu.merchant_category, "ELECTRONICS")
-
     def test_manual_merchant_category_is_not_overwritten(self):
         payload = self._payload("mc-manual")
         payload["source_category_id"] = "l3-phones"

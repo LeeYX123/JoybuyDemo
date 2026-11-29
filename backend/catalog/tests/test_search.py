@@ -20,7 +20,7 @@ from catalog.search_services import (
 )
 from catalog.services import create_local_category
 from media.models import MediaAsset, MediaUsage
-from merchants.services import get_import_fallback_merchant
+from merchants.services import IMPORT_FALLBACK_NAME, get_import_fallback_merchant
 from offers.models import Currency, Locale, Market, Offer
 from offers.services import import_offer_from_source
 from reviews.services import upsert_source_review
@@ -460,7 +460,7 @@ class SearchTextTests(TransactionTestCase):
         self.merchant, _ = Merchant.objects.update_or_create(
             slug="joybuy-self-operated-import",
             defaults={
-                "display_name": "Joybuy 自营导入",
+                "display_name": IMPORT_FALLBACK_NAME,
                 "merchant_type": Merchant.Type.IMPORT_FALLBACK,
                 "onboarding_status": Merchant.OnboardingStatus.ACTIVE,
                 "is_system": True,

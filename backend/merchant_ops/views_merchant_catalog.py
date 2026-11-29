@@ -75,7 +75,6 @@ def _listed_spu_ids(merchant) -> set:
 
 def _listing_payload(offer: Offer, *, image: str = "", locale: str | None = None) -> dict:
     spu = offer.sku.spu
-    image_url = image or (spu.image_urls[0] if spu.image_urls else "")
     return {
         "offer_id": str(offer.public_id),
         "product_id": str(spu.public_id),
@@ -84,9 +83,7 @@ def _listing_payload(offer: Offer, *, image: str = "", locale: str | None = None
         "merchant_category": spu.merchant_category,
         "merchant_category_label": Spu.merchant_category_label(spu.merchant_category),
         "description": spu.description,
-        "image": image_url,
-        # 商品卡片真实图（优先 card 派生图，无图空串）；旧 `image` 字段保留兼容。
-        "image_url": image_url,
+        "image": image or (spu.image_urls[0] if spu.image_urls else ""),
         "cost": money_str(offer.cost_price) if offer.cost_price is not None else None,
         "price": money_str(offer.current_price),
         "status": offer.status,
@@ -193,8 +190,7 @@ class MerchantCatalogProductsView(MerchantAPIView):
             queryset = queryset.filter(condition)
 
         rows, meta = paginate(queryset.order_by("-created_at", "-pk"), request, default_size=8)
-        # prefer_variant：卡片优先 card 640px 派生图；整页只多 1 条批量查询。
-        images = _primary_images([spu.pk for spu in rows], prefer_variant=True)
+        images = _primary_images([spu.pk for spu in rows])
         locale = request_locale(request)
         items = []
         for spu in rows:
@@ -210,8 +206,6 @@ class MerchantCatalogProductsView(MerchantAPIView):
             payload["merchant_category_label"] = Spu.merchant_category_label(
                 spu.merchant_category
             )
-            # 卡片真实图：优先 card 派生图，无则原图，再无则空串（前端回退 SVG）。
-            payload["image_url"] = primary_image or ""
             payload["listed"] = bool(getattr(spu, "listed", False))
             payload["sku_id"] = str(skus[0].public_id) if skus else None
             # 有 SKU 且成本/零售价齐全才允许上架，前端按钮据此置灰；
@@ -249,14 +243,13 @@ class MerchantCatalogProductDetailView(MerchantAPIView):
                 status_code=404,
             )
         detail = getattr(spu, "detail", None)
-        images = _primary_images([spu.pk], prefer_variant=True)
+        images = _primary_images([spu.pk])
         payload = _spu_payload(
             spu,
             images=[images[spu.pk]] if spu.pk in images else [],
             detail_summary=_detail_summary(detail),
             locale=request_locale(request),
         )
-        payload["image_url"] = images.get(spu.pk, "")
         # 成本价与列表口径一致：按本店当前折扣折算（上架时快照同一公式）。
         discount_cost = compute_listing_cost(request.merchant, spu)
         payload["cost"] = money_str(discount_cost) if discount_cost is not None else None
@@ -329,8 +322,8 @@ class MerchantListingsView(MerchantAPIView):
             else:
                 queryset = queryset.filter(sku__spu__merchant_category=category)
         rows, meta = paginate(queryset.order_by("-listed_at", "-pk"), request)
-        # 批量取主图，避免逐行查 MediaUsage；prefer_variant 再批量取 card 派生图。
-        images = _primary_images([offer.sku.spu_id for offer in rows], prefer_variant=True)
+        # 批量取主图，避免逐行查 MediaUsage（列表 20 行就是 20 次查询）。
+        images = _primary_images([offer.sku.spu_id for offer in rows])
         locale = request_locale(request)
         return Response(
             {
@@ -478,7 +471,7 @@ class MerchantListingsView(MerchantAPIView):
         from catalog.search_services import refresh_spu_search_documents
 
         refresh_spu_search_documents(spu)
-        images = _primary_images([spu.pk], prefer_variant=True)
+        images = _primary_images([spu.pk])
         return Response(
             {"listing": _listing_payload(offer, image=images.get(spu.pk, ""))}, status=201
         )
