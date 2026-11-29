@@ -187,6 +187,14 @@ export const PHRASES = {
   确认上架: 'Confirm listing',
   该商品已上架: 'This product is already listed',
   商品已上架至您的店铺: 'Product listed in your shop',
+  规格: 'Spec',
+  在售规格: 'Listed specs',
+  暂无规格: 'No specs',
+  暂无在售规格: 'No listed specs',
+  上架全部规格: 'List all specs',
+  平台已下架: 'Removed by platform',
+  '规格加载中…': 'Loading specs…',
+  '规格加载失败，请稍后重试。': 'Failed to load specs. Please try again.',
   '店铺状态已变更，暂不支持上架': 'Shop status changed. Listing is unavailable.',  当前店铺状态暂不支持上架: 'Listing is unavailable for the current shop status',
   前往选品上架: 'Browse products to list',
   前往处理: 'Handle now',
@@ -907,7 +915,17 @@ export const PATTERNS = [
   [/^(.+?)\s*·\s*SKU (\d+)$/, (m) => `${cat(m[1])} · SKU ${m[2]}`],
   [/^(.+?)\s*·\s*数量 × (\d+)$/, (m) => `${cat(m[1])} · Qty × ${m[2]}`],
   [/^(.+?)\s*·\s*标准款$/, (m) => `${cat(m[1])} · Standard`],
-  [/^(.+?) · (\d+) 个会话$/, (m) => `${m[1]} · ${plural(m[2], 'conversation', 'conversations')}`],
+  [/^(.+?)\s*·\s*(\d+) 个会话$/, (m) => `${m[1]} · ${plural(m[2], 'conversation', 'conversations')}`],
+  // 多规格一致化（2026-11-29）：规格徽标 / 规格表标题 / 上架结果提示
+  [/^(\d+) 个规格$/, (m) => plural(m[1], 'spec', 'specs')],
+  [/^(.+?)\s*·\s*(\d+) 个规格$/, (m) => `${cat(m[1])} · ${plural(m[2], 'spec', 'specs')}`],
+  [/^本店规格（(\d+) 个）$/, (m) => `Shop specs (${m[1]})`],
+  [/^商品规格（(\d+) 个）$/, (m) => `Specifications (${m[1]})`],
+  [/^已上架 (\d+) 个规格$/, (m) => `Listed ${plural(m[1], 'spec', 'specs')}`],
+  [
+    /^已上架 (\d+) 个规格，跳过 (\d+) 个平台已下架规格$/,
+    (m) => `Listed ${plural(m[1], 'spec', 'specs')}, skipped ${plural(m[2], 'spec', 'specs')} removed by platform`,
+  ],
   [/^(.+?)，平台精选(.+?)商品，标准款。$/, (m) => `${m[1]}, a platform-selected ${cat(m[2].trim())} item, standard edition.`],
 
   // 订单 / 金额

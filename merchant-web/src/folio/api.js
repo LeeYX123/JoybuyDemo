@@ -112,6 +112,13 @@ const state = {
   reviews: [],
   productIds: [],
   convLoaded: {},
+  // 多规格一致化（2026-11-29 R1）：上架中心卡片的「N 个规格」徽标数据源。
+  // 后端契约下发 listable_sku_count / sku_total 时直接用；接口尚未升级时
+  // 用详情接口兜底一次并缓存在这里（只对当页缺字段的商品发请求）。
+  specCounts: {},
+  specCountsLoading: {},
+  // 当前详情弹层对应的商品 id（异步规格回填时防止写进别的商品弹层）。
+  detailFor: '',
   // 需求 3：买家↔商家会话当前已加载的会话 id（切换会话即重拉，刷新商品上下文）。
   threadLoadedFor: '',
   reviewDetailLoaded: {},
@@ -548,11 +555,56 @@ function reviewFromNotification(n) {
 // ---------------------------------------------------------------------------
 // 状态对象映射（渲染函数消费的同构字段）
 // ---------------------------------------------------------------------------
-function ensureProductIndex(built, { id, name, category, price, cost, image }) {
+// 规格数取值：按优先级取第一个有效非负整数；全都没有时返回 null（卡片不渲染徽标）。
+function firstCount(...values) {
+  for (const value of values) {
+    if (value === null || value === undefined || value === '') continue
+    const n = Number(value)
+    if (Number.isFinite(n) && n >= 0) return n
+  }
+  return null
+}
+
+// 上架中心（商品池）的可上架规格数：
+// 契约字段 listable_sku_count（排除平台已下架）→ sku_total → 详情兜底缓存
+// → total_sku_count / sku_count（旧接口遗留字段）。
+function catalogSpecCounts(item) {
+  const cached = state.specCounts[item.product_id || item.id] || null
+  const listable = firstCount(
+    item.listable_sku_count,
+    item.sku_total,
+    cached && cached.listable,
+    item.total_sku_count,
+    item.sku_count,
+    cached && cached.total,
+  )
+  const total = firstCount(
+    item.sku_total,
+    item.total_sku_count,
+    item.sku_count,
+    cached && cached.total,
+    listable,
+  )
+  return { listable, total }
+}
+
+function ensureProductIndex(built, { id, name, category, price, cost, image, specCount, specTotal, costText, priceText }) {
   if (id && built.byId.has(id)) return built.byId.get(id)
   const idx = built.products.length
   // 第 6 位（p[5]）是商品真实图 URL（后端 image_url，/media/...）；空串时静态稿回退 art() SVG。
-  built.products.push([name || '平台商品', category || '家居生活', num(price), num(cost), artTypeOf(name), image || ''])
+  // p[6]/p[7] = 可上架规格数 / 规格总数（上架中心卡片徽标）；p[8]/p[9] = 成本价/零售价文案。
+  built.products.push([
+    name || '平台商品',
+    category || '家居生活',
+    num(price),
+    num(cost),
+    artTypeOf(name),
+    image || '',
+    specCount == null ? null : specCount,
+    specTotal == null ? null : specTotal,
+    costText || '',
+    priceText || '',
+  ])
   built.ids.push(id || '')
   if (id) built.byId.set(id, idx)
   return idx
@@ -620,6 +672,17 @@ function buildProductRow(it, mode) {
   // 商品管理按 SPU 聚合后没有单一 price/cost，用价区间端值兜底（订单/其他模板只读单值）。
   const price = it.price == null ? (it.price_max == null ? it.price_min : it.price_max) : it.price
   const cost = it.cost == null ? (it.cost_min == null ? it.cost_max : it.cost_min) : it.cost
+  const spec = mode === 'shop'
+    ? { listable: firstCount(it.listed_count, it.sku_count), total: firstCount(it.total_sku_count, it.sku_count) }
+    : catalogSpecCounts(it)
+  // 多规格商品的价区间：接口给了 min/max 就用区间，否则退回整品单值。
+  const hasRange = (lo, hi) => lo != null && hi != null && Math.abs(num(lo) - num(hi)) > 0.004
+  const costText = hasRange(it.cost_min, it.cost_max)
+    ? priceRangeText(it.cost_min, it.cost_max) // eslint-disable-line no-undef
+    : cost == null || cost === '' ? '—' : money(num(cost)) // eslint-disable-line no-undef
+  const priceText = hasRange(it.price_min, it.price_max)
+    ? priceRangeText(it.price_min, it.price_max) // eslint-disable-line no-undef
+    : price == null || price === '' ? '—' : money(num(price)) // eslint-disable-line no-undef
   return {
     id: it.product_id || it.id || '',
     name: it.name,
@@ -628,6 +691,10 @@ function buildProductRow(it, mode) {
     cost,
     image: it.image_url || it.image || '',
     listed: mode === 'shop' ? true : Boolean(it.listed),
+    specCount: spec.listable,
+    specTotal: spec.total,
+    costText,
+    priceText,
   }
 }
 
@@ -739,7 +806,58 @@ async function loadCatalogPage({ page, q, category: catLabel } = {}) {
     syncPagerGlobals()
     rebuildProducts()
     render() // eslint-disable-line no-undef
+    // 后端给 listable_sku_count / sku_total 时这里是 no-op（零额外请求）；
+    // 旧接口没有规格数字段时按当页商品兜底拉一次详情，补上卡片徽标。
+    warmCatalogSpecCounts(target.items)
   }
+}
+
+// 上架中心卡片徽标的兜底：仅对「列表接口完全没给规格数」的当页商品拉一次详情，
+// 结果缓存在 state.specCounts（同一商品翻页回来不再请求）。
+async function warmCatalogSpecCounts(items) {
+  const missing = (items || []).filter((item) => {
+    const id = item.product_id || item.id
+    if (!id || state.specCounts[id] || state.specCountsLoading[id]) return false
+    return firstCount(item.listable_sku_count, item.sku_total, item.total_sku_count, item.sku_count) == null
+  })
+  if (!missing.length) return
+  let changed = false
+  for (const item of missing) {
+    const id = item.product_id || item.id
+    if (state.specCountsLoading[id]) continue
+    state.specCountsLoading[id] = true
+    try {
+      const payload = await apiRequest(`/merchant/catalog/products/${id}`)
+      const detail = payload.product || payload || {}
+      const rows = listableSkus(detail)
+      state.specCounts[id] = {
+        listable: firstCount(detail.listable_sku_count, rows.length),
+        total: firstCount(detail.sku_total, detail.sku_count, rows.length),
+      }
+      changed = true
+    } catch {
+      // 详情拿不到就保持无徽标：不在卡片上编造规格数。
+    } finally {
+      delete state.specCountsLoading[id]
+    }
+  }
+  if (changed && state.catalogMode === 'catalog') {
+    rebuildProducts()
+    render() // eslint-disable-line no-undef
+  }
+}
+
+// 规格行：默认全部可售；接口若标注了平台下架/不可售则剔除（R1.3 行数 = 徽标数）。
+function listableSkus(detail) {
+  const skus = Array.isArray(detail && detail.skus) ? detail.skus : []
+  return skus.filter((sku) => {
+    if (!sku || typeof sku !== 'object') return false
+    if (sku.removed_by_platform === true) return false
+    if (sku.listable === false) return false
+    if (sku.available === false) return false
+    if (sku.status === 'PLATFORM_REMOVED') return false
+    return true
+  })
 }
 
 async function loadListingsPage({ page, q, category: catLabel } = {}) {
@@ -1180,11 +1298,6 @@ const SHOP_ITEM_STATUS_LABEL = {
   PARTIAL: '部分上架',
   UNLISTED: '未上架',
 }
-const SHOP_VARIANT_STATUS_LABEL = {
-  LISTED: '在售',
-  UNLISTED: '已下架',
-  PLATFORM_REMOVED: '平台已下架',
-}
 
 function shopPageItems() {
   return (state.listingsPage && state.listingsPage.items) || []
@@ -1218,21 +1331,34 @@ function shopThumbHtml(item) {
   ])
 }
 
+// 本店在售规格（多规格一致化 2026-11-29 R2/Q9）：后端契约下 variants 只返回在售
+// 规格；旧接口仍可能带 UNLISTED / PLATFORM_REMOVED，这里再过滤一次，保证
+// 「平台已下架」规格不出现在商家端（只在管理端商家商品管理详情可见）。
+function listedShopVariants(item) {
+  const variants = Array.isArray(item.variants) ? item.variants : []
+  return variants.filter((variant) => !variant || !variant.status || variant.status === 'LISTED')
+}
+
+function shopListedCount(item, variants) {
+  return firstCount(
+    item.listed_count,
+    item.sku_count,
+    variants ? variants.length : null,
+  ) || 0
+}
+
 function shopCardHtml(item, index) {
   const status = item.status || 'LISTED'
   const statusLabel = SHOP_ITEM_STATUS_LABEL[status] || '已上架'
-  const skuCount = num(item.sku_count)
-  // 平台下架的规格不能复活：卡片上直接提示，详情里逐规格标注「平台已下架」。
-  const platformRemoved = (Array.isArray(item.variants) ? item.variants : [])
-    .some((variant) => variant.status === 'PLATFORM_REMOVED')
+  const listedCount = shopListedCount(item, listedShopVariants(item))
   const buttons = [action('查看详情', `productDetail(${index})`)] // eslint-disable-line no-undef
   if (status !== 'LISTED') {
     // 未上架 / 部分上架：一次补齐该商品全部在售规格（后端幂等，已上架的会跳过）。
     buttons.push(action('上架商品', `listProductFromShop('${item.product_id}')`, true)) // eslint-disable-line no-undef
   }
   // 商家端不提供「下架」：上架后想下架只能联系平台客服（2026-11-29 用户口径）。
-  const flag = platformRemoved ? ` ${tag('平台已下架')}` : '' // eslint-disable-line no-undef
-  return `<article class="card product"><button class="product-image" onclick="productDetail(${index})" aria-label="查看${esc(item.name || '商品')}详情">${shopThumbHtml(item)}</button><div class="body"><button class="product-name" onclick="productDetail(${index})">${esc(item.name || '平台商品')}</button><p class="small">${esc(item.merchant_category_label || '平台商品')}　·　${skuCount} 个规格　${tag(statusLabel)}${flag}</p><div class="product-prices"><div><label>成本价</label><b>${priceRangeText(item.cost_min, item.cost_max)}</b></div><div><label>零售价</label><b class="red">${priceRangeText(item.price_min, item.price_max)}</b></div></div><div class="actions">${buttons.join('')}</div></div></article>`
+  // 卡片显示「在售规格数」（Q3：只给数量，不显示 N/M 分数）。
+  return `<article class="card product"><button class="product-image" onclick="productDetail(${index})" aria-label="查看${esc(item.name || '商品')}详情">${shopThumbHtml(item)}</button><div class="body"><button class="product-name" onclick="productDetail(${index})">${esc(item.name || '平台商品')}</button><p class="small">${esc(item.merchant_category_label || '平台商品')}　·　${listedCount} 个规格　${tag(statusLabel)}</p><div class="product-prices"><div><label>成本价</label><b>${priceRangeText(item.cost_min, item.cost_max)}</b></div><div><label>零售价</label><b class="red">${priceRangeText(item.price_min, item.price_max)}</b></div></div><div class="actions">${buttons.join('')}</div></div></article>`
 }
 
 function shopCatalogueHtml() {
@@ -1251,17 +1377,23 @@ function shopCatalogueHtml() {
     + pager
 }
 
+// 规格表（店铺管理）：只列在售规格，列为 规格 / 零售价 / 成本价（与上架中心详情同口径）。
 function shopVariantTableHtml(variants) {
-  if (!variants.length) return '<p class="small">暂无规格</p>'
-  const rows = variants.map((variant) => `<tr><td>${esc(specText(variant.specification))}</td><td>${money(num(variant.price))}</td><td>${tag(SHOP_VARIANT_STATUS_LABEL[variant.status] || variant.status)}</td></tr>`).join('') // eslint-disable-line no-undef
-  return `<div class="tablewrap"><table><thead><tr><th>规格</th><th>价格</th><th>状态</th></tr></thead><tbody>${rows}</tbody></table></div>`
+  if (!variants.length) return '<p class="small">暂无在售规格</p>'
+  const rows = variants.map((variant) => `<tr><td>${esc(specText(variant.specification))}</td><td>${moneyOrDash(variant.price)}</td><td>${moneyOrDash(variant.cost)}</td></tr>`).join('')
+  return `<div class="tablewrap" style="max-height:46vh"><table><thead><tr><th>规格</th><th>零售价</th><th>成本价</th></tr></thead><tbody>${rows}</tbody></table></div>`
+}
+
+function moneyOrDash(value) {
+  if (value === null || value === undefined || value === '') return '—'
+  return money(num(value)) // eslint-disable-line no-undef
 }
 
 function openShopProductDetail(index) {
   const item = shopItemByProductId((state.productIds || [])[index])
   if (!item) return
-  const variants = Array.isArray(item.variants) ? item.variants : []
-  const hasPlatformRemoved = variants.some((variant) => variant.status === 'PLATFORM_REMOVED')
+  const variants = listedShopVariants(item)
+  const listedCount = shopListedCount(item, variants)
   const buttons = []
   if (item.status !== 'LISTED') {
     buttons.push(action('上架全部规格', `listProductFromShop('${item.product_id}')`, true)) // eslint-disable-line no-undef
@@ -1269,7 +1401,7 @@ function openShopProductDetail(index) {
   // 商家端没有「下架该商品」：下架需联系平台客服（2026-11-29 用户口径）。
   // 注意：base-3 的 modal 会跑 compactCopy()，它会把 <div class="rule"> 整块按白名单
   // 过滤掉（规格表会被吃掉）。规格区因此用 <p class="small"> + .tablewrap，不用 .rule。
-  const body = `<div class="product-detail-art">${shopThumbHtml(item)}</div><h3>${esc(item.name || '平台商品')}</h3><div class="info"><div><label>商品ID</label>${esc(item.product_id)}</div><div><label>商品品类</label>${esc(item.merchant_category_label || '—')}</div><div><label>零售价</label><b class="red">${priceRangeText(item.price_min, item.price_max)}</b></div><div><label>上架规格</label>${num(item.sku_count)} / ${num(item.total_sku_count)} 个</div></div><p class="small" style="margin-top:14px"><b>本店规格（${variants.length} 个）</b></p>${shopVariantTableHtml(variants)}${hasPlatformRemoved ? '<p class="small red" style="margin-top:8px">含平台已下架规格，不可重新上架。</p>' : ''}<p class="small" style="margin-top:10px">上架时该商品全部在售规格一起上架。</p><p class="small" style="margin-top:6px">如需下架商品，请联系平台客服。</p>`
+  const body = `<div class="product-detail-art">${shopThumbHtml(item)}</div><h3>${esc(item.name || '平台商品')}</h3><div class="info"><div><label>商品ID</label>${esc(item.product_id)}</div><div><label>商品品类</label>${esc(item.merchant_category_label || '—')}</div><div><label>零售价</label><b class="red">${priceRangeText(item.price_min, item.price_max)}</b></div><div><label>在售规格</label>${listedCount}</div></div><p class="small" style="margin-top:14px"><b>本店规格（${variants.length} 个）</b></p>${shopVariantTableHtml(variants)}<p class="small" style="margin-top:10px">上架时该商品全部在售规格一起上架。</p><p class="small" style="margin-top:6px">如需下架商品，请联系平台客服。</p>`
   modal(esc(`商品详情 · ${item.name || ''}`), body, buttons.join('')) // eslint-disable-line no-undef
 }
 
@@ -1373,15 +1505,25 @@ function overrideActions() {
     if (!products[i]) return // eslint-disable-line no-undef
     prevListProduct(i)
   }
+  // 上架结果提示（多规格一致化 R1.4）：后端整批处理，返回 listed（真正上架的数量）
+  // 与 skipped[]（reason=REMOVED_BY_PLATFORM 为平台已下架、ALREADY_LISTED 为原本在售）。
+  function listingResultToast(payload) {
+    const listedCount = num(payload && payload.listed)
+    const skipped = Array.isArray(payload && payload.skipped) ? payload.skipped : []
+    const removed = skipped.filter((row) => row && row.reason === 'REMOVED_BY_PLATFORM').length
+    if (removed) toast(`已上架 ${listedCount} 个规格，跳过 ${removed} 个平台已下架规格`) // eslint-disable-line no-undef
+    else if (listedCount) toast(`已上架 ${listedCount} 个规格`) // eslint-disable-line no-undef
+    else toast('该商品已在您的店铺在售') // eslint-disable-line no-undef
+  }
   confirmListing = async function (i) { // eslint-disable-line no-undef
     if (pendingListing !== i) return // eslint-disable-line no-undef
     pendingListing = null // eslint-disable-line no-undef
     const productId = state.productIds[i]
     if (!productId) { toast('商品数据缺失，无法上架'); return } // eslint-disable-line no-undef
     try {
-      await merchantWrite('/merchant/listings', { product_id: productId })
+      const payload = await merchantWrite('/merchant/listings', { product_id: productId })
       closeModal() // eslint-disable-line no-undef
-      toast('商品已上架至您的店铺') // eslint-disable-line no-undef
+      listingResultToast(payload)
       // 写操作只刷新受影响的那一页：保持当前页码与筛选，重拉后 listed 标记随之下发。
       state.listingsPage.stale = true
       state.catalogPage.stale = true
@@ -1418,7 +1560,76 @@ function overrideActions() {
       openShopProductDetail(i)
       return
     }
+    if (state.catalogMode === 'catalog') {
+      openCatalogProductDetail(i)
+      return
+    }
     return baseProductDetail(i)
+  }
+
+  // 4c) 上架中心详情（多规格一致化 R1.2/R1.3）：实时拉
+  //     GET /merchant/catalog/products/<uuid>，渲染 规格 / 零售价 / 成本价 三列表；
+  //     行数 = 卡片徽标数（只列可售规格）。
+  function openCatalogProductDetail(index) {
+    const productId = state.productIds[index]
+    const p = products[index]
+    if (!p) return
+    const specCount = p[6]
+    const isListed = listed.includes(index) // eslint-disable-line no-undef
+    const info = `<div class="info"><div><label>商品ID</label>${esc(productId || '—')}</div><div><label>商品品类</label>${esc(p[1])}</div><div><label>成本价</label><b>${p[8] || money(p[3])}</b></div><div><label>零售价</label><b class="red">${p[9] || money(p[2])}</b></div></div>`
+    const specBlock = `<p class="small" style="margin-top:14px"><b id="catalogSpecTitle">商品规格${specCount != null ? `（${specCount} 个）` : ''}</b></p><div id="catalogSpecTable"><p class="small">规格加载中…</p></div>`
+    const body = `<div class="product-detail-art">${productThumb(p)}</div><h3>${esc(p[0])}</h3>${info}${specBlock}<p class="small" style="margin-top:10px">上架时该商品全部在售规格一起上架。</p><p class="small" style="margin-top:6px">如需下架商品，请联系平台客服。</p>` // eslint-disable-line no-undef
+    const buttons = isListed ? '' : action('上架至我的店铺', `listProduct(${index})`, true) // eslint-disable-line no-undef
+    modal('商品详情', body, buttons) // eslint-disable-line no-undef
+    state.detailFor = productId || ''
+    if (!productId) {
+      const table = document.getElementById('catalogSpecTable')
+      if (table) table.innerHTML = '<p class="small">暂无规格</p>'
+      return
+    }
+    apiRequest(`/merchant/catalog/products/${productId}`).then((payload) => {
+      const detail = (payload && payload.product) || payload || {}
+      const rows = listableSkus(detail)
+      const count = firstCount(detail.listable_sku_count, rows.length, specCount)
+      if (productId && count != null) {
+        // 列表接口没给规格数时用详情回填缓存，卡片徽标与详情行数保持一致。
+        state.specCounts[productId] = {
+          listable: count,
+          total: firstCount(detail.sku_total, detail.sku_count, rows.length),
+        }
+      }
+      if (state.detailFor !== productId) return
+      const table = document.getElementById('catalogSpecTable')
+      const title = document.getElementById('catalogSpecTitle')
+      if (table) table.innerHTML = catalogSpecTableHtml(detail)
+      if (title && count != null) title.textContent = `商品规格（${count} 个）`
+      if (specCount == null) {
+        rebuildProducts()
+        render() // eslint-disable-line no-undef
+      }
+    }).catch(() => {
+      if (state.detailFor !== productId) return
+      const table = document.getElementById('catalogSpecTable')
+      if (table) table.innerHTML = '<p class="small red">规格加载失败，请稍后重试。</p>'
+    })
+  }
+
+  function specLabelOf(sku) {
+    const label = sku.spec_label || sku.specLabel || sku.label
+    if (label) return String(label)
+    return specText(sku.specification)
+  }
+
+  function catalogSpecTableHtml(detail) {
+    const rows = listableSkus(detail)
+    if (!rows.length) return '<p class="small">暂无规格</p>'
+    const body = rows.map((sku) => {
+      // 契约的 skus[] 带 price/cost；旧接口只有整品价，按整品兜底（不编造分规格价）。
+      const price = sku.price ?? sku.retail_price ?? sku.current_price ?? detail.price
+      const cost = sku.cost ?? sku.cost_price ?? detail.cost
+      return `<tr><td>${esc(specLabelOf(sku))}</td><td>${moneyOrDash(price)}</td><td>${moneyOrDash(cost)}</td></tr>`
+    }).join('')
+    return `<div class="tablewrap" style="max-height:46vh"><table><thead><tr><th>规格</th><th>零售价</th><th>成本价</th></tr></thead><tbody>${body}</tbody></table></div>`
   }
 
   // 上架：确认后一次上架该商品全部在售规格（后端按 SKU 幂等，已上架的跳过）。
@@ -1435,8 +1646,7 @@ function overrideActions() {
     try {
       const payload = await merchantWrite('/merchant/listings', { product_id: productId })
       closeModal() // eslint-disable-line no-undef
-      const count = num(payload.listed)
-      toast(count ? `商品已上架至您的店铺（${count} 个规格）` : '该商品已在您的店铺在售') // eslint-disable-line no-undef
+      listingResultToast(payload)
       await refreshShopListings()
     } catch (error) {
       closeModal() // eslint-disable-line no-undef
@@ -2044,6 +2254,7 @@ export async function bootEngine(entryRoute) {
       state.reviewDetailLoaded = {}
       populateGlobals()
       rebuildProducts()
+      warmCatalogSpecCounts(state.catalogPage.items)
       render() // eslint-disable-line no-undef
     },
     switchShop: (id) => switchShop(id),
@@ -2068,6 +2279,9 @@ export async function bootEngine(entryRoute) {
   await fetchAll()
   populateGlobals()
   overrideActions()
+  // 首屏商品池数据来自 fetchAll（不经过 loadCatalogPage），这里补一次卡片
+  // 「N 个规格」徽标的兜底拉取；后端已下发规格数字段时是 no-op。
+  warmCatalogSpecCounts(state.catalogPage.items)
 
   // 入口路由映射（?p= → 静态稿 route id），地址条还原为干净路径由 boot.js 完成。
   if (entryRoute) {

@@ -2,6 +2,20 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+## 0dn. 产线部署 `3f01b7f`：购物端输入框无痕化 + 移除登录「保存密码」提示（2026-11-29，纯前端）
+
+> - **产线 HEAD = `3f01b7f`**（pull --ff-only）。改动仅 storefront（`AuthForm` / `ChangePasswordModal` / `AppHeader` / `AppFooter` / `ProductListing` / `promo/best-seller` / `utils/noAutofill.js` / 新增 `plugins/no-autofill.client.js` / `tests/auth-form.test.js`）+ HANDOFF，**无 backend、零迁移**（`migrate --plan` = No planned migration operations）；admin-web / merchant-web 未重建；nginx 零改动。
+> - **重建/重启**：`pnpm --filter @joybuy/storefront build` exit 0 → `systemctl restart joybuy-storefront`（Nuxt SSR 产物需重启）→ `joybuy-storefront`/`joybuy-api` 均 active。
+> - **⚠ 登录页豁免取消（重要记录）**：此前 `8206761`「全站输入框禁用浏览器自动填充/保存」**把商城端登录页排除在外**（登录页保留原生 `type=password` + 自动填充）。本次 `3f01b7f` **取消该豁免**：登录/注册/改密 5 个密码框改为 `type=text` + `-webkit-text-security:disc`（视觉仍为圆点），并移除 `<form>` 改 `@click` 提交 + 跳转前清空密码，从而消除 Chrome「保存密码」气泡。**Firefox 等不支持 text-security 的内核**由 `plugins/no-autofill.client.js` 动态回退 `type=password` + `autocomplete=new-password`。
+> - **产线验证（9/9 PASS，截图 `var/check_235abda/prod7_shots/`）**：
+>   1. **登录无保存密码气泡**：`/auth/login` 走到密码步后，`#auth-password` 为 `type=text`、`-webkit-text-security=disc`、`autocomplete=new-password`、`name=f_xxxxxxxx`、`data-form-type=other`、**不在 `<form>` 内**、页面 `input[type=password]` 数量 = **0**；提交后进入 `/account`（有登出按钮），登录后页面仍 0 个 `type=password`（截图 `L1_password_step.png` / `L2_after_login.png`，无保存密码气泡）。
+>   2. **属性审计**：登录页 2、注册页 3、账户 1、地址簿 1、搜索 3、改密弹窗 3 个输入框 —— **0 处不合规**（`autocomplete ∈ {off,new-password}` + `name=f_xxxxxxxx` + `data-form-type=other`），运行时 `type=password` 全程 0。
+>   3. **可用性**：中文搜索「桌」命中 6 个商品；白名单买家加购 → `/checkout` 走完地址步到**支付方式区（8 个卡品牌）且未点下单**；改密弹窗 3 个圆点密码框 + 属性合规，提交确实发出 `POST /api/v1/account/change-password`（用伪响应 fulfill 拦截，**未真实改密**）；干净上下文（匿名 5 页 + 登录后 2 页）console/pageerror/5xx **全 0**。
+>   4. **全站回归 200**：`/`、`/search`、`/p/<id>`、`/cart`、`/checkout`、`/account`、`/auth/register`、`m.joyfumi.com`、`admin18vm6u4b83sf`、`merchant.joyfumi.com` 全 200。
+> - **数据足迹**：未改密码（改密请求被伪响应拦截）、未下单；U2 测试购物车行已用 `DELETE /cart/items/{id}` 清理（1 条）。买家 `123456789@joybuy.com` 口令仍为原值。
+> - **坑/注意**：①登录页「邮箱→密码」步切换依赖 `POST /auth/buyer/identifier/lookup`，**约 2.1s** 才出现 `#auth-password`；自动化必须 `waitForFunction` 而非固定等待，且推荐「点击 → 小等待 → 逐字键入」以避开无痕插件在聚焦瞬间的 `readOnly` 一帧（否则 `.fill()` 可能被吞）。②`123456789@joybuy.com` **未加入下单白名单**（`purchase_whitelisted=False`），无法加购/走到结算；验结算请用白名单买家（如 `dosync-1795598112943@joybuy.test`）。③改密入口在**页头头像菜单**（`.account-menu` → `[data-testid="account-menu-changePassword"]`），不在 `/account` 正文。
+
+
 ## 0dn. 购物端输入框无痕化 + 去掉「保存密码」气泡（2026-11-29，✅ dev 有头验证完成，未部署）
 
 **变更点**：**登录/注册页豁免已取消**——购物端全站输入框（含登录、注册、改密）统一无痕化；登录/注册/改密不再弹 Chrome 保存密码气泡。
@@ -25,6 +39,22 @@
 
 **产物**：`var/storefront_no_autofill_20261129/`（README、inventory.json、5 张截图）。
 **提交**：路径限定 commit + push，**未部署**。
+
+## 0dm. 产线部署 `251dc77`（输入框无痕化）+ **连带全量部署 10 个提交**（含迁移 merchants.0012；2026-11-29，用户确认「全量部署」）
+
+> **范围偏差（关键，已获用户确认）**：本次原定「只部署 `251dc77` 纯前端、零迁移、只重建 merchant-web」，但 `251dc77` 的父链在产线 HEAD `ca84f66` 之上还有 **9 个提交**，`git pull --ff-only` 必然整段带上 → 实际部署了 **10 个提交**：`1a09994` PDP 隐藏商家轴 / `0813ed0` 恢复误扫并行改动 / `e9569ec` 商家上架=整套规格 + PDP 只显示该商家在售规格 + 钱包改利润口径 / `b4b207d` 商家商品管理按 SPU 一行 + 批量下架 / `fc1914d` 商家端禁止自行下架 / `7a792d7` 管理端商家商品列表显示 SKU 规格 / 其余 3 个 HANDOFF 提交 / `251dc77` 输入框无痕化。
+> - **产线 HEAD = `251dc77`**。**DB 备份（部署前）**：`/srv/backups/joybuy_predeploy_20261129c.sql.gz`（230,444,830 B，gzip -t 通过），**SHA256 `d9d6caac0f0c5981d49036a1a7e493bf757ebec571a0dd4da41e3813e187a837`**。
+> - **迁移**：`migrate --plan` 仅 1 条 → `merchants.0012_rename_self_operated_merchant`（**数据迁移**：系统商家 1 的 `display_name` 由「Joybuy 自营导入」→「Joybuy自营」，幂等+可回滚）已应用；`manage.py check` 0 issue；库内实测 `(1, 'Joybuy自营')`。
+> - **重建/重启**：merchant-web + admin-web（`--base=/admin18vm6u4b83sf/`）+ **storefront**（PDP 改动）三端 exit 0；`restart joybuy-api joybuy-storefront` 后均 active、无 traceback；health/www/merchant/admin/m/搜索 全 200；nginx 零改动。
+> - **输入框无痕化验证（全通过，截图 `var/check_235abda/prod6_shots/`）**：
+>   * **属性层**：审计 10 个导航页 + 3 类弹层（设置钱包密码 / 店铺资料 / 商品详情/上架确认）命中输入框，**全部** `autocomplete ∈ {off,new-password}`、`name=f_xxxxxxxx`、`data-form-type=other`、`spellcheck=false`，**0 处不合规**；另有 HOMCOM 提现弹层 6 个输入框单独审计同样全合规（共 13 处运行时样本）。源码级复核（`251dc77` 的 `merchant-web/src/folio/*.js`）：所有 `<input ` 出现行均带 `inputGuard()`，无遗漏行。
+>   * **行为层**：capture 级监听捕获到聚焦瞬间 `mousedown:true` / `focusin:true`（**readOnly 一帧生效**，随后复位为 false）；搜索框无 `list`/`datalist`（无历史联想源），提交后重载再聚焦**无下拉面板**（截图 `I2_no_history.png`）。
+>   * **可用性**：中文键入正常（「椅子」）；提现表单金额 0 → 提示「请输入大于0的提现金额，最多两位小数」；`closeModal` 后重新打开输入值已清空；聊天 `Ctrl+Enter` 触发 POST `/api/v1/merchant/conversations/{id}/messages`（用 route 拦截 abort，**未入库**）。
+>   * **console/pageerror/5xx = 0**；全站回归（www / health / m / admin 登录页 / merchant dashboard / search）全 200。
+> - **附带功能冒烟（5/5 PASS）**：①`/store` **无「下架」按钮**（禁自行下架）且按 SPU 聚合行=接口 `group=spu` total（27，页面「共 27 件」）；②上架中心「上架商品」确认层正常（整套规格在服务端一次建全 SKU）；③钱包页口径说明「钱包余额为已赚取的订单利润（售价 − 成本）」存在、旧「发货扣款/扣款后余额」文案已消失；④管理端 `/listings` 含 SKU/规格信息；⑤商城 PDP 200 且商家名显示「Joybuy自营」、无旧名残留。
+> - **数据足迹**：未产生任何测试业务数据——消息表最新仍为 11-28 的部署验证条目（`ctrl-enter` 触发请求未落库）；订单 45 条未变；提现单状态变化（PENDING→TRANSFERRING，merchant 1028）**由真实管理员 `lshm2026admin@qq.com` 于 08:59 UTC 审核**，非本次操作；临时 mint 的 3 个 staff 会话（480/483/485）已删除，`deploy-verify` 残留 0。
+> - **坑/注意**：①商家端页面数据量大，**渲染需 ~4-6s**，自动化断言前必须等到 `#query`/`#chatInput` 出现再延时，否则会误判「空页面」；②`Ctrl+Enter` 的请求路径是 `/api/v1/merchant/conversations/{id}/messages`（不是 `/merchant/chats/*`）；③CHiQ 未设钱包密码时「申请提现」先弹设置密码框，要验提现表单请用已设密码的商家（HOMCOM/admin@joybuy.test 或 merchant 1028/1029/1031）。
+
 
 ## 0dm. 商家端输入框「无痕输入」防御：Chrome 缓存/历史建议不再弹（2026-11-29，✅ dev 有头验证完成，未部署）
 
@@ -8982,3 +9012,98 @@ HANDOFF 本次因「commit 只含 merchant-web/src 与 storefront/」的路径�
 8. 商家端消息页现在**同时**列：平台客服会话 + 旧 SupportConversation 买家会话 + MerchantChatThread。真实买家咨询只走后者；如果将来清掉旧 SupportConversation BUYER 数据，`buildConversations` 那段可删。
 9. 支付方式映射键要与 `orders.Order.PAYMENT_METHODS` 保持同步；未知代码原样显示（不隐藏），空值显示「未提供」（不再伪造）。
 10. 本次未跑全量（后端全量/全部 e2e 未跑），符合验证纪律；`test_merchant_console_session` 的 9 个既有失败仍是历史欠债。
+
+## 多规格商品一致化 · 商家端 folio 前端（R1 上架中心 / R2 店铺管理，2026-11-29，✅ 完成，未部署）
+
+**任务**：按 `docs/22-multi-sku-consistency.md` 实现商家端 folio 部分（后端接口由另一代理并行实现，
+本次**未碰** backend / admin-web / storefront）。需求口径：R1.1–R1.5、R2.1–R2.3、契约第 3 节、验收 A/B。
+
+**只改了 3 个前端文件**（`merchant-web/src/folio/`，只改最终生效的那代定义；**未跑 prettier**）：
+1. `base-3.js`（上架中心卡片 = 最终生效的 `catalogue(false)`）：
+   卡片占位文案 `品类 · SKU 00001` → `品类` + `<span class="tag gray">N 个规格</span>` 徽标（`p[6]`）；
+   成本价/零售价改用 `p[8]/p[9]`（有 min/max 时是区间，否则单值），无值显示 `—` 而不是 `$0.00`。
+2. `api.js`（数据层/覆盖渲染，最后一层覆盖）：
+   - `state.specCounts / specCountsLoading / detailFor` 新数据槽；`firstCount()` 取规格数。
+   - `catalogSpecCounts()`：`listable_sku_count` → `sku_total` → 详情兜底缓存 → `total_sku_count/sku_count`。
+   - `buildProductRow/ensureProductIndex`：products 元组新增 p[6] 可上架规格数、p[7] 规格总数、
+     p[8] 成本价文案、p[9] 零售价文案（p[0..5] 语义不变，向后兼容订单模板）。
+   - `warmCatalogSpecCounts()`：**仅当列表接口完全没给规格数**时，按当页商品各拉一次详情并缓存
+     （后端下发新字段后零额外请求）。调用点：`loadCatalogPage` finally、`bootEngine` 首屏
+     （首屏数据来自 `fetchAll`，不经 `loadCatalogPage`——这是本次的第一个坑）、`reloadData`。
+   - `openCatalogProductDetail(i)`：上架中心详情改为实时 `GET /merchant/catalog/products/<id>`，
+     弹层先出基本信息 + 「规格加载中…」，回包后填 `<table>`：**规格 / 零售价 / 成本价**，
+     行 = 可售规格（`listableSkus()` 过滤 `removed_by_platform/listable/available/PLATFORM_REMOVED`）。
+   - 上架提示 `listingResultToast(payload)`：`listed` + `skipped[reason=REMOVED_BY_PLATFORM]` →
+     「已上架 N 个规格」/「已上架 N 个规格，跳过 M 个平台已下架规格」/「该商品已在您的店铺在售」；
+     `confirmListing`（上架中心）与 `confirmShopListing`（店铺管理）共用。
+   - R2：`listedShopVariants()` 只保留 `status==='LISTED'`；`shopCardHtml` 显示在售规格数
+     （`listed_count`→`sku_count`），删掉「平台已下架」卡片标记；`shopVariantTableHtml` 去掉状态列、
+     改 规格/零售价/成本价、空表文案「暂无在售规格」；`openShopProductDetail` 信息区
+     「上架规格 N/M 个」→「在售规格 N」，删掉「含平台已下架规格」提示。删除不再使用的
+     `SHOP_VARIANT_STATUS_LABEL`。
+3. `locale-en.js`：新增 `规格/在售规格/暂无规格/暂无在售规格/上架全部规格/平台已下架/规格加载中…/
+   规格加载失败…` 与 5 条 PATTERNS（`N 个规格`、`品类 · N 个规格`、`本店规格（N 个）`、
+   `商品规格（N 个）`、`已上架 N 个规格[，跳过 M 个平台已下架规格]`）。
+
+**验证（按验证纪律仅做针对性验证；dev 真实商家会话 chiq@joybuy.test / 商家 11 CHiQ）**
+- 会话：浏览器 localhost:5174 原有一个 123456789@joybuy.com 的 staff 会话，先 `POST /merchant/logout`
+  （204）再用 Django `create_staff_session(totp_verified=True)` mint 的 CHiQ token 写 cookie
+  （`joybuy_staff_session`，path=/）。**只吊销/覆盖了 localhost:5174 这一个开发会话**，
+  127.0.0.1 与购物端标签页未动。
+- 上架中心（1440×900）：8 张卡 = 8 个 SPU（一 SPU 一卡，名称无重复），徽标 `1/1/2/1/2/1/1/1`；
+  搜 `JUDYDOLL` → 「JUDYDOLL 气垫型哑光表面锁色乳霜 N14」徽标 **12**，详情表 **12 行**，
+  表头 规格/零售价/成本价，标题「商品规格（12 个）」，中文/英文（`12 specs` / `Specifications (12)`）均正确。
+- 店铺管理（1440×900）：28 件商品一 SPU 一行；CHiQ JKR254LBE 卡片「小家电 · 3 个规格 · 已上架」，
+  详情「在售规格 3」「本店规格（3 个）」+ 3 行，**无状态列、无平台已下架行**。
+- 平台下架同步（真实改 DB 后还原，脚本 `var/merchant_multisku_20261129/offer_platform_removed.py`）：
+  把该 SPU 的 Stainless Steel 规格置 `INACTIVE + removed_by_platform=True`（与后台
+  `AdminSkuActionsView.unpublish` 同语义）→ 店铺管理卡片 **3→2**、状态变「部分上架」、详情 **2 行**；
+  `restore` 后回到 3/3。
+- 上架真实实测（可清理商品 SPU `2c2a7a17-…` JOOCYEE 乳霜色C07，脚本 `publish_test.py`）：
+  ① 首次上架 toast **「已上架 3 个规格」**，卡片变「已上架」；
+  ② 用 `mix` 把 1 个规格置平台已下架、另 2 个置 DRAFT 后再次上架，toast
+  **「已上架 2 个规格，跳过 1 个平台已下架规格」**（A4 通过）；
+  ③ `cleanup` 删除本次 3 条 Offer + 5 条 `MERCHANT_PRODUCT_LISTED` 审计行，复核 offers left=0、
+  audit rows left=0，店铺管理恢复 28 件、JOOCYEE 不再出现。
+- 手机 390×844：`mobile.html?p=/catalog` 徽标正常、点商品名开详情（手机壳会隐藏卡片上的
+  「查看详情」按钮，只能点图/商品名）2 行；`mobile.html?p=/store` 3 行、在售规格 3。
+- 契约字段演练（不改后端，拦截响应注入字段）：列表给 `sku_total=5/listable_sku_count=4` 时
+  徽标直接读 4 且**不发任何详情请求**；详情给 `listable_sku_count=4` + 第 5 个 sku
+  `removed_by_platform=true` 时，表格 4 行、标题 4 个、分规格价 `$10/$5` 正常取值。
+- 回归：/dashboard → 订单管理/钱包管理/消息中心 SPA 切换 console error/unhandledrejection = **0**
+  （CHiQ 订单数本就为 0，`/merchant/orders` total=0，空列表不是异常）；钱包 8 行正常。
+- `merchant-web npm run build` **exit 0**；`npx eslint src/folio/api.js` 仅 HEAD 既有的
+  `API_BASE_URL unused` 1 error（另 358 条为既有的 unused eslint-disable 警告，未新增 error）；
+  `locale-en.js` 0 error；`base-3.js` 仍是既有的 classic-script no-undef 债（861 条，未新增类型）。
+
+**与后端契约的差异（重要，后端落地后需复核）**
+1. `GET /merchant/catalog/products` 仍未下发 `sku_total / listable_sku_count`（`sku_count` 是 null）。
+   前端靠「当页详情兜底」把徽标显示对了，后端补字段后自动走快路径（零额外请求）。
+2. `GET /merchant/catalog/products/<uuid>` 的 `skus[]` 只有 `id/specification/status`，**没有
+   per-sku `price/cost`**；也**没有**平台下架标记（平台下架只改 Offer，`Sku.status` 仍是 ACTIVE）。
+   因此**平台下架某规格后，上架中心徽标仍是总数**（实测 3），详情也仍 3 行。要满足 A1/A4 的
+   「徽标数字随平台下架同步、行数=徽标」，后端需在列表/详情给出 `listable_sku_count`，且详情
+   `skus[]` 要么只返回可售规格、要么带 `removed_by_platform`（前端已按这两种口径写好）。
+   分规格价缺失时前端退回整品价（不编造）。
+3. `GET /merchant/listings?group=spu` 的 `variants` 仍含 `UNLISTED/PLATFORM_REMOVED`、无 `listed_count`。
+   前端已自行过滤 + 用 `sku_count`（现语义=在售 Offer 数）显示在售数，所以 R2 现在就是对的。
+
+**坑（不得再踩）**
+1. 首屏商品池数据来自 `fetchAll()`（不再经 `loadCatalogPage`），任何「列表加载完再做事」的钩子
+   必须同时挂在 `bootEngine`（首屏）和 `loadCatalogPage`/`reloadData` 上，否则硬刷新没效果、翻页才有。
+2. 点【查询】时若输入框值没变，`syncRouteData` 判定「无变化」不会重拉接口（现有行为）——
+   验收时想刷新 `listed` 标记要整页 reload 或先【重置】。
+3. 手机壳会移除商品卡 `.actions` 里的「查看详情」按钮，自动化只能点 `.product-name` 或卡片图。
+4. 详情弹层的 `modal()` 会过 `compactCopy()`：规格表必须用 `<p class="small"> + .tablewrap`，
+   不能包 `<div class="rule">`（整块会被吃掉）；表体加 `style="max-height:46vh"` 防止 12+ 行把弹层撑出屏幕。
+5. 8 张卡逐个拉详情是**兜底路径**，只在列表无规格数字段时发生；若后端迟迟不给字段，这是每页
+   8 次详情请求的成本，接完后端字段即消失。
+
+**备份/证据**：`var/merchant_multisku_20261129/`（`var/` 被 .gitignore 忽略，不入库）——
+README、6 张截图（桌面上架中心卡片/详情、桌面店铺卡片/详情、手机两页详情）、
+`offer_backup.json`、`publish_test_backup.json`、`tmp/` 接口样本。
+
+**遗留 / 下一步**
+1. 后端并行代理落地契约字段后，重跑本页验收：徽标应直接来自 `listable_sku_count`，平台下架
+   一个规格后徽标 -1、详情少一行（本前端无需再改代码即可支持，前提是详情 `skus[]` 带标记或已过滤）。
+2. 未部署；未跑全量（符合验证纪律）。
