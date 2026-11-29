@@ -5,9 +5,12 @@ import AppDrawer from '@/components/AppDrawer.vue'
 import AppModal from '@/components/AppModal.vue'
 import AppPager from '@/components/AppPager.vue'
 import AppPicker from '@/components/AppPicker.vue'
+import DiscountRateFields from '@/components/DiscountRateFields.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import { adminWrite } from '@/composables/useAdminApi'
+import { refreshMerchantApplicationBadge } from '@/composables/useMerchantApplicationBadge'
 import { apiRequest } from '@/lib/api'
+import { validateDiscountRates } from '@/lib/discountRate'
 
 const TABS = [
   { key: '', label: '全部商家' },
@@ -21,11 +24,13 @@ const TABS = [
 const state = reactive({
   tab: '',
   q: '',
+  discountOnly: false,
   page: 1,
   items: [],
   meta: { total: 0, page_size: 20, has_next: false },
   loading: false,
   error: '',
+  notice: '',
 })
 
 const detail = ref(null)
@@ -44,6 +49,9 @@ const form = reactive({
   reason: '',
   discount_rate: '',
   activity_discount_rate: '',
+  discountError: '',
+  activityError: '',
+  depositConfirmed: false,
 })
 
 const createOpen = ref(false)
@@ -73,6 +81,7 @@ async function load(resetPage = false) {
     const params = new URLSearchParams({ page: String(state.page) })
     if (state.tab) params.set('status', state.tab)
     if (state.q.trim()) params.set('q', state.q.trim())
+    if (state.discountOnly) params.set('discount', 'missing')
     const payload = await apiRequest(`/merchants?${params}`)
     state.items = payload.items
     state.meta = payload
@@ -110,9 +119,14 @@ function openModal(kind, merchant) {
   form.wallet_balance = merchant?.wallet_balance || '0.00'
   form.points = ''
   form.reason = ''
-  // 折扣按百分数展示，数值是「减免百分比」（20 = 成本价减免 20%，即按 80% 计），留空表示未设置。
+  // 折扣按百分数展示，数值是「减免百分比」（20 = 成本价减免 20%，即按 80% 计）。
+  // 2026-11-29 v1.1：编辑商家页也改为必填且 > 0，存量 NULL 显示为空待补录。
   form.discount_rate = merchant?.discount_rate ?? ''
   form.activity_discount_rate = merchant?.activity_discount_rate ?? ''
+  form.discountError = ''
+  form.activityError = ''
+  form.depositConfirmed = false
+  state.notice = ''
 }
 
 const MODAL_TITLES = {
@@ -125,9 +139,33 @@ const MODAL_TITLES = {
 
 async function submitModal() {
   if (!modal.merchant) return
-  modal.busy = true
   modal.error = ''
   const id = modal.merchant.id
+
+  // 文档 04 M05：审核（通过时）/ 编辑都要求两个折扣必填且 0 < 值 ≤ 100
+  // （同一校验函数；驳回不需要折扣）。
+  if (modal.kind === 'edit' || (modal.kind === 'review' && form.approved)) {
+    const errors = validateDiscountRates({
+      discount: form.discount_rate,
+      activity: form.activity_discount_rate,
+    })
+    form.discountError = errors.discount
+    form.activityError = errors.activity
+    if (errors.discount || errors.activity) {
+      modal.error = '请先按提示填写折扣与活动商品折扣。'
+      return
+    }
+  }
+
+  // 文档 04 M05：审核通过前按保证金勾选状态弹二次确认（两种互斥文案）。
+  if (modal.kind === 'review' && form.approved && !form.depositConfirmed) {
+    depositConfirm.open = true
+    depositConfirm.scope = 'merchant'
+    depositConfirm.requireDeposit = Boolean(form.require_deposit)
+    return
+  }
+
+  modal.busy = true
   try {
     if (modal.kind === 'review') {
       await adminWrite(`/merchants/${id}/actions`, {
@@ -136,6 +174,8 @@ async function submitModal() {
         require_deposit: form.require_deposit,
         deposit_required: form.require_deposit ? form.deposit_required : undefined,
         ban_after_days: Number(form.ban_after_days),
+        discount_rate: form.discount_rate,
+        activity_discount_rate: form.activity_discount_rate,
       })
     } else if (modal.kind === 'edit') {
       // 余额只在真的改动时才提交：后端对"余额未变化"返回 NO_CHANGE 400，
@@ -172,7 +212,11 @@ async function submitModal() {
           }
         }
       }
-      await adminWrite(`/merchants/${id}`, payload, 'PATCH')
+      const saved = await adminWrite(`/merchants/${id}`, payload, 'PATCH')
+      // 文档 04 M06-1：保存封店天数后后端同步判定，命中即当场封店。
+      if (saved?.merchant?.auto_suspended) {
+        state.notice = `已封店 ${saved.merchant.suspended_count || 1} 家：该店铺存在超过设定天数未处理的订单。`
+      }
     } else if (modal.kind === 'credit') {
       await adminWrite(`/merchants/${id}/actions`, {
         action: 'deduct_credit',
@@ -189,6 +233,7 @@ async function submitModal() {
     if (detail.value?.id === id) await openDetail({ id })
   } catch (error) {
     modal.error = error.message
+    form.depositConfirmed = false
   } finally {
     modal.busy = false
   }
@@ -204,6 +249,25 @@ const banConfirm = {
 function confirmBanShrink() {
   // 不清 pending：submitModal 检测到 pending=true 会带 confirm_suspend 提交。
   submitModal()
+}
+
+// 保证金二次确认（文档 04 M05）：勾选与未勾选是两种互斥文案，取消停在表单不提交。
+const depositConfirm = reactive({ open: false, scope: '', requireDeposit: false })
+const depositConfirmText = computed(() =>
+  depositConfirm.requireDeposit
+    ? '该商家需要缴纳保证金，是否确认？'
+    : '该商家不需要缴纳保证金，是否确认？',
+)
+
+function confirmDeposit() {
+  depositConfirm.open = false
+  if (depositConfirm.scope === 'merchant') {
+    form.depositConfirmed = true
+    submitModal()
+  } else {
+    appForm.depositConfirmed = true
+    submitAppModal()
+  }
 }
 
 async function submitCreate() {
@@ -257,6 +321,12 @@ function selectTab(key) {
 function resetFilters() {
   state.q = ''
   state.tab = ''
+  state.discountOnly = false
+  load(true)
+}
+
+function toggleDiscountOnly() {
+  state.discountOnly = !state.discountOnly
   load(true)
 }
 
@@ -325,6 +395,12 @@ const appForm = reactive({
   deposit_amount: '500.00',
   ban_after_days: 4,
   reason: '',
+  // 文档 04 M05：两个折扣必填、默认空（不预填默认值，不得偷偷兜底成 0）。
+  discount_rate: '',
+  activity_discount_rate: '',
+  discountError: '',
+  activityError: '',
+  depositConfirmed: false,
 })
 
 function openAppModal(application) {
@@ -338,16 +414,41 @@ function openAppModal(application) {
   appForm.deposit_amount = '500.00'
   appForm.ban_after_days = 4
   appForm.reason = ''
+  appForm.discount_rate = ''
+  appForm.activity_discount_rate = ''
+  appForm.discountError = ''
+  appForm.activityError = ''
+  appForm.depositConfirmed = false
 }
 
 async function submitAppModal() {
   if (!appModal.application) return
+  appModal.error = ''
   if (!appForm.approved && !appForm.reason.trim()) {
     appModal.error = '请填写驳回原因。'
     return
   }
+  if (appForm.approved) {
+    // 文档 04 M05：审核通过必须填两个折扣（与编辑商家同一校验函数）。
+    const errors = validateDiscountRates({
+      discount: appForm.discount_rate,
+      activity: appForm.activity_discount_rate,
+    })
+    appForm.discountError = errors.discount
+    appForm.activityError = errors.activity
+    if (errors.discount || errors.activity) {
+      appModal.error = '请先按提示填写折扣与活动商品折扣。'
+      return
+    }
+    // 保证金二次确认（两种互斥文案）；取消则停留在表单不提交。
+    if (!appForm.depositConfirmed) {
+      depositConfirm.open = true
+      depositConfirm.scope = 'application'
+      depositConfirm.requireDeposit = Boolean(appForm.require_deposit)
+      return
+    }
+  }
   appModal.busy = true
-  appModal.error = ''
   try {
     const payload = appForm.approved
       ? {
@@ -356,6 +457,8 @@ async function submitAppModal() {
           require_deposit: appForm.require_deposit,
           deposit_amount: appForm.require_deposit ? appForm.deposit_amount : undefined,
           ban_after_days: Number(appForm.ban_after_days),
+          discount_rate: appForm.discount_rate,
+          activity_discount_rate: appForm.activity_discount_rate,
         }
       : {
           application_id: appModal.application.id,
@@ -370,8 +473,11 @@ async function submitAppModal() {
       applications.notice = ''
     }
     await loadApplications()
+    // 文档 04 M04：处理完一项后侧边徽标实时递减（无需刷新整页）。
+    refreshMerchantApplicationBadge()
   } catch (error) {
     appModal.error = error.message
+    appForm.depositConfirmed = false
   } finally {
     appModal.busy = false
   }
@@ -428,8 +534,18 @@ onMounted(() => {
         />
         <button type="button" class="btn" @click="load(true)">查询</button>
         <button type="button" class="btn" @click="resetFilters">重置</button>
+        <!-- 文档 04 M05：存量未补录折扣的商家可筛选（NULL / ≤ 0）。 -->
+        <button
+          type="button"
+          class="btn"
+          :class="{ 'btn--primary': state.discountOnly }"
+          @click="toggleDiscountOnly"
+        >
+          只看待补折扣
+        </button>
       </div>
 
+      <p v-if="state.notice" class="notice notice--warn">{{ state.notice }}</p>
       <div v-if="state.error" class="panel__body">
         <p class="notice notice--error">{{ state.error }}</p>
       </div>
@@ -454,14 +570,15 @@ onMounted(() => {
               <td>
                 <span class="cell-strong">{{ row.name }}</span>
                 <span class="cell-sub">{{ shortId(row.id) }}</span>
+                <span v-if="row.discount_pending" class="tag-pending-discount">待补折扣</span>
               </td>
               <td class="num">
                 {{ row.pending_order_count }} 笔
-                <span class="cell-sub">¥ {{ row.pending_order_amount }}</span>
+                <span class="cell-sub">$ {{ row.pending_order_amount }}</span>
               </td>
-              <td class="num">¥ {{ row.wallet_balance }}</td>
+              <td class="num">$ {{ row.wallet_balance }}</td>
               <td class="num">
-                ¥ {{ row.deposit_balance }}
+                $ {{ row.deposit_balance }}
                 <span v-if="row.deposit_enabled" class="cell-sub">
                   应缴 {{ row.deposit_required }}
                 </span>
@@ -624,11 +741,11 @@ onMounted(() => {
           </div>
           <div>
             <dt>钱包余额</dt>
-            <dd>¥ {{ detail.wallet_balance }}</dd>
+            <dd>$ {{ detail.wallet_balance }}</dd>
           </div>
           <div>
             <dt>保证金余额</dt>
-            <dd>¥ {{ detail.deposit_balance }}</dd>
+            <dd>$ {{ detail.deposit_balance }}</dd>
           </div>
           <div>
             <dt>应缴保证金</dt>
@@ -650,6 +767,13 @@ onMounted(() => {
             <dt>活动商品折扣（成本价减免）</dt>
             <dd>
               {{ detail.activity_discount_rate ? `${detail.activity_discount_rate}%` : '未设置' }}
+            </dd>
+          </div>
+          <div v-if="detail.discount_pending">
+            <dt>折扣补录</dt>
+            <dd>
+              <span class="tag-pending-discount">待补折扣</span>
+              请点【编辑】补录折扣后再上架新商品（在售商品不受影响）。
             </dd>
           </div>
           <div>
@@ -674,7 +798,7 @@ onMounted(() => {
           </div>
           <div>
             <dt>待发货订单</dt>
-            <dd>{{ detail.pending_order_count }} 笔 / ¥ {{ detail.pending_order_amount }}</dd>
+            <dd>{{ detail.pending_order_count }} 笔 / $ {{ detail.pending_order_amount }}</dd>
           </div>
           <div v-if="detail.suspend_reason">
             <dt>封店原因</dt>
@@ -745,6 +869,15 @@ onMounted(() => {
           <label for="ban-days">未发货封店天数</label>
           <input id="ban-days" v-model="form.ban_after_days" type="number" min="1" step="1" />
         </div>
+        <!-- 文档 04 M05：审核通过必须同时补齐折扣（必填、0 < 值 ≤ 100）。 -->
+        <DiscountRateFields
+          v-if="form.approved"
+          v-model:discount="form.discount_rate"
+          v-model:activity="form.activity_discount_rate"
+          id-prefix="merchant-review"
+          :discount-error="form.discountError"
+          :activity-error="form.activityError"
+        />
       </div>
 
       <div v-else-if="modal.kind === 'edit'" class="form-grid">
@@ -774,33 +907,13 @@ onMounted(() => {
             >存在待处理订单且下单时间超过该天数时自动封店；这是唯一的自动封店规则。</span
           >
         </div>
-        <div class="field">
-          <label for="merchant-discount">折扣设置（%，成本价减免）</label>
-          <input
-            id="merchant-discount"
-            v-model="form.discount_rate"
-            type="number"
-            step="0.01"
-            min="0"
-          />
-          <span class="field__hint"
-            >平台给商家的进货折扣：成本价 = 零售价 × (1 − 折扣%)，顾客价（零售价）不变。<br />
-            例：零售 3599、折扣 20% → 3599 × 80% = 2879.20；留空 = 减免 0% → 成本价 = 零售价。</span
-          >
-        </div>
-        <div class="field">
-          <label for="merchant-activity-discount">活动商品折扣（%，成本价减免）</label>
-          <input
-            id="merchant-activity-discount"
-            v-model="form.activity_discount_rate"
-            type="number"
-            step="0.01"
-            min="0"
-          />
-          <span class="field__hint"
-            >仅对活动商品生效，优先于普通折扣，同样以零售价为基数减免；不做区间校验，设多少按多少算。</span
-          >
-        </div>
+        <DiscountRateFields
+          v-model:discount="form.discount_rate"
+          v-model:activity="form.activity_discount_rate"
+          id-prefix="merchant"
+          :discount-error="form.discountError"
+          :activity-error="form.activityError"
+        />
       </div>
 
       <div v-else-if="modal.kind === 'credit'" class="form-grid">
@@ -971,6 +1084,15 @@ onMounted(() => {
             step="1"
           />
         </div>
+        <!-- 文档 04 M05：审核通过必须填两个折扣（必填、0 < 值 ≤ 100，默认空）。 -->
+        <DiscountRateFields
+          v-if="appForm.approved"
+          v-model:discount="appForm.discount_rate"
+          v-model:activity="appForm.activity_discount_rate"
+          id-prefix="app-review"
+          :discount-error="appForm.discountError"
+          :activity-error="appForm.activityError"
+        />
         <div v-if="!appForm.approved" class="field">
           <label for="app-reject-reason">驳回原因（必填）</label>
           <input id="app-reject-reason" v-model="appForm.reason" type="text" maxlength="255" />
@@ -979,6 +1101,17 @@ onMounted(() => {
           通过后将自动开店：买家邮箱即为商家端账号（密码同买家账号）；需保证金时店铺进入「待缴保证金」。
         </p>
       </div>
+    </AppModal>
+
+    <AppModal
+      v-if="depositConfirm.open"
+      title="确认保证金设置"
+      confirm-text="确认并提交审核"
+      @cancel="depositConfirm.open = false"
+      @confirm="confirmDeposit"
+    >
+      <p class="deposit-confirm-text">{{ depositConfirmText }}</p>
+      <p class="field__hint">取消将停留在审核表单，不会提交。</p>
     </AppModal>
 
     <AppModal
@@ -1016,6 +1149,27 @@ onMounted(() => {
   color: #a05a00;
   font-size: 12px;
   font-weight: 600;
+}
+
+/* 文档 04 M05：存量商家未补录折扣的标记（与待审计数同一个琥珀色系）。 */
+.tag-pending-discount {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: 9px;
+  background: #fff4e5;
+  color: #a05a00;
+  font-size: 11px;
+  font-weight: 600;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+
+.deposit-confirm-text {
+  margin: 0 0 8px;
+  font-size: 14px;
+  font-weight: 600;
+  color: #33455e;
 }
 
 /* 入驻申请审核：字段表格 + 图片 */

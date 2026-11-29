@@ -1,4 +1,5 @@
 import hashlib
+from decimal import Decimal, InvalidOperation
 
 from django.db import IntegrityError, transaction
 from django.utils import timezone
@@ -8,6 +9,11 @@ from merchants.models import Merchant, MerchantMembership, MerchantSourceMapping
 
 IMPORT_FALLBACK_SLUG = "joybuy-self-operated-import"
 IMPORT_FALLBACK_NAME = "Joybuy自营"
+
+# 成本价减免百分比的上限（含）：文档 04 M05 v1.1「0 < 折扣 ≤ 100」。
+# 折扣 100 → 成本价 0（遗留 6 待评审），本组按文档口径实现，不收窄到 99.99。
+DISCOUNT_RATE_MAX = Decimal("100")
+DISCOUNT_RATE_QUANTUM = Decimal("0.01")
 
 
 def get_import_fallback_merchant() -> Merchant:
@@ -153,6 +159,46 @@ class MerchantAdminError(Exception):
         super().__init__(message)
 
 
+def parse_discount_rate(raw, *, label: str = "折扣") -> Decimal:
+    """成本价减免百分比的唯一校验口径（文档 04 M05 v1.1）。
+
+    必填且 **0 < 值 ≤ 100**，允许两位小数；留空 / 0 / 负数 / 超 100 一律拒绝。
+    入驻审核（MerchantApplication 审批、商家列表审核）与「编辑商家」都调用本函数，
+    不允许出现第二套解释。数据库字段仍是 nullable（只允许存量 NULL 存在），
+    业务录入侧不再写 NULL。
+    """
+
+    if raw is None or str(raw).strip() == "":
+        raise MerchantAdminError("DISCOUNT_REQUIRED", f"{label}不能为空。")
+    try:
+        value = Decimal(str(raw).strip())
+    except (InvalidOperation, TypeError, ValueError) as exc:
+        raise MerchantAdminError("DISCOUNT_INVALID", f"{label}必须是数字。") from exc
+    if not value.is_finite():
+        raise MerchantAdminError("DISCOUNT_INVALID", f"{label}必须是数字。")
+    if value.as_tuple().exponent < -2:
+        raise MerchantAdminError("DISCOUNT_PRECISION", f"{label}最多保留两位小数。")
+    if value <= 0:
+        raise MerchantAdminError("DISCOUNT_NOT_POSITIVE", f"{label}必须大于 0。")
+    if value > DISCOUNT_RATE_MAX:
+        raise MerchantAdminError("DISCOUNT_OUT_OF_RANGE", f"{label}取值范围为 0 < {label} ≤ 100。")
+    return value.quantize(DISCOUNT_RATE_QUANTUM)
+
+
+def discount_missing(merchant: Merchant) -> bool:
+    """是否存在「待补折扣」：任一折扣为 NULL（存量）或 ≤ 0。
+
+    这样的商家不允许新增上架（见 merchant_ops.listing_services），管理端商家
+    列表标【待补折扣】并支持筛选；在售商品保持不动。
+    """
+
+    for field in ("discount_rate", "activity_discount_rate"):
+        value = getattr(merchant, field)
+        if value is None or Decimal(str(value)) <= 0:
+            return True
+    return False
+
+
 def generate_referral_code() -> str:
     import secrets
 
@@ -248,8 +294,15 @@ def review_admission(
     require_deposit: bool = False,
     deposit_required=None,
     ban_after_days: int = 4,
+    discount_rate=None,
+    activity_discount_rate=None,
 ) -> Merchant:
-    """入驻审核。保证金启用/免缴在首次审核通过后永久锁定。"""
+    """入驻审核。保证金启用/免缴在首次审核通过后永久锁定。
+
+    ``discount_rate`` / ``activity_discount_rate`` 必须是已通过
+    ``parse_discount_rate`` 校验的减免百分比（0 < 值 ≤ 100），审核通过时随
+    入驻结论一起落库——审核表单必填，不允许再写出 NULL。
+    """
 
     with transaction.atomic():
         locked = Merchant.objects.select_for_update().get(pk=merchant.pk)
@@ -275,6 +328,10 @@ def review_admission(
             )
             return locked
 
+        # 审核通过必须同时有折扣（M05）：数据库仍 nullable，但业务录入侧关闭 NULL。
+        rate = parse_discount_rate(discount_rate, label="折扣")
+        activity_rate = parse_discount_rate(activity_discount_rate, label="活动商品折扣")
+
         if require_deposit:
             amount = deposit_required
             if amount is None or amount <= 0:
@@ -296,6 +353,8 @@ def review_admission(
         locked.admission_approved = True
         locked.admission_reviewed_at = timezone.now()
         locked.ban_after_days = ban_after_days
+        locked.discount_rate = rate
+        locked.activity_discount_rate = activity_rate
         locked.save(
             update_fields=[
                 "deposit_enabled",
@@ -306,6 +365,8 @@ def review_admission(
                 "admission_approved",
                 "admission_reviewed_at",
                 "ban_after_days",
+                "discount_rate",
+                "activity_discount_rate",
                 "updated_at",
             ]
         )
@@ -456,20 +517,68 @@ def add_exposure(merchant: Merchant, *, count: int) -> Merchant:
         return locked
 
 
-def auto_suspend_overdue_merchants(*, now=None) -> list:
-    """唯一的自动封店规则（WP-42 文档 M02 §6 / 管理端 §2）。
+AUTO_SUSPEND_REASON = "订单未处理超过设定天数，系统自动封店"
 
-    判定口径：接单中（ACTIVE）商家存在【待处理】商家子单，且该子单
-    下单时间距当前超过该店设置的【订单未处理自动封店天数】→ 自动封店。
-    父单已取消（``Order.Status.CANCELED``）的子单不算商家超时——买家侧已无
-    取消入口、历史未付款单统一转取消，若仍计入会误封商家（与商家端订单列表/
-    待处理/管理端封店预检同口径）。
-    ``ban_after_days`` 为空的商家不参与自动封店。信誉分清零不触发本逻辑。
+
+def suspend_merchant_if_overdue(
+    merchant: Merchant, *, now=None, reason: str = ""
+) -> Merchant | None:
+    """对单个商家执行一次「未处理订单超时」自动封店判定（幂等）。
+
+    判定口径（唯一副本，定时任务与「改天数即时生效」共用）：
+    接单中（ACTIVE）+ 设置了 ``ban_after_days``，且存在【待处理】商家子单
+    下单时间距当前 ≥ 该天数 → 封店。父单已取消（``Order.Status.CANCELED``）
+    的子单不算商家超时（买家侧已无取消入口、历史未付款单统一转取消）。
+    ``ban_after_days`` 为空不参与。已封店 / 其它状态直接返回 None，
+    不重复计数、也不存在任何「封店→恢复」路径。
+
+    返回被封店的商家实例；未命中返回 None。
     """
 
     from datetime import timedelta
 
     from orders.models import MerchantOrder, Order
+
+    now = now or timezone.now()
+    days = merchant.ban_after_days
+    if days is None or merchant.onboarding_status != Merchant.OnboardingStatus.ACTIVE:
+        return None
+    cutoff = now - timedelta(days=days)
+    overdue = (
+        MerchantOrder.objects.filter(
+            merchant=merchant,
+            status=MerchantOrder.Status.PENDING,
+            created_at__lt=cutoff,
+        )
+        # 取消父单不算商家超时（2026-11-29）。
+        .exclude(order__status=Order.Status.CANCELED)
+        .exists()
+    )
+    if not overdue:
+        return None
+    # select_for_update 必须在事务里（autocommit 下会抛 TransactionManagementError，
+    # 历史上的惰性清扫就是这样被 try/except 吞掉的）。
+    with transaction.atomic():
+        locked = Merchant.objects.select_for_update().get(pk=merchant.pk)
+        if locked.onboarding_status != Merchant.OnboardingStatus.ACTIVE:
+            return None
+        locked.onboarding_status = Merchant.OnboardingStatus.SUSPENDED
+        locked.suspended_at = now
+        locked.suspend_reason = reason or AUTO_SUSPEND_REASON
+        locked.save(
+            update_fields=["onboarding_status", "suspended_at", "suspend_reason", "updated_at"]
+        )
+        return locked
+
+
+def auto_suspend_overdue_merchants(*, now=None) -> list:
+    """唯一的自动封店规则（WP-42 文档 M02 §6 / 管理端 §2）。
+
+    对全部接单中且设置了封店天数的商家逐个调用
+    ``suspend_merchant_if_overdue``，返回本轮真正被封店的商家列表
+    （已封店的不重复计数）。``ban_after_days`` 为空的商家不参与。
+    信誉分清零不触发本逻辑；本函数只封店、不解封。
+    """
 
     now = now or timezone.now()
     suspended = []
@@ -478,27 +587,7 @@ def auto_suspend_overdue_merchants(*, now=None) -> list:
         ban_after_days__isnull=False,
     )
     for merchant in merchants:
-        cutoff = now - timedelta(days=merchant.ban_after_days)
-        overdue = (
-            MerchantOrder.objects.filter(
-                merchant=merchant,
-                status=MerchantOrder.Status.PENDING,
-                created_at__lt=cutoff,
-            )
-            # 取消父单不算商家超时（2026-11-29）。
-            .exclude(order__status=Order.Status.CANCELED)
-            .exists()
-        )
-        if not overdue:
-            continue
-        locked = Merchant.objects.select_for_update().get(pk=merchant.pk)
-        if locked.onboarding_status != Merchant.OnboardingStatus.ACTIVE:
-            continue
-        locked.onboarding_status = Merchant.OnboardingStatus.SUSPENDED
-        locked.suspended_at = now
-        locked.suspend_reason = "订单未处理超过设定天数，系统自动封店"
-        locked.save(
-            update_fields=["onboarding_status", "suspended_at", "suspend_reason", "updated_at"]
-        )
-        suspended.append(locked)
+        suspended_merchant = suspend_merchant_if_overdue(merchant, now=now)
+        if suspended_merchant is not None:
+            suspended.append(suspended_merchant)
     return suspended

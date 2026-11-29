@@ -198,9 +198,7 @@ class BuyerMerchantApplicationView(BuyerCsrfAPIView):
                 status_code=400,
             )
 
-        logo_image_url = _validated_media_url(
-            payload.get("logo_image_url"), field="LOGO_IMAGE"
-        )
+        logo_image_url = _validated_media_url(payload.get("logo_image_url"), field="LOGO_IMAGE")
         id_document_image_url = _validated_media_url(
             payload.get("id_document_image_url"), field="ID_DOCUMENT_IMAGE"
         )
@@ -461,6 +459,7 @@ class BuyerMerchantConsoleSessionView(BuyerCsrfAPIView):
 
 APPLICATION_STATUS_FILTERS = {"PENDING", "APPROVED", "REJECTED"}
 
+
 def _filtered_applications(request):
     queryset = MerchantApplication.objects.select_related(
         "buyer", "merchant", "reviewed_by"
@@ -469,6 +468,27 @@ def _filtered_applications(request):
     if status and status != "ALL" and status in APPLICATION_STATUS_FILTERS:
         queryset = queryset.filter(status=status)
     return queryset
+
+
+class AdminMerchantApplicationsCountView(OpsAPIView):
+    """入驻申请待审计数（文档 04 M04）：侧边导航徽标的轻量 COUNT 端点。
+
+    只数 ``PENDING``（不含驳回重申的历史记录、不含已处理），只返回一个数字，
+    不加载列表；权限与列表接口一致（商户管理 / 查看）。
+    """
+
+    permission_classes = [StaffRbacPermission]
+    required_permissions = ["merchants.manage"]
+    view_permissions = ["merchants.view"]
+
+    def get(self, request):
+        return Response(
+            {
+                "pending": MerchantApplication.objects.filter(
+                    status=MerchantApplication.Status.PENDING
+                ).count()
+            }
+        )
 
 
 class AdminMerchantApplicationsView(OpsAPIView):
@@ -597,6 +617,10 @@ class AdminMerchantApplicationActionsView(OpsAPIView):
         ban_after_days = parse_positive_int(
             payload.get("ban_after_days", 4), field="未发货封店天数"
         )
+        # 文档 04 M05 v1.1：审核通过必须同时补齐两个折扣（必填、0 < 值 ≤ 100）。
+        # 原始值交给 review_admission 用 merchants.services.parse_discount_rate 统一校验。
+        discount_rate = payload.get("discount_rate")
+        activity_discount_rate = payload.get("activity_discount_rate")
 
         # ① 开店（含推荐返佣绑定 + 申请店铺logo 回填 Merchant.avatar_url）；
         # ②打通商家端账号；③店主 membership；④既有入驻状态机；
@@ -657,6 +681,8 @@ class AdminMerchantApplicationActionsView(OpsAPIView):
             require_deposit=require_deposit,
             deposit_required=deposit_amount,
             ban_after_days=ban_after_days,
+            discount_rate=discount_rate,
+            activity_discount_rate=activity_discount_rate,
         )
 
         application.status = MerchantApplication.Status.APPROVED
@@ -687,6 +713,8 @@ class AdminMerchantApplicationActionsView(OpsAPIView):
                 "status": MerchantApplication.Status.APPROVED,
                 "merchant_id": str(merchant.public_id),
                 "staff_account_created": staff_created,
+                "discount_rate": str(merchant.discount_rate),
+                "activity_discount_rate": str(merchant.activity_discount_rate),
             },
         )
         return {

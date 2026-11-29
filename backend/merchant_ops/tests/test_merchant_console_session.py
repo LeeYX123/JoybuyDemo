@@ -65,9 +65,7 @@ class MerchantConsoleSessionTests(TestCase):
 
     def _submit(self, buyer, shop_name="控制台测试店"):
         self._login_buyer(buyer)
-        return self._post_json(
-            "/api/v1/account/merchant-application", {"shop_name": shop_name}
-        )
+        return self._post_json("/api/v1/account/merchant-application", {"shop_name": shop_name})
 
     def _approve(self, buyer):
         self._login_admin()
@@ -79,6 +77,9 @@ class MerchantConsoleSessionTests(TestCase):
                 "action": "approve",
                 "require_deposit": False,
                 "ban_after_days": 4,
+                # 文档 04 M05 v1.1：审核通过必须补齐两个折扣。
+                "discount_rate": "20",
+                "activity_discount_rate": "20",
             },
         )
         self.assertEqual(response.status_code, 200)
@@ -86,9 +87,7 @@ class MerchantConsoleSessionTests(TestCase):
 
     def _switch(self, payload=None, **extra):
         extra.setdefault("HTTP_ORIGIN", "http://localhost:3000")
-        return self._post_json(
-            "/api/v1/account/merchant-console-session", payload or {}, **extra
-        )
+        return self._post_json("/api/v1/account/merchant-console-session", payload or {}, **extra)
 
     # ------------------------------------------------------------------
     # 鉴权 / 状态

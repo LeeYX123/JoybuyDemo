@@ -9,7 +9,19 @@ import uuid
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Count, F, Func, IntegerField, Max, Min, Prefetch, Q, Value
+from django.db.models import (
+    Case,
+    Count,
+    F,
+    Func,
+    IntegerField,
+    Max,
+    Min,
+    Prefetch,
+    Q,
+    Value,
+    When,
+)
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 from rest_framework.response import Response
@@ -58,6 +70,10 @@ def _category_payload(category: LocalCategory | None) -> dict | None:
 
 # 规格标签截断长度：列表一行放得下的上限（含省略号）。
 SKU_SPEC_LABEL_MAX_LEN = 120
+
+# 文档 04 M10：商品池「未分类」筛选的保留值（不是 UUID、也不是类目 slug）。
+# 口径唯一：SPU 主类目（``Spu.local_category``，即平台类目树节点）为空。
+POOL_CATEGORY_UNCATEGORIZED = "__uncategorized__"
 
 
 def _sku_spec_label(specification) -> str:
@@ -327,7 +343,8 @@ class _PoolRowQueryset:
         return self._sku_rows.count() + self._orphan_rows.count()
 
     def __getitem__(self, key):
-        return list(self._union.order_by("-row_spu_pk", "row_sku_pk")[key])
+        # row_no_category: 0=有主类目、1=未分类 → 未分类整体排到最后（M10）。
+        return list(self._union.order_by("row_no_category", "-row_spu_pk", "row_sku_pk")[key])
 
 
 class AdminProductPoolView(OpsAPIView):
@@ -370,7 +387,7 @@ class AdminProductPoolView(OpsAPIView):
     pool_status_platform_removed = "PLATFORM_REMOVED"
     pool_status_unlisted = "UNLISTED"
 
-    row_fields = ("row_sku_pk", "row_spu_pk")
+    row_fields = ("row_sku_pk", "row_spu_pk", "row_no_category")
 
     def _apply_pool_filters(self, queryset, request, *, sku_level: bool):
         """q / category / status / activity 四种筛选，规格行与占位行同口径。
@@ -399,7 +416,10 @@ class AdminProductPoolView(OpsAPIView):
             queryset = queryset.filter(condition)
 
         category = (request.query_params.get("category") or "").strip()
-        if category:
+        if category == POOL_CATEGORY_UNCATEGORIZED:
+            # 文档 04 M10：未分类 = SPU 主类目（平台类目树节点）为空。
+            queryset = queryset.filter(**{f"{prefix}local_category__isnull": True})
+        elif category:
             # 按整棵子树匹配：管理端筛选只展示父类目，而商品大量挂在二级类目上，
             # 只按父类目精确匹配会漏掉子类目商品。
             node = (
@@ -419,11 +439,18 @@ class AdminProductPoolView(OpsAPIView):
         return queryset
 
     def _row_queryset(self, request):
+        # 文档 04 M10：默认排序把「未分类」整体排到最后（有类目的在前），
+        # 两个来源都带同一个排序键，外层 UNION 才能统一 ORDER BY。
         sku_rows = (
             self._apply_pool_filters(Sku.objects.all(), request, sku_level=True)
             .annotate(
                 row_sku_pk=F("id"),
                 row_spu_pk=F("spu_id"),
+                row_no_category=Case(
+                    When(spu__local_category__isnull=True, then=Value(1)),
+                    default=Value(0),
+                    output_field=IntegerField(),
+                ),
             )
             .values(*self.row_fields)
             .order_by()
@@ -435,14 +462,20 @@ class AdminProductPoolView(OpsAPIView):
             .annotate(
                 row_sku_pk=Value(None, output_field=IntegerField()),
                 row_spu_pk=F("id"),
+                row_no_category=Case(
+                    When(local_category__isnull=True, then=Value(1)),
+                    default=Value(0),
+                    output_field=IntegerField(),
+                ),
             )
             .values(*self.row_fields)
             .order_by()
         )
         # all=True → UNION ALL，规格行与占位行互不重复，MySQL 无需去重排序。
-        # 排序按 SPU 主键倒序（= 最近导入的商品在前，与旧版 -created_at 等价，
-        # 爬虫导入时两列同序），同商品内按规格主键。走主键索引比跨表按
-        # spu.created_at 排序快约 1.7 倍（dev: 35ms vs 60ms）。
+        # 排序：未分类标记升序（0 有类目 → 1 未分类）→ SPU 主键倒序（= 最近导入
+        # 的商品在前，与旧版 -created_at 等价，爬虫导入时两列同序）→ 规格主键。
+        # 同 SPU 的所有行共享 (row_no_category, row_spu_pk)，仍连续成块，
+        # 前端按 SPU 合并单元格不受影响；未分类只在末页出现且内部同样按时间倒序。
         union = sku_rows.union(orphan_spu_rows, all=True)
         return _PoolRowQueryset(sku_rows, orphan_spu_rows, union)
 
@@ -844,6 +877,7 @@ def _activate_offers_on_publish(spu) -> int:
 
     from merchant_ops.services import compute_listing_cost
     from merchants.models import Merchant
+    from merchants.services import discount_missing
 
     has_active = Offer.objects.filter(sku__spu=spu, status=Offer.Status.ACTIVE).exists()
     candidates = [
@@ -858,9 +892,20 @@ def _activate_offers_on_publish(spu) -> int:
         for offer in candidates
         if offer.merchant.onboarding_status == Merchant.OnboardingStatus.ACTIVE
     ]
+    # 文档 04 M05：未补录折扣（NULL / ≤ 0）的商家不允许新增上架（平台发布同商家
+    # 也拦），在售商品保持不动；命中时跳过该商家的报价，不影响同商品的其它商家。
+    discount_blocked = [offer for offer in candidates if discount_missing(offer.merchant)]
+    if discount_blocked:
+        candidates = [offer for offer in candidates if not discount_missing(offer.merchant)]
     if not candidates:
         if has_active:
             return 0
+        if discount_blocked:
+            raise StaffApiError(
+                business_code="MERCHANT_DISCOUNT_REQUIRED",
+                message="该商家尚未补录折扣，请先在编辑商家页补充折扣后再上架。",
+                status_code=400,
+            )
         raise StaffApiError(
             business_code="PRODUCT_OFFER_MISSING",
             message="该商品没有可上架的商家报价（报价未激活或商家已停止接单），无法在购物端上架。",
@@ -983,6 +1028,7 @@ def _activate_sku_offers_on_publish(sku) -> tuple[int, int]:
 
     from merchant_ops.services import compute_listing_cost
     from merchants.models import Merchant
+    from merchants.services import discount_missing
 
     spu = sku.spu
     candidates = [
@@ -996,6 +1042,10 @@ def _activate_sku_offers_on_publish(sku) -> tuple[int, int]:
         for offer in candidates
         if offer.merchant.onboarding_status == Merchant.OnboardingStatus.ACTIVE
     ]
+    # 文档 04 M05：未补录折扣的商家不新增上架（计入跳过数，不误伤其它商家）。
+    blocked = [offer for offer in eligible if discount_missing(offer.merchant)]
+    if blocked:
+        eligible = [offer for offer in eligible if not discount_missing(offer.merchant)]
     if not eligible:
         return 0, len(candidates)
     if spu.retail_price is None:

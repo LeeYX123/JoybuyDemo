@@ -17,6 +17,8 @@ from accounts_staff.api_exceptions import StaffApiError
 from audit.services import record_audit
 from catalog.models import Spu
 from merchant_ops.services import compute_listing_cost
+from merchants.models import Merchant
+from merchants.services import discount_missing
 from offers.models import Market, Offer
 
 DEFAULT_MARKET_CODE = "GB"
@@ -51,6 +53,15 @@ def list_spu_for_merchant(merchant, spu, *, request=None, actor=None, market=Non
     审计日志只在传了 ``request`` 与 ``actor`` 时写：脚本/内部调用不需要伪造请求。
     """
 
+    if merchant.onboarding_status == Merchant.OnboardingStatus.SUSPENDED:
+        # 文档 04 M06：封店后可继续发货，但新增上架 / 批量上架 / 商品池 publish
+        # 一律拒绝。已在售商品保持不动（不强制下架）。
+        raise StaffApiError(
+            business_code="MERCHANT_SUSPENDED",
+            message="店铺已封店，请联系平台。",
+            status_code=400,
+        )
+
     if not merchant.can_operate:
         # 迭代02：未缴保证金给出明确提示，卡在上架流程直到缴纳完成。
         if merchant.deposit_enabled and not merchant.deposit_initial_paid:
@@ -65,10 +76,28 @@ def list_spu_for_merchant(merchant, spu, *, request=None, actor=None, market=Non
             status_code=400,
         )
 
+    # 文档 04 M05：存量折扣为 NULL（或 ≤ 0）的商家先补录折扣才允许新增上架。
+    # 只拦新增上架，在售商品不动；补录入口 = 管理端「商家管理 → 编辑商家」。
+    if discount_missing(merchant):
+        raise StaffApiError(
+            business_code="MERCHANT_DISCOUNT_REQUIRED",
+            message="该商家尚未补录折扣，请先在编辑商家页补充折扣后再上架。",
+            status_code=400,
+        )
+
     if spu.status != Spu.Status.ACTIVE:
         raise StaffApiError(
             business_code="PRODUCT_NOT_AVAILABLE",
             message="该商品已下架，不能上架到店铺。",
+            status_code=400,
+        )
+    # S09 + S12（2026-11-29）：未分类商品不能在商家端上架（前端已过滤，这里兜底拦截）。
+    # 类目唯一来源是 `Spu.merchant_category`（平台类目树根），空值即未分类，
+    # 不允许「映射不到就归到默认类目」的隐式兜底。
+    if not (spu.merchant_category or "").strip():
+        raise StaffApiError(
+            business_code="PRODUCT_UNCATEGORIZED",
+            message="该商品尚未归类，暂不能上架，请联系平台客服处理。",
             status_code=400,
         )
     if spu.retail_price is None:

@@ -51,6 +51,8 @@ class MerchantModuleTestBase(TestCase):
         self.staff.set_password("Seller#2026pass")
         self.staff.save()
 
+        # 文档 04 M05：上架要求折扣非空且 > 0。这里用 0.01% 的极小折扣，
+        # 经 ceil 到分后与无折扣同值，既有成本断言（成本 = 零售价）不受影响。
         self.shop = Merchant.objects.create(
             slug="module-shop",
             display_name="模块测试店",
@@ -58,6 +60,8 @@ class MerchantModuleTestBase(TestCase):
             admission_approved=True,
             deposit_initial_paid=True,
             referral_code="MMOD0001",
+            discount_rate=Decimal("0.01"),
+            activity_discount_rate=Decimal("0.01"),
         )
         MerchantMembership.objects.create(
             merchant=self.shop, staff=self.staff, role=self.owner_role, status="ACTIVE"
@@ -69,6 +73,8 @@ class MerchantModuleTestBase(TestCase):
             admission_approved=True,
             deposit_initial_paid=True,
             referral_code="MOTHER001",
+            discount_rate=Decimal("0.01"),
+            activity_discount_rate=Decimal("0.01"),
         )
         self.category = LocalCategory.objects.create(
             name="Kitchen", name_en="Kitchen", name_zh="厨房", slug="kitchen", path="kitchen"

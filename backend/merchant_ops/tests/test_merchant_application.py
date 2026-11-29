@@ -125,6 +125,9 @@ class MerchantApplicationFlowTests(TestCase):
             "action": "approve",
             "require_deposit": False,
             "ban_after_days": 4,
+            # 文档 04 M05 v1.1：审核通过必须同时补齐两个折扣（0 < 值 ≤ 100）。
+            "discount_rate": "20",
+            "activity_discount_rate": "30",
         }
         payload.update(overrides)
         return self._post_json("/api/v1/admin/merchant-applications/actions", payload)
@@ -220,9 +223,7 @@ class MerchantApplicationFlowTests(TestCase):
         for value in ("PASSPORT", "DRIVER_LICENSE", "id_card"):
             response = self._submit(buyer, id_document_type=value)
             self.assertEqual(response.status_code, 201, value)
-            self.assertEqual(
-                response.json()["application"]["id_document_type"], value.upper()
-            )
+            self.assertEqual(response.json()["application"]["id_document_type"], value.upper())
             MerchantApplication.objects.get(buyer=buyer).delete()
         response = self._submit(buyer, id_document_type="STUDENT_CARD")
         self.assertEqual(response.status_code, 400)

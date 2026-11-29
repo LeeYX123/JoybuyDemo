@@ -1,7 +1,5 @@
 """A02 商家管理：入驻审核、资金与信誉调整、封店解封。"""
 
-from decimal import Decimal, InvalidOperation
-
 from django.db.models import Count, Q, Sum
 from django.utils import timezone
 from rest_framework.response import Response
@@ -25,8 +23,11 @@ from merchants.services import (
     add_followers,
     create_merchant,
     deduct_credit,
+    discount_missing,
+    parse_discount_rate,
     review_admission,
     set_merchant_suspension,
+    suspend_merchant_if_overdue,
     update_merchant_profile,
 )
 from orders.models import MerchantOrder, Order
@@ -72,6 +73,8 @@ def _merchant_payload(merchant: Merchant, *, pending=None) -> dict:
         "activity_discount_rate": money_str(merchant.activity_discount_rate)
         if merchant.activity_discount_rate is not None
         else None,
+        # 文档 04 M05：任一折扣未补录（NULL / ≤ 0）→ 列表标【待补折扣】。
+        "discount_pending": discount_missing(merchant),
         "suspend_reason": merchant.suspend_reason,
         "followers": merchant.followers,
         "follow_delta": merchant.follow_delta,
@@ -154,8 +157,7 @@ def _pending_aggregate(merchant_ids) -> dict:
     )
     # 迭代02：待发货总金额 = 这些订单的成本价合计（不是零售成交额）。
     return {
-        row["merchant_id"]: {"count": row["count"], "amount": row["amount"] or 0}
-        for row in rows
+        row["merchant_id"]: {"count": row["count"], "amount": row["amount"] or 0} for row in rows
     }
 
 
@@ -166,6 +168,14 @@ def _filtered_queryset(request):
     status = (request.query_params.get("status") or "").strip().upper()
     if status and status != "ALL" and status in STATUS_TABS:
         queryset = queryset.filter(onboarding_status=status)
+    # 文档 04 M05：discount=missing → 只看未补录折扣（NULL / ≤ 0）的商家。
+    if (request.query_params.get("discount") or "").strip().lower() == "missing":
+        queryset = queryset.filter(
+            Q(discount_rate__isnull=True)
+            | Q(activity_discount_rate__isnull=True)
+            | Q(discount_rate__lte=0)
+            | Q(activity_discount_rate__lte=0)
+        )
     query = (request.query_params.get("q") or "").strip()
     if query:
         condition = Q(display_name__icontains=query) | Q(slug__icontains=query)
@@ -292,59 +302,48 @@ class AdminMerchantDetailView(OpsAPIView):
             )
             merchant.refresh_from_db()
 
+        auto_suspended = False
+        suspended_count = 0
         if payload.get("ban_after_days") not in (None, ""):
             days = parse_positive_int(payload["ban_after_days"], field="未发货封店天数")
             confirm_suspend = bool(payload.get("confirm_suspend"))
             # 迭代02：把天数改小且该店存在超过新天数的未处理订单时，
-            # 必须带 confirm_suspend=true 二次确认；确认后立即封店。
+            # 必须带 confirm_suspend=true 二次确认（前端预检弹框）。
             shrank = merchant.ban_after_days is None or days < merchant.ban_after_days
-            if shrank:
-                overdue_info = _overdue_pending_info(merchant, days)
-                if overdue_info["overdue"] and not confirm_suspend:
-                    from accounts_staff.api_exceptions import StaffApiError
+            overdue_info = _overdue_pending_info(merchant, days)
+            if shrank and overdue_info["overdue"] and not confirm_suspend:
+                from accounts_staff.api_exceptions import StaffApiError
 
-                    error = StaffApiError(
-                        business_code="BAN_CONFIRM_REQUIRED",
-                        message="该店铺有超过设定天数未处理的订单，需要二次确认。",
-                        status_code=409,
-                    )
-                    error.overdue_info = overdue_info
-                    raise error
+                error = StaffApiError(
+                    business_code="BAN_CONFIRM_REQUIRED",
+                    message="该店铺有超过设定天数未处理的订单，需要二次确认。",
+                    status_code=409,
+                )
+                error.overdue_info = overdue_info
+                raise error
             merchant.ban_after_days = days
             merchant.save(update_fields=["ban_after_days", "updated_at"])
-            if shrank and confirm_suspend and overdue_info["overdue"]:
-                if merchant.onboarding_status == Merchant.OnboardingStatus.ACTIVE:
-                    from merchants.services import set_merchant_suspension
+            # 文档 04 M06-1：保存天数即同步触发一次自动封店判定（不等定时任务）。
+            # 与 run_order_sweeps 共用 suspend_merchant_if_overdue，命中即当场封店；
+            # 已封店/未命中返回 None（幂等，不重复计数）。
+            suspended_merchant = suspend_merchant_if_overdue(merchant)
+            if suspended_merchant is not None:
+                merchant = suspended_merchant
+                auto_suspended = True
+                suspended_count = 1
 
-                    merchant = set_merchant_suspension(
-                        merchant,
-                        suspended=True,
-                        reason="订单未处理超过设定天数，调整自动封店天数后立即封店",
-                    )
-
-        # 折扣设置（WP-42 文档管理端 §1）：按商家统一设置，百分数（减免百分比）。
-        # 2026-11-10 最终口径：成本价 = 零售价 × (1 - 折扣%)，向上取整到分；
-        # 未设置折扣视为减免 0%（成本价 = 零售价）。取代 2026-11-08 的
-        # 「平台成本价 × (1 - 折扣%)」口径。文档拍板：不做区间校验、不做默认值兜底。
+        # 折扣设置（WP-42 文档管理端 §1 / 文档 04 M05）：成本价减免百分比。
+        # 2026-11-29 v1.1 口径：必填且 0 < 值 ≤ 100，不再允许留空写回 NULL；
+        # 校验函数与入驻审核共用 merchants.services.parse_discount_rate。
         discount_changed = False
-        for field in ("discount_rate", "activity_discount_rate"):
+        for field, label in (
+            ("discount_rate", "折扣"),
+            ("activity_discount_rate", "活动商品折扣"),
+        ):
             if field not in payload:
                 continue
-            raw = payload.get(field)
-            if raw in (None, ""):
-                setattr(merchant, field, None)
-            else:
-                try:
-                    rate = Decimal(str(raw)).quantize(Decimal("0.01"))
-                except InvalidOperation as exc:
-                    from accounts_staff.api_exceptions import StaffApiError
-
-                    raise StaffApiError(
-                        business_code="DISCOUNT_INVALID",
-                        message=f"{field} 必须是数字（百分数，20 表示成本价减免 20%）。",
-                        status_code=400,
-                    ) from exc
-                setattr(merchant, field, rate)
+            rate = parse_discount_rate(payload.get(field), label=label)
+            setattr(merchant, field, rate)
             discount_changed = True
         repriced_offers = 0
         if discount_changed:
@@ -374,6 +373,9 @@ class AdminMerchantDetailView(OpsAPIView):
         )
         payload_out = _merchant_payload(merchant)
         payload_out["repriced_offers"] = repriced_offers
+        # 文档 04 M06-1：保存封店天数后同步判定的结果（前端提示「已封店 X 家」）。
+        payload_out["auto_suspended"] = auto_suspended
+        payload_out["suspended_count"] = suspended_count
         if wallet_entry is not None:
             payload_out["wallet_entry"] = {
                 "id": str(wallet_entry.public_id),
@@ -415,9 +417,13 @@ class AdminMerchantActionsView(OpsAPIView):
                 if payload.get("deposit_required")
                 else None,
                 ban_after_days=parse_positive_int(
-                    payload.get("ban_after_days", merchant.ban_after_days),
+                    payload.get("ban_after_days") or merchant.ban_after_days or 4,
                     field="未发货封店天数",
                 ),
+                # 文档 04 M05：审核通过必须同时补齐折扣（0 < 值 ≤ 100），
+                # 原始值交给 review_admission 在「已审核锁定」判定之后统一校验。
+                discount_rate=payload.get("discount_rate") if approved else None,
+                activity_discount_rate=payload.get("activity_discount_rate") if approved else None,
             )
             audit_action = (
                 "MERCHANT_ADMISSION_APPROVED" if approved else "MERCHANT_ADMISSION_REJECTED"

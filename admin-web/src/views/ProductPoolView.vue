@@ -11,6 +11,7 @@ import StatusTag from '@/components/StatusTag.vue'
 import { adminWrite } from '@/composables/useAdminApi'
 import { useToast } from '@/composables/useToast'
 import { apiRequest } from '@/lib/api'
+import { formatUsd } from '@/lib/money'
 import { uniqueSpuOptions } from '@/lib/productOptions'
 
 const { notify } = useToast()
@@ -51,6 +52,9 @@ const POOL_STATUS_LABELS = {
 }
 
 const categories = ref([])
+// 文档 04 M10：品类筛选的【未分类】选项。保留值与后端 POOL_CATEGORY_UNCATEGORIZED
+// 一致；口径是 SPU 主类目为空（不是爬取类目映射失败）。
+const UNCATEGORIZED_VALUE = '__uncategorized__'
 // 筛选下拉只展示父类目（二级类目不展示）；后端按子树匹配，选父类目同样能查到子类目商品。
 const parentCategories = computed(() =>
   categories.value
@@ -72,8 +76,8 @@ const detailLoading = ref(false)
 // 详情抽屉里的规格表：一行一个 SKU（含池状态、在售商家数）。
 const detailSkus = ref([])
 
-// 一行一个规格（SKU）。同一 SPU 的行在列表里连续（后端排序 -spu_id, sku_id），
-// 这里把它们合成一组：SPU 级字段（商品/品类/价格/商品状态）合并单元格，
+// 一行一个规格（SKU）。同一 SPU 的行在列表里连续（后端排序：未分类标记 →
+// spu_id 倒序 → sku_id），这里把它们合成一组：SPU 级字段（商品/品类/价格/商品状态）合并单元格，
 // 规格级字段（规格/商家在售数/池状态/操作）逐行展示。
 const tableRows = computed(() => {
   const items = state.items || []
@@ -546,11 +550,12 @@ onMounted(() => {
           v-model="state.q"
           :fetcher="fetchProductFilterOptions"
           placeholder="选择商品（名称 / 商品编号搜索）"
-          :option-meta="(option) => (option.price ? `¥ ${option.price}` : '')"
+          :option-meta="(option) => (option.price ? formatUsd(option.price) : '')"
           @change="load(true)"
         />
         <select v-model="state.category" @change="load(true)">
           <option value="">全部品类</option>
+          <option :value="UNCATEGORIZED_VALUE">未分类</option>
           <option v-for="item in parentCategories" :key="item.id" :value="item.id">
             {{ item.name_zh || item.name_en || item.name }}
           </option>
@@ -628,12 +633,14 @@ onMounted(() => {
                   }}</span>
                 </td>
                 <td v-if="entry.first" :rowspan="entry.span">
-                  {{ categoryLabel(entry.row.category) }}
+                  <!-- 文档 04 M10：未分类商品行给可识别标记，便于运营批量归类。 -->
+                  <span v-if="!entry.row.category" class="tag tag--warn">未分类</span>
+                  <template v-else>{{ categoryLabel(entry.row.category) }}</template>
                 </td>
                 <td v-if="entry.first" :rowspan="entry.span" class="num">
-                  <span>{{ entry.row.price ? `¥ ${entry.row.price}` : '—' }}</span>
+                  <span>{{ entry.row.price ? formatUsd(entry.row.price) : '—' }}</span>
                   <span class="cell-sub">{{
-                    entry.row.cost ? `成本 ¥ ${entry.row.cost}` : '成本 —'
+                    entry.row.cost ? `成本 ${formatUsd(entry.row.cost)}` : '成本 —'
                   }}</span>
                 </td>
                 <td class="num">
@@ -747,11 +754,11 @@ onMounted(() => {
           </div>
           <div>
             <dt>成本价</dt>
-            <dd>{{ detail.cost ? `¥ ${detail.cost}` : '—' }}</dd>
+            <dd>{{ formatUsd(detail.cost) }}</dd>
           </div>
           <div>
             <dt>零售价</dt>
-            <dd>{{ detail.price ? `¥ ${detail.price}` : '—' }}</dd>
+            <dd>{{ formatUsd(detail.price) }}</dd>
           </div>
           <div>
             <dt>商家数</dt>
@@ -997,7 +1004,7 @@ onMounted(() => {
           </select>
         </div>
         <div class="field">
-          <label for="product-price">零售价（元）</label>
+          <label for="product-price">零售价（$）</label>
           <input id="product-price" v-model="editor.price" type="number" min="0.01" step="0.01" />
         </div>
         <div class="field">

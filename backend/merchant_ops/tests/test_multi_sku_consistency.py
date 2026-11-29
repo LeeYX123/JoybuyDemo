@@ -50,6 +50,8 @@ class MultiSkuDataMixin:
         self.category = LocalCategory.objects.create(
             name="Kitchen", name_en="Kitchen", name_zh="厨房", slug="kitchen", path="kitchen"
         )
+        # 文档 04 M05：上架要求折扣非空且 > 0。0.01% 经 ceil 到分后与无折扣同值，
+        # 既有成本断言（成本 = 零售价）不受影响。
         self.merchant = Merchant.objects.create(
             slug="sku-shop-a",
             display_name="规格店铺A",
@@ -57,6 +59,8 @@ class MultiSkuDataMixin:
             admission_approved=True,
             deposit_initial_paid=True,
             referral_code="MSKUA0001",
+            discount_rate=Decimal("0.01"),
+            activity_discount_rate=Decimal("0.01"),
         )
         self.other_merchant = Merchant.objects.create(
             slug="sku-shop-b",
@@ -65,6 +69,8 @@ class MultiSkuDataMixin:
             admission_approved=True,
             deposit_initial_paid=True,
             referral_code="MSKUB0001",
+            discount_rate=Decimal("0.01"),
+            activity_discount_rate=Decimal("0.01"),
         )
 
     def make_spu(self, *, title="多规格商品", price="20.00", sku_count=3, status=Spu.Status.ACTIVE):

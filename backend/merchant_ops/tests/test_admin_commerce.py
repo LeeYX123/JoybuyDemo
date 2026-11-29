@@ -46,7 +46,12 @@ from merchant_ops.models import (
     ReferralCommission,
     ReferralProgram,
 )
-from merchant_ops.services import MerchantOpsError, record_wallet_entry, ship_merchant_order
+from merchant_ops.services import (
+    MerchantOpsError,
+    complete_all_nodes,
+    record_wallet_entry,
+    ship_merchant_order,
+)
 from merchants.models import Merchant
 from offers.models import Currency, Market, Offer
 from orders.models import MerchantOrder, Order, OrderItem
@@ -213,6 +218,8 @@ class MerchantAdminApiTests(CommerceTestBase):
                 "require_deposit": True,
                 "deposit_required": "500.00",
                 "ban_after_days": 3,
+                "discount_rate": "20",
+                "activity_discount_rate": "30",
             },
         )
         self.assertEqual(response.status_code, 200, response.content)
@@ -231,7 +238,16 @@ class MerchantAdminApiTests(CommerceTestBase):
     def test_review_is_locked_after_first_decision(self):
         merchant = Merchant.objects.create(slug="locked-store", display_name="锁定店铺")
         url = f"/api/v1/admin/merchants/{merchant.public_id}/actions"
-        self.post_json(url, {"action": "review", "approved": True, "ban_after_days": 4})
+        self.post_json(
+            url,
+            {
+                "action": "review",
+                "approved": True,
+                "ban_after_days": 4,
+                "discount_rate": "20",
+                "activity_discount_rate": "20",
+            },
+        )
         response = self.post_json(url, {"action": "review", "approved": True, "ban_after_days": 9})
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.json()["error"]["code"], "ADMISSION_LOCKED")
@@ -294,16 +310,30 @@ class MerchantAdminApiTests(CommerceTestBase):
         offer.refresh_from_db()
         self.assertEqual(offer.cost_price, Decimal("140.00"))
 
-    def test_clearing_discount_resets_cost_to_retail_price(self):
-        """清空折扣 = 减免 0% → 成本价 = 零售价（不再是商品池成本价）。"""
+    def test_clearing_discount_is_rejected(self):
+        """文档 04 M05 v1.1：编辑商家页必填且 > 0，清空折扣（写回 NULL）一律拦截。"""
         spu = self.make_product(cost="50.00", price="90.00")
         offer = self.make_offer(spu, cost="40.00", price="90.00")
         response = self.patch_json(
             f"/api/v1/admin/merchants/{self.merchant.public_id}", {"discount_rate": ""}
         )
-        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assertEqual(response.json()["error"]["code"], "DISCOUNT_REQUIRED")
         offer.refresh_from_db()
-        self.assertEqual(offer.cost_price, Decimal("90.00"))
+        self.assertEqual(offer.cost_price, Decimal("40.00"))
+
+    def test_discount_zero_or_out_of_range_is_rejected(self):
+        """折扣必须 > 0 且 ≤ 100（0 / 负数 / 超 100 都拒绝）。"""
+        url = f"/api/v1/admin/merchants/{self.merchant.public_id}"
+        for value, code in (
+            ("0", "DISCOUNT_NOT_POSITIVE"),
+            ("-5", "DISCOUNT_NOT_POSITIVE"),
+            ("120", "DISCOUNT_OUT_OF_RANGE"),
+            ("20.123", "DISCOUNT_PRECISION"),
+        ):
+            response = self.patch_json(url, {"discount_rate": value})
+            self.assertEqual(response.status_code, 400, (value, response.content))
+            self.assertEqual(response.json()["error"]["code"], code, value)
 
 
 class ProductPoolApiTests(CommerceTestBase):
@@ -584,7 +614,9 @@ class ProductPoolPublishTests(CommerceTestBase):
     def test_publish_activates_draft_offer_and_indexes_product(self):
         from catalog.models import ProductSearchDocument
 
-        Merchant.objects.filter(pk=self.merchant.pk).update(discount_rate=Decimal("20.00"))
+        Merchant.objects.filter(pk=self.merchant.pk).update(
+            discount_rate=Decimal("20.00"), activity_discount_rate=Decimal("20.00")
+        )
         spu = self.make_draft_product(price="200.00")
         offer = self.make_draft_offer(spu)
 
@@ -605,6 +637,10 @@ class ProductPoolPublishTests(CommerceTestBase):
     def test_republish_after_platform_unpublish_restores_visibility(self):
         from catalog.models import ProductSearchDocument
 
+        # 文档 04 M05：平台重新上架要求商家已补录折扣。
+        Merchant.objects.filter(pk=self.merchant.pk).update(
+            discount_rate=Decimal("20.00"), activity_discount_rate=Decimal("20.00")
+        )
         spu = self.make_product(price="20.00")
         offer = self.make_offer(spu, price="20.00")
 
@@ -633,6 +669,10 @@ class ProductPoolPublishTests(CommerceTestBase):
         self.assertEqual(spu.status, Spu.Status.DRAFT)
 
     def test_publish_without_retail_price_is_rejected(self):
+        # 文档 04 M05：先满足折扣前置条件，才能走到零售价缺失校验。
+        Merchant.objects.filter(pk=self.merchant.pk).update(
+            discount_rate=Decimal("20.00"), activity_discount_rate=Decimal("20.00")
+        )
         spu = self.make_draft_product(price=None)
         offer = self.make_draft_offer(spu, price="0.00")
         response = self.publish(spu)
@@ -645,7 +685,12 @@ class ProductPoolPublishTests(CommerceTestBase):
 
     def test_publish_activates_crawled_merchant_without_admission_review(self):
         """爬虫导入的商家常未走完入驻审核，平台主动上架不受这些自查条件限制。"""
-        Merchant.objects.filter(pk=self.merchant.pk).update(admission_approved=False)
+        Merchant.objects.filter(pk=self.merchant.pk).update(
+            admission_approved=False,
+            # 文档 04 M05：平台发布同样要求商家已补录折扣。
+            discount_rate=Decimal("20.00"),
+            activity_discount_rate=Decimal("20.00"),
+        )
         spu = self.make_draft_product()
         offer = self.make_draft_offer(spu)
         response = self.publish(spu)
@@ -1060,7 +1105,9 @@ class ProductPoolDetailContentTests(CommerceTestBase):
 
 
 class MerchantOrderApiTests(CommerceTestBase):
-    def test_ship_does_not_deduct_and_complete_settles_profit_once(self):
+    def test_ship_deducts_cost_and_complete_settles_full_price_once(self):
+        """文档 04 · S07 两段式：发货扣成本（−20），完成按零售价回款（+40）。"""
+
         record_wallet_entry(
             merchant_id=self.merchant.pk,
             kind=MerchantWalletEntry.Kind.RECHARGE,
@@ -1069,27 +1116,30 @@ class MerchantOrderApiTests(CommerceTestBase):
         )
         order = self.make_merchant_order(quantity=2, unit_price="20.00", unit_cost="10.00")
 
-        # 2026-11-29 口径：发货不扣成本、不写流水，只推进到「待出库」。
         ship_merchant_order(order, actor=self.staff)
         self.merchant.refresh_from_db()
-        self.assertEqual(self.merchant.wallet_balance, Decimal("100.00"))
-        self.assertFalse(
-            MerchantWalletEntry.objects.filter(
-                order=order, kind=MerchantWalletEntry.Kind.ORDER_SHIPPING
-            ).exists()
+        # 100 − 20（发货成本）= 80
+        self.assertEqual(self.merchant.wallet_balance, Decimal("80.00"))
+        shipping = MerchantWalletEntry.objects.get(
+            order=order, kind=MerchantWalletEntry.Kind.ORDER_SHIPPING
         )
+        self.assertEqual(shipping.amount, Decimal("-20.00"))
 
-        url = f"/api/v1/admin/merchant-orders/{order.public_id}/actions"
-        self.assertEqual(self.post_json(url, {"action": "complete_all"}).status_code, 200)
+        # 完成：+40 零售价 → 80 + 40 = 120（净额 = 利润 20）
+        order.refresh_from_db()
+        complete_all_nodes(order, actor=self.staff)
         order.refresh_from_db()
         self.assertEqual(order.status, MerchantOrder.Status.COMPLETED)
         self.assertTrue(order.settled)
         self.merchant.refresh_from_db()
-        # 100 充值 + 20 利润（售价 40 − 成本 20）入账
         self.assertEqual(self.merchant.wallet_balance, Decimal("120.00"))
+        settlement = MerchantWalletEntry.objects.get(
+            merchant=self.merchant, kind=MerchantWalletEntry.Kind.ORDER_SETTLEMENT
+        )
+        self.assertEqual(settlement.amount, Decimal("40.00"))
 
-        # 重复完成后不再入账
-        self.post_json(url, {"action": "complete_all"})
+        # 重复完成不再入账、也不重复扣成本
+        complete_all_nodes(order, actor=self.staff)
         self.merchant.refresh_from_db()
         self.assertEqual(self.merchant.wallet_balance, Decimal("120.00"))
         self.assertEqual(
@@ -1098,15 +1148,25 @@ class MerchantOrderApiTests(CommerceTestBase):
             ).count(),
             1,
         )
+        self.assertEqual(
+            MerchantWalletEntry.objects.filter(
+                merchant=self.merchant, kind=MerchantWalletEntry.Kind.ORDER_SHIPPING
+            ).count(),
+            1,
+        )
 
-    def test_ship_without_enough_balance_is_allowed(self):
-        """0 余额商家也能发货（钱包余额只代表利润，不用于垫付成本）。"""
+    def test_ship_without_enough_balance_is_blocked(self):
+        """两段式下余额不足不能发货（设计稿【钱包余额不足】拦截）。"""
+        from merchant_ops.services import MerchantOpsError
+
         order = self.make_merchant_order()
-        ship_merchant_order(order, actor=self.staff)
+        with self.assertRaises(MerchantOpsError) as ctx:
+            ship_merchant_order(order, actor=self.staff)
+        self.assertEqual(ctx.exception.code, "INSUFFICIENT_WALLET_BALANCE")
         order.refresh_from_db()
         self.merchant.refresh_from_db()
-        self.assertEqual(order.status, MerchantOrder.Status.SHIPPED)
-        self.assertEqual(order.progress, 0)
+        # 事务整体回滚：订单仍是待处理、余额不变。
+        self.assertEqual(order.status, MerchantOrder.Status.PENDING)
         self.assertEqual(self.merchant.wallet_balance, Decimal("0.00"))
 
     def test_progress_cannot_move_backwards(self):
