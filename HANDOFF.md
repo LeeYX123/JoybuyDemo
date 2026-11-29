@@ -944,6 +944,25 @@ prettier（admin-web 4 文件 + merchant lib）全过。
 - 产物 `var/new_nodes_20261127/`（`migrate.py`、`plan.json`、`backup_before.json`、`rollback.py`、`report`/logs）。回滚：`PYTHONIOENCODING=utf-8 ./.venv/Scripts/python.exe var/new_nodes_20261127/rollback.py --apply`（先迁回商品再删节点，删前校验无引用）。
 - 坑：`json.dump` 不能序列化 `UUID`（`Spu.public_id`），首跑在写备份时抛错但事务已干净回滚（自增跳号 → 实际 id 240/241）；脚本里已改 `str(public_id)`，勿回退。
 
+## 0d1k. 商家商品管理按 SPU 一行 + 存量规格补全（2026-11-29，✅ 已提交 b4b207d 并推送）
+
+### 1. 商家商品管理：每个商品一行
+- `GET /api/v1/merchant/listings?group=spu`：按 SPU 聚合，返回 `sku_count`（本店 ACTIVE Offer 数）/ `total_sku_count` / `price_min·max` / `cost_min·max` / `status`（`LISTED` | `PARTIAL` | `UNLISTED`）/ `representative_offer_id` / `variants[]`；`total` 为 **SPU 数**；keyword/category/status 语义按 SPU。
+- **不带 `group` 时行为与字段完全不变**（逐 Offer 兼容，实测响应 key 与改前一致）。
+- 新增 `POST /api/v1/merchant/listings/unpublish` body `{product_id}`：一次下架本店该 SPU 全部 ACTIVE Offer（`removed_at`、审计 `MERCHANT_PRODUCT_UNLISTED`、刷新搜索文档、幂等、**不动 `removed_by_platform`**）。
+- 查询数：`group=spu` 8–9 条，与页大小/行数无关（无 N+1）。
+- folio：只改 `merchant-web/src/folio/api.js`（`loadListingsPage`/`fetchAll` 加 `group=spu`，覆盖 `catalogue`/`productDetail` + 4 个全局动作）。**坑：`base-3` 的 `modal()` 会跑 `compactCopy()`，把白名单外的 `.rule` 整块删掉 → 弹层内容用 `<p class="small">` + `.tablewrap`。**
+- 验证：电子星星 `group=spu` → **5 行 / total 5**（iPad Air `sku_count 7/7`、iPad Pro `11/11`），不带 group 仍 23 行（并行补全把 11 涨到 23，SPU 仍 5）；浏览器 5 张卡、详情 7 行规格、整套上架/下架动作与 DB 状态一致；买家店铺页仍 5 张卡、PDP 规格轴只含该商家在售规格。单测 `CatalogListingTests` **20 OK**。
+
+### 2. 存量「商家只上部分规格」补全（数据）
+- 重算与上次**逐字节一致**：246 对 / 85 商家 / 246 SPU / 缺 992 条。
+- 实际写入 **992 条**（988 新建 + 4 条由 DRAFT 复活），跳过 0、失败 0；「部分规格」复核**归零**（246/246 对在售 Offer 数 == 在售规格数）。
+- 其它表 0 变化（order/payment/settlement/wallet/inventory/搜索文档全不变；`offer_total +988`、`offer_active +992`、`DRAFT -4`）。
+- 4 条复活的 DRAFT 保留原 `local_inventory=9999` / `source_availability=UNKNOWN`（上架接口复活分支同口径，`UNKNOWN` 仍可购买）。
+- 回滚：`backend/var/merchant_listing_backfill_20261129/rollback_offers.py --apply`（992 条；4 条复活会落 INACTIVE，原状态见 `created_offers.json.pre_state`）；编排脚本 `apply_in_batches.py` 幂等可重入。
+- 残留 1 组：merchant 951 / spu 24577 的 SPU 是 **DRAFT**（商家端不能上架），不在候选口径。
+- 坑：爬虫正在实时写库（本会话 `spu_translation +22`），**复核不能只比全表计数**，要用时间窗/Offer id 归因。
+
 ## 0d1j. 商家上架=整套规格 / PDP 商家规格过滤 / 钱包=累计利润（2026-11-29，✅ 已提交 e9569ec 并推送）
 
 ### 1. 商家上架改为「一套直上」
