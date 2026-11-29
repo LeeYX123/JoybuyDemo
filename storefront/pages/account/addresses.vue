@@ -105,17 +105,13 @@ function closeForm() {
   showForm.value = false
 }
 
-// Storefront validation mirrors the backend's required fields and UK postcode
-// rule so the user sees a field-level message before the round-trip.
-const POSTCODE_PATTERN = /^[A-Za-z]{1,2}\d[A-Za-z\d]?\s*\d[A-Za-z]{2}$/
-const PHONE_PATTERN = /^[+0-9()\s-]{7,20}$/
-
+// 2026-11-28（用户拍板）：与 checkout 地址口径一致——仅必填非空校验，
+// 无任何格式校验；邮编选填（不填也能保存）。
 function validate() {
   if (!form.full_name.trim()) return t('addresses.errorFullName')
-  if (!PHONE_PATTERN.test(form.phone.trim())) return t('addresses.errorPhone')
+  if (!form.phone.trim()) return t('addresses.errorPhone')
   if (!form.line1.trim()) return t('addresses.errorLine1')
   if (!form.city.trim()) return t('addresses.errorCity')
-  if (!POSTCODE_PATTERN.test(form.postcode.trim())) return t('addresses.errorPostcode')
   return ''
 }
 
@@ -494,7 +490,7 @@ useHead(() => ({ title: t('addresses.title') }))
           </div>
 
           <label class="address-form__field">
-            <span>{{ t('addresses.postcode') }} *</span>
+            <span>{{ t('addresses.postcode') }}</span>
             <input v-model="form.postcode" type="text" v-bind="noAutofill" required />
           </label>
 

@@ -138,7 +138,9 @@ def _clean_address_body(body):
 
     # 2026-11-28 澄清：Address Line 1* 必填保留（删的是真站的 Address 查找框）。
     # line1 恢复必填；城市由前端兜底 London。
-    required = ("full_name", "phone", "line1", "city", "postcode")
+    # 2026-11-28（用户拍板）：邮编选填——账号地址弹框不填邮编也能保存；
+    # is_serviceable 已全放开，空邮编不影响下单。
+    required = ("full_name", "phone", "line1", "city")
     missing = [field for field in required if not str(body.get(field) or "").strip()]
     if missing:
         return None, ("ADDRESS_INCOMPLETE", f"Missing: {', '.join(missing)}.")
