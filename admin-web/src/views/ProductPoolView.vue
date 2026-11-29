@@ -6,9 +6,14 @@ import AppModal from '@/components/AppModal.vue'
 import AppPicker from '@/components/AppPicker.vue'
 import ImageUploader from '@/components/ImageUploader.vue'
 import AppPager from '@/components/AppPager.vue'
+import AppToast from '@/components/AppToast.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import { adminWrite } from '@/composables/useAdminApi'
+import { useToast } from '@/composables/useToast'
 import { apiRequest } from '@/lib/api'
+import { uniqueSpuOptions } from '@/lib/productOptions'
+
+const { notify } = useToast()
 
 const STATUS_TABS = [
   { key: '', label: '全部商品' },
@@ -36,6 +41,15 @@ const PRODUCT_STATUS_LABELS = {
   DRAFT: ['草稿', 'warn'],
 }
 
+// 池状态（规格级，来自后端 pool_status）：决定行内按钮是【下架】还是【恢复】。
+// 注意它和上面的「商品状态」不是一回事：商品状态是 SPU 主档，池状态看的是该规格
+// 在所有商家有没有在售报价。
+const POOL_STATUS_LABELS = {
+  LISTED: ['在售', 'ok'],
+  PLATFORM_REMOVED: ['平台已下架', 'warn'],
+  UNLISTED: ['未上架', ''],
+}
+
 const categories = ref([])
 // 筛选下拉只展示父类目（二级类目不展示）；后端按子树匹配，选父类目同样能查到子类目商品。
 const parentCategories = computed(() =>
@@ -49,11 +63,37 @@ const parentCategories = computed(() =>
 function fetchProductFilterOptions(q, page) {
   const params = new URLSearchParams({ page: String(page) })
   if (q.trim()) params.set('q', q.trim())
-  return apiRequest(`/products?${params.toString()}`)
+  // 池接口现在一行一个规格：选择器按 SPU 去重（否则同商品重复出项）。
+  return apiRequest(`/products?${params.toString()}`).then(uniqueSpuOptions)
 }
 
 const detail = ref(null)
 const detailLoading = ref(false)
+// 详情抽屉里的规格表：一行一个 SKU（含池状态、在售商家数）。
+const detailSkus = ref([])
+
+// 一行一个规格（SKU）。同一 SPU 的行在列表里连续（后端排序 -spu_id, sku_id），
+// 这里把它们合成一组：SPU 级字段（商品/品类/价格/商品状态）合并单元格，
+// 规格级字段（规格/商家在售数/池状态/操作）逐行展示。
+const tableRows = computed(() => {
+  const items = state.items || []
+  const rows = []
+  let start = 0
+  while (start < items.length) {
+    let end = start
+    while (end + 1 < items.length && items[end + 1].id === items[start].id) end += 1
+    const span = end - start + 1
+    for (let index = start; index <= end; index += 1) {
+      rows.push({ row: items[index], first: index === start, span })
+    }
+    start = end + 1
+  }
+  return rows
+})
+
+function rowKey(row) {
+  return `${row.id}:${row.sku_id || 'spu'}`
+}
 
 // 详情抽屉画廊：爬虫导入的媒体库画廊在前，手工图片兜底（编辑弹窗仍只用手工 images）。
 const detailGallery = computed(() => {
@@ -165,14 +205,56 @@ async function loadCategories() {
 async function openDetail(row) {
   detail.value = null
   detailLoading.value = true
+  detailSkus.value = []
   try {
-    const payload = await apiRequest(`/products/${row.id}`)
+    // 详情接口的 skus[] 只有 id/规格/状态（平台下架只体现在 Offer 上），
+    // 所以再用同一条商品池接口按 SPU 编号取规格级行（pool_status / 在售商家数）。
+    // 两次请求并行；规格行接口失败时详情仍然可用，只是规格表退化为无池状态。
+    const [payload, poolPayload] = await Promise.all([
+      apiRequest(`/products/${row.id}`),
+      apiRequest(`/products?q=${encodeURIComponent(row.id)}&page_size=100`).catch(() => null),
+    ])
     detail.value = payload.product
+    detailSkus.value = buildDetailSkus(payload.product, poolPayload)
   } catch (error) {
     state.error = error.message
   } finally {
     detailLoading.value = false
   }
+}
+
+// 规格表数据：优先用规格级列表行（含池状态与在售商家数），
+// 接口失败时回退详情 skus[]（如实显示「—」，不伪造池状态）。
+function buildDetailSkus(product, poolPayload) {
+  const rows = (poolPayload?.items || []).filter((item) => item.id === product?.id && item.sku_id)
+  if (rows.length) {
+    return rows.map((item) => ({
+      sku_id: item.sku_id,
+      label: item.spec_label || '—',
+      pool_status: item.pool_status || '',
+      stores: item.stores,
+      active_offer_count: item.active_offer_count,
+      platform_removed_offer_count: item.platform_removed_offer_count,
+      sku_status: item.sku_status || '',
+    }))
+  }
+  return (product?.skus || []).map((sku) => ({
+    sku_id: sku.id,
+    label: specLabelFromSpecification(sku.specification),
+    pool_status: '',
+    stores: null,
+    active_offer_count: null,
+    platform_removed_offer_count: null,
+    sku_status: sku.status || '',
+  }))
+}
+
+function specLabelFromSpecification(specification) {
+  if (!specification || typeof specification !== 'object') return '—'
+  const parts = Object.entries(specification)
+    .filter(([, value]) => value !== null && value !== '')
+    .map(([name, value]) => `${name}: ${value}`)
+  return parts.length ? parts.join(' · ') : '—'
 }
 
 async function openEditor(row = null) {
@@ -312,14 +394,85 @@ async function saveProduct() {
   }
 }
 
-async function toggleStatus(row) {
-  const action = row.status === 'ACTIVE' ? 'unpublish' : 'publish'
-  try {
-    await adminWrite(`/products/${row.id}/actions`, { action })
-    await load()
-  } catch (error) {
-    state.error = error.message
+// ---- 下架 / 恢复 ------------------------------------------------------------
+// 两种粒度必须在文案上区分清楚（避免误操作）：
+//   sku     = 规格级：只作用于这一个 SKU 在所有商家的在售报价；
+//   product = 整品级：作用于该 SPU 主档状态，并级联该商品全部规格的全部商家。
+const pendingAction = ref(null)
+const actionBusy = ref(false)
+const actionError = ref('')
+
+function askSkuAction(row, action) {
+  actionError.value = ''
+  pendingAction.value = { kind: 'sku', action, row }
+}
+
+function askProductAction(row, action) {
+  actionError.value = ''
+  pendingAction.value = { kind: 'product', action, row }
+}
+
+const pendingTitle = computed(() => {
+  const pending = pendingAction.value
+  if (!pending) return ''
+  if (pending.kind === 'sku') {
+    return pending.action === 'unpublish' ? '下架此规格' : '恢复此规格'
   }
+  return pending.action === 'unpublish' ? '整品下架' : '整品恢复'
+})
+
+async function confirmAction() {
+  const pending = pendingAction.value
+  if (!pending) return
+  actionBusy.value = true
+  actionError.value = ''
+  try {
+    if (pending.kind === 'sku') {
+      const payload = await adminWrite(`/skus/${pending.row.sku_id}/actions`, {
+        action: pending.action,
+      })
+      notify(skuActionMessage(payload?.sku, pending.action), skippedTone(payload?.sku))
+    } else {
+      const payload = await adminWrite(`/products/${pending.row.id}/actions`, {
+        action: pending.action,
+      })
+      notify(productActionMessage(payload?.product, pending.action))
+    }
+    pendingAction.value = null
+    // 刷新当前页；详情抽屉开着就一起刷新（规格池状态要跟着变）。
+    const openId = detail.value?.id
+    await load()
+    if (openId === pending.row.id) await openDetail({ id: openId })
+  } catch (error) {
+    actionError.value = error.message
+  } finally {
+    actionBusy.value = false
+  }
+}
+
+function skippedTone(sku) {
+  return (sku?.skipped_offers ?? 0) > 0 ? 'warn' : 'ok'
+}
+
+function skuActionMessage(sku, action) {
+  const label = sku?.label || '该规格'
+  const changed = sku?.changed_offers ?? 0
+  const skipped = sku?.skipped_offers ?? 0
+  const skipText = skipped ? `，跳过 ${skipped} 条（商家非接单中）` : ''
+  if (action === 'unpublish') {
+    if (!changed) return `规格「${label}」当前没有在售报价，未产生改动${skipText}。`
+    return `已下架规格「${label}」：${changed} 条在售报价已平台下架${skipText}。`
+  }
+  if (!changed) return `规格「${label}」没有可恢复的平台下架报价${skipText}。`
+  return `已恢复规格「${label}」：${changed} 条报价恢复在售${skipText}。`
+}
+
+function productActionMessage(product, action) {
+  const name = product?.name || '该商品'
+  if (action === 'unpublish') {
+    return `已整品下架「${name}」：级联平台下架 ${product?.cascade_removed_offers ?? 0} 条在售报价（全部规格）。`
+  }
+  return `已整品恢复「${name}」：恢复 ${product?.activated_offers ?? 0} 条报价（全部规格）。`
 }
 
 function categoryLabel(category) {
@@ -347,6 +500,7 @@ function goPage(page) {
 function closeDetail() {
   detail.value = null
   detailLoading.value = false
+  detailSkus.value = []
 }
 
 onMounted(() => {
@@ -363,6 +517,10 @@ onMounted(() => {
         <p>
           维护平台商品的品类、图片、规格、价格与可售性。商品池复用主档
           SPU，商家上架时在此取成本价快照。
+        </p>
+        <p class="page-intro__note">
+          列表<strong>一行一个规格（SKU）</strong>：同一商品的多个规格会连续显示并合并商品信息；
+          「池状态」看的是该规格在所有商家有没有在售报价，与商品主档状态不是一回事。
         </p>
       </div>
       <div class="page-intro__actions">
@@ -407,60 +565,148 @@ onMounted(() => {
 
       <div class="data-table-wrap">
         <table class="data-table pool-table">
+          <colgroup>
+            <col class="pool-col-product" />
+            <col class="pool-col-spec" />
+            <col class="pool-col-category" />
+            <col class="pool-col-price" />
+            <col class="pool-col-stores" />
+            <col class="pool-col-pool-status" />
+            <col class="pool-col-status" />
+            <col class="pool-col-actions" />
+          </colgroup>
           <thead>
             <tr>
               <th>商品</th>
+              <th>规格</th>
               <th>品类</th>
-              <th>成本价</th>
-              <th>零售价</th>
-              <th>商家数</th>
-              <th>状态</th>
+              <th>价格（成本 / 零售）</th>
+              <th>商家在售数</th>
+              <th>池状态</th>
+              <th>商品状态</th>
               <th>操作</th>
             </tr>
           </thead>
           <tbody>
-            <tr v-for="row in state.items" :key="row.id">
-              <td class="pool-cell-product">
-                <div class="pool-product">
-                  <img v-if="row.images?.length" :src="row.images[0]" alt="" class="thumb" />
-                  <div class="pool-product__text">
-                    <span class="cell-strong" :title="row.name">{{ row.name }}</span>
-                    <!-- 2026-11-27 全站编号改造：商品编号（UUID，商品回退 UUID 后）整号展示。 -->
-                    <span class="cell-sub"
-                      >{{ row.id }}<template v-if="row.activity"> · 活动商品</template></span
-                    >
-                    <span v-if="row.has_detail" class="pool-badges">
-                      <span class="badge-mini">图文 {{ row.section_count }}</span>
-                      <span v-if="row.spec_table_count" class="badge-mini"
-                        >表格 {{ row.spec_table_count }}</span
+            <!-- 一行 = 一个规格；同一 SPU 的连续行合并 SPU 级单元格。 -->
+            <template v-for="entry in tableRows" :key="rowKey(entry.row)">
+              <tr>
+                <td v-if="entry.first" :rowspan="entry.span" class="pool-cell-product">
+                  <div class="pool-product">
+                    <img
+                      v-if="entry.row.images?.length"
+                      :src="entry.row.images[0]"
+                      alt=""
+                      class="thumb"
+                    />
+                    <div class="pool-product__text">
+                      <span class="cell-strong" :title="entry.row.name">{{ entry.row.name }}</span>
+                      <!-- 2026-11-27 全站编号改造：商品编号（UUID，商品回退 UUID 后）整号展示。 -->
+                      <span class="cell-sub"
+                        >{{ entry.row.id
+                        }}<template v-if="entry.row.activity"> · 活动商品</template></span
                       >
-                      <span v-if="row.video_count" class="badge-mini"
-                        >视频 {{ row.video_count }}</span
-                      >
-                    </span>
+                      <span v-if="entry.row.has_detail" class="pool-badges">
+                        <span class="badge-mini">图文 {{ entry.row.section_count }}</span>
+                        <span v-if="entry.row.spec_table_count" class="badge-mini"
+                          >表格 {{ entry.row.spec_table_count }}</span
+                        >
+                        <span v-if="entry.row.video_count" class="badge-mini"
+                          >视频 {{ entry.row.video_count }}</span
+                        >
+                      </span>
+                    </div>
                   </div>
-                </div>
-              </td>
-              <td>{{ categoryLabel(row.category) }}</td>
-              <td class="num">{{ row.cost ? `¥ ${row.cost}` : '—' }}</td>
-              <td class="num">{{ row.price ? `¥ ${row.price}` : '—' }}</td>
-              <td class="num">{{ row.stores }}</td>
-              <td><StatusTag :value="row.status" :labels="PRODUCT_STATUS_LABELS" /></td>
-              <td>
-                <div class="row-actions">
-                  <button type="button" class="btn btn--sm" @click="openDetail(row)">详情</button>
-                  <button type="button" class="btn btn--sm" @click="openEditor(row)">编辑</button>
-                  <button type="button" class="btn btn--sm" @click="toggleStatus(row)">
-                    {{ row.status === 'ACTIVE' ? '下架' : '恢复' }}
-                  </button>
-                </div>
-              </td>
-            </tr>
+                </td>
+                <td class="pool-cell-spec">
+                  <span v-if="entry.row.sku_id" class="cell-strong">{{
+                    entry.row.spec_label || '—'
+                  }}</span>
+                  <span v-else class="pool-cell-spec__empty">—</span>
+                  <span class="cell-sub">{{
+                    entry.row.sku_id ? `规格编号 ${entry.row.sku_id}` : '该商品没有任何规格'
+                  }}</span>
+                </td>
+                <td v-if="entry.first" :rowspan="entry.span">
+                  {{ categoryLabel(entry.row.category) }}
+                </td>
+                <td v-if="entry.first" :rowspan="entry.span" class="num">
+                  <span>{{ entry.row.price ? `¥ ${entry.row.price}` : '—' }}</span>
+                  <span class="cell-sub">{{
+                    entry.row.cost ? `成本 ¥ ${entry.row.cost}` : '成本 —'
+                  }}</span>
+                </td>
+                <td class="num">
+                  <span>{{ entry.row.stores }}</span>
+                  <span class="cell-sub">在售报价 {{ entry.row.active_offer_count ?? 0 }} 条</span>
+                </td>
+                <td>
+                  <StatusTag :value="entry.row.pool_status" :labels="POOL_STATUS_LABELS" />
+                  <span v-if="entry.row.platform_removed_offer_count" class="cell-sub"
+                    >平台下架 {{ entry.row.platform_removed_offer_count }} 条</span
+                  >
+                </td>
+                <td v-if="entry.first" :rowspan="entry.span">
+                  <StatusTag :value="entry.row.status" :labels="PRODUCT_STATUS_LABELS" />
+                </td>
+                <td>
+                  <div class="row-actions">
+                    <button type="button" class="btn btn--sm" @click="openDetail(entry.row)">
+                      详情
+                    </button>
+                    <button
+                      v-if="entry.first"
+                      type="button"
+                      class="btn btn--sm"
+                      @click="openEditor(entry.row)"
+                    >
+                      编辑
+                    </button>
+                    <template v-if="entry.row.sku_id">
+                      <button
+                        v-if="entry.row.pool_status === 'LISTED'"
+                        type="button"
+                        class="btn btn--sm btn--danger"
+                        @click="askSkuAction(entry.row, 'unpublish')"
+                      >
+                        下架此规格
+                      </button>
+                      <button
+                        v-else-if="entry.row.pool_status === 'PLATFORM_REMOVED'"
+                        type="button"
+                        class="btn btn--sm"
+                        @click="askSkuAction(entry.row, 'publish')"
+                      >
+                        恢复此规格
+                      </button>
+                    </template>
+                    <template v-else>
+                      <button
+                        v-if="entry.row.status === 'ACTIVE'"
+                        type="button"
+                        class="btn btn--sm btn--danger"
+                        @click="askProductAction(entry.row, 'unpublish')"
+                      >
+                        整品下架
+                      </button>
+                      <button
+                        v-else
+                        type="button"
+                        class="btn btn--sm"
+                        @click="askProductAction(entry.row, 'publish')"
+                      >
+                        整品恢复
+                      </button>
+                    </template>
+                  </div>
+                </td>
+              </tr>
+            </template>
             <tr v-if="!state.loading && state.items.length === 0">
-              <td colspan="7" class="data-table__empty">没有匹配的商品。</td>
+              <td colspan="8" class="data-table__empty">没有匹配的商品。</td>
             </tr>
             <tr v-if="state.loading">
-              <td colspan="7" class="data-table__empty">加载中…</td>
+              <td colspan="8" class="data-table__empty">加载中…</td>
             </tr>
           </tbody>
         </table>
@@ -520,10 +766,52 @@ onMounted(() => {
             <dd>{{ detail.activity ? '是' : '否' }}</dd>
           </div>
           <div>
-            <dt>SKU 数</dt>
-            <dd>{{ detail.sku_count ?? detail.skus?.length ?? 0 }}</dd>
+            <dt>规格数</dt>
+            <dd>{{ detailSkus.length }}</dd>
           </div>
         </dl>
+
+        <!-- R4.4 / 验收 D1：详情列出该 SPU 的全部规格及其池状态（不再只显示「SKU 数」）。 -->
+        <h3 class="section-title">规格（SKU，共 {{ detailSkus.length }} 个）</h3>
+        <div v-if="detailSkus.length" class="data-table-wrap pool-sku-table">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>规格</th>
+                <th>商家在售数</th>
+                <th>池状态</th>
+                <th>报价（在售 / 平台下架）</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="sku in detailSkus" :key="sku.sku_id">
+                <td>
+                  <span class="cell-strong">{{ sku.label }}</span>
+                  <span class="cell-sub">规格编号 {{ sku.sku_id }}</span>
+                </td>
+                <td class="num">{{ sku.stores ?? '—' }}</td>
+                <td>
+                  <StatusTag
+                    v-if="sku.pool_status"
+                    :value="sku.pool_status"
+                    :labels="POOL_STATUS_LABELS"
+                  />
+                  <span v-else>—</span>
+                </td>
+                <td class="num">
+                  <template v-if="sku.active_offer_count === null">—</template>
+                  <template v-else
+                    >{{ sku.active_offer_count }} /
+                    {{ sku.platform_removed_offer_count ?? 0 }}</template
+                  >
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p v-else class="empty-state">
+          该商品还没有任何规格（商品池列表里显示为占位行），因此只能做整品下架 / 恢复。
+        </p>
 
         <h3 class="section-title">
           图文详情
@@ -619,7 +907,7 @@ onMounted(() => {
           </div>
         </template>
 
-        <h3 class="section-title">规格</h3>
+        <h3 class="section-title">规格参数（键值）</h3>
         <table v-if="detail.specs?.length" class="data-table">
           <thead>
             <tr>
@@ -634,7 +922,35 @@ onMounted(() => {
             </tr>
           </tbody>
         </table>
-        <p v-else class="empty-state">暂无规格。</p>
+        <p v-else class="empty-state">暂无规格参数。</p>
+      </template>
+
+      <!-- 整品操作保留在这里（语义不变），与列表行内的「下架此规格」分开摆放。 -->
+      <template #footer>
+        <div class="pool-drawer-foot">
+          <span class="pool-drawer-foot__hint">
+            整品操作作用于该商品的<strong>全部规格 × 全部商家</strong
+            >；只处理某一个规格请用列表行内的「下架此规格 / 恢复此规格」。
+          </span>
+          <span class="pool-drawer-foot__buttons">
+            <button
+              v-if="detail && detail.status === 'ACTIVE'"
+              type="button"
+              class="btn btn--danger"
+              @click="askProductAction(detail, 'unpublish')"
+            >
+              整品下架
+            </button>
+            <button
+              v-else-if="detail"
+              type="button"
+              class="btn"
+              @click="askProductAction(detail, 'publish')"
+            >
+              整品恢复
+            </button>
+          </span>
+        </div>
       </template>
     </AppDrawer>
 
@@ -815,6 +1131,42 @@ onMounted(() => {
       </div>
       <button type="button" class="btn btn--sm" @click="addSpec">新增规格</button>
     </AppModal>
+
+    <!-- 下架 / 恢复确认：规格级与整品级共用一个弹窗，但标题与正文严格区分。 -->
+    <AppModal
+      v-if="pendingAction"
+      :title="pendingTitle"
+      :busy="actionBusy"
+      :confirm-text="pendingAction.action === 'unpublish' ? '确认下架' : '确认恢复'"
+      @cancel="pendingAction = null"
+      @confirm="confirmAction"
+    >
+      <p v-if="actionError" class="notice notice--error">{{ actionError }}</p>
+      <template v-if="pendingAction.kind === 'sku'">
+        <p>
+          将{{ pendingAction.action === 'unpublish' ? '平台下架' : '恢复' }}规格「{{
+            pendingAction.row.spec_label || '该规格'
+          }}」（规格编号 {{ pendingAction.row.sku_id }}）。
+        </p>
+        <p class="cell-sub" style="margin-top: 8px">
+          这是<strong>规格级</strong>操作：只影响该规格在<strong>所有商家</strong>的在售报价，不改商品主档状态，也不影响同商品其他规格。
+        </p>
+      </template>
+      <template v-else>
+        <p>
+          将{{ pendingAction.action === 'unpublish' ? '整品下架' : '整品恢复' }}商品「{{
+            pendingAction.row.name
+          }}」。
+        </p>
+        <p class="cell-sub" style="margin-top: 8px">
+          这是<strong>整品级</strong>操作：会改变商品池主档可售状态，并级联该商品<strong
+            >全部规格 × 全部商家</strong
+          >的报价。
+        </p>
+      </template>
+    </AppModal>
+
+    <AppToast />
   </section>
 </template>
 
@@ -828,61 +1180,74 @@ onMounted(() => {
   grid-column: 1 / -1;
 }
 
-/* 商品列定宽 + 名称单行省略，避免长标题把右侧字段挤成两行。 */
+/* 一行一个规格：SPU 级单元格跨行合并（rowspan），所以列宽必须写在 colgroup 上，
+   不能再用 nth-child 定位（合并行少了单元格，序号会错位）。 */
 .pool-table {
   table-layout: fixed;
+  min-width: 1000px;
 }
 
 .pool-table th,
 .pool-table td {
-  white-space: nowrap;
-  vertical-align: middle;
-}
-
-/* 商品列吃掉剩余宽度（固定布局下由它吸收），其余列按内容定宽。 */
-.pool-cell-product {
-  width: auto;
-}
-
-.pool-table th:nth-child(1),
-.pool-table td:nth-child(1) {
-  width: 42%;
+  /* 全站禁止文字截断：长规格名 / UUID 换行，不省略。 */
   white-space: normal;
-}
-
-.pool-table th:nth-child(2),
-.pool-table td:nth-child(2) {
-  width: 15%;
-  overflow: visible;
   word-break: break-word;
+  vertical-align: top;
 }
 
-.pool-table th:nth-child(3),
-.pool-table td:nth-child(3),
-.pool-table th:nth-child(4),
-.pool-table td:nth-child(4) {
-  width: 11%;
+.pool-cell-product {
+  border-right: 1px solid #e9eef5;
 }
 
-.pool-table th:nth-child(5),
-.pool-table td:nth-child(5) {
-  width: 8%;
+/* 合并后的商品单元格只出现在一组规格的第一行，用左侧竖线做视觉归拢。 */
+.pool-table td.pool-cell-product[rowspan] {
+  box-shadow: inset 3px 0 0 #dbe6f6;
 }
 
-.pool-table th:nth-child(6),
-.pool-table td:nth-child(6) {
+.pool-col-product {
+  width: 24%;
+}
+
+.pool-col-spec {
+  width: 18%;
+}
+
+.pool-col-category {
   width: 9%;
 }
 
-.pool-table th:nth-child(7),
-.pool-table td:nth-child(7) {
+.pool-col-price {
+  width: 12%;
+}
+
+.pool-col-stores {
+  width: 9%;
+}
+
+.pool-col-pool-status {
+  width: 10%;
+}
+
+.pool-col-status {
+  width: 7%;
+}
+
+.pool-col-actions {
   width: 190px;
+}
+
+.pool-cell-spec .cell-strong {
+  display: block;
+}
+
+.pool-cell-spec__empty {
+  color: #8493a9;
 }
 
 .pool-product {
   display: flex;
   gap: 10px;
-  align-items: center;
+  align-items: flex-start;
   min-width: 0;
 }
 
@@ -900,8 +1265,47 @@ onMounted(() => {
   word-break: break-word;
 }
 
-/* 操作列的按钮不换行、不撑宽。 */
-.pool-table td:nth-child(7) .row-actions {
-  flex-wrap: nowrap;
+/* 规格行多、按钮多时允许换行（不压成单行，也不截断按钮文案）。 */
+.pool-table td .row-actions {
+  flex-wrap: wrap;
+}
+
+/* 页面说明第二段（一行一规格 + 池状态口径）。 */
+.page-intro__note {
+  max-width: 860px;
+  line-height: 1.7;
+}
+
+/* 详情抽屉底栏：左侧说明 + 右侧整品按钮。 */
+.pool-drawer-foot {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.pool-drawer-foot__hint {
+  flex: 1 1 320px;
+  font-size: 11px;
+  line-height: 1.6;
+  color: #6f8098;
+  text-align: left;
+}
+
+.pool-drawer-foot__buttons {
+  display: flex;
+  gap: 7px;
+}
+
+/* 抽屉里的规格表：行多时自己滚动，不要把抽屉撑爆。 */
+.pool-sku-table {
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.pool-sku-table .data-table td {
+  vertical-align: middle;
 }
 </style>

@@ -9294,3 +9294,105 @@ SQL（与 `page_size` 无关），未出现 N+1。`catalog/products` 的第 8→
 - 截图已按真实字段重拍（`var/merchant_multisku_20261129/*.png`）。店铺管理详情的「成本价」列
   在 `Offer.cost_price` 为空时显示 `—`（不拿整品成本冒充分规格成本）。
 - 注意：后端该文件仍是**未提交**状态（属并行代理），本次提交只含商家端前端 + HANDOFF。
+
+## 多规格一致化 · 管理端 Web 前端（R3 商家商品管理 / R4 商品池管理，2026-11-29，✅ 完成，未部署）
+
+**任务**：按 `docs/22-multi-sku-consistency.md` 实现管理端 Web（`admin-web/**`）的多规格一致化 UI，
+对接 `3af22f3` 已落地的后端契约。商家端由另一代理并行完成（其条目在上面），本次**未碰**
+backend / merchant-web / storefront（工作区里 backend/catalog、storefront、merchant-web 的未提交改动
+均不是本次产生）。
+
+### 改动的文件（全部在 admin-web）
+1. `admin-web/src/views/ProductPoolView.vue`（商品池管理）
+   - 列表改**一行一个规格**：列 = 商品 / 规格 / 品类 / 价格（成本/零售）/ 商家在售数 / 池状态 /
+     商品状态 / 操作。同一 SPU 的连续行用 `rowspan` 合并 SPU 级单元格（商品、品类、价格、商品状态），
+     列宽写进 `<colgroup>`（合并行没有 nth-child 序号，改用 colgroup 才不错位）。
+   - 规格列显示 `spec_label`（空规格与占位行显示「—」，下面还有「规格编号」/「该商品没有任何规格」小字）。
+   - 新增「池状态」列（`pool_status` → 在售 / 平台已下架 / 未上架），并与「商品状态」（`Spu.status`）并列，
+     两个概念在页面说明里写明不是一回事。
+   - 行内动作：`pool_status=LISTED` → 【下架此规格】；`PLATFORM_REMOVED` → 【恢复此规格】
+     （调 `POST /admin/skus/<sku_id>/actions`）；占位行（`sku_id=null`）只给【整品下架/整品恢复】；
+     【编辑】只在每组第一行出现（SPU 级动作）。
+   - 所有下架/恢复都过确认弹窗（AppModal），标题「下架此规格 / 恢复此规格 / 整品下架 / 整品恢复」，
+     正文明确写「规格级：只影响该规格在所有商家」vs「整品级：全部规格 × 全部商家」。
+   - 成功后刷新当前页 + toast（`changed_offers` / `skipped_offers` / 整品 `cascade_removed_offers`、
+     `activated_offers` 都要出现在文案里）。
+   - 详情抽屉：保留原有信息，`SKU 数` 改成「规格（SKU，共 N 个）」表（规格 / 商家在售数 / 池状态 /
+     报价（在售 / 平台下架）），数据来自 `GET /products?q=<spu_public_id>&page_size=100`（规格级行），
+     失败时回退详情 `skus[]` 并如实显示「—」（不伪造池状态）。抽屉底部（footer 吸底）放【整品下架/恢复】。
+2. `admin-web/src/views/MerchantListingsView.vue`（商家商品管理）——**整页重写**
+   - 列表改 `GET /admin/merchant-listings?group=spu`：一行 = 商家 × SPU。列 = 商品 / 商家 /
+     在售规格数（`listed_spec_count` + 小字「共 total_spec_count 个规格」）/ 价格区间（+成本区间小字）/
+     状态（LISTED/PARTIAL/REMOVED → 已上架/部分在售/已下架）/ 最近更新 / 操作。
+   - 操作只有【上架】【下架】两个整批按钮（调 `POST /admin/merchant-listings/<spu_public_id>/actions`
+     `{action:list|unlist, merchant_id}`）；没有规格级按钮。详情抽屉里放的是同两个按钮（文案「整批上架/整批下架」）。
+   - 详情抽屉：规格明细表列出**全部** variants（在售 / 平台已下架 / 未上架 + 零售价/成本价/上下架时间）。
+   - toast 区分 skipped 的两种原因（`REMOVED_BY_PLATFORM` / `ALREADY_LISTED`），
+     混合场景文案与需求一致：「已上架 3 个规格，跳过 1 个平台已下架规格。」
+   - **旧的一行一 Offer 视图与单条 `action=remove` 入口整体移除**（连同「每行对应一个 SKU」文案）；
+     后端旧路径仍可用（前端不再调）。
+3. 新增 `admin-web/src/components/AppToast.vue` + `admin-web/src/composables/useToast.js`：
+   全局轻提示（右下角、自动消失、可点关闭、整段换行不截断）。两页各挂一次 `<AppToast />`。
+4. 新增 `admin-web/src/lib/productOptions.js`（`uniqueSpuOptions`）：商品池列表现在一行一个规格，
+   **两个页面的商品选择器（AppPicker）必须按 SPU 去重**，否则同一商品重复出项、且 AppPicker 用
+   `option.id` 作 key 会产生重复 key。
+
+### 验证（按验证纪律仅做针对性验证；未跑全量、未跑后端测试）
+- 后端接口：先 curl 复核契约（`/admin/products` 有 `sku_id/spec_label/sku/pool_status/sku_status/
+  active_offer_count/platform_removed_offer_count`；`/admin/merchant-listings?group=spu` total=22,627；
+  `/admin/skus/<uuid>/actions` 回包 `changed_offers/skipped_offers`）。
+- 商品池（dev 5173，超管 lshm2026admin@qq.com）：page1 20 行 = 多个 SPU 的规格行；
+  搜 SPU `c75784ed`（测试商家 无线门铃，4 规格 × 2 商家）→ **4 行**，商品/品类/价格/商品状态合并单元格；
+  Unleashia `5a8a00c3`（7 规格）详情抽屉 7 行规格。
+- 规格级下架（真实写库）：`Colour: 1 Receiver / White` → toast「已下架规格「Colour: 1 Receiver / White」：
+  2 条在售报价已平台下架。」；行变「0 / 平台已下架 / 平台下架 2 条 / 恢复此规格」；
+  管理端商家商品管理该商家变 **3/4 PARTIAL**、变体 `PLATFORM_REMOVED`；
+  商家端只读核对（mint 一个只读 staff session 调 `/merchant/listings?group=spu`）→ `listed_count=3 /
+  total_sku_count=4`、variants 只含在售；购物端 PDP（`/p/<uuid>`）颜色选择器**少一个值**。
+  再点【恢复此规格】→ toast「已恢复规格「…」：2 条报价恢复在售。」。
+- 整品下架/恢复：toast「级联平台下架 8 条在售报价（全部规格）」/「恢复 8 条报价（全部规格）」，
+  抽屉与列表同步刷新。
+- 占位行：用「新增商品」建了一个无 SKU 商品 → 正常渲染（规格「—」+「该商品没有任何规格」、池状态未上架、
+  只有【整品下架】）；整品恢复时后端按既有规则回 400「该商品没有可上架的商家报价…」，
+  提示正确显示在确认弹窗内（不崩、不误报成功）；**该测试商品已用 ORM 删除**（1 SPU + 1 翻译）。
+- 商家商品管理：首屏 total=22,627（1886 页，每页 12）；翻页内容变化；页签（有在售规格 / 全部规格已下架）可用；
+  详情抽屉 4 个规格全列；整批下架 → toast 4 条、抽屉 0/4「已下架」；整批上架混合场景（3 个 DRAFT + 1 个平台下架）
+  → **「已上架 3 个规格，跳过 1 个平台已下架规格。」**
+- 两页 console.error / unhandledrejection **0**（SPA 切换、翻页、页签、详情、弹窗、下架/恢复全过程挂监听）。
+- `cd admin-web && npx vite build` → **built，exit 0**；
+  `npx prettier --check` 5 个改动文件全通过；`npx eslint` 同一批文件 **0 error / 0 warning**。
+
+### 数据还原（实测对象：SPU `c75784ed`，4 规格 × 2 商家 = 8 条 Offer）
+- 备份：`var/admin_multisku_20261129/offers_snapshot.py backup`（脚本支持 backup / restore / show），
+  快照 `offers_backup_c75784ed.json`（含 `AuditLog` 最大 id=1953）。
+- 实测全程走真实 UI/接口；结束后 `restore` → 8 条 Offer 逐字段（含价格、成本价、上下架时间）回到实测前，
+  OneBag 的两条 12.50 已还原、成本价回 NULL，SPU 状态回 ACTIVE；**复核与基线逐行一致**。
+- 实测期间新增 **13 条 AuditLog**（id 1959–1971：SKU_STATUS_CHANGED ×3、PRODUCT_STATUS_CHANGED ×4、
+  LISTING_BATCH_REMOVED ×2、LISTING_BATCH_LISTED ×2、PRODUCT_CREATED/PRODUCT_UPDATED ×2 属于被删的
+  测试商品）。**审计行保留未删**（属真实操作留痕）；被删测试商品的 2 条指向已不存在的 SPU 号。
+- 只读探测用的商家 staff session 已删除（`user_agent=readonly-probe`，无残留）。
+- 证据：`var/admin_multisku_20261129/`（README + 4 张 1440×900 截图 + 备份 JSON + `tmp/` 接口样本）。
+
+### 坑（不得再踩）
+1. **管理端登录：用 `http://localhost:5173`，不要用 `http://127.0.0.1:5173`。** 本机 127.0.0.1 下残留了
+   旧 path 的 `joybuy_admin_session` cookie（`/api/v1/admin/` 比新 cookie 的 `/api/v1/` 更长、优先级更高），
+   表现为「登录接口 200、紧接着 /auth/session 仍是未登录、页面不报错」，极难排查。localhost 是独立 cookie 域。
+2. 商品池列表一行一个规格后，**任何用 `/products` 做选项源的下拉都要按 SPU 去重**（已有
+   `lib/productOptions.js#uniqueSpuOptions`）；否则同一商品重复出项 + Vue 重复 key 警告。
+3. 池列表用 `rowspan` 合并 SPU 级单元格，**列宽只能写在 `<colgroup>`**；合并行缺单元格，
+   任何 `td:nth-child(n)` 宽度/对齐规则都会错位（本次已把旧的 nth-child 规则全部删掉）。
+4. 详情抽屉的规格状态必须再查一次 `/products?q=<spu_public_id>&page_size=100`：`GET /products/<id>` 的
+   `skus[]` 只有 `id/specification/merchant_sku/status`，**没有池状态**（平台下架只体现在 Offer 上）。
+   不要用 `Sku.status` 冒充池状态（恒为 ACTIVE）。
+5. 规格级/整品级 publish 会**把成交价重置为 `spu.retail_price`、成本价按商家折扣重算**（后端既有口径）。
+   验收时务必先备份 Offer 再操作，事后用 `offers_snapshot.py restore` 还原；不要拿真实商家数据反复试。
+6. 「无任何报价的商品」整品恢复会被后端拒绝（400「没有可上架的商家报价」），这是既有规则，不是本次 UI bug；
+   新建的空商品一旦整品下架就无法再整品恢复，验收用的空商品用完要删掉。
+7. `GET /admin/merchant-listings?group=spu` 的 `product` 里**没有 description/specs**，详情里不要展示商品描述
+   （会永远显示「暂无描述」）。
+8. 商家商品管理旧视图已删除：不要再按「一行一个 Offer / 单条 remove」的假设加功能或写文案。
+
+### 遗留 / 下一步
+1. 未部署；未跑全量（符合验证纪律）。
+2. 购物端/商家端的同批验收由各自代理负责（本次只做管理端，只读核对了购物端 PDP 与商家端接口）。
+3. 若后续要给管理端加「按规格搜索/筛选」，后端需要新增 sku 级筛选参数（现在只有 q/category/status/activity）。
