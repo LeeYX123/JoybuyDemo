@@ -2,6 +2,23 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+## 0pi. 管理端「商家商品管理」/listings 慢：三段诊断 + SQL 修复（2026-11-29，✅ 已上产线，commit `70fda3a`）
+
+- **用户报障**：管理端 `127.0.0.1:5173/listings`（`admin-web/src/views/MerchantListingsView.vue` → `GET /api/v1/admin/merchant-listings`）打开还是很慢；要求先分清「SQL 慢」还是「页面/数据加载慢」。
+- **三段诊断（dev 实测，结论：慢在 SQL 段）**：
+  1. **SQL/API**：接口 **438.8ms，其中 SQL 432.0ms（98%）**，6 条查询；列表 SQL `offer type=ALL rows=33461 Using temporary; Using filesort` **443ms**；COUNT 仅 2-8ms。产线同形态 SQL（直接跑 5 次中位）**1,712ms**。
+  2. **传输**：payload 7.6KB / 12 行 / 单行 750B，无大 JSON 全块 → 无问题。
+  3. **前端渲染**：HTML 骨架 86ms；**dataVisible 662ms**（= 骨架 110 + 列表 API 430 + 渲染 30 + Vite dev 开销 90）；仅 1 个业务 API、**0 图片请求**、12 行表格、console error 0 → 渲染自身可忽略。
+- **根因两层**：①`ORDER BY offer.updated_at DESC, offer.id DESC` **无索引** → 每页整表 filesort；②**即使补索引，原查询一次 select 六张表全部列（3,265 字符 SQL）时优化器放弃索引**（`ORDER BY id DESC` 也一样 filesort）；只取必要列后同一 SQL 立刻走 `offer_updated_id_idx` 反向扫描（5ms）。
+- **改动（3 文件）**：`offers/models.py` 加 `offer_updated_id_idx (updated_at, id)`；`offers/migrations/0010_offer_updated_id_index.py`（依赖 offers 0009 + catalog 0025 + merchants 0011，产线均已应用）；`views_catalog.AdminMerchantListingsView` 加 `list_fields` + `.only()`（只在该视图内，未动同文件其他类/并行会话内容）。**未加 status 前缀索引**（ACTIVE 84%/INACTIVE 15%，反向扫描凑一页只需几十行，省写放大）。
+- **前后对照**：dev 接口 438.8→**14.2ms**（列表 SQL 443→**5.0ms**）；dev 浏览器数据可见 662→**171ms**；产线接口 in-process 74-108ms、nginx e2e 141-176ms；**产线列表 SQL 1,712→4.0ms**、COUNT 12ms。产线浏览器（跨境）dataVisible 1,256-1,809ms，其中 auth/session 298ms + 列表 API 340ms（服务端 SQL ~18ms，其余跨境 RTT）+ SPA 启动 314ms + 启动→请求间隙 ~300ms —— **剩余时间已不在 SQL**。
+- **等价与验证**：`verify_equivalence.py` 3 tab × 2 页顺序/total 与独立计算逐条一致 + 首行 20+ 字段核对 + 商家/商品筛选 → ALL OK；`test_admin_commerce` 58 OK；`manage.py check` no issues；ruff/prettier 通过；`vite build` ✓。
+- **部署**：commit `70fda3a`（独立 `GIT_INDEX_FILE`，未污染并行暂存区）→ push → 产线 pull 6357b10→70fda3a → 备份 `/srv/backups/joybuy_pre_offer0010_20261129_024245.sql`（1,224,314,073B，SHA256 `8ff0911ee2aa704ade4a2a06ed0576af8a461011ef4aa0741b526558c0a41f5d`）→ `migrate --plan` **仅 offers.0010**（未出现 catalog 0023/0024/0025）→ migrate **3.8s** → 重启 joybuy-api → admin-web `npm run build -- --base=/admin18vm6u4b83sf/` → 回归全 200、API 零 error、临时会话遗留 0。
+- **坑（新增）**：①**2026-11-27 起管理端读 `joybuy_admin_session`，商家端读 `joybuy_staff_session`**——脚本测 admin 接口必须设前者（本轮首个 probe 因此全 401）；②dev 后端 `--noreload` 且**同时跑了两个 runserver 进程**，改代码后必须全杀重启，否则浏览器测到的还是旧代码（本轮首次 after 测量仍 430ms 就是此坑）；③**wide select 会让 MySQL 放弃排序索引**：补索引前先确认 EXPLAIN 真用了它，用 `.only()` 收窄列；④`manage.py shell < file` 里多行 for + 打印易被交互控制台吞/报 SyntaxError，改用 `manage.py shell -c "exec(open(...).read())"`；⑤脚本写在 `var/`、Playwright 用 `NODE_PATH=%TEMP%/pw_scratch_20261128/node_modules`。
+- **建议但未做**：产线 SPA 启动链串行（auth/session ~300ms → 列表 API，中间还有 ~300ms 间隙）；若用户仍觉得慢，下一步是 session/列表并行或路由预取（前端架构改动），而非 SQL。
+- **产物**：`var/perf_admin_listings_20261129/`（README=三段数据+前后对照+执行记录、`probe.py`/`probe_render.cjs`/`verify_equivalence.py`、`probe_result.json`、`prod_evidence/`）。
+
+
 ## 0di. 三端会话彻底隔离：管理端独立、商家端自管（2026-11-29，紧急修复，✅ dev 验证完成）
 
 ### 任务与根因
