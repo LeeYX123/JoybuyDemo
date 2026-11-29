@@ -2,6 +2,203 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+## 0dl. 产线部署 `ca84f66`：商家端商品卡图片区域方形化（184×184 + contain，2026-11-29，纯 CSS）
+
+> - **产线 HEAD = `ca84f66`**（pull --ff-only 到部署时刻最新 origin/main）。改动仅 3 个 CSS（`boot.css` 桌面 ≥781px `.product-image` 184×184 + `object-fit:contain`；`merchant-mobile.css` / `joyplay-mobile.css` 手机方图对齐）+ HANDOFF，**无 backend 改动、无迁移**（`migrate --plan` = No planned migration operations）；nginx 零改动。
+> - **重建范围**：**只重建 merchant-web**（exit 0）；未重启 `joybuy-api`（无后端变更），`joybuy-api`/`joybuy-storefront` 保持 active。
+> - **产线验证（5/5 PASS，截图 `var/check_235abda/prod5_shots/`）**：
+>   1. `/catalog` @1440：8 张卡，`.product-image` **184×184**，内部 `img` 渲染 184×184（natural 640×640）、`object-fit=contain`、**不超出盒（不裁切）**、图片底边与 `.body` 顶边重合 **0px**、文字（名称/SKU/成本价/零售价/按钮）齐全。
+>   2. `/store` @1440：6 张卡，同项全部通过。
+>   3. **卡宽不变（口径说明）**：headless Chromium 无滚动条（innerWidth=clientWidth=1440）→ 卡宽 275；把内容宽压到 **1425（= dev 有 15px 滚动条时的内容宽）** 实测卡宽 **271.25 ≈ dev 的 271.3**，`grid-template-columns` 四列等宽、gap 20px、卡高 422.4 —— 与部署前一致（本提交只改图片盒尺寸/`object-fit`，未动网格与卡宽）。
+>   4. 手机 390：`/mobile.html?p=/catalog` 8 个 `.product-image` 方形 **175×175**（内部 img 175×175、contain）；`?p=/store` **12/12 缩略图 74×74**；两页均无横向溢出。
+>   5. 全站回归：www `/`、`/api/v1/health`、m 站、admin 登录页、merchant `/dashboard` 全 200，console/pageerror/5xx = 0。
+> - **验证手法**：临时 mint CHiQ（staff 108）会话（`joybuy_staff_session`，sid 470）验证有数据的两页，**用后已删除**（`deploy-verify-sq` 残留 0）；未写任何业务数据。
+> - **遗留**：无。后续如需在产线直接对照 271.3，请意识到该数字对应「有 15px 滚动条」的窗口（内容宽 1425）。
+
+
+## 0dk. 产线部署 `7677c32`：店铺管理页真实商品图 + 修复图片压住卡片文字（2026-11-29，仅前端）
+
+> - **产线 HEAD = `7677c32`**（pull --ff-only 到部署时刻最新 origin/main）。改动仅 `merchant-web/src/folio/{base-2.js,base-3.js,boot.css}` + HANDOFF，**无 backend 改动、无迁移**（`migrate --plan` = No planned migration operations）；nginx 零改动。
+> - **重建范围**：**只重建 merchant-web**（exit 0）；admin-web / storefront 无改动未重建；**未重启 joybuy-api**（后端无变更；`joybuy-api`/`joybuy-storefront` 仍 active）。
+> - **改动要点**：`productThumb` 下沉到 base-2，店铺管理（`/store`）与上架中心（`/catalog`）共用真实商品图（`_primary_images(prefer_variant=True)` → `derived/card` WebP），无图回退 SVG；`.product-image` 内图片改为 `position:absolute; inset:0`，严格等于 184px 容器盒，消除「正方形图按宽度撑到 193.3px、底边溢出 18.3px 压住 `.body`」的重叠。
+> - **产线验证（4/4 PASS，截图 `var/check_235abda/prod4_shots/`）**：
+>   1. `/catalog`：8 张卡，名称/SKU/成本价/零售价/按钮文字齐全，**图片底边与 `.body` 顶边最大重合 0px**，真实图 8/8（`/media/.../derived/card/*.webp`，naturalWidth>0）。
+>   2. `/store`：6 张卡，同项检查通过，真实图 6/6，最大重合 0px。
+>   3. 手机 390 `/mobile.html?p=/catalog`：8 张卡无重叠、无横向溢出（scrollWidth 390 ≤ clientWidth 390）。
+>   4. 全站回归：www `/`、`/api/v1/health`、m 站、admin 登录页、merchant `/dashboard` 全 200，console/pageerror/5xx = 0。
+> - **验证手法**：产线买家 `123456789@joybuy.com` 无商品（店铺 1032 为空），改用临时 mint CHiQ（staff 108）会话（`joybuy_staff_session`，sid 469）验证有数据的两页；**会话用后已删除**（`deploy-verify-img` 残留 0）。未写任何业务数据。
+> - **遗留**：无图回退 SVG 在产线仍无可观测样本（CHiQ 已上架 SPU 均有主图，仅代码路径覆盖）；图片 404 时「文字布局不受影响」同属代码路径（`<img>` 有固定盒，加载失败也不改变高度），产线未构造 404 样本。
+
+
+## 0dj. 产线部署（→dec4eb6：上架中心真实图 + 品类错配修复 + 三端会话隔离）+ 产线库品类数据修复（2026-11-29，用户授权）
+
+> **部署范围（7894b28 → `dec4eb6`，5 个提交）**：`e60e840` 上架中心真实图（`_primary_images(prefer_variant=True)`，优先 `derived/card` 640px WebP；前端 `<img>` + 无图回退 SVG）、`dec4eb6` 品类错配修复（根域沿 parent 链 + 显式映射，导入/管理端/3 个 demo 命令同步重算，校验冲突 400 `MERCHANT_CATEGORY_MISMATCH`）、`6357b10` **三端会话彻底隔离**（admin 只认 `joybuy_admin_session`、merchant 只认 `joybuy_staff_session`，新增 `GET /merchant/session` + `POST /merchant/logout`，merchant-web 全部从 `/admin/auth/*` 迁到 `/merchant/*`）、`5455e34`/`35d3173` HANDOFF。
+> - **服务器起始 HEAD 已是 `70fda3a`**（并行会话先前已部署 `70fda3a` 管理端商家商品列表性能修复 **含迁移 `offers.0010_offer_updated_id_index`**），故本次 `migrate --plan` = **No planned migration operations**（零迁移），无 catalog 0023/0024/0025。
+> - **重建**：merchant-web（exit0）+ **admin-web**（exit0，`--base=/admin18vm6u4b83sf/`，因 6357b10 改了 admin-web 会话逻辑）→ `restart joybuy-api`（storefront 无改动未重建/未重启）；重启后 active、无 traceback，health / www / merchant / admin / m / 搜索接口全 200。nginx 零改动。
+> - **两个 DB 备份（回滚锚点）**：
+>   * 部署前（昨夜）：`/srv/backups/joybuy_predeploy_20261129b.sql.gz`，SHA256 `06bc1c8b021ce10b67672dd1b6b19fc870c0ae0b27dcc082154809d15b25fc93`
+>   * 品类修复前（本次新增）：`/srv/backups/joybuy_pre_category_fix_20261129.sql.gz`（230,431,369 B，gzip -t 通过），SHA256 **`46b8288a6d0b5850b23bc4e1a429868a4fdc95c7d6d6a8ffa6ea420a39850fd2`**
+> - **产线品类修复（脚本 `backend/var/category_fix_20261129/`，已 scp 至服务器同路径；产线与 dev 数据独立）**：
+>   * **DRY_RUN**：`auto=264 / manual=4514`；manual 分布 `root-unmapped=4227`（world-foods 等历史食品根，设计上不自动改）、`no-local-category=202`、`activity-no-local-category=85`；清单落服务器同目录 `auto_fix_plan.csv` / `manual_review.csv` / `plan_summary.json`。
+>   * **方向分布（264 条）**：`(empty)→HOME 127`、`(empty)→SMALL_APPLIANCE 27`、`GAMES→COMPUTER 21`、`COMPUTER→ELECTRONICS 19`、`(empty)→BEAUTY 14`、`HOME→SMALL_APPLIANCE 13`、`(empty)→BABY 13`、`(empty)→ELECTRONICS 10`、`GAMES→ELECTRONICS 7`、`COMPUTER→APPAREL 4`、`COMPUTER→GAMES 3`、`(empty)→OUTDOOR 3`、`(empty)→COMPUTER 2`、`(empty)→HEALTH 1`（**dev 当时是 579 条=383 错配+196 补空；产线只有 264=67 错配+197 补空**，环境数据不同，如实记录）。
+>   * **`--apply` 结果**：`updated=264 / failed=0 / remaining_old_values=0`；自动生成 `backup_before.json`(264 行) 与 `rollback_merchant_category.py`。
+>   * **交叉表复核（修复后）**：11 个已映射根域与品类**一一对应**（HOME↔home-living、BABY↔baby-toddler、BEAUTY↔beauty-personal-care、PET↔pet-supplies、ELECTRONICS↔electronics、SMALL_APPLIANCE↔small-home-appliances、HEALTH↔health-wellness、APPAREL↔clothing-accessories、COMPUTER↔computers-accessories、GAMES↔games-accessories、OUTDOOR↔outdoor-sports）；**可判定错配剩余 = 0**（独立脚本按 `merchant_category_from_local` 全量重算验证）。
+>   * **存疑项（未改，符合脚本设计）**：①`HOME|world-foods` 4227 条——历史食品根不在映射表，按口径不自动改；②`(empty)|(no-local)` 287 条（`status=ACTIVE` 下 273 条）——无本地类目，无法推导。
+>   * **回滚命令**：`cd /srv/joybuy/backend && ../venv/bin/python -I var/category_fix_20261129/rollback_merchant_category.py`（默认 DRY_RUN，加 `--apply` 才写库；只还原「当前值仍等于本批写入值」的行）。
+>   * **⚠ 样例偏差（如实记录）**：任务书中 `dd3da373-65b5-438a-831b-56f83c8e6845` 期望「Health & Wellness」。产线按 public_id 前缀实查：**该 SPU 在产线的 `local_category = tablets`（根域 electronics）**，因此父品类 `ELECTRONICS` 是**正确值**、不在修复集内（未被改动）；dev 里同一 public_id 是 `nutrition-supplements`→HEALTH。**产线 dev 同一 UUID 对应不同商品**（prod 库来自早期 dump + 后续独立数据），请勿按 dev 期望判产线。等价的「修复生效」证据用实际被改样例 `88a2edfb-1be8-457a-ada9-67530f7833b5`（`GAMES`→`ELECTRONICS`，local=electronics-accessories）验证：商家端详情 `category=ELECTRONICS（电子产品）` ✓。
+> - **产线验证矩阵（全绿）**：
+>   * **图片项**：商家端上架中心 **8/8 张真实图** 命中 `/media/.../derived/card/*.webp`，`naturalWidth>0`，抽样 HTTP 200，无占位 SVG；手机 390 上架中心无横向溢出、懒加载后 6/8 图有效；**无图回退 SVG 无法在产线观测**（CHiQ 27 个已上架 SPU 全部有主图，仅代码路径已验证）。
+>   * **12 类目筛选 API vs DB 完全一致**：`HOME 6959/6959、ELECTRONICS 1819/1819、BEAUTY 2066/2066、SMALL_APPLIANCE 1801/1801、HEALTH 1083/1083、COMPUTER 961/961、APPAREL 922/922、OUTDOOR 790/790、PET 1827/1827、BABY 3204/3204、GAMES 880/880、活动商品 162/162`（catalog 谓词 `Spu.status=ACTIVE`；`/merchant/listings` 按 **offer** 计数，CHiQ 为 ELECTRONICS 8 / SMALL_APPLIANCE 28 / (empty) 1 = 37，与 DB offer 口径一致）。
+>   * **商家端其余页**：订单/钱包/消息正常，新增 console/5xx = 0；新 `/merchant/session` 端点可用（`authenticated:true`）。
+>   * **商城端不受影响**：`/`、`/search?q=table`、`/categories?code=ELECTRONICS`、PDP 全 200，console 0（`local_category` 未变）。
+> - **数据足迹**：仅授权范围内的 264 条 `Spu.merchant_category` 修复；订单 45 未变、AutoOrderTask 4 条（均为 11-07/11-08 旧数据）、提现单 PENDING×1+TRANSFERRING×2 未变；验证用临时商家会话（chiq, sid 468）已删除，`deploy-verify` 残留 0。
+> - **教训/坑**：①三端会话隔离后，**merchant-web 必须用 `joybuy_staff_session` + `/api/v1/merchant/*`**，`/api/v1/admin/auth/session` 在商家域不再返回商家身份；管理端必须用 `joybuy_admin_session`。②产线与 dev 的 `Spu.public_id` 可能指向不同商品，按 public_id 做数据核对前必须先查产线实际 `local_category`。③`/merchant/listings` 的 total 是 offer 数不是 SPU 数。
+
+
+## 0pk. 商家端商品品类错配：根因 + 映射规则加固 + 存量修复（2026-11-29，✅ dev 已修复，未部署）
+
+### 任务与根因（一句话）
+用户看到「电子产品 › 维生素&补充剂」这类不可能组合；根因是 **2026-11-27 的 `/c/tablets`、`/c/mobile-phones` 错归修复只改了 `Spu.local_category` + 重建搜索文档，没有同步 `Spu.merchant_category`**，而导入侧历来「只填空、绝不覆盖」、管理端只改本地类目也不重算，于是一批商品的商家端父品类停留在旧类目推导值。
+
+- 样例 `dd3da373-65b5-438a-831b-56f83c8e6875`（Swanson Water Balance，dev）：
+  - `local_category=nutrition-supplements`（根 `health-wellness`）✅；
+  - `product_category=Nutrition`（父 Health Wellness）✅；
+  - 原始 `merchant_category=ELECTRONICS` ❌（首导时源菜单 `l2:1418`「平板电脑」误映射到 `tablets` → ELECTRONICS；11-27 批量改类目后未重算）。
+- 链路证据：`catalog/product_services.py::merchant_category_from_local`（只取一层父级）、`get_or_create_spu_from_source`（仅 `merchant_category` 为空时补）、`merchant_ops/views_catalog.py::AdminProductPoolDetailView.patch`（只改 `local_category` 不重算）、`var/category_fix_phones_20261127/report.md`（85 SPU 只改 local_category）。
+- 商家端渲染证据（浏览器复现，店铺「电子星星」）：`/merchant/catalog/products` item 的 `merchant_category_label` 就是卡片/详情弹窗上的「Category」；payload `category`（local）只作为子品类/兜底。修复前卡片 `Electronics · SKU 00001`，修复后 `Health & Wellness · SKU 00001`。
+
+### 全量交叉表（修复前，dev 23,307 SPU）
+`merchant_category × local_category 根域` 明显错配 **383** 条；另有 **196** 条 `merchant_category` 为空但本地类目可推导。主要错配方向：
+
+| 旧值 → 应有值 | 数量 | 代表商品 |
+|---|---:|---|
+| BABY → OUTDOOR | 76 | 自行车头盔/口罩 |
+| PET → HEALTH | 66 | Canesten/NOW Foods 保健品 |
+| ELECTRONICS → HEALTH | 31 | Vitabiotics/Solgar/Centrum 维生素 |
+| BABY → PET | 26 | PawHut 宠物安全门 |
+| GAMES → COMPUTER | 21 | 鼠标垫、外设 |
+| APPAREL → ELECTRONICS | 20 | ULANZI/UGREEN/手机壳膜 |
+| COMPUTER → ELECTRONICS | 19 | 手机自拍监视屏 |
+| PET → BEAUTY | 19 | 美容仪/生发帽/护肤 |
+| HOME → SMALL_APPLIANCE | 13 | 空气炸锅/电压力锅 |
+| HOME → BEAUTY | 10 | 洁面/卸妆 |
+| ELECTRONICS → HOME | 10 | 清洁湿巾/洗涤片 |
+| 其余（≤9/组） | 亦为同类过期快照 | — |
+
+无法自动判定（只进清单，未改）：
+- `root-unmapped` **4,227**：本地根 `world-foods`（HIDDEN 食品旧根）在 12 个商家端品类里没有对应，现状 `HOME`，需运营拍板（本轮**不动**）；
+- `no-local-category` **409**：无本地类目，无法推导；
+- `activity-no-local-category` **159**：活动商品设计上无本地类目，无需动作。
+
+### 修复方式
+**规则（防复发，单点定义）**：`catalog.models.LOCAL_PARENT_MERCHANT_CATEGORY` 仍是唯一根域映射；`catalog.product_services.merchant_category_from_local()` 改为沿 `parent` 整链找到根域再查表（带环保护），未映射根域返回空串、绝不落到第一个枚举。
+1. `catalog/product_services.py`：
+   - `get_or_create_spu_from_source` 重导分支：本地类目**本轮刚补上**时按根域重算 `merchant_category`（旧值视为过期快照）；本地类目未变且已有值仍保留（尊重人工）；
+   - 建档分支：`local_category` 与重导分支同口径使用 `product_category.local_category` 兜底，再推导 `merchant_category`。
+2. `merchant_ops/views_catalog.py`：管理端新增/编辑商品时按本地类目根域校验；显式传入的 `merchant_category` 与根域冲突 → **400 `MERCHANT_CATEGORY_MISMATCH`**；只改本地类目时自动重算（根域未映射则置空=未分类）。
+3. `catalog/management/commands/assign_merchant_categories.py`：**删除关键词匹配**（历史会误判 tablets/care 等），改为根域显式映射；`--all` 也不会清空未映射根域的人工值。
+4. 批量改类目的落库入口一并加固：`seed_standard_categories --assign-demo-products`、`load_bestseller_demo`、`content/load_uk_bestsellers_demo` 改 `local_category` 时同步重算 `merchant_category`。
+5. **搜索文档不需要重建**：`ProductSearchDocument` 没有 `merchant_category` 字段（已核对 model 字段），商城类目/搜索只吃 `local_category`。
+
+**存量修复（已完成 dev 写库）**：`backend/var/category_fix_20261129/fix_merchant_category.py`
+- DRY_RUN（默认）→ 备份 → 500/批事务 → 批内复核。
+- **apply 结果：`updated=579`（383 错配 + 196 补空），`failed=[]`，`remaining_old_values=0`。**
+- 产物：`backup_before.json`（579 行）、`affected_before.csv`、`auto_fix_plan.csv`、`manual_review.csv`（4,795 行，带 reason）、`plan_summary.json`、`apply_result.json`、`crosstab_after.json`、`verification.json`、`rollback_merchant_category.py`。
+- 回滚：`cd backend && ../.venv/Scripts/python.exe -I var/category_fix_20261129/rollback_merchant_category.py --apply`（默认 DRY_RUN；条件更新，只还原仍是本批写入值的行）。
+
+### 验证（按验证纪律仅做针对性验证）
+| 项 | 结果 |
+|---|---|
+| 样例 API | `GET /api/v1/merchant/catalog/products?q=dd3da373…`：`mc=HEALTH`、`merchant_category_label=健康与保健`、`category.name_zh=维生素 & 补充剂` |
+| 商家端 UI（桌面 1280，店铺「电子星星」） | 卡片 `Health & Wellness · SKU 00001`；详情弹窗 `Category Health & Wellness`；截图 `var/category_fix_20261129/merchant_detail_after.png` |
+| 抽样 ≥10（实际 15，覆盖 14 个迁移方向） | 15/15 `merchant_category`/label 与本地根域一致（空气炸锅→小家电、PS5→游戏、摩托车护具→户外、宠物门→宠物、轮椅安全带→健康、淋浴椅→家居、袜子→服装、导航仪→计算机等） |
+| 商家端 11 类目筛选计数 | API total 与 DB `Spu.status=ACTIVE` 计数 **11/11 完全一致**（如 HEALTH 1,175、ELECTRONICS 1,735、HOME 2,656） |
+| 全局交叉表复算 | `auto_mismatches_remaining=0`，`backup_rows_not_at_new_value=0`（`verify_after.py` exit 0） |
+| 商城端 | `GET /api/v1/search?q=Swanson Water Balance` 仍命中且 `category_slug=nutrition-supplements`；PDP `/p/dd3da373…` **200** |
+| 单测 | `catalog.tests.test_standard_categories + test_bestseller_demo + crawler_control.tests.test_crawler_product_category` → **42/42 OK**；新增 admin 品类一致性/重算用例 → **17/17 OK**（sqlite+locmem） |
+| `manage.py check` / `makemigrations --check` | 0 issue / **No changes detected**（零迁移） |
+| ruff | 本次改动文件全过；`test_crawler_product_category.py` 的 import-order 报错为 **HEAD 既有**（已对比 HEAD 相同），未顺带改 |
+
+### 坑 / 注意事项（新会话必读）
+1. **任何批量改 `Spu.local_category` 的动作，必须同步重算 `Spu.merchant_category`**（或事后跑 `assign_merchant_categories --all --dry-run` 核对）。11-27 的错配就是只改 local 造成的；不要再复制该脚本口径。
+2. **`world-foods` 没有商家端品类对应**：不要为了方便把它映射到 HOME；4,227 行仍在 `manual_review.csv`，等业务拍板。
+3. `merchant_category` **不进** `ProductSearchDocument`，修它不需要重建搜索文档；但商家端筛选/卡片直接读它，必须核对筛选计数。
+4. sqlite 测试库没有 MySQL 的 `JSON_LENGTH`：`merchant_ops.tests.test_admin_commerce.ProductPoolApiTests` 中 2 个列表用例（`test_category_filter_includes_child_categories`、`test_create_and_list_product`）在 sqlite 下会报 `no such function: JSON_LENGTH`，是既有环境限制，与本批无关；本批新增用例已全部通过。
+5. 并行会话在途：`backend/merchant_ops/views_catalog.py`、`views_merchant_catalog.py`、`test_merchant_modules.py`、`HANDOFF.md` 在工作区/暂存区有其它会话的改动（index 里甚至有对 e60e840 的整段回退）。本次提交必须用**独立 `GIT_INDEX_FILE` + 路径限定**，只提交本批文件；`backend/catalog/models.py` 只保留了并行 i18n 的 `name_ja/ko/de/fr/nl`，**本批没有修改它**。
+6. 本批**未部署**；产线存量错配需在统一部署时执行 `fix_merchant_category.py --apply`（先 DRY_RUN，再备份/分批）。
+
+
+## 0pj. 商家端【商品上架中心】商品卡显示真实商品图（2026-11-29，✅ 完成，未部署）
+
+**任务**：商家端商品卡原为静态稿 `art()` 的 8 款内联 SVG（headphones/watch/…，与真实商品无关），要求改显示商品真实图；无图回退原 SVG，桌面 + 手机 390 都不破版。
+
+**方案（复用既有解析，不新造）**：
+- 取图解析复用 `merchant_ops.views_catalog._primary_images(spu_ids)`，新增 `prefer_variant=True`：原 `media_usage` 查询不变（每 SPU 第一张主图），再**一次** `media_variant` 批量查询（`asset_id IN (...)`，整页一次），偏好 `card/WebP(640px) → card/AVIF → thumb/WebP → thumb/AVIF → 原图`。派生图数据源 `media.MediaVariant`（1,135,752 行全 READY，随机抽 300 个 card/WebP 文件全部存在）。
+- `MerchantCatalogProductsView`（`/merchant/catalog/products`）与 `MerchantListingsView`（`/merchant/listings`）item 新增 `image_url`（无图空串）；`_listing_payload` 旧 `image` 字段保留兼容。`q`/分页/筛选/排序语义未动。
+- 前端 `api.js buildProductRow` 把 `image_url` 写入 `products[i][5]`；`base-3.js` 新增 `productThumb(p)`（有图 `<img loading="lazy" decoding="async">`，无图 `art(p[4])`），`catalogue()` 卡片与 `productDetail()` 弹窗改用；`boot.css` 仅加图片填充规则（容器尺寸不变）。
+
+**改动文件**：`backend/merchant_ops/views_catalog.py`、`backend/merchant_ops/views_merchant_catalog.py`、`backend/merchant_ops/tests/test_merchant_modules.py`（新增 1 例覆盖 card 派生图/无图空串）、`merchant-web/src/folio/api.js`、`merchant-web/src/folio/base-3.js`、`merchant-web/src/folio/boot.css`。
+
+**SQL 增量与耗时（dev，merchant pk=11，DRF view + CaptureQueriesContext，5 次热跑）**：
+| 接口 page_size=8 | 前 SQL | 后 SQL | 前耗时 | 后耗时 |
+|---|---|---|---|---|
+| `/merchant/catalog/products` | 5 | 6 | 12.9–15.8ms | 14.8–16.3ms |
+| `/merchant/listings` | 4 | 5 | 10.9–14.2ms | 12.2–13.5ms |
+固定 +1 条批量 IN 查询，无 N+1；耗时同量级未回退。
+
+**验证矩阵（dev，真实商家会话：买家 `123456789@joybuy.com` → 购物端【切换商家端】，店铺「电子星星」）**：
+| 项 | 结果 |
+|---|---|
+| 桌面 1280 `/catalog` 首屏 8 卡 | 8/8 `<img>`，`naturalWidth=640`，`/media/.../derived/card/*.webp` 全部 200 image/webp；卡容器 185×184 不变 |
+| 手机 390 `mobile.html?p=/catalog` | 8/8 真实图，容器 164×164，`scrollWidth=375` 无横向溢出 |
+| 商品详情弹窗 | 真实图 640px，容器 409×320，无 SVG |
+| 无图回退 | 搜 “Addis Rectangular” 命中 3 件；`Addis Rectangular Washing Up Bowl - Metallic Grey` 无图 → SVG，容器 185×184 |
+| 商城 PDP 对比 | SPU `e6c123da-4f1f-4364-9d74-d0647827997f` PDP 首图 `/media/products/original/11/30/1130c757...jpg`，DB 映射到商家卡 `card/6d/bb/6dbba318...webp`，同一源图 |
+| 资源/console | 45 条资源 0 条 ≥400；`/media/` 9 条全 200；运行时 error/unhandledrejection 0；无 boot error |
+| 后端单测 | `DJANGO_DATABASE_ENGINE=sqlite DJANGO_CACHE_BACKEND=locmem manage.py test merchant_ops.tests.test_merchant_modules merchant_ops.tests.test_merchant_localization` → **47/47 OK** |
+| ruff / check | 3 个改动 py 文件 ruff 全过；`manage.py check` 0 issue |
+| `merchant-web npm run build` | exit 0（✓ built） |
+
+**坑（务必记住）**：
+1. dev 后端是 `runserver --noreload` 且当时**两个进程**同时占 8000；改完必须全杀再启，否则浏览器测到旧代码（本次首轮接口没有 `image_url` 就是这个）。
+2. `catalog.models.Spu.image_urls` 在 dev 几乎全空，真实图只能走 `media_usage`/`media_variant`；不要从 `image_urls` 找图。
+3. 只改最终生效的 folio 代码（桌面 base-3 的 `catalogue`/`productDetail`；base-4 当前是手机壳 IIFE，不含 catalogue）。folio 不要跑 prettier。
+4. 图片 URL 为站内 `/media/...`；vite 已代理 `/media` 到 8000，生产由 Nginx/Spaces 反代。
+
+**产物**：`var/merchant_thumbs_20261129/`（README、`verification.json`、桌面/手机截图）。
+**提交**：独立 `GIT_INDEX_FILE` 路径限定 commit（仅 `backend/merchant_ops/**`、`merchant-web/src/folio/**`、`HANDOFF.md`），**未部署**。
+
+**追加修复（2026-11-29 同日，用户反馈“文字不见了”排查）**：
+- 用户侧“只剩图片”无法复现（1440/1366/1024/1920 + 390 文案都在），判断为浏览器缓存热更新中间态；但实测发现两个真实缺口，已修：
+  1. **`/store` 店铺管理未接真实图**：`base-3` 的 `const beforeNewCatalogue=catalogue` 捕获的是已加载完的 base-3 包装函数，内部调 base-2 `catalogue`（活定义）。base-2 在 base-3 之前渲染，不能依赖 base-3 的 helper → 把 `productThumb(p)` 定义移到 **base-2**，base-2 卡片改用 `productThumb(p)`，base-3 删重复定义。修复后 `/store` 有图商品 `img.product-thumb` + `naturalWidth=640`，无图仍 SVG。
+  2. **图片可能压住 `.body`**：`.product-image` 固定高 grid 里，普通流 `img height:100%` 被正方形图按宽度撑成 193.3px（容器 184px），底边压 `.body` 18.3px。`boot.css` 改 `position:absolute; inset:0` 后：1440 `/store` img.bottom=body.top=640、`/catalog` 602；1024 为 691/686；390 店铺管理横排 `img.right=101 < body.left=111`、交集 0，390 上架中心 404.1/404.1。
+- 无图降级：`productThumb([... ,'']) === art('bag')` → true；`Addis ... Metallic Grey` 回退 SVG，`.body` innerText 完整（名称/品类/SKU/成本价/零售价/按钮）逐字不变。
+- 图片 404：dev 缺文件返回 200+占位 SVG（已知坑），故用真实 404 `/media/products/` → HTTP 404、`naturalWidth=0`、`.body` 文案逐字不变、无遮挡。
+- 桌面 1440 交互（store→Listing Center→搜索→开/关详情）console error 0、失败资源 0、`/media/` 全 200；`npm run build` exit 0。数据见 `var/merchant_thumbs_20261129/followup_store_fix.json`。
+
+**追加：图片展示区域方形化（2026-11-29 同日，用户要求“不要这么宽、100% 显示”）**：
+- 桌面 `boot.css` `@media (min-width:781px)`：`.products .product .product-image` 固定 **184×184**、`margin-inline:auto`；`img.product-thumb` `object-fit: contain`（不再裁切）。不动 `.products` 列数/间距、`.product` 宽度、`.body`。
+- 手机：店铺管理缩略图 74×82 → **74×74**（`merchant-mobile.css` + `joyplay-mobile.css`）；上架中心 `.merchant-catalogue .product-image` 明确 `aspect-ratio:1`（原本经 concept CSS 已是方图），图片同样 contain。
+- 四档实测（容器宽=高、卡片宽与改动前一致、卡片高度未变）：1440 `/store`/`/catalog` 184×184、卡片 271.3×422.4；1366 184×184、卡片 252.8（catalog 高 442.8）；1024 184×184、卡片 229.7；390 店铺管理 74×74（卡片 358×208.8）、上架中心 163.5×163.5（卡片 165.5×465）。`img.object-fit=contain`，img 底边=body 顶边/无交集。
+- 截图：`desktop_store.png`、`desktop_catalog.png`、`mobile390_store.png`、`mobile390_catalog.png`；数据见 `followup_store_fix.json` 的 square 段（另见 `square_image.json`）。
+
+## 0pi. 管理端「商家商品管理」/listings 慢：三段诊断 + SQL 修复（2026-11-29，✅ 已上产线，commit `70fda3a`）
+
+- **用户报障**：管理端 `127.0.0.1:5173/listings`（`admin-web/src/views/MerchantListingsView.vue` → `GET /api/v1/admin/merchant-listings`）打开还是很慢；要求先分清「SQL 慢」还是「页面/数据加载慢」。
+- **三段诊断（dev 实测，结论：慢在 SQL 段）**：
+  1. **SQL/API**：接口 **438.8ms，其中 SQL 432.0ms（98%）**，6 条查询；列表 SQL `offer type=ALL rows=33461 Using temporary; Using filesort` **443ms**；COUNT 仅 2-8ms。产线同形态 SQL（直接跑 5 次中位）**1,712ms**。
+  2. **传输**：payload 7.6KB / 12 行 / 单行 750B，无大 JSON 全块 → 无问题。
+  3. **前端渲染**：HTML 骨架 86ms；**dataVisible 662ms**（= 骨架 110 + 列表 API 430 + 渲染 30 + Vite dev 开销 90）；仅 1 个业务 API、**0 图片请求**、12 行表格、console error 0 → 渲染自身可忽略。
+- **根因两层**：①`ORDER BY offer.updated_at DESC, offer.id DESC` **无索引** → 每页整表 filesort；②**即使补索引，原查询一次 select 六张表全部列（3,265 字符 SQL）时优化器放弃索引**（`ORDER BY id DESC` 也一样 filesort）；只取必要列后同一 SQL 立刻走 `offer_updated_id_idx` 反向扫描（5ms）。
+- **改动（3 文件）**：`offers/models.py` 加 `offer_updated_id_idx (updated_at, id)`；`offers/migrations/0010_offer_updated_id_index.py`（依赖 offers 0009 + catalog 0025 + merchants 0011，产线均已应用）；`views_catalog.AdminMerchantListingsView` 加 `list_fields` + `.only()`（只在该视图内，未动同文件其他类/并行会话内容）。**未加 status 前缀索引**（ACTIVE 84%/INACTIVE 15%，反向扫描凑一页只需几十行，省写放大）。
+- **前后对照**：dev 接口 438.8→**14.2ms**（列表 SQL 443→**5.0ms**）；dev 浏览器数据可见 662→**171ms**；产线接口 in-process 74-108ms、nginx e2e 141-176ms；**产线列表 SQL 1,712→4.0ms**、COUNT 12ms。产线浏览器（跨境）dataVisible 1,256-1,809ms，其中 auth/session 298ms + 列表 API 340ms（服务端 SQL ~18ms，其余跨境 RTT）+ SPA 启动 314ms + 启动→请求间隙 ~300ms —— **剩余时间已不在 SQL**。
+- **等价与验证**：`verify_equivalence.py` 3 tab × 2 页顺序/total 与独立计算逐条一致 + 首行 20+ 字段核对 + 商家/商品筛选 → ALL OK；`test_admin_commerce` 58 OK；`manage.py check` no issues；ruff/prettier 通过；`vite build` ✓。
+- **部署**：commit `70fda3a`（独立 `GIT_INDEX_FILE`，未污染并行暂存区）→ push → 产线 pull 6357b10→70fda3a → 备份 `/srv/backups/joybuy_pre_offer0010_20261129_024245.sql`（1,224,314,073B，SHA256 `8ff0911ee2aa704ade4a2a06ed0576af8a461011ef4aa0741b526558c0a41f5d`）→ `migrate --plan` **仅 offers.0010**（未出现 catalog 0023/0024/0025）→ migrate **3.8s** → 重启 joybuy-api → admin-web `npm run build -- --base=/admin18vm6u4b83sf/` → 回归全 200、API 零 error、临时会话遗留 0。
+- **坑（新增）**：①**2026-11-27 起管理端读 `joybuy_admin_session`，商家端读 `joybuy_staff_session`**——脚本测 admin 接口必须设前者（本轮首个 probe 因此全 401）；②dev 后端 `--noreload` 且**同时跑了两个 runserver 进程**，改代码后必须全杀重启，否则浏览器测到的还是旧代码（本轮首次 after 测量仍 430ms 就是此坑）；③**wide select 会让 MySQL 放弃排序索引**：补索引前先确认 EXPLAIN 真用了它，用 `.only()` 收窄列；④`manage.py shell < file` 里多行 for + 打印易被交互控制台吞/报 SyntaxError，改用 `manage.py shell -c "exec(open(...).read())"`；⑤脚本写在 `var/`、Playwright 用 `NODE_PATH=%TEMP%/pw_scratch_20261128/node_modules`。
+- **建议但未做**：产线 SPA 启动链串行（auth/session ~300ms → 列表 API，中间还有 ~300ms 间隙）；若用户仍觉得慢，下一步是 session/列表并行或路由预取（前端架构改动），而非 SQL。
+- **产物**：`var/perf_admin_listings_20261129/`（README=三段数据+前后对照+执行记录、`probe.py`/`probe_render.cjs`/`verify_equivalence.py`、`probe_result.json`、`prod_evidence/`）。
+
+
 ## 0di. 三端会话彻底隔离：管理端独立、商家端自管（2026-11-29，紧急修复，✅ dev 验证完成）
 
 ### 任务与根因
@@ -7752,6 +7949,16 @@ DRAFT SPU 的 Offer 11,457（DRAFT 6,169 / ACTIVE 4,724 / INACTIVE 564）。排�
   - **与并发 Agent 的边界（勿越界）**：本任务只拥有 `AppHeader.vue` 的头像下拉；「申请店铺」在个人中心/左侧账号导航的入口、以及 APPROVED 后「切换商家端」的接口与逻辑归另一 Agent。若后续要在下拉里真正触发切换商家端，应接对方接口，不要在本文件里自造跳转。
   - **坑（不得再踩）**：①`messages.js` 只能精确 Read→Edit 字符串替换，另一 Agent 同时在改，整文件 Write 会覆盖对方改动；②`request.newContext({ baseURL: '.../api/v1' })` 再用 `/auth/...` 前导斜杠会丢掉 `/api/v1` 前缀、请求落到 SPA 返回 HTML（本轮踩过，改为 baseURL 不带路径 + 全路径）；③临时买家的 `MerchantApplication` 由 `buyer` OneToOne CASCADE，删买家即删申请，无需单独清理；④状态请求必须 catch 降级，否则后端 403/网络失败会让整个下拉菜单渲染卡住。
   - **未做/下一步**：①APPROVED 态只在单测覆盖，浏览器未实测（需管理端审核通过，属另一 Agent 的端到端范围）；②中文买家账号名过长时仍按原 ellipsis 处理；③**git 未提交**。
+
+- **上一任务（2026-11-29，夜间放量 + 收尾清理，⚠️ 进行中（日语商品放量 ~13.5k 剩余），未 commit）**：用户「先清僵尸+跑完中文剩余176，再启动日语放量，我去睡觉」，随后「你把关就好」。
+  - **运行方式**：`var/night_20261129/run_all.sh`（无人值守：recover → zh 收尾 → ja 每批 200 循环）+ `keep_awake.ps1`（阻止休眠，进程退出即恢复）。日志 `run.log` / `zh_run.log` / `ja_run.log` / `ja_verify.log`。
+  - **已完成**：recover-stale 回收 3；中文剩余 175 全部翻完（zh-CN 行 18,495，**中文商品翻译清零**）；日语从 1,314 → ~4,700 行（batch14，剩余 13,469，双机并行 Windows+Mac 192.168.1.130）。
+  - **清理脚本 `var/cleanup_pass.py`（默认只读，`--apply` 才动）**：五类清单 —— 规格陈旧标记（`quality_flags.untranslated_terms` 里已可翻译的）、失败术语、僵尸 unit、品牌音译标题、SKU 规格缺口。**已执行**：失败术语 604 条（zh 99 / ja 505，全 ReadTimeout）重置 pending；`--fix-specs` 重跑 build-specs → zh 128→0、ja 139→0（de/fr/nl 566/24/24 故意未动：那三语商品未翻译，标记属真实状态）。
+  - **中文标题确定性修复 33 条**：`80g克重→80克重`、`1.6 L升→1.6升`、`mm毫米→毫米`、粤语`嘅→的`；**并当场回滚一次误修**：`2.3L升级版` 被"L升"规则误伤丢 L → 已精确还原。教训：单位映射必须限定"数字+单位+中文单位"且排除紧跟"升"的 `L升级版` 这类词。
+  - **品牌标题 AI 重写：评估后放弃自动落库**。`var/repair_brand_titles.py` 让模型把品牌嵌回、三道校验（token 原样、仍是目标语言、长度不爆炸）；105 条"通过校验"但人工（我）复核发现大量语义污染：`ウォームベア Bear`（把普通词当品牌追加）、`おもちゃ：Blinkit牛革`（插入破坏句子）、`RoyalBaby+Helmet+Moon+ Green`（把带加号的源 token 原样塞进去）。**结论：品牌重写不安全，未落库**；只保留 root-cause 方向（junk 品牌词如 Bear/Blinkit/AMOLED/Switch 应从 brand identity 名单剔除）。清单留在 `brand_repair_preview.json` 供日后逐条人工处理。
+  - **另做对的事**：扫描出 **57 个日语标题完全没翻译**（纯英文，如 `Razer Wolverine V3 … (PC, Xbox)`、`Fairy Liquid Original 5L`）→ 已把这 57 个 spu_text unit 重置 pending，交给运行中的 ja 循环重翻。
+  - **QC 脚本 `var/qc_scan.py`（按语言出缺陷分类 + 样本）**：zh 18,493 条 → 占位符/标记泄漏 0、单位重复 31（已修）、粤语 4（已修）、英文残留 8（香水品牌名，非缺陷）、长度异常 9；ja 4,578 条 → 泄漏 0、**确定性缺陷 0**，20 条"英文残留"经查是品牌+型号标题。**中文确定性缺陷率 ≈0.2%**。
+  - **坑（不得再踩）**：①`translation_term` 没有 `claimed_by` 列（只有 `translation_unit` 有）；②品牌表含 1,537 条含通用词（Bear/Blinkit/Switch/AMOLED），任何"品牌缺失"校验都会误报，必须词边界匹配 + 停用词；③品牌重写会自动生成语义垃圾，**不要自动落库**；④`run_all.sh` 的日志时间戳是本地时间，DB 是 UTC，对账时差 8 小时。
 
 - **上一任务（2026-11-29，站点文案六语化收官：ja/ko/de/fr/nl 政策·帮助·类目·静态页全部补齐，✅ 完成，未 commit）**：用户「继续把韩文、英文、中文、德语、法语、Nederlands 的站点文案都补上」，并要求政策页达到「可直接面向消费者」。
   - **UI 词典**：`messages.js` 六语齐备（en/zh/ja/ko 原有；de/fr/nl 各补 79 键 → **0 缺失**），插入值实测（de `Zahlungsnummer` / fr `Numéro de paiement` / nl `Betalingsnummer`）。

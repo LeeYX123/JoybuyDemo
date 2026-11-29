@@ -427,6 +427,84 @@ class ProductPoolApiTests(CommerceTestBase):
         spu = Spu.objects.get(public_id=response.json()["product"]["id"])
         self.assertEqual(spu.merchant_category, "HOME")
 
+    def test_create_product_derives_merchant_category_from_local_root(self):
+        """只选本地子类目时，商家端品类按根域自动推导（2026-11-29）。"""
+
+        root = LocalCategory.objects.create(
+            name="Health & Wellness",
+            name_zh="健康与保健",
+            slug="health-wellness",
+            path="/21/",
+            depth=0,
+        )
+        child = LocalCategory.objects.create(
+            name="Vitamins & Supplements",
+            name_zh="维生素 & 补充剂",
+            slug="nutrition-supplements",
+            parent=root,
+            path="/21/22/",
+            depth=1,
+        )
+        response = self.post_json(
+            "/api/v1/admin/products",
+            {
+                "name": "维生素商品",
+                "category": str(child.public_id),
+                "cost": "10.00",
+                "price": "20.00",
+            },
+        )
+        self.assertEqual(response.status_code, 201, response.content)
+        spu = Spu.objects.get(public_id=response.json()["product"]["id"])
+        self.assertEqual(spu.merchant_category, "HEALTH")
+
+    def test_create_rejects_merchant_category_that_contradicts_local_root(self):
+        root = LocalCategory.objects.create(
+            name="Health & Wellness", slug="health-wellness", path="/21/", depth=0
+        )
+        response = self.post_json(
+            "/api/v1/admin/products",
+            {
+                "name": "错配商品",
+                "category": str(root.public_id),
+                "merchant_category": "ELECTRONICS",
+                "cost": "10.00",
+                "price": "20.00",
+            },
+        )
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assertEqual(response.json()["error"]["code"], "MERCHANT_CATEGORY_MISMATCH")
+
+    def test_update_product_recomputes_merchant_category_when_category_changes(self):
+        """只改本地类目时同步重算商家端品类，绝不留下过期父品类。"""
+
+        spu = self.make_product()
+        self.assertEqual(spu.merchant_category, "")
+        root = LocalCategory.objects.create(
+            name="Home & Living", slug="home-living", path="/2/", depth=0
+        )
+        response = self.patch_json(
+            f"/api/v1/admin/products/{spu.public_id}", {"category": str(root.public_id)}
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        spu.refresh_from_db()
+        self.assertEqual(spu.merchant_category, "HOME")
+
+    def test_update_rejects_merchant_category_that_contradicts_local_root(self):
+        spu = self.make_product()
+        root = LocalCategory.objects.create(
+            name="Home & Living", slug="home-living", path="/2/", depth=0
+        )
+        response = self.patch_json(
+            f"/api/v1/admin/products/{spu.public_id}",
+            {"category": str(root.public_id), "merchant_category": "BEAUTY"},
+        )
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assertEqual(response.json()["error"]["code"], "MERCHANT_CATEGORY_MISMATCH")
+        spu.refresh_from_db()
+        self.assertEqual(spu.merchant_category, "")
+        self.assertEqual(spu.local_category_id, self.category.pk)
+
     def test_update_product_refreshes_search_document(self):
         """改品类后购物端类目页要跟着变：搜索文档必须同步重建。"""
         from catalog.models import ProductSearchDocument

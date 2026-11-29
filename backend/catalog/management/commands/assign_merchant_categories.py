@@ -1,7 +1,12 @@
-"""把商品池 SPU 一次性映射到商家端 12 个固定品类（WP-42，文档 M03 §3）。
+"""把商品池 SPU 映射到商家端 12 个固定品类（WP-42，文档 M03 §3）。
 
-映射依据 local_category 名称/英文名关键词，未命中的置空（未分类）。
-幂等：--all 重算全部；默认只处理 merchant_category 为空的 SPU。
+映射口径（2026-11-29 起唯一）：``local_category`` 的**根域**经
+``catalog.models.LOCAL_PARENT_MERCHANT_CATEGORY`` 显式映射（单点定义见
+``catalog.product_services.merchant_category_from_local``）；根域不在表内 = 未分类。
+历史的关键词匹配会把 "tablets"（平板/药片）、"care" 等误判，已删除，不再作为
+第二来源。
+
+幂等：``--all`` 重算全部；默认只处理 ``merchant_category`` 为空的 SPU。
 """
 
 import json
@@ -9,39 +14,11 @@ import json
 from django.core.management.base import BaseCommand
 
 from catalog.models import LocalCategory, Spu
-
-# 关键词 → 商家端品类。按 local_category 中英文命名的常见词匹配。
-KEYWORD_RULES = [
-    ("HOME", ["家居", "home", "living", "kitchen", "家具", "furniture", "cleaning", "清洁"]),
-    ("ELECTRONICS", ["电子", "electronic", "appliance", "电器", "audio", "tv", "video"]),
-    ("BEAUTY", ["美妆", "个护", "beauty", "personal care", "cosmetic", "fragrance", "skin"]),
-    ("SMALL_APPLIANCE", ["小家电", "small appliance", "kettle", "toaster", "blender", "吸尘"]),
-    ("HEALTH", ["健康", "保健", "health", "wellness", "supplement", "care"]),
-    ("COMPUTER", ["计算机", "电脑", "computer", "laptop", "notebook", "tablet", "accessor"]),
-    ("APPAREL", ["服装", "配饰", "服饰", "clothing", "apparel", "fashion", "shoes", "jewelry", "watch"]),
-    ("OUTDOOR", ["户外", "运动", "outdoor", "sport", "fitness", "camping"]),
-    ("PET", ["宠物", "pet"]),
-    ("BABY", ["婴", "母婴", "童", "baby", "infant", "kids", "toy"]),
-    ("GAMES", ["游戏", "game"]),
-]
-
-
-def match_category(local_category: LocalCategory) -> str:
-    haystack = " ".join(
-        filter(
-            None,
-            [local_category.name or "", local_category.name_en or "", local_category.path or ""],
-        )
-    ).lower()
-    for code, keywords in KEYWORD_RULES:
-        for keyword in keywords:
-            if keyword in haystack:
-                return code
-    return ""
+from catalog.product_services import merchant_category_from_local
 
 
 class Command(BaseCommand):
-    help = "按 local_category 关键词把 SPU 映射到商家端 12 固定品类（幂等）"
+    help = "按 local_category 根域的显式映射把 SPU 归到商家端 12 固定品类（幂等）"
 
     def add_arguments(self, parser):
         parser.add_argument("--all", action="store_true", help="重算全部 SPU（默认只补空的）")
@@ -49,12 +26,12 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options):
         recalc_all = options["all"]
-        spus = Spu.objects.select_related("local_category")
+        spus = Spu.objects.select_related("local_category", "local_category__parent")
         if not recalc_all:
             spus = spus.filter(merchant_category="")
         category_cache = {
-            category.pk: match_category(category)
-            for category in LocalCategory.objects.all()
+            category.pk: merchant_category_from_local(category)
+            for category in LocalCategory.objects.select_related("parent")
         }
         counts = {}
         unmatched = 0
@@ -63,7 +40,11 @@ class Command(BaseCommand):
             code = category_cache.get(spu.local_category_id, "") if spu.local_category_id else ""
             if not code:
                 unmatched += 1
-            counts[code or "未分类"] = counts.get(code or "未分类", 0) + 1
+                counts["未分类"] = counts.get("未分类", 0) + 1
+                # 根域没有映射（如 world-foods）时**不清空**人工/历史值：
+                # 没有依据就别动，交给人工清单。
+                continue
+            counts[code] = counts.get(code, 0) + 1
             if spu.merchant_category != code:
                 if not options["dry_run"]:
                     Spu.objects.filter(pk=spu.pk).update(merchant_category=code)
@@ -71,7 +52,7 @@ class Command(BaseCommand):
         self.stdout.write(
             json.dumps(
                 {
-                    "scanned": len(counts) and sum(counts.values()),
+                    "scanned": sum(counts.values()),
                     "updated": updated,
                     "unmatched": unmatched,
                     "by_category": counts,

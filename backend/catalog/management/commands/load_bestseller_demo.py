@@ -31,6 +31,7 @@ from catalog.models import (
     normalize_brand_name,
 )
 from catalog.override_services import resolve_effective_value
+from catalog.product_services import merchant_category_from_local
 from catalog.search_services import rebuild_search_document
 from crawler_control.import_services import import_staging_product
 from media.models import MediaAsset, MediaUsage
@@ -216,7 +217,9 @@ class Command(BaseCommand):
         update_fields = []
         if spu.local_category_id != local_category.pk:
             spu.local_category = local_category
-            update_fields.append("local_category")
+            # 本地类目变了，商家端父品类必须按根域重算（2026-11-29 防复发）。
+            spu.merchant_category = merchant_category_from_local(local_category)
+            update_fields.extend(["local_category", "merchant_category"])
         brand_name = (product.get("brand") or "").strip()
         if brand_name:
             brand = Brand.objects.filter(normalized_name=normalize_brand_name(brand_name)).first()

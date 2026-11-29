@@ -27,7 +27,8 @@ from catalog.models import (
     SpuTranslation,
     SpuVideo,
 )
-from media.models import MediaUsage
+from catalog.product_services import merchant_category_from_local
+from media.models import MediaUsage, MediaVariant
 from media.storage import media_url
 from merchant_ops.api_utils import (
     OpsAPIView,
@@ -55,8 +56,23 @@ def _category_payload(category: LocalCategory | None) -> dict | None:
     }
 
 
-def _primary_images(spu_ids) -> dict:
-    """批量取商品主图：优先主图角色，其次任意排序最小的图片。"""
+# 派生图偏好顺序：卡片用 card/WebP（640px），其次 card/AVIF、thumb/WebP、thumb/AVIF。
+# 数据由 media.variants 生成（全部 READY）；取不到再回退原图。
+_CARD_VARIANT_RANK = {
+    ("card", "WEBP"): 0,
+    ("card", "AVIF"): 1,
+    ("thumb", "WEBP"): 2,
+    ("thumb", "AVIF"): 3,
+}
+
+
+def _primary_images(spu_ids, *, prefer_variant: bool = False) -> dict:
+    """批量取商品主图：优先主图角色，其次任意排序最小的图片。
+
+    ``prefer_variant=True`` 时优先返回 ``media_variant`` 里的小图
+    （card 640px → thumb 320px，WebP 优先），没有派生图再回退原图。
+    派生图用一次 ``IN`` 批量取，整页只多 1 条 SQL，绝不逐商品查。
+    """
 
     if not spu_ids:
         return {}
@@ -69,8 +85,33 @@ def _primary_images(spu_ids) -> dict:
         .order_by("object_id", "sort_order", "pk")
     )
     result = {}
+    assets = {}
     for usage in usages:
-        result.setdefault(usage.object_id, media_url(usage.asset.relative_path))
+        if usage.object_id in result:
+            continue
+        result[usage.object_id] = media_url(usage.asset.relative_path)
+        assets[usage.object_id] = usage.asset
+
+    if prefer_variant and assets:
+        # 单页固定 1 条查询；按 (preset, format) 偏好取每张主图的最佳派生图。
+        variants = MediaVariant.objects.filter(
+            asset_id__in=[asset.pk for asset in assets.values()],
+            status=MediaVariant.Status.READY,
+            preset__in=("card", "thumb"),
+            format__in=(MediaVariant.Format.WEBP, MediaVariant.Format.AVIF),
+        ).values_list("asset_id", "preset", "format", "relative_path")
+        best = {}
+        for asset_id, preset, fmt, relative_path in variants:
+            rank = _CARD_VARIANT_RANK.get((preset, fmt))
+            if rank is None:
+                continue
+            current = best.get(asset_id)
+            if current is None or rank < current[0]:
+                best[asset_id] = (rank, relative_path)
+        for spu_id, asset in assets.items():
+            hit = best.get(asset.pk)
+            if hit is not None:
+                result[spu_id] = media_url(hit[1])
     return result
 
 
@@ -387,7 +428,9 @@ class AdminProductPoolView(OpsAPIView):
             )
         images, specs = _validated_media_payload(payload)
         category = _resolve_category(payload.get("category"))
-        merchant_category = _validated_merchant_category(payload.get("merchant_category"))
+        merchant_category = _consistent_merchant_category(
+            category, _validated_merchant_category(payload.get("merchant_category"))
+        )
 
         spu = Spu.objects.create(
             local_category=category,
@@ -546,7 +589,15 @@ class AdminProductPoolDetailView(OpsAPIView):
         if "category" in payload:
             spu.local_category = _resolve_category(payload.get("category"))
         if "merchant_category" in payload:
-            spu.merchant_category = _validated_merchant_category(payload.get("merchant_category"))
+            spu.merchant_category = _consistent_merchant_category(
+                spu.local_category,
+                _validated_merchant_category(payload.get("merchant_category")),
+            )
+        elif "category" in payload:
+            # 只改本地类目时同步重算商家端品类，避免留下「按旧类目推导」的过期值
+            # （2026-11-29 商家端商品品类错配的根因）。根域无映射时置空 = 未分类，
+            # 不用旧的父品类继续误导。
+            spu.merchant_category = merchant_category_from_local(spu.local_category)
         if "description" in payload:
             spu.description = (payload.get("description") or "").strip()
         if "activity" in payload:
@@ -771,10 +822,44 @@ class AdminMerchantListingsView(OpsAPIView):
     required_permissions = ["catalog.listings.manage"]
     view_permissions = ["catalog.listings.view"]
 
+    # 2026-11-29 性能：列表按 updated_at DESC 排序，必须让 MySQL 走
+    # ``offer_updated_id_idx`` 反向扫描。实测「一次 SELECT 六张表全部列」时优化器
+    # 放弃该索引改走全表 filesort（dev 单条 SQL 443ms，占接口 439ms 的 98%）；
+    # 只取页面真正用到的列后同一 SQL 走索引 5ms。
+    list_fields = (
+        "id",
+        "public_id",
+        "status",
+        "cost_price",
+        "current_price",
+        "listed_at",
+        "removed_at",
+        "removed_by_platform",
+        "currency_id",
+        "merchant_id",
+        "sku_id",
+        "merchant__public_id",
+        "merchant__display_name",
+        "sku__spu_id",
+        "sku__spu__public_id",
+        "sku__spu__description",
+        "sku__spu__image_urls",
+        "sku__spu__specs",
+        "sku__spu__local_category_id",
+        "sku__spu__local_category__public_id",
+        "sku__spu__local_category__name",
+        "sku__spu__local_category__name_zh",
+        "sku__spu__local_category__name_en",
+        "sku__spu__local_category__path",
+        "currency__code",
+    )
+
     def _queryset(self, request):
-        queryset = Offer.objects.select_related(
-            "merchant", "sku__spu__local_category", "currency"
-        ).prefetch_related("sku__spu__translations")
+        queryset = (
+            Offer.objects.select_related("merchant", "sku__spu__local_category", "currency")
+            .only(*self.list_fields)
+            .prefetch_related("sku__spu__translations")
+        )
         merchant_query = (request.query_params.get("merchant") or "").strip()
         if merchant_query:
             # 商家 ID 已改为 MER+6 位数字，不再是 UUID：ID 精确匹配或店名模糊匹配。
@@ -914,6 +999,25 @@ def _validated_merchant_category(value) -> str:
             status_code=400,
         )
     return raw
+
+
+def _consistent_merchant_category(category: LocalCategory | None, provided: str) -> str:
+    """商家端品类必须等于本地类目根域的显式映射（2026-11-29）。
+
+    根域有映射时以映射为准并校验人工传入值；根域没有映射（如历史食品根
+    ``world-foods``）时保留人工值，不臆测兜底。
+    """
+
+    expected = merchant_category_from_local(category)
+    if expected:
+        if provided and provided != expected:
+            raise StaffApiError(
+                business_code="MERCHANT_CATEGORY_MISMATCH",
+                message="商家端品类必须与所选本地类目的根类目一致。",
+                status_code=400,
+            )
+        return expected
+    return provided
 
 
 def _refresh_search_documents(spu) -> None:

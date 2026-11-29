@@ -213,3 +213,49 @@ class CategoryTreeApiTests(TestCase):
         self.assertIsNone(roots["computers-accessories"]["channel_code"])
         # 二级行没有 channel_code 字段。
         self.assertNotIn("channel_code", roots["home-living"]["children"][0])
+
+
+class MerchantCategoryFromLocalTests(TestCase):
+    """根域 → 商家端 12 固定品类：单点显式映射（2026-11-29）。"""
+
+    def _root(self, slug, **extra):
+        return LocalCategory.objects.create(name=slug, slug=slug, depth=0, path=f"/{slug}/", **extra)
+
+    def test_root_and_child_use_the_same_merchant_category(self):
+        from catalog.product_services import merchant_category_from_local
+
+        root = self._root("health-wellness")
+        child = LocalCategory.objects.create(
+            name="Vitamins & Supplements",
+            slug="nutrition-supplements",
+            parent=root,
+            depth=1,
+            path="/health-wellness/nutrition-supplements/",
+        )
+        self.assertEqual(merchant_category_from_local(root), "HEALTH")
+        self.assertEqual(merchant_category_from_local(child), "HEALTH")
+
+    def test_three_level_node_walks_up_to_root(self):
+        from catalog.product_services import merchant_category_from_local
+
+        root = self._root("electronics")
+        child = LocalCategory.objects.create(
+            name="Phones", slug="mobile-phones", parent=root, depth=1, path="/1/2/"
+        )
+        grandchild = LocalCategory.objects.create(
+            name="Cases", slug="phone-cases", parent=child, depth=2, path="/1/2/3/"
+        )
+        self.assertEqual(merchant_category_from_local(grandchild), "ELECTRONICS")
+
+    def test_unmapped_root_returns_empty_not_a_default_enum(self):
+        from catalog.product_services import merchant_category_from_local
+
+        # 历史食品根 world-foods 不在 12 个商家端品类里：必须返回空串而不是
+        # 落到第一个枚举（回归 2026-11-29 的 ELECTRONICS 错配类问题）。
+        root = self._root("world-foods")
+        child = LocalCategory.objects.create(
+            name="Rice", slug="world-foods-rice", parent=root, depth=1, path="/237/150/"
+        )
+        self.assertEqual(merchant_category_from_local(root), "")
+        self.assertEqual(merchant_category_from_local(child), "")
+        self.assertEqual(merchant_category_from_local(None), "")

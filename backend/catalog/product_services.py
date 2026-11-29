@@ -29,20 +29,40 @@ def _normalize_source_identity(source_system: str, source_id: str) -> tuple[str,
     return normalized_system, normalized_id
 
 
-def merchant_category_from_local(local_category: LocalCategory | None) -> str:
-    """商家端固定品类 = 本地类目父级（一级类目）的映射（2026-11-10）。
+def local_category_root(local_category: LocalCategory | None) -> LocalCategory | None:
+    """沿 ``parent`` 找到本地类目的根节点（一级类目）。
 
-    爬虫商品的 ``local_category`` 来自任务所选菜单类目的 CategoryMapping（docs/14
-    §9.8），商家端品类 ``Spu.merchant_category`` 按它的父类目 slug 从
-    ``LOCAL_PARENT_MERCHANT_CATEGORY`` 推导（如 fridges-freezers →
-    small-home-appliances → SMALL_APPLIANCE）。挂在一级类目本身时用自身 slug。
-    推导不出映射返回空串；调用方必须「只填空、绝不覆盖」人工/管理端设置的值。
+    2026-11-29：历史上只取一层 ``parent or self``；现按整条链上溯，避免以后
+    出现三级类目时把祖先 slug 当根域、推导出空串。带环保护，坏数据也不会死循环。
     """
 
-    if local_category is None:
+    node = local_category
+    seen: set[int] = set()
+    while node is not None and node.parent_id is not None:
+        if node.pk in seen:
+            break
+        seen.add(node.pk)
+        node = node.parent
+    return node
+
+
+def merchant_category_from_local(local_category: LocalCategory | None) -> str:
+    """商家端固定品类 = 本地类目**根域**（一级类目）的显式映射（2026-11-10，2026-11-29 加固）。
+
+    爬虫商品的 ``local_category`` 来自任务所选菜单类目的 CategoryMapping（docs/14
+    §9.8），商家端品类 ``Spu.merchant_category`` 按它的根域 slug 从
+    ``LOCAL_PARENT_MERCHANT_CATEGORY`` 推导（如 fridges-freezers →
+    small-home-appliances → SMALL_APPLIANCE）。这是**唯一**的根域 → 商家端品类
+    映射，不要再写关键词匹配作为第二来源。
+
+    推导不出映射返回空串（例如食品旧根 ``world-foods`` 在 12 个商家端品类里
+    没有对应）；调用方应把空串视为「无法校验/不自动改」，不要落到第一个枚举。
+    """
+
+    root = local_category_root(local_category)
+    if root is None:
         return ""
-    node = local_category.parent or local_category
-    return LOCAL_PARENT_MERCHANT_CATEGORY.get(node.slug, "")
+    return LOCAL_PARENT_MERCHANT_CATEGORY.get(root.slug, "")
 
 
 def get_or_create_spu_from_source(
@@ -80,6 +100,7 @@ def get_or_create_spu_from_source(
         if product_category is not None and spu.product_category_id != product_category.pk:
             spu.product_category = product_category
             spu_updates.append("product_category")
+        local_category_assigned = False
         if spu.local_category_id is None and not spu.is_activity:
             resolved_local = local_category or (
                 product_category.local_category
@@ -88,12 +109,18 @@ def get_or_create_spu_from_source(
             )
             if resolved_local is not None:
                 spu.local_category = resolved_local
+                local_category_assigned = True
                 spu_updates.append("local_category")
-        # 商家端品类按本地类目的父类目映射推导：只填空、绝不覆盖人工/管理端
-        # 设置的值；活动商品（无 local_category）推导不出，保持空串。
-        if spu.local_category_id is not None and not spu.merchant_category:
+        # 商家端品类按本地类目**根域**的显式映射推导（2026-11-29）：
+        # - 本地类目刚补上时重算：旧值可能是按别的类目推导的过期快照；
+        # - merchant_category 为空时补上（沿用「只填空」）；
+        # - 本地类目没变且已有值 → 保留，尊重人工/管理端设置。
+        # 根域没有映射时 derived 为空串，绝不落到第一个枚举。
+        if spu.local_category_id is not None and (
+            not spu.merchant_category or local_category_assigned
+        ):
             derived = merchant_category_from_local(spu.local_category)
-            if derived:
+            if derived and spu.merchant_category != derived:
                 spu.merchant_category = derived
                 spu_updates.append("merchant_category")
         if is_activity and not spu.is_activity:
@@ -106,13 +133,23 @@ def get_or_create_spu_from_source(
 
     try:
         with transaction.atomic():
+            # 建档时 local_category 与 product_category.local_category 兜底口径
+            # 必须和重导分支一致，否则 merchant_category 会按「无类目」推导成空。
+            resolved_local = local_category
+            if (
+                resolved_local is None
+                and not is_activity
+                and product_category is not None
+                and product_category.local_category_id
+            ):
+                resolved_local = product_category.local_category
             spu = Spu.objects.create(
                 brand=brand,
-                local_category=local_category,
+                local_category=resolved_local,
                 product_category=product_category,
                 is_activity=is_activity,
                 status=Spu.Status.DRAFT,
-                merchant_category=merchant_category_from_local(local_category),
+                merchant_category=merchant_category_from_local(resolved_local),
             )
             SpuTranslation.objects.create(
                 spu=spu,
