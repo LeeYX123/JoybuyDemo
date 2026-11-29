@@ -944,6 +944,26 @@ prettier（admin-web 4 文件 + merchant lib）全过。
 - 产物 `var/new_nodes_20261127/`（`migrate.py`、`plan.json`、`backup_before.json`、`rollback.py`、`report`/logs）。回滚：`PYTHONIOENCODING=utf-8 ./.venv/Scripts/python.exe var/new_nodes_20261127/rollback.py --apply`（先迁回商品再删节点，删前校验无引用）。
 - 坑：`json.dump` 不能序列化 `UUID`（`Spu.public_id`），首跑在写备份时抛错但事务已干净回滚（自增跳号 → 实际 id 240/241）；脚本里已改 `str(public_id)`，勿回退。
 
+## 0d1i. PDP 从商家页进入隐藏商家轴 + 自营商家改名「Joybuy自营」（2026-11-29，✅ 已提交 1a09994 / 0813ed0 并推送）
+
+### 1. 商家轴按来源隐藏
+- 用户：从商家店铺页点商品进 PDP 时，右侧那块「商家名称 / Joybuy 自营导入」不显示，链接记录商家即可。
+- 实现：`storefront/pages/p/[id].vue` 新增 `merchantAxisOffers = computed(() => (fromMerchant.value ? [] : skuMerchants.value))`，`hasMerchantAxis` 与桌面 `v-for` 都改用它；`<MobilePDP :merchants="merchantAxisOffers">` 让手机端（`v-if="merchants.length > 1"`）自动不渲染。
+- **保留**：`?offer=` 仍决定价格/库存/加购/【联系商家】；`from=merchant` 仍切 `body.pdp-merchant-contact`；直达 PDP 仍显示商家轴。
+- 验证：店铺页点入 → `.detail__axis--merchant` count=0、URL 带 `offer`+`from=merchant`、加购商家名正确；直达同一 SPU → 商家轴 count=1（显示 `Joybuy自营 / 电子星星`）；手机 m 站同结论。e2e `variant-family` 5/5。截图 `var/pdp_merchant_axis_20261129/`。
+- 坑：不要再改 `MobilePDP.vue` 的渲染条件，统一走 `merchantAxisOffers`。
+
+### 2. 自营商家改名
+- `merchant` 表自营行（slug `joybuy-self-operated-import`，`JYM3AZZ3YRFB1`）`display_name`：`Joybuy 自营导入` → **`Joybuy自营`**；常量 `merchants/services.py::IMPORT_FALLBACK_NAME` 同步；新增数据迁移 `merchants/0012_rename_self_operated_merchant.py`（幂等、可 reverse、**未改 0002 历史迁移**）。
+- **购物车/下单的 `Joybuy` 口径未动**（`cart/services.py::JOYBUY_OFFICIAL_MERCHANT_NAME`），那是真站「Sold and fulfilled by Joybuy」；实测自营 offer 加购 `merchant_name=Joybuy`，商家 offer 仍是店名。
+- 搜索文档 / 订单无持久化店名（店名读时计算）→ **无需重建**；管理端商家列表等会显示新名。
+- 残留：`docs/*` 多份规格文档仍写旧名（文档批次统一处理）。
+
+### 提交事故与修复（必须知道）
+- 提交 `1a09994` 时**把并行会话已暂存的文件一起带走了**（HANDOFF 144 行段落、商品品类命令/商品池视图、`offers/0010` 索引迁移、merchant-web CSS 等 19 个文件），并误删了 `offers/0010` 迁移文件。
+- 已用 `0813ed0` 按工作区现状把 20 个文件内容写回（`offers/0010` 已恢复、HANDOFF 段落已恢复），**未改逻辑**。
+- **教训**：暂存区常常有并行会话的改动；提交前必须 `git diff --cached --name-only` 核对清单，只 add 自己的文件后立刻 commit，或先 `git restore --staged` 清空他人暂存。
+
 ## 0d1h. Crisp 会话元数据：双方 ID 进 meta.data + 场景 segments（2026-11-29，✅ 已提交 6e485e0 并推送）
 
 - 用户口径：标题不变（ID 不显示在标题），把**场景 + 双方 ID** 收进 `meta.data`，并用 `segments` 打场景标签。
