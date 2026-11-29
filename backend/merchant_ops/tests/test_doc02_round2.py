@@ -32,6 +32,8 @@ class Doc02Round2Base(TestCase):
             staff=self.staff, defaults={"role": PlatformRole.objects.get(code="platform_admin")}
         )
         token, _session = create_session(self.staff)
+        # 三端隔离（2026-11-29）：同一账号既走管理端又走商家端，两个 cookie 都要带。
+        self.client.cookies["joybuy_admin_session"] = token
         self.client.cookies["joybuy_staff_session"] = token
         self.shop = Merchant.objects.create(
             slug="doc02r2-shop", display_name="迭代R2店", onboarding_status="ACTIVE"

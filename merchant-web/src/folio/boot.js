@@ -4,7 +4,7 @@
 // 职责：
 // 1. 桌面↔手机切换协议：非 m. 主机且视口 >780 → 弹回桌面文档（index.html），
 //    带 250ms 防抖滞回；入口路径 ?p= 映射到静态稿 route 并还原干净地址。
-// 2. 会话门：先 /admin/auth/session —— 未登录直接回商城（商家端不提供登录
+// 2. 会话门：先 /merchant/session（只认 STAFF cookie；2026-11-29 三端隔离）—— 未登录直接回商城（商家端不提供登录
 //    表单，入口唯一化到购物端【切换商家端】）；已登录但无绑定店铺渲染空态屏
 //    （按钮=返回商城）；通过后才拉数据、按原顺序注入 base-1..4.js +
 //    merchant-mobile.js（静态稿引擎），再由 api.js 接数据。
@@ -113,7 +113,7 @@ async function main() {
 
   // 3. 会话门：未登录（直链/书签/会话过期）不渲染任何登录表单，直接回商城。
   document.documentElement.dataset.folioBoot = 'pending'
-  const session = await apiRequest('/admin/auth/session').catch(() => null)
+  const session = await apiRequest('/merchant/session').catch(() => null)
   if (!session || !session.authenticated) {
     delete document.documentElement.dataset.folioBoot
     location.replace(storefrontUrl())

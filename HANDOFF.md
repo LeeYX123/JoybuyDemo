@@ -2,6 +2,127 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+## 0di. 三端会话彻底隔离：管理端独立、商家端自管（2026-11-29，紧急修复，✅ dev 验证完成）
+
+### 任务与根因
+用户报告「管理端进不去，全平台暂无可用模块」，产线与 dev 同现象。已实测根因（两条叠加）：
+1. `backend/accounts_staff/middleware.py` 的 `StaffSessionMiddleware` 在管理端 API 上读不到
+   `joybuy_admin_session` 时会**回退读商家/员工通用 cookie** `joybuy_staff_session`
+   （2026-11-27 为修「商家会话遮蔽管理员」加的反向补丁）。
+2. 开店审核（approve）自动创建的 StaffAccount **没有任何平台角色**（只绑 MerchantMembership）：
+   dev 实测 `123456789@joybuy.com roles=[] perms=0`。
+3. 同一浏览器里「买家 → 切换商家端」会写 STAFF cookie；打开管理端时回退命中该 0 权限账号 →
+   admin-web `canView(module)` 全 false → 落 `/no-access`（标题「暂无可用模块」）。
+   反向也一样：管理端会话会遮蔽商家端（`/merchant/shops` 变空）。
+
+**用户最终口径（本次交付定义）**：管理端与购物端/商家端**完全隔离**，cookie 互不交往；
+在购物端、商家端互相切换的同时，同浏览器打开管理端也能正常使用，互不影响。
+
+### 修复设计（最终落地）
+**A. 后端中间件按路径分域，零回退**（`backend/accounts_staff/middleware.py`）
+| 路径前缀 | 读取的 cookie | 其它 cookie |
+|---|---|---|
+| `/api/v1/admin/` | 仅 `joybuy_admin_session` | 一律忽略 |
+| `/api/v1/merchant/` | 仅 `joybuy_staff_session` | 一律忽略 |
+| 其它所有路径 | 不解析任何员工 cookie（`staff_account=None`） | 一律忽略 |
+
+已 grep 核对：员工鉴权端点只挂在这两个扁平前缀下（其余是公开接口或买家会话接口），收紧不会误伤。
+`/admin/auth/login` 只写 ADMIN cookie（现状）；`/admin/auth/logout` 改为**只撤销 ADMIN 会话、只删 ADMIN cookie**
+（`views.py`，不再顺带删 STAFF cookie）。
+
+**B. 商家端自己的会话端点**（`backend/merchant_ops/views_session.py` + `urls.py`）
+- `GET /api/v1/merchant/session` → `{authenticated, staff, csrf_token}`（走 STAFF cookie 域，语义同管理端 session）。
+- `POST /api/v1/merchant/logout` → 只撤销 STAFF 会话、只删 STAFF cookie（绝不碰 ADMIN/BUYER）。
+
+**C. merchant-web 切到自己的端点**（全部从 `/admin/auth/*` 迁出）
+- `src/folio/boot.js`、`src/folio/boot-desktop.js`、`src/lib/api.js`（CSRF/上传两处）：
+  `/admin/auth/session` → `/merchant/session`；`src/folio/api.js`：`/admin/auth/logout` → `/merchant/logout`
+  （注释同步）。全仓已无 merchant-web 打 `/admin/*` 的残留。
+
+**D. admin-web 独立处理**
+- `useStaffAuth.loadSession()`：`authenticated` 但没有任何 `*.view/.manage` 平台权限 → 视为不可用会话
+  （清空 staff/permissions、`authenticated=false`，保留 csrf_token）。未登录时用商家端自己的
+  `/api/v1/merchant/session` 做一次**只读探测**（不共享身份），命中则标记 `merchant-session`。
+- `router/index.js`：未登录/无效会话 → `/login`，带 `reason=merchant-session`（若有）。
+- `LoginView.vue`：读 `?reason=merchant-session` 显示「当前浏览器的登录态来自商家端，请用平台账号登录管理端。」
+  `no-access` 页保留给真正无权限的平台账号。
+- `lib/api.js` 导出 `API_ORIGIN_PREFIX`（由 API base 去掉 `/admin`）供上述探测使用。
+
+**E. 测试 cookie 迁移（必须与中间件同批）**
+所有「用 STAFF cookie 调管理端接口」的既有测试改为 ADMIN cookie：
+`accounts_staff`、`common/tests/test_admin_api.py`、`crawler_control/tests/*`、`content/tests/*`、
+`merchant_ops/tests/{test_admin_round2,test_admin_commerce,test_admin_picker_search,test_doc02_round3,
+test_support_chat,test_merchant_application,test_media_upload,test_merchant_console_session}`；
+`test_doc02_round2` 同一账号双端都要用 → 同时带 ADMIN+STAFF cookie；
+`test_merchant_application` 的「买家密码可登录商家端」改为管理端登录后再 mint STAFF 会话查 `/merchant/shops`。
+
+### 验证矩阵（按验证纪律只做针对性验证）
+**修前复现（真实浏览器，stash 掉修复后跑）**：`3/3` —— 买家登录 → 切换商家端（`/dashboard` 正常）→
+同浏览器打开管理端 → **落 `/no-access`「暂无可用模块」**（bug 复现）。
+
+**修后（Playwright 同一 context，dev）**：`22/22 PASS`，三页 console/pageerror 均 0。
+| # | 用例 | 结果 |
+|---|---|---|
+| 1 | 购物端买家登录 → 切换商家端 `/dashboard` 正常；商家端 中文↔EN 切换正常 | ✅ |
+| 2 | 商家端【切换回商城】→ 回购物端且仍是买家登录态（switch-to-mall handoff 未被打断） | ✅ |
+| 3 | 同浏览器新标签 `127.0.0.1:5173` → 跳 `/login`（非 no-access）→ 平台超管登录 → `/merchants`、19 菜单、商品池/资金审核可开 | ✅ |
+| 4 | 管理端已登录时回商家端标签刷新 → 商家端正常（`/merchant/shops` 200，页面非「未绑定店铺」） | ✅ |
+| 5 | 再回管理端标签刷新 → 仍是管理员、19 菜单（商家 cookie 不影响管理端） | ✅ |
+| 6 | 同 host（localhost:5173）管理端 → `/login?...&reason=merchant-session` 且显示「商家端」提示；登录后刷新仍管理员 | ✅ |
+| 7 | cookie 矩阵：仅 STAFF → admin false/merchant true；仅 ADMIN → admin true（50 权限）/merchant false；两者同时 → 各自账号 | ✅ |
+| 8 | **管理端先登录** → 再去购物端登录并切换商家端 → 商家端正常；回管理端刷新仍管理员；**商家端登出（204）后管理端刷新仍正常** | ✅ |
+
+**后端单测（sqlite）**：`accounts_staff` 22/22 OK（新增 `tests/test_staff_session_middleware.py` 覆盖上述矩阵、
+登出隔离、非员工路径不解析员工 cookie）；`test_media_upload`、`test_merchant_application`、`crawler_control`、
+`content`（3 个模块）、`common.test_admin_api`、`merchant_ops` 受影响模块全部通过（少数与本次无关的历史失败见下）。
+`manage.py check` 0 issue；`makemigrations --check --dry-run` = No changes；ruff 改动文件全过。
+
+**构建/lint**：admin-web `npx vite build` exit 0；merchant-web `npx vite build` exit 0；
+eslint 改动文件仅 `merchant-web/src/folio/api.js` 既有 `API_BASE_URL unused` 1 error（HEAD 既有）；
+prettier（admin-web 4 文件 + merchant lib）全过。
+
+**与本次无关的既有失败（未处理，勿误判）**：
+- `test_admin_commerce` 3 个 + `test_admin_picker_search` 1 个 ERROR：sqlite 无 `JSON_LENGTH`；
+- `test_admin_round2` 2 个 notification FAIL：`POST /admin/notifications` 400「店铺订单不能为空」（业务校验，另一会话改动）；
+- `content.test_campaign_cards.StorefrontSyncTests.test_snapshot_import_backfills_ten_cards`：快照导入 0≠10（fixture 数据）；
+- `test_merchant_console_session` 9 个既有失败（HANDOFF 既有欠债，数量未变）。
+
+### 数据足迹
+只做登录/切换/登出，不写业务数据；新增若干 StaffSession/BuyerSession 行（正常会话记录），
+验证中在商家端执行过一次登出（已撤销该 STAFF 会话）。
+
+### 踩过的坑（不得再踩）
+1. **dev cookie 是 host-only**：购物端/商家端在 `localhost`，管理端必须也用 `localhost:5173` 才能复现
+   「同浏览器商家会话」；用 `127.0.0.1:5173` 时浏览器根本没有商家 cookie（跳登录仍 PASS，但不证明隔离）。
+   产线管理端与购物端同域（www.joyfumi.com），不存在该问题。
+2. Playwright `context.cookies(url)` 会按 **cookie path** 过滤：STAFF/ADMIN cookie path 是 `/api/v1/`，
+   用 `http://host:port/` 取不到；要用 `context.cookies()` 全量再按 name/domain 过滤。
+3. 管理端守卫在 `/` 上先执行 home 重定向到 `/no-access`，所以未登录时 URL 是
+   `/login?next=/no-access`，断言应只看 pathname 是否 `/login`。
+4. 中间件必须**零回退**：任何「有 ADMIN 就优先、没有再看 STAFF」的写法都会让两个方向互相遮蔽；
+   商家端也不要再借管理端 session 端点做门禁（已加 `/merchant/session`）。
+5. 商家端 folio 是 classic script，不要对 `folio/*.js` 跑 prettier（历史约定）；eslint 只认既有告警。
+
+### 部署（待补：本节在部署后追加）
+- commit：待填；产线 HEAD：待填；备份：待填。
+
+## 0dh. 产线部署 70e4d9d→7894b28（含 2 个迁移：一键下单支付方式 / 商家端消息图片）+ 商家端切换链与图片上传端到端打通（2026-11-29 夜间，用户授权独立执行）
+
+> **部署**：`70e4d9d..7894b28` 共 4 个提交 —— `c8a5c4d` 一键下单可选支付方式（**迁移 orders.0009_autoordertask_payment_method**：加列默认 BALANCE + 幂等回填空串）、`7894b28` 商家端消息中心发图/粘贴图片 + 商品上下文跟随买家 + 订单支付方式真实值（**迁移 merchant_ops.0009_merchantchatmessage_image_url_and_more**：image_url / context_snapshot / context_spu_public_id）、`6e485e0`+`36fdde9` Crisp meta.data/segments。**服务器 HEAD = `7894b28`**。
+> - **DB 备份**：`/srv/backups/joybuy_predeploy_20261129b.sql.gz`（230,125,281 B，gzip -t 通过），**SHA256 `06bc1c8b021ce10b67672dd1b6b19fc870c0ae0b27dcc082154809d15b25fc93`**。
+> - **迁移**：`migrate --plan` 恰好 2 条（orders.0009 / merchant_ops.0009），**无 catalog 0023/0024/0025**（那条未完成 i18n 链未上）；`migrate` 两条均 OK；迁移后 `migrate --plan` = 空、`manage.py check` 0 issue。
+> - **重建/重启**：merchant-web（exit0）、admin-web（`vite build --base=/admin18vm6u4b83sf/` exit0）、storefront（pnpm build exit0）→ `restart joybuy-api joybuy-storefront` 均 active，2 分钟内无 traceback；health / www / merchant / admin / m / 搜索接口全 200。nginx 零改动。
+> - **demo 入口（重要，与指令预期不同，如实记录）**：产线 `merchant_application` **已不是空表**——现有 5 条 APPROVED（其中 `32` = 买家 `123456789@joybuy.com` → merchant `1032 JYM9LIDZIESY7`「电子星星」，reviewed_at 2026-11-28 18:50 UTC，早于本次部署；由其他会话/管理端完成）。三件套核对完整：Merchant 1032 + StaffAccount 125（ACTIVE，带密码哈希）+ MerchantMembership（merchant_owner/ACTIVE）；买家口令 `123456789`（prod 实测可登录）。**因此本次没有新造 APPROVED 数据（避免冗余生产数据）**，直接验证既有链路即可打通入口。若后续需要清理，该 demo 店铺无任何订单/商品/钱包流水。
+> - **端到端验证（全部产线外网，截图 `var/check_235abda/prod2_shots/`）**：
+>   * **A 切换链 5/5 PASS**：购物端设中文并登录 → 【切换商家端】可见 → 点击落 `merchant.joyfumi.com/dashboard`、**无登录门**、导航中文（经营看板/消息中心/钱包管理/订单管理）、店铺名「电子星星」、地址栏无 lang 残留；经营看板/消息/钱包/订单页均可打开（该店空态，符合预期）；回购物端切 English → 再切商家端 → 商家端英文 UI（Store/Orders/Wallet/Deposit/After-sales/Messages/Notifications/Platform 等 8 处以上）；console/5xx = 0。
+>   * **B 消息与支付方式 5/5 PASS**：买家 `dosync-1795598112943@joybuy.test`（`E2E-passw0rd!`）在产线真实登录 → `POST /api/v1/account/merchant-chat/threads`（merchant 11 CHiQ + SPU `d2b7c5ab…`）建会话并首发消息 201 → 商家 `chiq@joybuy.test` 登录后消息中心点开该会话，**显示「用户通过此商品联系商家」+ 商品ID**（商品上下文跟随买家 ✓）→ 商家用 `#chatImageInput` 选图 → `POST /merchant/media?purpose=chat` → 预览 `/media/reviews/...` → 发送 → 气泡图片 **HTTP 200、naturalWidth=408（真实图片非占位 SVG）**；订单详情（新复刻版式）显示 `下单时间 2026-11-05 23:24 → 支付方式 Apple Pay`（人类可读、紧随下单时间）。
+>   - **C 管理端一键下单 3/3 PASS**：超管会话（生产临时 mint，有 `merchants.manage`）→ 向导 6 步走到【支付方式】：**12 个 `.pay-card` 全部渲染**（余额支付/Google Pay/PayPal/Klarna/Visa/Mastercard/Maestro/American Express/Diners Club/Discover/JCB/银联）→ 点 PayPal 选中态生效 → 关闭向导，**未创建任何任务**（事后核对 AutoOrderTask 今日新增 0）。
+>   - **回归 3/3 PASS**：www 首页/PDP/搜索/结账/账户 200、`/api/v1/health` 200、m 站 200、admin 登录页 200，console/pageerror 0。
+> - **数据足迹**：新增 1 条真实商品咨询会话 `f9fa2e73-f94b-4599-93fa-0e0192bd6f8c`（merchant 11，context_spu=`d2b7c5ab-c2ce-4ca3-8b42-78d9f583b8b9`），含 7 条消息（5 条重复的验证问句 + **2 条图片消息** `/media/reviews/original/e6/1f/e61ffeb6…png`）——按指令该会话属真实业务数据可保留；如需清理可删该 thread 及其消息。**未新增**订单（45→45）、提现单（PENDING×1/TRANSFERRING×2 不变）、AutoOrderTask（0）、申请记录（5 APPROVED + 1 REJECTED 不变）；验证用临时 admin staff 会话已删除（`deploy-check` 残留 0）。
+> - **复用坑（再次确认）**：①www 域普通 staff 登录写 **host-only cookie**，商家子域收不到；跨子域只有【切换商家端】（写 `.joyfumi.com`）。产线验证商家端须在 merchant 域登录或走切换链。②管理端验收需临时 mint staff 会话（无 admin 明文口令），用后即删。③一键下单向导步骤 5 的支付方式是 `.pay-card` 按钮（不是 radio）；步骤 4 必须选规格 + 填触发时间才可进入下一步；商家选择要挑「接单中且有已上架商品」的店，否则步骤 3 空。
+> - **遗留**：该 demo 店铺（电子星星/1032）无商品与订单，商家端多为空态；PROD 仍无「转账成功/失败」提现数据（提现文案仅 TRANSFERRING 可观测）；`/media/reviews/` 桶用于聊天图（复用 review 桶，按代码设计）。
+
+
 ## 0dg. 产线部署 2d6a58a→bd8ae02（商家端设计稿复刻/徽标红点/钱包$/订单三态/余额口径 + 语言跟随购物端；2026-11-29 用户指令）
 
 > **部署范围**：`2d6a58a..bd8ae02` 共 20 个提交（含其他代理全部已推内容）。关键功能提交：`c5bf756` 商家端桌面按设计稿复刻（钱包/订单详情版式、订单列表列名与 foot 分页、金额统一 $）、`f928154` 卡片加购价=卡片价 + 商家页删装饰【+】+ 封店口径排除取消单、`2fa37ee` 导航徽标实时化（订单=未发货数、消息=未读合计、0 不显示）、`4808bc8` 顶部通知红点=未读条数、`bb6abc2` 余额支付只记录方式不扣款、`609f4a3`/`128ed82` 订单三态 + 父单取消子单不计待处理、`ba4a4dc` 账号区移除商家入口、`8c0bd68`/`15bd1c3` 管理端 AppPicker/一键下单向导/活动图/隐藏客服中心、`7237b34` 商家端语言跟随购物端（handoff ?lang= + i18n + 商品名本地化）。`dc2e72b` 起的管理端资金审核与 0mf-e 提现文案同批已在产线生效。
@@ -7610,6 +7731,16 @@ DRAFT SPU 的 Offer 11,457（DRAFT 6,169 / ACTIVE 4,724 / INACTIVE 564）。排�
   - **与并发 Agent 的边界（勿越界）**：本任务只拥有 `AppHeader.vue` 的头像下拉；「申请店铺」在个人中心/左侧账号导航的入口、以及 APPROVED 后「切换商家端」的接口与逻辑归另一 Agent。若后续要在下拉里真正触发切换商家端，应接对方接口，不要在本文件里自造跳转。
   - **坑（不得再踩）**：①`messages.js` 只能精确 Read→Edit 字符串替换，另一 Agent 同时在改，整文件 Write 会覆盖对方改动；②`request.newContext({ baseURL: '.../api/v1' })` 再用 `/auth/...` 前导斜杠会丢掉 `/api/v1` 前缀、请求落到 SPA 返回 HTML（本轮踩过，改为 baseURL 不带路径 + 全路径）；③临时买家的 `MerchantApplication` 由 `buyer` OneToOne CASCADE，删买家即删申请，无需单独清理；④状态请求必须 catch 降级，否则后端 403/网络失败会让整个下拉菜单渲染卡住。
   - **未做/下一步**：①APPROVED 态只在单测覆盖，浏览器未实测（需管理端审核通过，属另一 Agent 的端到端范围）；②中文买家账号名过长时仍按原 ellipsis 处理；③**git 未提交**。
+
+- **上一任务（2026-11-29，站点文案六语化收官：ja/ko/de/fr/nl 政策·帮助·类目·静态页全部补齐，✅ 完成，未 commit）**：用户「继续把韩文、英文、中文、德语、法语、Nederlands 的站点文案都补上」，并要求政策页达到「可直接面向消费者」。
+  - **UI 词典**：`messages.js` 六语齐备（en/zh/ja/ko 原有；de/fr/nl 各补 79 键 → **0 缺失**），插入值实测（de `Zahlungsnummer` / fr `Numéro de paiement` / nl `Betalingsnummer`）。
+  - **类目名**：新增 `name_ko/name_de/name_fr/name_nl`（迁移 **0024**，跑过）+ `name_ja`（0023）；`serialize_category` 改为按 `locale.language_code` 通用取值；`pickName` 走 `name_<lang>`（ja/ko/de/fr/nl）。六语实测：fr `Ménage et décoration`、de `Heim & Wohnen`、nl `Thuis & Leven`、ko `홈 & 라이프스타일`、ja `ホーム＆リビング`。
+  - **政策/帮助页（5 政策 + 2 客服页 + 16 篇客服文章）**：改为**段落级翻译**（整段 + `{{b}}/{{i}}/{{lN}}` 内联标记 → 还原段内粗体/链接），脚本 `var/policy_para.py`（语体：ja です・ます / ko 합니다体 / de Sie / fr vouvoiement / nl u-vorm；超长段落切句；`num_predict` 随长度自适应）+ `var/policy_fix_untranslated.py`（兜底留原文的块逐个补译）+ `var/policy_titles.py`。五语均 7 页 + 16 篇完成；**marker 泄漏 0**；de/fr/nl 未翻译块 0；ja/ko 初版各 18 处英文残留，repair 后 ja 0、ko 剩 1（URL 行，正常）。产出 `content/help/*.i18n.js`（`translations = {ja,ko,de,fr,nl}`）+ `csArticles.i18n.js`（`{slug:{lang:{title,blocks}}}`）；旧的 `*.ja.js` 已删除。
+  - **引号代词后处理**（重要）：模型会把引号里的英文代词当品牌词保留 → `var/policy_para.py::QUOTED_TERMS` + `postfix()` 确定性映射（ja 当社/お客様/アプリ，ko 당사/고객/앱，de wir/uns/Sie，fr nous/vous，nl wij/u；覆盖 `「」 "" "" „“ «»`）。长段落分支也必须调用（曾漏掉，导致 `「we」` 残留）。
+  - **静态页**（about-us / contact-us / joybuy-news / joyplus）：新增 `storefront/utils/overlayStrings.js`（**以 en 为骨架只替换字符串**，保留 `payAfter()` 等函数，避免 joyplus 500）+ `storefront/content/staticPages.i18n.js`（5 语 × 187 条）。实测 h1：ko `Joybuy에 오신 것을 환영합니다!` / de `Willkommen bei Joybuy!` / fr `Bienvenue chez Joybuy !` / nl `Welkom bij Joybuy!`。
+  - **验证（针对性）**：`nuxt build` 通过；`vitest run` **376/379**（3 个失败与本轮无关：`AppFooter.test.js` 期望 7 个支付图标实际 11、`MerchantChatPanel.test.js` 期望 payload 无 `product` 键——均为其它会话改动所致，未处理）；eslint/prettier 改动文件全过；**六语 SSR 实测** `/help/privacy-policy` 标题 + 正文关键词命中、`/help/cookie-policy` 无 500、`/categories` 类目名正确、4 个静态页 h1 正确。
+  - **坑（不得再踩）**：①政策正文是**片段拼接**结构，逐片段翻译必生硬 → 必须整段 + 标记还原；②prompt 里**绝不能出现标记字面示例**（`{{lN}}` 会被模型抄进正文，曾污染 5 段）；③`build_marked` 要跳过空文本段，否则产生空标记对；④长段落（>1200 字符）必须切句，否则 `num_predict` 截断导致标记校验失败；⑤**引号内英文代词要后处理**，模型不会翻；⑥`node -e import()` 无法解析 Nuxt 无扩展名 import，验证用 SSR curl；⑦静态页 `en` 对象含函数，JSON 化会丢 → 用 overlay。
+  - **待办**：①**商品日语翻译仍暂停**（40 个试跑通过后停；候选 17,769，`var/ja_translate_20261128/loop_ja.sh` 可续）；②zh 商品剩 ~1,283；③商品 ko/de/fr/nl 未开始；④3 个 vitest 失败属其它会话，需对方修；⑤政策文本法律等效性仍需人工/律师复核（可导出五语对照清单）。
 
 - **上一任务（2026-11-28，站点文案日语化（先于商品翻译），✅ 完成，商品日语翻译已暂停待命，未 commit）**：用户「先优先把网站所有文本翻成日语：类目名称、按钮、标题、联系我们、政策、帮助中心等，再去翻商品」。
   - **现状核查（避免重复劳动）**：`storefront/locales/messages.js` 里 **ja/ko 两个块已存在且完整**（各 663 键、0 缺失，另一会话产出）→ 按钮/标题等 UI 文案无需再做；`locale` 表 ja-JP(id14)/ko-KR(id15) 已登记，`market_locale` 挂在 GB。

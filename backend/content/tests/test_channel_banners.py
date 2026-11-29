@@ -56,7 +56,7 @@ class ChannelBannerTestBase(TestCase):
         token, _session = create_staff_session(
             staff=self.staff, ip_address="127.0.0.1", user_agent="test", totp_verified=True
         )
-        self.client.cookies["joybuy_staff_session"] = token
+        self.client.cookies["joybuy_admin_session"] = token
 
         self.home = LocalCategory.objects.create(
             name="Home & Living",

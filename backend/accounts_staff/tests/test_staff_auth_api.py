@@ -158,7 +158,8 @@ class StaffAuthApiTests(TestCase):
             user_agent="test",
             totp_verified=False,
         )
-        self.client.cookies[settings.STAFF_SESSION_COOKIE_NAME] = token
+        # 三端会话隔离（2026-11-29）：管理端接口只认 ADMIN cookie。
+        self.client.cookies[settings.STAFF_ADMIN_SESSION_COOKIE_NAME] = token
         StaffRoleAssignment.objects.create(
             staff=staff,
             role=PlatformRole.objects.get(code="platform_admin"),

@@ -221,11 +221,15 @@ const router = createRouter({
 })
 
 router.beforeEach(async (to) => {
-  const { isAuthenticated, loaded, loadSession, canView } = useStaffAuth()
+  const { isAuthenticated, loaded, loadSession, canView, blockedReason } = useStaffAuth()
   if (to.meta.public) return true
   if (!loaded.value) await loadSession()
   if (!isAuthenticated.value) {
-    return { name: 'login', query: { next: to.fullPath } }
+    const query = { next: to.fullPath }
+    // 2026-11-29：商家端会话（零平台权限）不再落到「暂无可用模块」，
+    // 带原因跳登录页，由 LoginView 提示换用平台账号。
+    if (blockedReason.value) query.reason = blockedReason.value
+    return { name: 'login', query }
   }
   // RBAC parity with the API: the menu hides unauthorized sections and the
   // guard blocks direct URL access (the API still 403s as the backstop).

@@ -1,17 +1,21 @@
 <script setup>
-import { ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed, ref } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 
 import { useStaffAuth } from '@/composables/useStaffAuth'
 
 // 平台员工登录：只使用邮箱+密码，不再需要验证器动态码。
 const { login, isAuthenticated } = useStaffAuth()
 const router = useRouter()
+const route = useRoute()
 
 const email = ref('')
 const password = ref('')
 const error = ref('')
 const submitting = ref(false)
+
+// 2026-11-29：路由守卫在「浏览器登录态来自商家端」时带 ?reason=merchant-session。
+const merchantSessionHint = computed(() => route.query.reason === 'merchant-session')
 
 // 后端错误码的中文话术（未命中的码原样展示后端消息）。
 const ERROR_ZH = {
@@ -47,6 +51,9 @@ async function submit() {
     <section class="login-card" aria-labelledby="login-title">
       <p class="login-eyebrow">PLATFORM CONSOLE</p>
       <h1 id="login-title">平台管理登录</h1>
+      <p v-if="merchantSessionHint" class="login-hint" role="status">
+        当前浏览器的登录态来自商家端，请用平台账号登录管理端。
+      </p>
       <form @submit.prevent="submit">
         <div class="field">
           <label for="login-email">员工账号 / 邮箱</label>
@@ -179,6 +186,18 @@ async function submit() {
   margin: 14px 0 0;
   color: #d33d4e;
   font-size: 12px;
+}
+
+/* 2026-11-29：商家端会话提示（来自路由守卫的 ?reason=merchant-session）。 */
+.login-hint {
+  margin: 0 0 6px;
+  padding: 9px 11px;
+  border: 1px solid #f0d9a8;
+  border-radius: 3px;
+  background: #fdf6e7;
+  color: #8a5b12;
+  font-size: 12px;
+  line-height: 1.6;
 }
 
 .login-submit {

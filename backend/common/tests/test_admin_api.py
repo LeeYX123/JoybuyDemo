@@ -41,7 +41,7 @@ class AdminApiTestBase(TestCase):
             user_agent="test",
             totp_verified=True,
         )
-        self.client.cookies["joybuy_staff_session"] = token
+        self.client.cookies["joybuy_admin_session"] = token
         self.spu, _ = get_or_create_spu_from_source(
             source_system="joybuy", source_id="admin-spu", title="Admin product"
         )

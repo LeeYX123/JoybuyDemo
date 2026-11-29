@@ -89,7 +89,7 @@ export async function apiRequest(path, options = {}) {
 
 // 商家端写操作：/merchant/* 走同一套员工会话，CSRF 头不能少。
 export async function merchantWrite(path, body, method = 'POST') {
-  const session = await apiRequest('/admin/auth/session')
+  const session = await apiRequest('/merchant/session')
   return apiRequest(path, {
     method,
     headers: {
@@ -103,7 +103,7 @@ export async function merchantWrite(path, body, method = 'POST') {
 // 图片上传：multipart 表单。
 // 不能手动设 Content-Type —— 浏览器要自己补 boundary，设了后端就解析不出文件。
 export async function merchantUpload(file, purpose) {
-  const session = await apiRequest('/admin/auth/session')
+  const session = await apiRequest('/merchant/session')
   const form = new FormData()
   form.append('file', file)
   form.append('purpose', purpose)

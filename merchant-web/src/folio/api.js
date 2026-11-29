@@ -1800,7 +1800,7 @@ let pendingAvatarFile = null
 // ---------------------------------------------------------------------------
 export async function logoutRequest() {
   try {
-    await merchantWrite('/admin/auth/logout', {}, 'POST')
+    await merchantWrite('/merchant/logout', {}, 'POST')
   } catch (error) {
     console.warn('[folio] 登出请求失败（忽略）:', error && error.message)
   }

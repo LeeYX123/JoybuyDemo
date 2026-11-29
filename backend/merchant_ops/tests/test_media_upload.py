@@ -64,7 +64,7 @@ class AdminUploadTests(UploadTestBase):
         token, _session = create_staff_session(
             staff=staff, ip_address="127.0.0.1", user_agent="test", totp_verified=True
         )
-        self.client.cookies["joybuy_staff_session"] = token
+        self.client.cookies["joybuy_admin_session"] = token
 
     def upload(self, data, *, purpose="product", name="a.png"):
         return self.client.post(
@@ -190,7 +190,7 @@ class AdminUploadTests(UploadTestBase):
         token, _session = create_staff_session(
             staff=staff, ip_address="127.0.0.1", user_agent="test", totp_verified=True
         )
-        self.client.cookies["joybuy_staff_session"] = token
+        self.client.cookies["joybuy_admin_session"] = token
 
         with self.temp_root():
             allowed = self.upload(image_bytes(), purpose="product")

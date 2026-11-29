@@ -38,7 +38,7 @@ class CrawlJobCreateApiTests(CrawlerControlTestBase):
         token, _session = create_staff_session(
             staff=self.staff, ip_address="127.0.0.1", user_agent="test", totp_verified=True
         )
-        self.client.cookies["joybuy_staff_session"] = token
+        self.client.cookies["joybuy_admin_session"] = token
         self.staff_account = self.staff
 
     def post_json(self, url, payload):

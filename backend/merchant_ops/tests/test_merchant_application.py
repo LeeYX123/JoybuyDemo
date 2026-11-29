@@ -99,7 +99,7 @@ class MerchantApplicationFlowTests(TestCase):
         token, _session = create_staff_session(
             staff=self.admin, ip_address="127.0.0.1", user_agent="test", totp_verified=True
         )
-        self.client.cookies["joybuy_staff_session"] = token
+        self.client.cookies["joybuy_admin_session"] = token
 
     def _post_json(self, path, payload):
         return self.client.post(path, data=json.dumps(payload), content_type="application/json")
@@ -370,7 +370,12 @@ class MerchantApplicationFlowTests(TestCase):
         )
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["staff"]["email"], buyer.email)
-        # 带该会话能查到新店铺
+        # 三端隔离（2026-11-29）：管理端登录只写 ADMIN cookie，查商家端店铺
+        # 必须另带商家端 STAFF 会话。
+        staff_token, _staff_session = create_staff_session(
+            staff=staff, ip_address="127.0.0.1", user_agent="test", totp_verified=True
+        )
+        self.client.cookies["joybuy_staff_session"] = staff_token
         response = self.client.get("/api/v1/merchant/shops")
         self.assertEqual(response.status_code, 200)
         shop_names = [item["name"] for item in response.json()["items"]]

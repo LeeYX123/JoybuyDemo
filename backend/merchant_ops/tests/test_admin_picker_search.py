@@ -70,7 +70,7 @@ class PickerSearchTestBase(TestCase):
         token, _session = create_staff_session(
             staff=self.staff, ip_address="127.0.0.1", user_agent="test", totp_verified=True
         )
-        self.client.cookies["joybuy_staff_session"] = token
+        self.client.cookies["joybuy_admin_session"] = token
 
         # 固定编号商家，便于断言「部分编号命中」。
         self.merchant = Merchant.objects.create(
@@ -205,7 +205,7 @@ class ProductPickerSearchTests(PickerSearchTestBase):
         token, _session = create_staff_session(
             staff=staff, ip_address="127.0.0.1", user_agent="test", totp_verified=True
         )
-        self.client.cookies["joybuy_staff_session"] = token
+        self.client.cookies["joybuy_admin_session"] = token
         response = self.client.get("/api/v1/admin/offers")
         self.assertEqual(response.status_code, 403)
 

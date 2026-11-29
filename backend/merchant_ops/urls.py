@@ -27,6 +27,7 @@ from merchant_ops import (
     views_orders,
     views_payments,
     views_service,
+    views_session,
     views_shop_application,
     views_support,
     views_support_chat,
@@ -473,6 +474,17 @@ urlpatterns = [
         name="admin-audit-logs-export",
     ),
     # ---------- 商家端（merchant-web）----------
+    # 商家端会话门（2026-11-29 三端会话隔离）：只认 STAFF cookie，与管理端分离。
+    path(
+        "api/v1/merchant/session",
+        views_session.MerchantSessionView.as_view(),
+        name="merchant-session",
+    ),
+    path(
+        "api/v1/merchant/logout",
+        views_session.MerchantLogoutView.as_view(),
+        name="merchant-logout",
+    ),
     path(
         "api/v1/merchant/shops",
         views_merchant_app.MerchantShopsView.as_view(),

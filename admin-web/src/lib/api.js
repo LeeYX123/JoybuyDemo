@@ -2,6 +2,9 @@ import { uuidv4 } from './uuid.js'
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api/v1/admin'
 
+// 管理端要探测「浏览器里是否只有商家端登录态」，需要拼同源的 /api/v1/merchant/session。
+export const API_ORIGIN_PREFIX = API_BASE_URL.replace(/\/admin\/?$/, '')
+
 // 迭代02：三端时间展示按"看的人所在时区"——请求头携带浏览器 IANA 时区，
 // 后端序列化时间时据此转换（只影响展示，不改业务逻辑）。
 function clientTimezone() {

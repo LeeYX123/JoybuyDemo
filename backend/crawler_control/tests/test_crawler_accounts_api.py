@@ -53,7 +53,7 @@ class CrawlerAccountsApiTestBase(TestCase):
             user_agent="test",
             totp_verified=True,
         )
-        self.client.cookies["joybuy_staff_session"] = token
+        self.client.cookies["joybuy_admin_session"] = token
 
     def post_json(self, url, payload):
         import json
@@ -194,7 +194,7 @@ class CrawlerAccountCrudTests(CrawlerAccountsApiTestBase):
             staff=other, ip_address="127.0.0.1", user_agent="test", totp_verified=True
         )
         client_no_perm = self.client_class()
-        client_no_perm.cookies["joybuy_staff_session"] = token
+        client_no_perm.cookies["joybuy_admin_session"] = token
 
         response = client_no_perm.get(reverse("admin-crawl-accounts"))
         self.assertEqual(response.status_code, 403)

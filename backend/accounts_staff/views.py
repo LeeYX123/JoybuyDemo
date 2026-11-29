@@ -21,7 +21,6 @@ from accounts_staff.services import (
     clear_rate_limit,
     create_staff_session,
     delete_admin_session_cookie,
-    delete_staff_session_cookie,
     get_staff_permission_codes,
     increment_rate_limit,
     rate_limit_key,
@@ -118,9 +117,10 @@ class StaffLoginView(StaffCsrfAPIView):
 
 class StaffLogoutView(StaffCsrfAPIView):
     def post(self, request):
+        # 三端会话隔离（2026-11-29）：管理端登出只撤销当前 ADMIN 会话、
+        # 只删管理端 cookie，绝不碰商家端 STAFF cookie。
         revoke_staff_session(getattr(request, "staff_session", None))
         response = Response(status=204)
-        delete_staff_session_cookie(response)
         delete_admin_session_cookie(response)
         return response
 

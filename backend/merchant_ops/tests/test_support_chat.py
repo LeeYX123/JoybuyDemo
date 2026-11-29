@@ -90,7 +90,7 @@ class SupportChatTestBase(TestCase):
             user_agent="test",
             totp_verified=True,
         )
-        self.client.cookies["joybuy_staff_session"] = token
+        self.client.cookies["joybuy_admin_session"] = token
 
     def _grant(self, staff, *codes):
         role, _ = PlatformRole.objects.update_or_create(

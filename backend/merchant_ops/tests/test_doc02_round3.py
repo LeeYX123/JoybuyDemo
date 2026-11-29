@@ -32,7 +32,7 @@ class AutoOrderBase(TestCase):
             staff=self.staff, ip_address="127.0.0.1", user_agent="t", totp_verified=True
         )
         self.client = Client()
-        self.client.cookies["joybuy_staff_session"] = token
+        self.client.cookies["joybuy_admin_session"] = token
 
         self.buyer = BuyerAccount.objects.create(
             email="r3-buyer@joybuy.test",

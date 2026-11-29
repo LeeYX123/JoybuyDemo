@@ -66,7 +66,7 @@ class ChannelPageCardTestBase(TestCase):
         token, _session = create_staff_session(
             staff=self.staff, ip_address="127.0.0.1", user_agent="test", totp_verified=True
         )
-        self.client.cookies["joybuy_staff_session"] = token
+        self.client.cookies["joybuy_admin_session"] = token
 
         self.home = LocalCategory.objects.create(
             name="Home & Living",
@@ -262,7 +262,7 @@ class ChannelPageCardAdminCrudTests(ChannelPageCardTestBase):
             staff=viewer, ip_address="127.0.0.1", user_agent="test", totp_verified=True
         )
 
-        self.client.cookies["joybuy_staff_session"] = token
+        self.client.cookies["joybuy_admin_session"] = token
         listing = self.client.get("/api/v1/admin/channel-page-cards")
         self.assertEqual(listing.status_code, 200)
         write = self.post(
@@ -270,7 +270,7 @@ class ChannelPageCardAdminCrudTests(ChannelPageCardTestBase):
             {"channel_code": HOME_CODE, "image_url": "/media/cms/a.webp"},
         )
         self.assertEqual(write.status_code, 403)
-        self.client.cookies["joybuy_staff_session"] = "invalid-token"
+        self.client.cookies["joybuy_admin_session"] = "invalid-token"
         anon = self.client.get("/api/v1/admin/channel-page-cards")
         self.assertEqual(anon.status_code, 401)
 

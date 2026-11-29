@@ -109,7 +109,7 @@ async function main() {
 
   // 1. 会话门：未登录（直链/书签/会话过期）不渲染任何登录表单，直接回商城。
   document.documentElement.dataset.folioBoot = 'pending'
-  const session = await apiRequest('/admin/auth/session').catch(() => null)
+  const session = await apiRequest('/merchant/session').catch(() => null)
   if (!session || !session.authenticated) {
     delete document.documentElement.dataset.folioBoot
     location.replace(storefrontUrl())
