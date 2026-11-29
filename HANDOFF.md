@@ -1018,7 +1018,9 @@ prettier（admin-web 4 文件 + merchant lib）全过。
 - **位置**：根目录 `issue-board/`，`.gitignore` 已排除（`git check-ignore` 验证生效）。
 
 ### 交付与验证（Playwright 端到端，全绿，console 0 error）
-- `issue-board/index.html`（27KB，自包含零 CDN）：粘贴区实时解析预览（大项新建/合并、待办数、重复数）→ 导入 → 右侧清单（筛选 chips / 手动新增 / 状态菜单 / 双击标题编辑 / 大项折叠）。
+- `issue-board/index.html`（28KB，自包含零 CDN）：粘贴区实时解析预览（大项新建/合并、待办数、重复数）→ 导入 → 右侧清单（筛选 chips / 手动新增 / 状态菜单 / 双击标题编辑 / 大项折叠）。
+- **2026-11-29 追加：每条待办左侧复选框**（用户需求：打勾=直接完成）。勾选 → 状态直接变已完成（卡片变灰 + 删除线，记录完成时间，触发所属大项自动汇总）；取消勾选 → 回到勾选前的状态（内存 `_prev` 记忆，状态离开 done 时清除、不入 JSON 备份）。实测：勾选→已完成✓、刷新后勾选态保留✓、取消→待进行✓、「进行中」条目勾后取消恢复进行中✓、console 0 error。
+- **2026-11-29 二次追加：解析器升级为递归大纲**（用户需求：大类里面的小类、一级二级每条都要有复选框，此前缩进子项被并入描述文字没有复选框）。新规则：**每个列表项（`-`/`1.`/`a)`/`7/8.`）都是一个待办节点，缩进更深的列表项挂为上一级的子待办**（任意层级递归），有子节点的自动成为大项（可折叠、状态随子项自动汇总、复选框勾=手动完成+manual，取消勾选恢复自动汇总）；`##` 标题仍是顶级大项（只收纳其后缩进的条目，顶格条目独立）；普通文本行并入上一条描述。导入时同名条目跳过且其子树并入已有条目（旧数据里的待办会被自动升级成大项）。实测（用户「管理端」样例，7 条 2 层嵌套）：二级勾选✓、大项手动勾选/取消恢复自动✓、叶子全勾完→两级大项自动已完成✓、刷新持久化✓、console 0 error。**关键约束：子项必须保留缩进（Tab/空格）才能挂到大类下，顶格条目是独立待办**——规则说明已写进页面左栏。
 - 实测（用用户真实样例）：导入 8 条（6 待办 + 2 大项）；重复粘贴全部跳过并合并大项；状态互切与「进行中」筛选正确；**刷新后数据完整保留**（file:// 下 localStorage 镜像生效）；子项全部完成 → 大项自动变「已完成」。
 - 遗留说明：FSAA 文件对话框无法在无头浏览器测试（代码路径已 try/catch 兜底）；用户首次使用需点「新建备份文件」选 JSON 路径。**file:// 下 IndexedDB 不可用（Chrome 限制），文件句柄不跨会话持久 → 每次打开页面需重新绑定/授权一次备份文件**（Chrome 122+ 授权过可选「每次访问都允许」）；经 WorkBuddy 预览面板打开时 origin 端口会变，**建议直接双击文件用 Chrome/Edge 打开**。
 - 设计稿 `issue-board/design-preview.html`（33KB，9 格全组合）保留备查。
@@ -1133,6 +1135,37 @@ prettier（admin-web 4 文件 + merchant lib）全过。
 - 汽车 8 条未迁移（fashion 6：车衣/CarPlay 转接/车载支架/雨刷；safety 2：千斤顶/破窗器），列在报告里。
 - 产物 `var/new_nodes_20261127/`（`migrate.py`、`plan.json`、`backup_before.json`、`rollback.py`、`report`/logs）。回滚：`PYTHONIOENCODING=utf-8 ./.venv/Scripts/python.exe var/new_nodes_20261127/rollback.py --apply`（先迁回商品再删节点，删前校验无引用）。
 - 坑：`json.dump` 不能序列化 `UUID`（`Spu.public_id`），首跑在写备份时抛错但事务已干净回滚（自增跳号 → 实际 id 240/241）；脚本里已改 `str(public_id)`，勿回退。
+
+## 0d1m. 文档04 五、购物端 13 项（C01–C13）（2026-11-30，✅ 已提交 4c15ee6 并推送）
+
+> 需求源：`功能需求迭代文档04.md` 五章；拍板见文档第一节。**钱包口径以文档为准（两段式），本日早前口头「只入利润」作废**（S07 在商家端批次回滚）。
+
+### 认证 / 账户（C01 C02 C03 C05）
+- **C01 双端退出同步**：新增 `backend/common/session_broadcast.py` 写同域 `logout_at`（服务端 ms、非 httpOnly、path=/、30 天；生产 `joyfumi.com` 带 domain）；buyer/staff 两端 logout 都写；`accounts_buyers/middleware.py`、`accounts_staff/middleware.py` 比较 `session.created_at` 与 `logout_at`，旧于即视为未登录并撤销会话；**ADMIN cookie 完全不参与**（三端隔离不变）。前端 `useBuyerAuth` 用 cookie 兜底，session 端点新增 `session_started_at`。
+- **C02 退出直达**：四处退出入口统一 `navigateTo('/auth/login?next=' + encodeURIComponent(current))`，实测只有 1 条路由记录（无 `/account` 中转）。
+- **C03 登录页密码态**：`AuthForm.vue` footer 三段 `返回上一页 | 意见反馈 | 修改密码`；返回保留账号清空密码；改密弹框（Esc 可关）+【联系客服】→ `SupportChatLauncher` 的 `open` 改为 `useState('support-chat-open')`，**全站唯一实例**不新开。账户页/头像菜单的自助改密弹窗保持不变（不在本项范围）。
+- **C05 编辑名称**：`PATCH /api/v1/account/profile` 只收 `display_name`（1–30 字、拒控制字符；带其它字段 400），错误码 `DISPLAY_NAME_REQUIRED/TOO_LONG/INVALID/FIELD_NOT_ALLOWED`；桌面+手机邮箱右侧【编辑名称】，保存后 `refresh()` 会话使问候同步。**"评论署名同步"无可验证面**（买家评论提交未实现，只有抓取评论 + VirtualReviewer）。
+
+### 搜索（C06 C07 C13）
+- **C06 搜商家**：`merchant_search` 空 q → 空列表（原返回全量 20）；匹配 `display_name/public_id/slug`；`merchant_relevance_score`（名称整串 100 > 前缀 80 > 词/包含 60 > ID 精确 50 > ID 包含 40 > slug 20，0 丢弃）；新增 `browse=1` 供目录页取全量（上限 100）。
+- **C07 `/merchants`**：删列表搜索框与样式；`q` 时显示结果 + 清除筛选；空 q（无 browse）为空态；修 `useFetch` 固定 key 导致清除筛选复用旧结果的缓存缺陷。
+- **C13 商品搜索相关性**：新增 `backend/catalog/search_normalize.py`（`normalize_query` 小写/标点→空格/单复数、`compact_text` 去分隔符、`relevance_score` 100/80/70/60/50/45/20）；**0 分不进结果与 total**；短词（<3）只走 LIKE（MySQL FULLTEXT 铁律），长词 MATCH 为空再回退 LIKE/compact/拆词；前端 `ProductListing`/`MobileListing` 空态 + 4 个建议词。
+  - 实测：`iPhone18` 0→**133**（逐页全含）、`iPhones` 1→**397**（==`iphone`）、`iphonecase` 0→**288**（==`iphone case`）、`zzzzqqq` → 0 + 空态。
+  - **`search_normalize.py` 是 C13/S11/搜商家共用口径**；`COMPACT_DROP_CHARS` 与 `search_services._compact_expression` 的 REPLACE 链必须同步改。
+
+### 内容 / UI（C04 C08 C09 C10 C11 C12）
+- **C04 三端 Logo**：统一「红底白字 J」36×36/8px/22/700/`--red`（`storefront/assets/css/tokens.css` 新增 `--red`；AppHeader 加 `.brand__mark`；merchant `index.html`/`mobile.html`/`boot.css`；admin `AdminLayout.vue`+`admin.css`）。**覆盖了 S04 在飞的 CSS 方块方案**；管理端 logo 在侧栏品牌区左上角（非 topbar）。
+- **C08 删 Joybuy 新闻**：删除页面与页脚入口（三列 10→9）、7 locale 删 `footer.linkNews`；源码 0 残留、旧 URL 404；`AppFooter.test.js` 支付 icon 基线 7→11（HEAD 既有不一致）。
+- **C09 客服直达 + 24h 清空**：`SupportChatThread.session_started_at` + 迁移 **0012**；`POST /account/support-chat/thread` 每次打开调用，距上条消息 >24h 时前推 `session_started_at` 并清 unread（幂等）；`GET /messages` 只返回 `created_at >= session_started_at`；**管理端不过滤、历史物理保留**；前端删会话列表/返回/未读徽标。
+- **C10 默认语**：7 locale 去黑五前缀；中文按文档原文逐字一致；历史消息不回溯。
+- **C11 支付与发票页**：内容加 `hideServiceAside`，组件隐藏右栏并 `cs-page__header--solo` 占满；页面无 24/7、无横向溢出。
+- **C12 类目查询仅留退货与退款**：`payment-and-invoice.js` + `.i18n.js` 5 语言 categories 只留 `returns-and-refunds`；退货页自身 7 个 chip 不变。
+
+### 坑 / 注意
+- 本地跨端验证必须**同 host**（`localhost:3000` + `localhost:5174`）；`127.0.0.1`、`m.localhost` cookie 不互通；浏览器里旧的 `path=/` 版 `joybuy_staff_session` 会遮蔽新 cookie（症状：切换商家端被弹回商城），需清 cookie。
+- 共享 `test_joybuy` 会被并行 agent 反复重建（1050/1049）→ 用隔离 sqlite 或临时库。
+- `:8000` 多次出现**两个 runserver**（0.0.0.0 与 127.0.0.1），验证前先确认只有一个新进程。
+- 提交时暂存区常有并行 agent 的预暂存文件：**先 `git restore --staged .` 再只 add 自己清单**（本次差点再次误扫 9 个文件）。
 
 ## 0d1l. 商家禁止自行下架 + 管理端列表显示 SKU 规格（2026-11-29，✅ 已提交 fc1914d / 7a792d7 并推送）
 
@@ -9570,3 +9603,44 @@ fill() 与 no-autofill 插件 readOnly 护盾冲突（首字符被吞/值不落�
 e2e 要用 click+keyboard.type 逐字输入（真实用户键入正常，但首字符在
 护盾 tick 内可能被吞——属于 no-autofill 工作流已知取舍，不属本任务）。
 验证：checkout 测试 OK；E2E 邮编留空保存成功（弹框关闭、地址卡出现）。
+
+## 迭代需求文档04 出稿（2026-11-29 22:xx，✅ 文档完成，未写代码）
+
+**任务**：把用户 2026-11-29 口述的 38 项需求（管理端 11 / 商家端 14 / 购物端 13）简写并完善成
+《功能需求迭代文档04.md》（根目录，41KB）。用户明确「写文档即可，我到时候让不同的 agent 去做不同的模块」，
+所以**本文档只出需求，不改代码**。
+
+**已完成**
+1. `功能需求迭代文档04.md` v1.0：12 项拍板结论表 + 术语与共享口径 + 三端 38 项（每项 现状/规则/验收，
+   资金与高风险项写 Given/When/Then）+ 回归验收章 R01–R06 + 模块切分 A–G 组 + 非功能铁律 + 风险 RK-01~06 + RTM。
+2. 代码现状核对（决定了文档口径，不要重复推翻）：
+   - 提现六态 **已实现**（`MerchantWithdrawal.State` 含 TRANSFERRING/PAID/FAILED/REJECTED；
+     `views_finance.py` ACTIONS `TRANSFERRING:{mark_paid,mark_failed}`；测试断言审核通过→TRANSFERRING）。
+     → M03 是**定位前端/商家端展示缺口**，不是重做状态机。
+   - 钱包 **11-29 口径是单条利润**（`MerchantWalletEntry` 文档注释：发货不预扣成本，结算写一条
+     `ORDER_SETTLEMENT` = 售价−成本；`views_merchant_wallet` 今日回款=当天利润入账）。
+     → 用户本轮拍板**改回两段式**（发货 −成本、完成 +零售价），S07 需迁移已生成的单条流水。
+   - 自动封店已有 `auto_suspend_overdue_merchants` + `ban_after_days`，由 `run_order_sweeps` 定时执行；
+     → 「改天数即时封店」是新逻辑（保存配置时同步触发一次判定）。
+   - `AutoOrderTask` = 单 offer + 单 quantity，无收件人字段；但 `place_order` 的 `address_snapshot`
+     与 `cart_snapshot` 本就是自由字典 → 收件人手填、多明细都不必改下单管线，只需扩模型 + 管理端 UI。
+   - `Merchant` 已有 `discount_rate` / `activity_discount_rate`（**减免百分比**语义：20 → 成本价 = 零售价×80%，
+     `compute_listing_cost` ceil 到分）。用户拍板**不加字段**，入驻审核页复用这两个字段。
+   - 商家端语言存 `localStorage['joybuy.merchant.locale']`，购物端另存 → 双向同步改为同域 cookie `joybuy.locale`。
+
+**卡点 / 待确认（文档第九节已列）**
+M04 徽标是否含驳回重申；S06/S07「今日」时区；C09 清空前是否提示；M09 各资金类型的节点清单；
+是否新建 `CONTEXT-商家端.md`（现 `CONTEXT.md` 只有购物端词表）。
+
+**下一步**：按文档第七章 A–G 组分别派 agent；A 组（资金）必须同一组做，S07 迁移脚本先备份再试跑。
+
+**坑（本轮新增，勿踩）**
+1. 需求原文写「转帐中」，全站统一**转账中**；商家端叫**资金明细**、管理端叫**资金流水**，同一张
+   `MerchantWalletEntry` 两个视图，别当两张表各自统计。
+2. 折扣是「成本价减免百分比」不是「售价打几折」，写反会导致全站利润算错（文档第二节已固化）。
+3. M05 折扣必填与历史拍板「不做区间校验/不做默认值兜底/字段可空」冲突：必填只作用于入驻审核表单，
+   不要顺手把 `Merchant.discount_rate` 改成非空。
+4. **2026-11-29 22:40 用户修正**：折扣**不能为空，必须 > 0**（0 < 值 ≤ 100），
+   入驻审核页与**编辑商家页同步**；数据库仍 nullable（只允许存量 NULL），存量 NULL 商家标【待补折扣】并拦新增上架。
+   旧的"空 = 减免 0%"（成本=零售价）口径作废，`compute_listing_cost` 的 `rate=0` 分支只剩存量兼容意义。
+   遗留：折扣 100（成本=0）是否允许、活动折扣在无活动时是否也必须填，见文档遗留 6/7/8。
