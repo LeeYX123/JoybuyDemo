@@ -103,8 +103,29 @@ prettier（admin-web 4 文件 + merchant lib）全过。
    商家端也不要再借管理端 session 端点做门禁（已加 `/merchant/session`）。
 5. 商家端 folio 是 classic script，不要对 `folio/*.js` 跑 prettier（历史约定）；eslint 只认既有告警。
 
-### 部署（待补：本节在部署后追加）
-- commit：待填；产线 HEAD：待填；备份：待填。
+### 提交与产线部署（2026-11-29，✅ 完成）
+- **commit**：`6357b10`「三端会话彻底隔离：管理端独立 cookie，商家端改用自有 session/logout 端点」（31 files，+562/−43），已 push `origin/main`。
+- **产线 HEAD**：`6357b10`（`/srv/joybuy` 拉取前工作区干净、7894b28 → 6357b10 快进）。
+- **DB 备份**：`/srv/backups/joybuy_prefix_20261129_c.sql.gz`（230,426,769 B，`gzip -t` 通过），
+  **SHA256 `da468ed1665189a80271d95c698050397e7447eccfd6f2757a70ad6476bfbc4d`**。
+- **迁移**：`migrate --plan` = **No planned migration operations**（未出现 catalog 0023/0024/0025）。本次零迁移。
+- **前端重建**：admin-web `npx vite build --base=/admin18vm6u4b83sf/`（新入口 `assets/index-DjhkIsL4.js`，HTTP 200）；
+  merchant-web `npx vite build` 均 exit 0。
+- **后端重启**：`systemctl restart joybuy-api` → active，2 分钟内无 traceback；
+  www / health / merchant / admin 静态入口 / m.joyfumi.com 全 200；
+  `GET /api/v1/merchant/session` 与 `/api/v1/admin/auth/session` 均 200。
+- **产线端到端（Playwright，真实域名，13/13 PASS，console/pageerror 0）**：
+  1) 买家 `123456789@joybuy.com` 登录 www → 切换商家端 → `merchant.joyfumi.com/dashboard` 正常（店铺「电子星星」）；
+  2) 商家端【切换回商城】→ 回 www `/account` 且买家仍登录（handoff 未被打断）；
+  3) 同浏览器开 `www.../admin18vm6u4b83sf/` → `/login?next=/no-access&reason=merchant-session` 且显示「商家端」提示
+     → 平台超管（prod 口令与 dev 相同，无需 mint）登录 → `/merchants` 19 菜单，商品池/资金审核可开；
+  4) 管理端已登录时回商家端标签刷新 → 商家端正常、`/merchant/shops` 200；
+  5) 回管理端刷新 → 仍管理员、19 菜单；商家端切回商城后 `GET /api/v1/admin/rbac/me` 200（无 401）；
+  6) **管理端先登录** → 购物端登录并切换商家端 → 商家端正常 → 管理端刷新仍管理员 →
+     商家端 `POST /api/v1/merchant/logout` 204 → 管理端刷新仍管理员（19 菜单）。
+- **清理**：产线验证产生的 3 条 admin StaffSession（curl 1 + Playwright 2，id 454/456/457）已全部
+  `revoked_at` 置位（剩余 active=0）；未创建任何业务数据（无订单/提现/申请）。买家/商家会话为正常登录态。
+- **残余说明**：HANDOFF 的部署记录提交晚于代码提交，产线 HEAD 仍为 `6357b10`（仅文档差异，无需再部署）。
 
 ## 0dh. 产线部署 70e4d9d→7894b28（含 2 个迁移：一键下单支付方式 / 商家端消息图片）+ 商家端切换链与图片上传端到端打通（2026-11-29 夜间，用户授权独立执行）
 
