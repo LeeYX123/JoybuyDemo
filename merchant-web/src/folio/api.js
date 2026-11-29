@@ -381,7 +381,7 @@ window.FolioData = {
     const sum = chart && chart.order_bars
       ? chart.order_bars.reduce((s, b) => s + num(b.count), 0)
       : 0
-    return `近${range === 'month' ? 30 : 7}天累计 ${sum.toLocaleString()} 笔`
+    return `近${range === 'month' ? '一月' : '一周'}累计 ${sum.toLocaleString()} 笔`
   },
 
   exposureTotal(range) {
@@ -389,7 +389,7 @@ window.FolioData = {
     const sum = chart && chart.exposure_trend
       ? chart.exposure_trend.reduce((s, r) => s + num(r.exposure), 0)
       : 0
-    return `近${range === 'month' ? 30 : 7}天累计 ${sum.toLocaleString()} 次`
+    return `近${range === 'month' ? '一月' : '一周'}累计 ${sum.toLocaleString()} 次`
   },
 
   exposureToday() {
@@ -439,12 +439,12 @@ async function fetchAll() {
   // 每个模块独立容错：单个模块失败降级为空数据（页面显示空态），不阻断整个引擎。
   // 商品池/店铺商品/订单/钱包流水一律按服务端分页拉第 1 页，本地不再一次取 100 条。
   const [
-    overview, overviewMonth, wallet, entries, withdrawals, deposit,
+    overview, wallet, entries, withdrawals, deposit,
     catalog, listings, orders, afterSales, activities, notifications,
     conversations, chatThreads, referral,
   ] = await Promise.all([
+    // S05（2026-11-29）：看板三卡只保留近一周，前端不再请求月数据。
     safe(fetchOverview('week'), null),
-    safe(fetchOverview('month'), null),
     safe(apiRequest('/merchant/wallet'), null),
     safe(apiRequest(`/merchant/wallet/entries?page=1&page_size=${PAGE_SIZE}&kind=ALL`), { items: [], total: 0 }),
     safe(apiRequest('/merchant/wallet/withdrawals?page=1&page_size=100'), { items: [] }),
@@ -462,7 +462,6 @@ async function fetchAll() {
   if (!overview) throw new Error('商家数据加载失败，请刷新重试。')
   state.overview = overview
   state.charts.week = overview.charts
-  state.charts.month = overviewMonth.charts
   state.merchant = overview.merchant
   state.wallet = wallet
   state.withdrawalsApi = withdrawals.items || []
@@ -595,7 +594,8 @@ function ensureProductIndex(built, { id, name, category, price, cost, image, spe
   // p[6]/p[7] = 可上架规格数 / 规格总数（上架中心卡片徽标）；p[8]/p[9] = 成本价/零售价文案。
   built.products.push([
     name || '平台商品',
-    category || '家居生活',
+    // S12（2026-11-29）：不允许隐式兜底到「家居生活」，类目为空一律显示未分类。
+    category || '未分类',
     num(price),
     num(cost),
     artTypeOf(name),
@@ -686,7 +686,7 @@ function buildProductRow(it, mode) {
   return {
     id: it.product_id || it.id || '',
     name: it.name,
-    category: it.merchant_category_label || (it.category && it.category.name_zh) || '家居生活',
+    category: it.merchant_category_label || (it.category && it.category.name_zh) || '未分类',
     price,
     cost,
     image: it.image_url || it.image || '',
@@ -1024,7 +1024,7 @@ function buildOrders(built) {
     const pIdx = ensureProductIndex(built, {
       id: '',
       name: o.title || '平台商品',
-      category: '家居生活',
+      category: '未分类',
       price: unitPrice,
       cost: unitCost,
     })
@@ -1185,7 +1185,14 @@ function populateGlobals() {
   payoutExamples = [] // eslint-disable-line no-undef
   // 钱包页「今日新增收益」→ 后端 overview.stats.shipping_profit_today（真实值），
   // 不再用静态稿基于演示发货日期的本地推算。
-  todayProfit = () => num(((state.overview || {}).stats || {}).shipping_profit_today) // eslint-disable-line no-undef
+  // S07（2026-11-29）两段式：今日新增收益 = 当日回款 − 当日回款订单成本，后端 /merchant/wallet
+  // 直出 profit_today；overview.stats.shipping_profit_today 为同口径兜底。
+  function merchantProfitToday() { // eslint-disable-line no-undef
+    const wallet = state.wallet || {}
+    if (wallet.profit_today != null) return num(wallet.profit_today)
+    return num(((state.overview || {}).stats || {}).shipping_profit_today)
+  }
+  todayProfit = () => merchantProfitToday() // eslint-disable-line no-undef
   merchantWalletType = state.entriesPage.kindLabel // eslint-disable-line no-undef
   merchantWalletPage = state.entriesPage.page // eslint-disable-line no-undef
   fundKind = '全部类型' // eslint-disable-line no-undef
@@ -1456,6 +1463,8 @@ function overrideActions() {
       time: fmtDT(e.occurred_at),
       type: WALLET_TYPE[e.kind] || e.kind,
       id: e.id,
+      // S08：充值单号（RC…），与管理端资金流水同一个号。
+      serial: e.serial || '',
       order: e.order_id || '—',
       amount: num(e.amount),
       state: rawState,
@@ -2166,6 +2175,33 @@ function overrideActions() {
     }
   }
 
+  // S02（2026-11-29）：免保证金商家（requires_deposit=false / deposit_enabled=false）
+  // 菜单里不能出现【保证金管理】。静态稿的准入过滤只在 admissionPolicy 注入时生效
+  // （桌面端从不注入），这里按接口的 deposit.enabled 在每次渲染后兜底移除。
+  function hideDepositEntryWhenExempt() {
+    const deposit = state.deposit || {}
+    if (deposit.enabled) return
+    const nav = document.getElementById('nav')
+    if (!nav) return
+    nav.querySelectorAll('button').forEach((button) => {
+      if ((button.getAttribute('onclick') || '').replace(/\s/g, '') === 'go(6)') button.remove()
+    })
+    // 直接访问 /deposit 或被按钮带进来时，主区显示无权限说明并回看板，不留空白页。
+    if (current === 6) {
+      const app = document.getElementById('app') // eslint-disable-line no-undef
+      if (app) {
+        app.innerHTML =
+          '<section class="card empty-state">该店铺无需缴纳保证金，无法访问保证金管理。<br>已返回经营看板。</section>' // eslint-disable-line no-undef
+        setTimeout(() => {
+          if (window.history && window.history.replaceState) {
+            window.history.replaceState(null, '', '/dashboard')
+          }
+          go(0) // eslint-disable-line no-undef
+        }, 900)
+      }
+    }
+  }
+
   const pagingInnerRender = render // eslint-disable-line no-undef
   render = function () { // eslint-disable-line no-undef
     // 店铺商品/上架中心共用 products 数组：路由切换后按当前页重建一次，
@@ -2174,6 +2210,7 @@ function overrideActions() {
     if (mode !== state.catalogMode) rebuildProducts()
     syncRouteData()
     pagingInnerRender()
+    hideDepositEntryWhenExempt()
   }
 }
 

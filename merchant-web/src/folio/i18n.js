@@ -26,6 +26,11 @@ export const LANGUAGE_KEY = 'joybuy.merchant.language'
 // 但后端按这个值取 SpuTranslation，所以必须单独存一份原值。
 export const LOCALE_KEY = 'joybuy.merchant.locale'
 export const LANGUAGE_EVENT = 'joybuy:languagechange'
+// S01（2026-11-29）跨端语言同步：三端共用同一个 cookie。
+// 购物端 `useLocale()` 读的就是 `joybuy-locale`（值 `zh-CN` / `en-GB` / 其它 BCP-47），
+// 商家端切换语言后必须写同一个键，购物端下次加载即生效（反向同理：商家端初始化
+// 优先读 cookie）。localStorage 保留作为兼容回退（老会话/无 cookie 环境）。
+export const LOCALE_COOKIE = 'joybuy-locale'
 
 // 购物端 locale（useLocale.localeCode 已归一化）→ 商家端商品数据 locale。
 // 只做别名收敛；未列出的直接透传（如 de-DE / ja-JP）。
@@ -88,6 +93,10 @@ const NO_TRANSLATE_TEXT = [
   '.review-author',
   '.od-information dd',
   '.order-art',
+  // S04（2026-11-29）左上角 Logo：品牌图形不论中英文都保持同一个（静态稿原来是一个
+  // 汉字「寰」，会被本地化层翻成字母 J 造成中英换图）。这里连同 C04 的三端 Logo
+  // 一起排除翻译——图形由品牌侧统一，翻译层不参与。
+  '.brand .logo',
   // 手机端订单卡：只跳过第一个 span（订单号），后面的状态 tag 必须翻译。
   '.merchant-order .order-top > span:first-child',
 ].join(',')
@@ -115,12 +124,50 @@ function normalizeLang(value) {
   return 'zh'
 }
 
-export function getLang() {
+// 同域部署（生产 www / merchant 同主域）时写到父域，端口不同也能共享；
+// localhost / IP 不写 domain（host-only cookie，不同端口天然共享）。
+function cookieDomain() {
+  if (typeof location === 'undefined') return ''
+  const host = String(location.hostname || '')
+  if (!host || host === 'localhost' || /^\d+(\.\d+){3}$/.test(host) || !host.includes('.')) {
+    return ''
+  }
+  return `; domain=.${host.split('.').slice(-2).join('.')}`
+}
+
+export function readLocaleCookie() {
+  if (typeof document === 'undefined' || !document.cookie) return ''
+  const hit = document.cookie
+    .split(';')
+    .map((part) => part.trim())
+    .find((part) => part.startsWith(`${LOCALE_COOKIE}=`))
+  if (!hit) return ''
   try {
-    const saved = window.localStorage.getItem(LANGUAGE_KEY)
-    if (saved) lang = normalizeLang(saved)
+    return decodeURIComponent(hit.slice(LOCALE_COOKIE.length + 1))
   } catch {
-    /* localStorage 不可用时使用内存值 */
+    return ''
+  }
+}
+
+export function writeLocaleCookie(locale) {
+  if (typeof document === 'undefined') return
+  const value = normalizeLocale(locale) || 'zh-CN'
+  document.cookie = `${LOCALE_COOKIE}=${encodeURIComponent(value)}; path=/; max-age=${
+    60 * 60 * 24 * 365
+  }; samesite=lax${cookieDomain()}`
+}
+
+export function getLang() {
+  // S01：先看购物端写的 cookie —— 这是跨端同步的唯一事实源。
+  const cookieLocale = readLocaleCookie()
+  if (cookieLocale) lang = uiLangForLocale(cookieLocale)
+  else {
+    try {
+      const saved = window.localStorage.getItem(LANGUAGE_KEY)
+      if (saved) lang = normalizeLang(saved)
+    } catch {
+      /* localStorage 不可用时使用内存值 */
+    }
   }
   return lang
 }
@@ -137,6 +184,8 @@ export function setLang(next) {
   } catch {
     /* localStorage 不可用时使用内存值 */
   }
+  // S01：写购物端同款 cookie（同一键、同一取值口径），另一侧加载即生效。
+  writeLocaleCookie(lang === 'en' ? 'en-GB' : 'zh-CN')
   document.documentElement.lang = lang === 'en' ? 'en' : 'zh-CN'
   document.documentElement.dataset.merchantLang = lang
   localize()
@@ -162,6 +211,7 @@ export function applyLocaleFromUrl(search = typeof location !== 'undefined' ? lo
   } catch {
     /* ignore */
   }
+  writeLocaleCookie(locale)
   return { locale, lang: next }
 }
 

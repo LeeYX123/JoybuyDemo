@@ -47,6 +47,8 @@ export const PHRASES = {
   // ---- 壳头 / 导航 ----
   寰: 'J',
   寰球优选: 'Joybuy Global',
+  // S04（2026-11-29）：中文名改为「Joybuy商家端」，英文态名称保持不变。
+  'Joybuy商家端': 'Joybuy Global',
   商家工作空间: 'Merchant Workspace',
   商家端: 'Merchant',
   商家中心: 'Merchant Center',
