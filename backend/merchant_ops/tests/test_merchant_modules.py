@@ -459,9 +459,7 @@ class CatalogListingTests(MerchantModuleTestBase):
         self.assertEqual(row["price_min"], "20.00")
         self.assertEqual(row["price_max"], "20.00")
         self.assertEqual(len(row["variants"]), 3)
-        self.assertEqual(
-            {variant["status"] for variant in row["variants"]}, {"LISTED"}
-        )
+        self.assertEqual({variant["status"] for variant in row["variants"]}, {"LISTED"})
         self.assertTrue(row["representative_offer_id"])
         self.assertIsNotNone(row["listed_at"])
 
@@ -470,8 +468,8 @@ class CatalogListingTests(MerchantModuleTestBase):
         self.assertEqual(legacy.status_code, 200, legacy.content)
         self.assertEqual(legacy.json()["total"], 4)
 
-    def test_listings_group_spu_marks_partial_and_platform_removed(self):
-        """部分在售 = PARTIAL；平台下架的规格标记不可复活，且不计入 sku_count。"""
+    def test_listings_group_spu_marks_partial_and_hides_removed_specs(self):
+        """部分在售 = PARTIAL；Q9：已下架规格在商家端完全隐藏，只回在售规格。"""
         product = self.make_multisku_product(sku_count=3)
         self.post("/api/v1/merchant/listings", {"product_id": str(product.public_id)})
         offers = list(
@@ -490,12 +488,19 @@ class CatalogListingTests(MerchantModuleTestBase):
         row = payload["items"][0]
         self.assertEqual(row["sku_count"], 1)
         self.assertEqual(row["total_sku_count"], 3)
+        self.assertEqual(row["listed_count"], 1)
         self.assertEqual(row["status"], "PARTIAL")
-        variants = {variant["offer_id"]: variant for variant in row["variants"]}
-        self.assertEqual(variants[str(offers[0].public_id)]["status"], "UNLISTED")
-        self.assertEqual(variants[str(offers[1].public_id)]["status"], "PLATFORM_REMOVED")
-        self.assertTrue(variants[str(offers[1].public_id)]["removed_by_platform"])
-        self.assertEqual(variants[str(offers[2].public_id)]["status"], "LISTED")
+        # variants 只返回在售规格：已下架/平台下架的两条都不出现。
+        self.assertEqual(len(row["variants"]), 1)
+        self.assertEqual(row["variants"][0]["offer_id"], str(offers[2].public_id))
+        self.assertEqual(row["variants"][0]["status"], "LISTED")
+        self.assertEqual(row["variants"][0]["sku_id"], str(offers[2].sku.public_id))
+        self.assertNotIn(
+            str(offers[0].public_id), {variant["offer_id"] for variant in row["variants"]}
+        )
+        self.assertNotIn(
+            str(offers[1].public_id), {variant["offer_id"] for variant in row["variants"]}
+        )
 
     def test_listings_group_spu_matches_keyword_and_category_filters(self):
         product = self.make_multisku_product(sku_count=2)

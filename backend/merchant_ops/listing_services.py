@@ -1,0 +1,183 @@
+"""商家端「整批上架」的可复用实现（2026-11-29 多规格一致化）。
+
+商家端 ``POST /api/v1/merchant/listings`` 与管理端
+``POST /api/v1/admin/merchant-listings/<spu>/actions``（action=list）必须是同一套
+口径：一个 SPU 的全部 ACTIVE 规格一起建/复活 Offer、平台已下架的规格跳过并回报
+原因、成本价按 ``compute_listing_cost`` 快照。把实现放在服务层，两边都调用它，
+避免「管理端代上架」和「商家自己上架」出现两套价格/跳过规则。
+
+这里不做权限判定（商家端由 ``MerchantAPIView`` 负责，管理端由
+``StaffRbacPermission`` 负责），只做业务校验 + 落库。
+"""
+
+from django.db import transaction
+from django.utils import timezone
+
+from accounts_staff.api_exceptions import StaffApiError
+from audit.services import record_audit
+from catalog.models import Spu
+from merchant_ops.services import compute_listing_cost
+from offers.models import Market, Offer
+
+DEFAULT_MARKET_CODE = "GB"
+
+
+def default_market() -> Market:
+    market = (
+        Market.objects.select_related("default_currency")
+        .filter(code=DEFAULT_MARKET_CODE, is_active=True)
+        .first()
+    )
+    if market is None:
+        raise StaffApiError(
+            business_code="MARKET_UNAVAILABLE",
+            message="默认市场未配置，暂时无法上架。",
+            status_code=400,
+        )
+    return market
+
+
+def list_spu_for_merchant(merchant, spu, *, request=None, actor=None, market=None):
+    """为该商家整批上架一个 SPU 的全部可售规格。
+
+    返回 ``(listed_offers, skipped)``：
+
+    - ``listed_offers``：本次真正新建 / 复活的 ``Offer``（已 ACTIVE）；
+    - ``skipped``：``[{"sku_id": <Sku.public_id>, "reason": ...}]``，
+      ``ALREADY_LISTED`` = 本店该规格已在售（幂等跳过），
+      ``REMOVED_BY_PLATFORM`` = 平台已下架（商家/管理端都不能绕过）。
+
+    业务校验与商家端接口完全一致（接单中、SPU 在售、零售价、成本价、有可售规格）。
+    审计日志只在传了 ``request`` 与 ``actor`` 时写：脚本/内部调用不需要伪造请求。
+    """
+
+    if not merchant.can_operate:
+        # 迭代02：未缴保证金给出明确提示，卡在上架流程直到缴纳完成。
+        if merchant.deposit_enabled and not merchant.deposit_initial_paid:
+            raise StaffApiError(
+                business_code="DEPOSIT_NOT_PAID",
+                message="您当前未缴纳保证金，缴纳完成后才能上架商品。",
+                status_code=400,
+            )
+        raise StaffApiError(
+            business_code="MERCHANT_NOT_OPERABLE",
+            message="当前店铺不是接单中，不能上架商品。",
+            status_code=400,
+        )
+
+    if spu.status != Spu.Status.ACTIVE:
+        raise StaffApiError(
+            business_code="PRODUCT_NOT_AVAILABLE",
+            message="该商品已下架，不能上架到店铺。",
+            status_code=400,
+        )
+    if spu.retail_price is None:
+        raise StaffApiError(
+            business_code="PRODUCT_PRICE_MISSING",
+            message="商品缺少零售价，暂不能上架。",
+            status_code=400,
+        )
+    if spu.cost_price is not None and spu.retail_price < spu.cost_price:
+        raise StaffApiError(
+            business_code="PRODUCT_PRICE_INVALID",
+            message="商品零售价低于成本价，不能上架。",
+            status_code=400,
+        )
+    # 成本价 = 向上取整(零售价 × (1 − 商家折扣%))；未设置折扣 = 零售价。
+    listing_cost = compute_listing_cost(merchant, spu)
+    if listing_cost is None:
+        raise StaffApiError(
+            business_code="PRODUCT_PRICE_MISSING",
+            message="商品缺少零售价，暂不能上架。",
+            status_code=400,
+        )
+    # 上架 = 该商品全部在售规格一起上，不再只上第一个 SKU。
+    active_skus = list(spu.skus.filter(status="ACTIVE").order_by("pk"))
+    if not active_skus:
+        raise StaffApiError(
+            business_code="PRODUCT_SKU_MISSING",
+            message="该商品没有可售规格，不能上架。",
+            status_code=400,
+        )
+
+    market = market or default_market()
+    listed_offers: list[Offer] = []
+    skipped: list[dict] = []
+    with transaction.atomic():
+        # 锁住本店该 SPU 的既有关系，避免并发双请求各建一条（唯一约束兜底）。
+        existing_by_sku = {
+            offer.sku_id: offer
+            for offer in Offer.objects.select_for_update().filter(
+                merchant=merchant,
+                sku_id__in=[sku.pk for sku in active_skus],
+                market=market,
+                currency=market.default_currency,
+            )
+        }
+        for sku in active_skus:
+            existing = existing_by_sku.get(sku.pk)
+            if existing is not None and existing.removed_by_platform:
+                # 平台下架的规格商家不能自行复活，只回报原因，不中断整批上架。
+                skipped.append({"sku_id": str(sku.public_id), "reason": "REMOVED_BY_PLATFORM"})
+                continue
+            if existing is not None and existing.status == Offer.Status.ACTIVE:
+                # 幂等：重复上架只跳过已在本店在售的规格，不再 409 整个请求。
+                skipped.append({"sku_id": str(sku.public_id), "reason": "ALREADY_LISTED"})
+                continue
+            if existing is not None:
+                # 商家自己下架后再上架：复用原关系，保留历史流水，不新建一行。
+                existing.status = Offer.Status.ACTIVE
+                existing.removed_at = None
+                existing.removed_by_platform = False
+                existing.listed_at = timezone.now()
+                existing.cost_price = listing_cost
+                existing.current_price = spu.retail_price
+                existing.list_price = spu.retail_price
+                existing.save(
+                    update_fields=[
+                        "status",
+                        "removed_at",
+                        "removed_by_platform",
+                        "listed_at",
+                        "cost_price",
+                        "current_price",
+                        "list_price",
+                        "updated_at",
+                    ]
+                )
+                offer = existing
+            else:
+                offer = Offer.objects.create(
+                    merchant=merchant,
+                    sku=sku,
+                    market=market,
+                    currency=market.default_currency,
+                    current_price=spu.retail_price,
+                    list_price=spu.retail_price,
+                    cost_price=listing_cost,
+                    local_inventory=999,
+                    source_availability=Offer.SourceAvailability.IN_STOCK,
+                    status=Offer.Status.ACTIVE,
+                    listed_at=timezone.now(),
+                )
+            listed_offers.append(offer)
+            if request is not None and actor is not None:
+                record_audit(
+                    request=request,
+                    actor=actor,
+                    action="MERCHANT_PRODUCT_LISTED",
+                    target_type="offer",
+                    target_id=str(offer.public_id),
+                    reason="",
+                    before_state={},
+                    after_state={
+                        "merchant": str(merchant.public_id),
+                        "product": str(spu.public_id),
+                        "sku": str(sku.public_id),
+                        "cost": str(listing_cost),
+                        "price": str(spu.retail_price),
+                    },
+                    tenant_type="MERCHANT",
+                    tenant_id=str(merchant.public_id),
+                )
+    return listed_offers, skipped

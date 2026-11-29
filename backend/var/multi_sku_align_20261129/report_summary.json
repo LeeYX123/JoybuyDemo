@@ -1,0 +1,23 @@
+{
+  "generated_at": "2026-11-29T11:22:34.271991+00:00",
+  "mode": "DRY_RUN",
+  "partial_pairs": 0,
+  "merchants_involved": 0,
+  "spus_involved": 0,
+  "merchant_type_distribution": {},
+  "missing_offers_total": 0,
+  "missing_sku_count_distribution": {},
+  "pairs_with_platform_removed_skus": 0,
+  "pairs_without_retail_price": 0,
+  "excluded_out_of_scope": {
+    "pairs": 92,
+    "missing_offers": 316,
+    "by_merchant_type": {
+      "IMPORT_FALLBACK": 92
+    }
+  },
+  "direction": {
+    "backfill_missing_offers": 0,
+    "shrink_listed_offers": 0
+  }
+}

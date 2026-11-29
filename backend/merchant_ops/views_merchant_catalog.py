@@ -11,16 +11,14 @@ WP-42（文档 M03 §2，2026-11-10 最终口径）：零售价 = 抓取到的�
 「平台成本价 × (1 - 折扣%)」口径）。
 """
 
-from django.db import transaction
 from django.db.models import Count, Exists, Max, Min, OuterRef, Prefetch, Q
-from django.utils import timezone
 from rest_framework.response import Response
 
 from accounts_staff.api_exceptions import StaffApiError
-from audit.services import record_audit
 from catalog.detail_views import _spec_options_payload
 from catalog.models import Sku, Spu, SpuTranslation
 from merchant_ops.api_utils import money_str, paginate, require
+from merchant_ops.listing_services import list_spu_for_merchant
 from merchant_ops.localization import pick_title, request_locale
 from merchant_ops.merchant_context import MerchantAPIView
 from merchant_ops.services import compute_listing_cost
@@ -31,14 +29,12 @@ from merchant_ops.views_catalog import (
     _spu_payload,
     _title_for,
 )
-from offers.models import Market, Offer
+from offers.models import Offer
 
 __all__ = ["compute_listing_cost"]
 
 # 文档里的「活动商品」不是真实类目，是商品池上的 is_activity 标记。
 ACTIVITY_CATEGORY = "ACTIVITY"
-# 与商城详情/搜索保持一致：默认市场 GB。
-DEFAULT_MARKET_CODE = "GB"
 
 
 def merchant_category_items() -> list:
@@ -49,21 +45,6 @@ def merchant_category_items() -> list:
     ]
     items.append({"id": ACTIVITY_CATEGORY, "name": "活动商品", "name_en": "Activity"})
     return items
-
-
-def _default_market() -> Market:
-    market = (
-        Market.objects.select_related("default_currency")
-        .filter(code=DEFAULT_MARKET_CODE, is_active=True)
-        .first()
-    )
-    if market is None:
-        raise StaffApiError(
-            business_code="MARKET_UNAVAILABLE",
-            message="默认市场未配置，暂时无法上架。",
-            status_code=400,
-        )
-    return market
 
 
 def _listed_spu_ids(merchant) -> set:
@@ -314,18 +295,20 @@ def _spu_listing_payload(request) -> dict:
                 "image_url": image,
                 "sku_count": sku_count,
                 "total_sku_count": total_sku_count,
+                # Q9（2026-11-29 用户口径）：已下架/平台下架的规格在商家端**完全
+                # 隐藏**，variants 只返回在本店在售的规格；listed_count 与
+                # sku_count 同值，单独给出便于前端直接显示「在售规格数」。
+                "listed_count": sku_count,
                 "price_min": money_str(price_min) if price_min is not None else None,
                 "price_max": money_str(price_max) if price_max is not None else None,
                 "cost_min": money_str(row["cost_min"]) if row["cost_min"] is not None else None,
                 "cost_max": money_str(row["cost_max"]) if row["cost_max"] is not None else None,
                 "status": listing_status,
-                "listed_at": row["first_listed_at"].isoformat()
-                if row["first_listed_at"]
-                else None,
+                "listed_at": row["first_listed_at"].isoformat() if row["first_listed_at"] else None,
                 "representative_offer_id": str(representative.public_id)
                 if representative is not None
                 else None,
-                "variants": [_variant_payload(offer) for offer in offers],
+                "variants": [_variant_payload(offer) for offer in active_offers],
                 "activity": spu.is_activity,
                 "listed": listing_status != SPU_LISTING_STATUS_UNLISTED,
             }
@@ -418,10 +401,26 @@ class MerchantCatalogProductsView(MerchantAPIView):
         rows, meta = paginate(queryset.order_by("-created_at", "-pk"), request, default_size=8)
         # prefer_variant：卡片优先 card 640px 派生图；整页只多 1 条批量查询。
         images = _primary_images([spu.pk for spu in rows], prefer_variant=True)
+        # 2026-11-29 多规格一致化：卡片徽标要「可上架规格数」。平台已下架的规格
+        # 商家端不能复活，必须从可上架数里扣掉；用一次 IN 聚合批量算（整页固定
+        # +1 条 SQL），绝不逐商品查。
+        blocked_sku_counts = dict(
+            Offer.objects.filter(
+                merchant=merchant,
+                sku__spu_id__in=[spu.pk for spu in rows],
+                sku__status=Sku.Status.ACTIVE,
+                status=Offer.Status.INACTIVE,
+                removed_by_platform=True,
+            )
+            .values("sku__spu_id")
+            .annotate(blocked=Count("sku_id", distinct=True))
+            .values_list("sku__spu_id", "blocked")
+        )
         locale = request_locale(request)
         items = []
         for spu in rows:
             skus = list(spu.skus.all())
+            active_skus = [sku for sku in skus if sku.status == Sku.Status.ACTIVE]
             primary_image = images.get(spu.pk)
             payload = _spu_payload(
                 spu, images=[primary_image] if primary_image else [], locale=locale
@@ -435,6 +434,13 @@ class MerchantCatalogProductsView(MerchantAPIView):
             payload["image_url"] = primary_image or ""
             payload["listed"] = bool(getattr(spu, "listed", False))
             payload["sku_id"] = str(skus[0].public_id) if skus else None
+            # 2026-11-29 多规格一致化（增量字段，旧消费方忽略即可）：
+            # sku_total = 该 SPU 的 ACTIVE 规格数；listable_sku_count = 其中本店
+            # 可上架的数量（再扣除平台已下架的规格）。卡片徽标用后者。
+            payload["sku_total"] = len(active_skus)
+            payload["listable_sku_count"] = max(
+                0, len(active_skus) - blocked_sku_counts.get(spu.pk, 0)
+            )
             # 有 SKU 且成本/零售价齐全才允许上架，前端按钮据此置灰；
             # 真正的校验仍在 POST 里做，不能只靠前端禁用。
             payload["can_list"] = bool(
@@ -481,21 +487,62 @@ class MerchantCatalogProductDetailView(MerchantAPIView):
         # 成本价与列表口径一致：按本店当前折扣折算（上架时快照同一公式）。
         discount_cost = compute_listing_cost(request.merchant, spu)
         payload["cost"] = money_str(discount_cost) if discount_cost is not None else None
-        payload["listed"] = Offer.objects.filter(
-            merchant=request.merchant,
-            sku__spu=spu,
-            status=Offer.Status.ACTIVE,
-        ).exists()
+        # 一次批量取本店在该 SPU 上的全部 Offer（规格状态 / 分规格价都从这里来，
+        # 不逐规格查）。旧字段 ``listed`` 口径不变：本店该商品至少一个规格在售。
+        offers_by_sku = {}
+        for offer in (
+            Offer.objects.filter(merchant=request.merchant, sku__spu=spu)
+            .only(
+                "id",
+                "sku_id",
+                "status",
+                "current_price",
+                "cost_price",
+                "removed_by_platform",
+            )
+            .order_by("sku__pk", "pk")
+        ):
+            offers_by_sku.setdefault(offer.sku_id, offer)
+        payload["listed"] = any(
+            offer.status == Offer.Status.ACTIVE for offer in offers_by_sku.values()
+        )
         skus = list(spu.skus.all())
+        active_skus = [sku for sku in skus if sku.status == Sku.Status.ACTIVE]
+        # 2026-11-29 多规格一致化（增量字段，旧消费方忽略即可）：
+        # 规格级价/平台下架标记供商家端详情表渲染；listable_sku_count 与列表
+        # 徽标同口径（ACTIVE 规格中扣除平台已下架）。前端已按「要么过滤、要么
+        # 带 removed_by_platform」两种口径实现，这里给标记，不隐藏行。
+        sku_payloads = []
+        for sku in skus[:50]:
+            offer = offers_by_sku.get(sku.pk)
+            removed_by_platform = bool(offer.removed_by_platform) if offer else False
+            is_listable = sku.status == Sku.Status.ACTIVE and not removed_by_platform
+            price = offer.current_price if offer is not None else spu.retail_price
+            cost = offer.cost_price if offer is not None else discount_cost
+            sku_payloads.append(
+                {
+                    "id": str(sku.public_id),
+                    "specification": sku.specification or {},
+                    "status": sku.status,
+                    "price": money_str(price) if price is not None else None,
+                    "cost": money_str(cost) if cost is not None else None,
+                    "listed": bool(offer is not None and offer.status == Offer.Status.ACTIVE),
+                    "removed_by_platform": removed_by_platform,
+                    "listable": is_listable,
+                }
+            )
+        # 计数覆盖全部规格（不受上面 skus 截断 50 条影响），与列表徽标同口径。
+        listable = sum(
+            1
+            for sku in active_skus
+            if not (
+                offers_by_sku.get(sku.pk) is not None and offers_by_sku[sku.pk].removed_by_platform
+            )
+        )
         payload["sku_count"] = len(skus)
-        payload["skus"] = [
-            {
-                "id": str(sku.public_id),
-                "specification": sku.specification or {},
-                "status": sku.status,
-            }
-            for sku in skus[:50]
-        ]
+        payload["sku_total"] = len(active_skus)
+        payload["listable_sku_count"] = listable
+        payload["skus"] = sku_payloads
 
         # --- 爬虫详情增量字段（与平台管理端池子详情同名，只读展示）---
         payload["content_sections"] = detail.content_sections if detail else []
@@ -572,20 +619,6 @@ class MerchantListingsView(MerchantAPIView):
         payload = request.data or {}
         product_id = require(payload, "product_id", label="商品ID")
 
-        if not merchant.can_operate:
-            # 迭代02：未缴保证金给出明确提示，卡在上架流程直到缴纳完成。
-            if merchant.deposit_enabled and not merchant.deposit_initial_paid:
-                raise StaffApiError(
-                    business_code="DEPOSIT_NOT_PAID",
-                    message="您当前未缴纳保证金，缴纳完成后才能上架商品。",
-                    status_code=400,
-                )
-            raise StaffApiError(
-                business_code="MERCHANT_NOT_OPERABLE",
-                message="当前店铺不是接单中，不能上架商品。",
-                status_code=400,
-            )
-
         try:
             spu = (
                 Spu.objects.select_related("local_category")
@@ -599,124 +632,14 @@ class MerchantListingsView(MerchantAPIView):
                 status_code=404,
             ) from exc
 
-        if spu.status != Spu.Status.ACTIVE:
-            raise StaffApiError(
-                business_code="PRODUCT_NOT_AVAILABLE",
-                message="该商品已下架，不能上架到店铺。",
-                status_code=400,
-            )
-        if spu.retail_price is None:
-            raise StaffApiError(
-                business_code="PRODUCT_PRICE_MISSING",
-                message="商品缺少零售价，暂不能上架。",
-                status_code=400,
-            )
-        if spu.cost_price is not None and spu.retail_price < spu.cost_price:
-            raise StaffApiError(
-                business_code="PRODUCT_PRICE_INVALID",
-                message="商品零售价低于成本价，不能上架。",
-                status_code=400,
-            )
-        # 成本价 = 向上取整(零售价 × (1 − 商家折扣%))；未设置折扣 = 零售价。
-        # 商品池 cost_price 不参与公式，retail_price 为 None 时才返回 None
-        # （上面已拦截），此分支只是防御。
-        listing_cost = compute_listing_cost(merchant, spu)
-        if listing_cost is None:
-            raise StaffApiError(
-                business_code="PRODUCT_PRICE_MISSING",
-                message="商品缺少零售价，暂不能上架。",
-                status_code=400,
-            )
         # 2026-11-29（用户口径）：上架 = 该商品**全部在售规格**一起上，不再只上
         # 第一个 SKU。只上 1 个规格会让买家在 PDP 切到别的规格时静默回落到自营
         # （真实案例：电子星星只上 Starlight 128GB，买家买 Purple 256GB 归自营）。
-        active_skus = list(spu.skus.filter(status="ACTIVE").order_by("pk"))
-        if not active_skus:
-            raise StaffApiError(
-                business_code="PRODUCT_SKU_MISSING",
-                message="该商品没有可售规格，不能上架。",
-                status_code=400,
-            )
-
-        market = _default_market()
-        listed_offers: list[Offer] = []
-        skipped: list[dict] = []
-        with transaction.atomic():
-            # 锁住本店该 SPU 的既有关系，避免并发双请求各建一条（唯一约束兜底）。
-            existing_by_sku = {
-                offer.sku_id: offer
-                for offer in Offer.objects.select_for_update().filter(
-                    merchant=merchant,
-                    sku_id__in=[sku.pk for sku in active_skus],
-                    market=market,
-                    currency=market.default_currency,
-                )
-            }
-            for sku in active_skus:
-                existing = existing_by_sku.get(sku.pk)
-                if existing is not None and existing.removed_by_platform:
-                    # 平台下架的规格商家不能自行复活，只回报原因，不中断整批上架。
-                    skipped.append({"sku_id": str(sku.public_id), "reason": "REMOVED_BY_PLATFORM"})
-                    continue
-                if existing is not None and existing.status == Offer.Status.ACTIVE:
-                    # 幂等：重复上架只跳过已在本店在售的规格，不再 409 整个请求。
-                    skipped.append({"sku_id": str(sku.public_id), "reason": "ALREADY_LISTED"})
-                    continue
-                if existing is not None:
-                    # 商家自己下架后再上架：复用原关系，保留历史流水，不新建一行。
-                    existing.status = Offer.Status.ACTIVE
-                    existing.removed_at = None
-                    existing.removed_by_platform = False
-                    existing.listed_at = timezone.now()
-                    existing.cost_price = listing_cost
-                    existing.current_price = spu.retail_price
-                    existing.list_price = spu.retail_price
-                    existing.save(
-                        update_fields=[
-                            "status",
-                            "removed_at",
-                            "removed_by_platform",
-                            "listed_at",
-                            "cost_price",
-                            "current_price",
-                            "list_price",
-                            "updated_at",
-                        ]
-                    )
-                    offer = existing
-                else:
-                    offer = Offer.objects.create(
-                        merchant=merchant,
-                        sku=sku,
-                        market=market,
-                        currency=market.default_currency,
-                        current_price=spu.retail_price,
-                        list_price=spu.retail_price,
-                        cost_price=listing_cost,
-                        local_inventory=999,
-                        source_availability=Offer.SourceAvailability.IN_STOCK,
-                        status=Offer.Status.ACTIVE,
-                        listed_at=timezone.now(),
-                    )
-                listed_offers.append(offer)
-                record_audit(
-                    request=request,
-                    actor=request.staff_account,
-                    action="MERCHANT_PRODUCT_LISTED",
-                    target_type="offer",
-                    target_id=str(offer.public_id),
-                    reason="",
-                    before_state={},
-                    after_state={
-                        "merchant": str(merchant.public_id),
-                        "product": str(spu.public_id),
-                        "sku": str(sku.public_id),
-                        "cost": str(listing_cost),
-                        "price": str(spu.retail_price),
-                    },
-                    tenant_type="MERCHANT",
-                    tenant_id=str(merchant.public_id),
-                )
+        # 整批实现的唯一副本在 ``listing_services.list_spu_for_merchant``，管理端
+        # 「代上架」走同一函数，价格/跳过口径不会分叉。
+        listed_offers, skipped = list_spu_for_merchant(
+            merchant, spu, request=request, actor=request.staff_account
+        )
         # 上架（含平台下架后重新上架）必须刷新搜索文档：商品池新建的商品
         # 在上架前没有任何文档，不刷新就永远搜不到、类目页也不显示。
         from catalog.search_services import refresh_spu_search_documents

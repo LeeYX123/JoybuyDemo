@@ -132,6 +132,12 @@ urlpatterns = [
         views_catalog.AdminProductPoolActionsView.as_view(),
         name="admin-product-actions",
     ),
+    # 2026-11-29 多规格一致化：商品池规格级下架/恢复。
+    path(
+        "api/v1/admin/skus/<uuid:sku_public_id>/actions",
+        views_catalog.AdminSkuActionsView.as_view(),
+        name="admin-sku-actions",
+    ),
     # A04 商家商品
     path(
         "api/v1/admin/merchant-options",
