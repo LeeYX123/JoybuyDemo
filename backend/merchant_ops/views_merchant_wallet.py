@@ -1,8 +1,12 @@
 """商家端 M05 钱包管理 / M06 保证金管理。
 
-钱包沿用 ``merchant_wallet_entry`` 统一资金明细（充值、提现、订单发货、
-订单回款、推荐返佣、余额调整都在同一张表），保证金余额存在
-``merchant.deposit_balance``，流水在 ``merchant_deposit_entry``。
+钱包沿用 ``merchant_wallet_entry`` 统一资金明细（充值、提现、订单利润回款、
+推荐返佣、余额调整都在同一张表；``ORDER_SHIPPING`` 只存在于「发货扣成本」
+旧口径的历史流水），保证金余额存在 ``merchant.deposit_balance``，流水在
+``merchant_deposit_entry``。
+
+2026-11-29 口径：**钱包余额 = 商家已赚取的利润，可申请提现**。发货不扣钱包、
+不校验余额；订单结算时按「售价合计 − 成本合计」入账利润。
 
 提现不能自己加余额（充值必须联系客服），商家只能提现、改密码、看明细。
 """
@@ -170,7 +174,7 @@ class MerchantWalletView(MerchantAPIView):
             income=Sum("amount", filter=Q(amount__gt=0)),
             expense=Sum("amount", filter=Q(amount__lt=0)),
         )
-        # 设计稿钱包指标卡：今日回款（当天订单回款合计）与店铺总收益（已发货订单累计毛利）。
+        # 设计稿钱包指标卡：今日回款（当天订单利润入账合计）与店铺总收益（已发货订单累计毛利）。
         settlement_today = MerchantWalletEntry.objects.filter(
             merchant=merchant,
             kind=MerchantWalletEntry.Kind.ORDER_SETTLEMENT,

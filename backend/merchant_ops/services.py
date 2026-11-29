@@ -372,7 +372,12 @@ def build_progress_schedule(shipped_at) -> list:
 
 
 def ship_merchant_order(merchant_order: MerchantOrder, *, actor=None, reference: str = ""):
-    """确认发货：扣成本 → 已发货 → 进度到「待出库」。"""
+    """确认发货：直接进入物流流程（已发货 → 进度「待出库」）。
+
+    2026-11-29 口径：钱包余额代表商家已赚取的利润，不是发货资金池。
+    发货不扣钱包、不校验余额，也不写任何资金流水；成本只在回款结算时
+    用于计算本单利润（见 ``_settle_locked``）。
+    """
 
     with transaction.atomic():
         locked = (
@@ -382,30 +387,6 @@ def ship_merchant_order(merchant_order: MerchantOrder, *, actor=None, reference:
         )
         if locked.status != MerchantOrder.Status.PENDING:
             raise MerchantOpsError("ORDER_ALREADY_SHIPPED", "该订单已发货，不能重复发货。")
-        if locked.cost_total > 0:
-            record_wallet_entry(
-                merchant_id=locked.merchant_id,
-                kind=MerchantWalletEntry.Kind.ORDER_SHIPPING,
-                amount=-money(locked.cost_total),
-                note=f"订单发货扣成本 {locked.public_id}",
-                order=locked,
-                idempotency_key=f"ship:{locked.public_id}",
-                actor=actor,
-            )
-        else:
-            # 成本为 0 也写一条流水，保证资金明细能看到这次发货动作。
-            MerchantWalletEntry.objects.create(
-                merchant_id=locked.merchant_id,
-                kind=MerchantWalletEntry.Kind.ORDER_SHIPPING,
-                amount=money(0),
-                balance_before=locked.merchant.wallet_balance,
-                balance_after=locked.merchant.wallet_balance,
-                order=locked,
-                note=f"订单发货（成本为 0）{locked.public_id}",
-                idempotency_key=f"ship:{locked.public_id}",
-                occurred_at=timezone.now(),
-                created_by=actor,
-            )
 
         now = timezone.now()
         times = _ensure_node_times(locked)
@@ -594,19 +575,51 @@ def auto_advance_progress(*, now=None) -> dict:
 
 
 def _settle_locked(merchant_order: MerchantOrder, *, actor=None) -> MerchantOrder:
-    """回款：以订单号幂等，只入账一次。"""
+    """结算：按订单利润（售价合计 − 成本合计）入账，以订单号幂等，只入账一次。
+
+    2026-11-29 口径：钱包余额 = 商家已赚取的利润，可提现；发货时不再预扣
+    成本。历史订单的「-成本 + 全额回款」净额同样是利润，不回溯修改。
+    成本高于售价的异常单按 0 入账（不写成负利润扣钱），note 留痕。
+    """
 
     if merchant_order.settled:
         return merchant_order
-    if merchant_order.items_total > 0:
+    merchant = _lock_merchant(merchant_order.merchant_id)
+    profit = money(merchant_order.items_total - merchant_order.cost_total)
+    note = f"订单利润 {merchant_order.public_id}"
+    if profit < 0:
+        note = (
+            f"订单利润 {merchant_order.public_id}（异常：成本 "
+            f"{money(merchant_order.cost_total)} 高于售价 "
+            f"{money(merchant_order.items_total)}，按 0 入账）"
+        )
+        profit = money(0)
+    if profit > 0:
         record_wallet_entry(
             merchant_id=merchant_order.merchant_id,
             kind=MerchantWalletEntry.Kind.ORDER_SETTLEMENT,
-            amount=money(merchant_order.items_total),
-            note=f"订单回款 {merchant_order.public_id}",
+            amount=profit,
+            note=note,
             order=merchant_order,
             idempotency_key=f"settle:{merchant_order.public_id}",
             actor=actor,
+        )
+    else:
+        # 0 利润仍写一条 0 金额流水：资金明细里能看出「这笔单已结算」。
+        # 走直接建行是因为 record_wallet_entry 拒绝 0 金额（防止误调用）。
+        MerchantWalletEntry.objects.create(
+            merchant_id=merchant_order.merchant_id,
+            kind=MerchantWalletEntry.Kind.ORDER_SETTLEMENT,
+            state=MerchantWalletEntry.State.COMPLETED,
+            currency=merchant.currency,
+            amount=money(0),
+            balance_before=merchant.wallet_balance,
+            balance_after=merchant.wallet_balance,
+            order=merchant_order,
+            note=note,
+            idempotency_key=f"settle:{merchant_order.public_id}",
+            occurred_at=timezone.now(),
+            created_by=actor,
         )
     merchant_order.settled = True
     merchant_order.settled_at = timezone.now()

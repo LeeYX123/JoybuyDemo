@@ -403,14 +403,14 @@ class Doc02DelistTests(TestCase):
         suborder.refresh_from_db()
         self.assertEqual(suborder.status, MerchantOrder.Status.COMPLETED)
         self.assertTrue(suborder.settled)
-        # 没有发货扣款流水（ORDER_SHIPPING），只有回款。
+        # 没有发货扣款流水（ORDER_SHIPPING）；结算只入账利润（10 − 5 = 5）。
         self.assertFalse(
             MerchantWalletEntry.objects.filter(
                 order=suborder, kind=MerchantWalletEntry.Kind.ORDER_SHIPPING
             ).exists()
         )
-        self.assertTrue(
-            MerchantWalletEntry.objects.filter(
-                order=suborder, kind=MerchantWalletEntry.Kind.ORDER_SETTLEMENT
-            ).exists()
+        settlement = MerchantWalletEntry.objects.get(
+            order=suborder, kind=MerchantWalletEntry.Kind.ORDER_SETTLEMENT
         )
+        self.assertEqual(settlement.amount, Decimal("5.00"))
+        self.assertIn("利润", settlement.note)

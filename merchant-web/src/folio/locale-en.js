@@ -252,6 +252,10 @@ export const PHRASES = {
   '请联系客服充值，平台确认入账后继续发货。':
     'Contact support to top up. Shipping resumes after the top-up is confirmed.',
   确认扣款并发货: 'Deduct and ship',
+  '确认后订单直接进入物流流程，发货不扣钱包余额；用户确认收货后按本单利润（零售合计 − 成本合计）入账。':
+    'The order enters the logistics flow right away — shipping does not deduct your wallet. Once the buyer confirms receipt, this order’s profit (price − cost) is credited.',
+  '钱包余额为已赚取的订单利润（售价 − 成本），可随时申请提现。':
+    'Your wallet balance is the profit you have earned on orders (price − cost) and can be withdrawn at any time.',
   物流与资金全链路: 'Tracking & payment timeline',
   等待商家发货: 'Awaiting shipment',
   订单尚未发货: 'Order not shipped yet',

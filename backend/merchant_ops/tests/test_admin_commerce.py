@@ -1042,7 +1042,7 @@ class ProductPoolDetailContentTests(CommerceTestBase):
 
 
 class MerchantOrderApiTests(CommerceTestBase):
-    def test_ship_deducts_cost_and_complete_settles_once(self):
+    def test_ship_does_not_deduct_and_complete_settles_profit_once(self):
         record_wallet_entry(
             merchant_id=self.merchant.pk,
             kind=MerchantWalletEntry.Kind.RECHARGE,
@@ -1051,10 +1051,15 @@ class MerchantOrderApiTests(CommerceTestBase):
         )
         order = self.make_merchant_order(quantity=2, unit_price="20.00", unit_cost="10.00")
 
-        # 发货是商家端动作（确认发货即扣成本、进度到「待出库」）
+        # 2026-11-29 口径：发货不扣成本、不写流水，只推进到「待出库」。
         ship_merchant_order(order, actor=self.staff)
         self.merchant.refresh_from_db()
-        self.assertEqual(self.merchant.wallet_balance, Decimal("80.00"))
+        self.assertEqual(self.merchant.wallet_balance, Decimal("100.00"))
+        self.assertFalse(
+            MerchantWalletEntry.objects.filter(
+                order=order, kind=MerchantWalletEntry.Kind.ORDER_SHIPPING
+            ).exists()
+        )
 
         url = f"/api/v1/admin/merchant-orders/{order.public_id}/actions"
         self.assertEqual(self.post_json(url, {"action": "complete_all"}).status_code, 200)
@@ -1062,7 +1067,7 @@ class MerchantOrderApiTests(CommerceTestBase):
         self.assertEqual(order.status, MerchantOrder.Status.COMPLETED)
         self.assertTrue(order.settled)
         self.merchant.refresh_from_db()
-        # 100 - 20 成本 + 40 回款
+        # 100 充值 + 20 利润（售价 40 − 成本 20）入账
         self.assertEqual(self.merchant.wallet_balance, Decimal("120.00"))
 
         # 重复完成后不再入账
@@ -1076,14 +1081,15 @@ class MerchantOrderApiTests(CommerceTestBase):
             1,
         )
 
-    def test_ship_without_enough_balance_is_rejected(self):
+    def test_ship_without_enough_balance_is_allowed(self):
+        """0 余额商家也能发货（钱包余额只代表利润，不用于垫付成本）。"""
         order = self.make_merchant_order()
-        with self.assertRaises(MerchantOpsError) as ctx:
-            ship_merchant_order(order, actor=self.staff)
-        self.assertEqual(ctx.exception.code, "INSUFFICIENT_WALLET_BALANCE")
+        ship_merchant_order(order, actor=self.staff)
         order.refresh_from_db()
-        self.assertEqual(order.status, MerchantOrder.Status.PENDING)
-        self.assertEqual(order.progress, -1)
+        self.merchant.refresh_from_db()
+        self.assertEqual(order.status, MerchantOrder.Status.SHIPPED)
+        self.assertEqual(order.progress, 0)
+        self.assertEqual(self.merchant.wallet_balance, Decimal("0.00"))
 
     def test_progress_cannot_move_backwards(self):
         record_wallet_entry(

@@ -16,7 +16,7 @@ from django.utils import timezone
 from accounts_buyers.models import BuyerAccount
 from accounts_staff.models import StaffAccount
 from accounts_staff.services import create_staff_session
-from catalog.models import LocalCategory, Spu, SpuDetail, SpuTranslation
+from catalog.models import LocalCategory, Sku, Spu, SpuDetail, SpuTranslation
 from media.models import MediaAsset, MediaUsage, MediaVariant
 from merchant_ops.models import (
     AfterSale,
@@ -27,7 +27,12 @@ from merchant_ops.models import (
     SupportConversation,
     SupportMessage,
 )
-from merchant_ops.services import MerchantOpsError, record_wallet_entry, ship_merchant_order
+from merchant_ops.services import (
+    MerchantOpsError,
+    complete_all_nodes,
+    record_wallet_entry,
+    ship_merchant_order,
+)
 from merchants.models import Merchant, MerchantMembership, MerchantRole
 from notifications.models import MerchantNotification, MerchantNotificationReply
 from offers.models import Currency, Market, Offer
@@ -318,14 +323,99 @@ class CatalogListingTests(MerchantModuleTestBase):
         self.assertTrue(document.is_searchable)
         self.assertEqual(document.local_category_id, product.local_category_id)
 
-    def test_list_same_product_twice_is_conflict(self):
+    def test_list_same_product_twice_is_idempotent(self):
+        """2026-11-29 口径：重复上架只跳过已在本店在售的规格，不再 409 整个请求。"""
         product = self.make_product()
         first = self.post("/api/v1/merchant/listings", {"product_id": str(product.public_id)})
         self.assertEqual(first.status_code, 201)
         second = self.post("/api/v1/merchant/listings", {"product_id": str(product.public_id)})
-        self.assertEqual(second.status_code, 409)
-        self.assertEqual(second.json()["error"]["code"], "PRODUCT_ALREADY_LISTED")
+        self.assertEqual(second.status_code, 200, second.content)
+        payload = second.json()
+        self.assertEqual(payload["listed"], 0)
+        self.assertEqual(
+            payload["skipped"],
+            [{"sku_id": str(product.skus.first().public_id), "reason": "ALREADY_LISTED"}],
+        )
         self.assertEqual(Offer.objects.filter(merchant=self.shop, sku__spu=product).count(), 1)
+
+    def make_multisku_product(self, *, price="20.00", sku_count=3):
+        spu = Spu.objects.create(
+            local_category=self.category,
+            status=Spu.Status.ACTIVE,
+            cost_price=None,
+            retail_price=Decimal(price),
+            description="多规格商品",
+        )
+        SpuTranslation.objects.create(spu=spu, locale="zh-CN", title="多规格商品")
+        for index in range(sku_count):
+            spu.skus.create(
+                specification={"Colour": f"颜色{index}"},
+                specification_signature=f"colour-{index}",
+            )
+        return spu
+
+    def test_list_product_lists_every_active_sku(self):
+        """上架 = 该商品全部在售规格一起上（用户 2026-11-29 口径）。"""
+        product = self.make_multisku_product(sku_count=3)
+        response = self.post("/api/v1/merchant/listings", {"product_id": str(product.public_id)})
+        self.assertEqual(response.status_code, 201, response.content)
+        payload = response.json()
+        self.assertEqual(payload["listed"], 3)
+        self.assertEqual(payload["skipped"], [])
+        self.assertEqual(len(payload["offers"]), 3)
+        self.assertEqual(
+            Offer.objects.filter(
+                merchant=self.shop, sku__spu=product, status=Offer.Status.ACTIVE
+            ).count(),
+            3,
+        )
+        # 同一口径：每条 offer 的价格/成本都来自 compute_listing_cost + SPU 零售价。
+        for offer in Offer.objects.filter(merchant=self.shop, sku__spu=product):
+            self.assertEqual(offer.current_price, Decimal("20.00"))
+            self.assertEqual(offer.cost_price, Decimal("20.00"))
+            self.assertEqual(offer.market, self.market)
+            self.assertEqual(offer.currency, self.currency)
+        # 旧字段兼容：listing / offer 指向第一个 SKU。
+        self.assertEqual(payload["listing"]["offer_id"], payload["offers"][0]["offer_id"])
+        self.assertEqual(payload["offer"]["offer_id"], payload["offers"][0]["offer_id"])
+
+    def test_list_product_skips_inactive_sku(self):
+        """非 ACTIVE 的 SKU 不参与上架，不产生 offer。"""
+        product = self.make_multisku_product(sku_count=3)
+        Sku.objects.filter(pk=product.skus.order_by("pk").first().pk).update(
+            status=Sku.Status.INACTIVE
+        )
+        response = self.post("/api/v1/merchant/listings", {"product_id": str(product.public_id)})
+        self.assertEqual(response.status_code, 201, response.content)
+        self.assertEqual(response.json()["listed"], 2)
+        self.assertEqual(Offer.objects.filter(merchant=self.shop, sku__spu=product).count(), 2)
+
+    def test_list_product_does_not_revive_platform_removed_sku(self):
+        """平台下架的规格：跳过并在响应里列出，商家不能自行复活。"""
+        product = self.make_multisku_product(sku_count=2)
+        blocked = product.skus.order_by("pk").first()
+        Offer.objects.create(
+            merchant=self.shop,
+            sku=blocked,
+            market=self.market,
+            currency=self.currency,
+            current_price=Decimal("20.00"),
+            cost_price=Decimal("20.00"),
+            status=Offer.Status.INACTIVE,
+            removed_by_platform=True,
+            removed_at=timezone.now(),
+        )
+        response = self.post("/api/v1/merchant/listings", {"product_id": str(product.public_id)})
+        self.assertEqual(response.status_code, 201, response.content)
+        payload = response.json()
+        self.assertEqual(payload["listed"], 1)
+        self.assertEqual(
+            payload["skipped"],
+            [{"sku_id": str(blocked.public_id), "reason": "REMOVED_BY_PLATFORM"}],
+        )
+        blocked_offer = Offer.objects.get(merchant=self.shop, sku=blocked)
+        self.assertEqual(blocked_offer.status, Offer.Status.INACTIVE)
+        self.assertTrue(blocked_offer.removed_by_platform)
 
     def test_list_product_without_price_is_rejected(self):
         product = self.make_product(cost=None, price=None)
@@ -360,8 +450,8 @@ class MerchantOrderTests(MerchantModuleTestBase):
         self.assertEqual(ids, [str(own.public_id)])
         self.assertEqual(response.json()["counts"]["ALL"], 1)
 
-    def test_ship_deducts_cost_and_moves_progress(self):
-        self.top_up("100.00")
+    def test_ship_does_not_deduct_wallet_and_moves_progress(self):
+        """2026-11-29 口径：发货不扣钱包、不校验余额、不写资金流水。"""
         order = self.make_order(cost_total="20.00")
         response = self.post(
             f"/api/v1/merchant/orders/{order.public_id}/ship", {"reference": "JB1"}
@@ -372,15 +462,71 @@ class MerchantOrderTests(MerchantModuleTestBase):
         self.assertEqual(order.status, MerchantOrder.Status.SHIPPED)
         self.assertEqual(order.progress, 0)
         self.assertEqual(order.tracking_reference, "JB1")
-        self.assertEqual(self.shop.wallet_balance, Decimal("80.00"))
+        self.assertEqual(self.shop.wallet_balance, Decimal("0.00"))
+        self.assertFalse(
+            MerchantWalletEntry.objects.filter(order=order).exists(),
+            "发货不应产生任何钱包流水",
+        )
 
-    def test_ship_without_balance_is_rejected(self):
+    def test_ship_without_balance_is_allowed(self):
+        """0 余额商家也能发货（钱包只代表利润，不用于垫付成本）。"""
+        self.assertEqual(self.shop.wallet_balance, Decimal("0.00"))
         order = self.make_order(cost_total="20.00")
         response = self.post(f"/api/v1/merchant/orders/{order.public_id}/ship", {})
-        self.assertEqual(response.status_code, 400)
-        self.assertEqual(response.json()["error"]["code"], "INSUFFICIENT_WALLET_BALANCE")
+        self.assertEqual(response.status_code, 200, response.content)
         order.refresh_from_db()
-        self.assertEqual(order.status, MerchantOrder.Status.PENDING)
+        self.assertEqual(order.status, MerchantOrder.Status.SHIPPED)
+        self.shop.refresh_from_db()
+        self.assertEqual(self.shop.wallet_balance, Decimal("0.00"))
+        self.assertFalse(MerchantWalletEntry.objects.filter(order=order).exists())
+
+    def test_settlement_credits_profit_only_once(self):
+        """结算只入账利润（售价 − 成本），note 写「订单利润」，重复结算不重复入账。"""
+        order = self.make_order(items_total="40.00", cost_total="20.00")
+        ship_merchant_order(order)
+        complete_all_nodes(order)
+        order.refresh_from_db()
+        self.shop.refresh_from_db()
+        self.assertEqual(order.status, MerchantOrder.Status.COMPLETED)
+        self.assertTrue(order.settled)
+        self.assertEqual(self.shop.wallet_balance, Decimal("20.00"))
+        entries = MerchantWalletEntry.objects.filter(
+            order=order, kind=MerchantWalletEntry.Kind.ORDER_SETTLEMENT
+        )
+        self.assertEqual(entries.count(), 1)
+        entry = entries.first()
+        self.assertEqual(entry.amount, Decimal("20.00"))
+        self.assertIn("利润", entry.note)
+
+        # 再结算一次：进度已到 7 / settled 已置位，不重复入账。
+        complete_all_nodes(order)
+        self.shop.refresh_from_db()
+        self.assertEqual(self.shop.wallet_balance, Decimal("20.00"))
+        self.assertEqual(entries.count(), 1)
+
+    def test_settlement_zero_profit_writes_zero_entry(self):
+        """利润为 0 仍写一条 0 金额结算流水，资金明细可追溯。"""
+        order = self.make_order(items_total="20.00", cost_total="20.00")
+        complete_all_nodes(order)
+        self.shop.refresh_from_db()
+        self.assertEqual(self.shop.wallet_balance, Decimal("0.00"))
+        entry = MerchantWalletEntry.objects.get(
+            order=order, kind=MerchantWalletEntry.Kind.ORDER_SETTLEMENT
+        )
+        self.assertEqual(entry.amount, Decimal("0.00"))
+        self.assertIn("利润", entry.note)
+
+    def test_settlement_loss_is_clamped_to_zero(self):
+        """成本高于售价的异常单按 0 入账，不写成负利润扣钱。"""
+        order = self.make_order(items_total="10.00", cost_total="20.00")
+        complete_all_nodes(order)
+        self.shop.refresh_from_db()
+        self.assertEqual(self.shop.wallet_balance, Decimal("0.00"))
+        entry = MerchantWalletEntry.objects.get(
+            order=order, kind=MerchantWalletEntry.Kind.ORDER_SETTLEMENT
+        )
+        self.assertEqual(entry.amount, Decimal("0.00"))
+        self.assertIn("异常", entry.note)
 
     def test_other_merchant_order_is_not_found(self):
         foreign = self.make_order(merchant=self.other_shop)

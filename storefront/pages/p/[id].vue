@@ -145,11 +145,34 @@ async function onAddToCart() {
 }
 
 const skus = computed(() => (Array.isArray(data.value?.skus) ? data.value.skus : []))
-const purchasableSkus = computed(() => skus.value.filter((sku) => sku.offer))
+const candidateSkus = computed(() => skus.value.filter((sku) => sku.offer))
 // URL 带入的 offer 是否命中本商品的某个 SKU（命中即「商家上下文已确定」）。
+// 必须基于未过滤的候选集计算：过滤后的 purchasableSkus 又依赖它，会成环。
 const requestedOfferSku = computed(() =>
-  findSkuForOffer(purchasableSkus.value, requestedOfferId.value),
+  findSkuForOffer(candidateSkus.value, requestedOfferId.value),
 )
+const requestedMerchantId = computed(
+  () => requestedOfferSku.value?.offer?.merchant?.public_id || '',
+)
+
+/** 该 SKU 上是否有指定商家的在售 offer（``sku.offers`` 只含 ACTIVE）。 */
+function merchantOfferForSku(sku, merchantPublicId) {
+  const offers = Array.isArray(sku?.offers) ? sku.offers : []
+  return (
+    offers.find((offer) => offer?.merchant?.public_id === merchantPublicId) ||
+    (sku?.offer?.merchant?.public_id === merchantPublicId ? sku.offer : null)
+  )
+}
+
+// 2026-11-29 用户口径：从商家店铺页进来（?offer=&from=merchant）时，规格轴只展示
+// **当前商家在售**的规格。此前这里只看「有没有任意商家在售」，商家只上架部分规格
+// 时，买家切到别的规格会静默回落到自营 offer（订单归自营）。管理端下架的规格
+// （本店 Offer INACTIVE）不在 ``sku.offers`` 里，因此自动从规格轴消失。
+// 直达 PDP（无 from=merchant）行为不变。
+const purchasableSkus = computed(() => {
+  if (!fromMerchant.value || !requestedMerchantId.value) return candidateSkus.value
+  return candidateSkus.value.filter((sku) => merchantOfferForSku(sku, requestedMerchantId.value))
+})
 const selectedSku = computed(() =>
   resolveSelectedSku(purchasableSkus.value, selectedSkuId.value, requestedOfferId.value),
 )
@@ -297,6 +320,9 @@ function resolvesToPurchasableSku(axisName, value) {
 }
 
 const variantAxes = computed(() => {
+  // 商家店铺页进入且该商家只有 1 个在售规格：规格轴隐藏，只展示该规格
+  // （2026-11-29 用户口径）。直达 PDP 仍按下方逻辑渲染单规格真值按钮。
+  if (fromMerchant.value && isSingleSku.value) return []
   // 爬虫给出 spec_options 时优先用它：保留源站维度顺序、系列在前，
   // 并带上 s96 规格图与 SKU 映射；历史商品回退到 SKU 规格推导。
   if (specOptions.value.length) {
@@ -380,10 +406,14 @@ function selectVariant(axisName, optionValue) {
     if (matching.length) target = matching[0]
   }
   if (selectedSkuId.value === target.public_id) return
+  // 先取当前 offer 再改 selectedSkuId：``offer`` 是依赖 selectedSku 的 computed，
+  // 换 SKU 后它立刻按新 SKU 重算（URL 的 offer 不属于新 SKU 时会回落成后端默认
+  // 商家），这样「保持同一商家」拿到的是错的基准，买家会静默掉到自营。
+  const currentOffer = offer.value
   selectedSkuId.value = target.public_id
   // 批次 DB：切规格时尽量停在同一个商家（该商家卖这个规格才切过去），
   // 否则清掉 offer 回到后端默认商家。
-  const nextOfferId = preferredOfferId(target, offer.value)
+  const nextOfferId = preferredOfferId(target, currentOffer)
   activeOfferId.value = nextOfferId
   // 批次 DA：把所选规格写进 URL（保留 offer/from 等其它参数），触发上面的
   // watcher refresh() 重取带 ?sku= 的详情；URL 因此可分享、可前进/后退。

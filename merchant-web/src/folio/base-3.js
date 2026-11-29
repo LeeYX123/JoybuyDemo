@@ -67,7 +67,7 @@ function compactCopy(html){
  html=html.replace(/<div class="banner">[\s\S]*?<\/div>/g,'');
  html=html.replace(/<div class="support-context">[\s\S]*?<\/div>/g,'');
  html=html.replace(/<section class="card" style="margin-top:20px"><h2>结算说明<\/h2>[\s\S]*?<\/section>/g,'');
- html=html.replace(/<div class="rule">([\s\S]*?)<\/div>/g,(whole,body)=>/本次发货扣款|扣款后钱包余额|处理过程|银行收款信息|商品描述|当前状态：|当前进度：/.test(body)?whole:'');
+ html=html.replace(/<div class="rule">([\s\S]*?)<\/div>/g,(whole,body)=>/本次发货扣款|扣款后钱包余额|发货不扣钱包余额|处理过程|银行收款信息|商品描述|当前状态：|当前进度：/.test(body)?whole:'');
  html=html.replace(/<p class="small">(支持 JPG、PNG、WebP，最大2MB|店铺 ID 由平台分配，不可修改。|提现前需验证钱包密码，保护资金操作。)<\/p>/g,'');
  html=html.replace(/<p class="small" style="margin-top:14px">下方按钮仅用于原型演示后台审核结果，正式商家端仅展示审核进度。<\/p>/g,'');
  html=html.replace(/<p class="small">回复将显示在该条评价下方。当前为交互演示，记录保存在本地。<\/p>/g,'');
@@ -130,7 +130,7 @@ dashboard=function(){return beforeFollowerDashboard().replace(/<div class="card 
 walletV2=function(){return beforeProfitWallet().replace(/<div class="card stat"><label>今日发货扣款<\/label>[\s\S]*?<\/div>/,stat('今日新增收益',money(todayProfit())))};
 pages[0]=dashboard;pages[5]=walletV2;
 const beforeDatedShip=ship;
-ship=function(i){let o=orders[i];if(unshipped(o)&&!sent.includes(o[0])&&!sealed&&balance>=totalCost(o)){shipmentDates[o[0]]=businessDay();localStorage.setItem('shipmentDatesV1',JSON.stringify(shipmentDates))}beforeDatedShip(i)};
+ship=function(i){let o=orders[i];if(unshipped(o)&&!sent.includes(o[0])&&!sealed){shipmentDates[o[0]]=businessDay();localStorage.setItem('shipmentDatesV1',JSON.stringify(shipmentDates))}beforeDatedShip(i)};
 function isPlatformAdmin(){return typeof location!=='undefined'&&location.hash==='#platform-admin'}
 function renderFollowerAdmin(){if(!isPlatformAdmin())return;let f=normalizeFollowers(),panel=document.getElementById('platformAdminPanel');if(!panel){panel=document.createElement('div');panel.id='platformAdminPanel';document.body.appendChild(panel)}document.body.classList.add('platform-admin-mode');panel.innerHTML=`<div class="admin-top"><b>寰球优选 · 平台运营设置</b><a href="#">返回商家后台</a></div><main class="admin-content"><div class="heading"><h1>关注数量管理</h1><span class="tag gray">本地演示</span></div><section class="card"><h2>${esc(shopProfile.name)}</h2><p class="small">店铺 ID：${immutableShopId}</p><div class="stats" style="grid-template-columns:1fr 1fr;margin-top:24px">${stat('总关注',f.total.toLocaleString())}${stat('当日新增展示','+'+f.delta.toLocaleString())}</div><form onsubmit="event.preventDefault();addFollowers()" id="followerAdminForm"><label class="field-label" for="followerIncrement">新增关注数量</label><input id="followerIncrement" type="number" min="1" step="1" placeholder="输入新增数量" required${inputGuard()}><p id="followerAdminError" class="red small" role="alert"></p><div style="margin-top:20px"><button class="primary" type="submit">确认新增</button></div></form></section></main>`}
 function addFollowers(){let n=Number(document.getElementById('followerIncrement').value),f=normalizeFollowers();if(!Number.isSafeInteger(n)||n<=0||!Number.isSafeInteger(f.total+n)){document.getElementById('followerAdminError').textContent='请输入有效的正整数';return}followerState={total:f.total+n,delta:f.delta+n,day:businessDay()};localStorage.setItem('followerStateV1',JSON.stringify(followerState));render();toast('关注数量已更新')}
@@ -169,7 +169,7 @@ orderPage=function(){let rows=orders.slice();return head('订单管理','')+`<se
 function exportOrders(){downloadCsv('订单查询记录',['订单号','商品','数量','下单时间','金额','成本','状态'],selectedOrders().map(o=>[o[0],products[o[1]][0],qty(o),'2026-10-31 '+o[2],totalPrice(o),totalCost(o),orderGroup(o)]))}
 function auditShipping(order,result,amount,detail){shippingAudit.unshift({time:opsNow(),order,result,amount,detail});opsSave('shippingAuditV2',shippingAudit)}
 const opsConfirmShip=confirmShip,opsShip=ship;
-confirmShip=function(){let o=orders[selected];if(opsScenario!=='接单中'){auditShipping(o[0],'店铺受限',0,opsScenario+'，未扣款');toast('当前店铺状态暂不支持发货，请联系客服');return}if(unshipped(o)&&balance<totalCost(o))auditShipping(o[0],'余额不足',0,'钱包校验失败，未扣款');opsConfirmShip()};
+confirmShip=function(){let o=orders[selected];if(opsScenario!=='接单中'){auditShipping(o[0],'店铺受限',0,opsScenario+'，未提交');toast('当前店铺状态暂不支持发货，请联系客服');return}opsConfirmShip()};
 ship=function(i){let o=orders[i];if(opsScenario!=='接单中'){toast('店铺受限，发货未提交');return}if(!unshipped(o)||sent.includes(o[0])){toast('该订单已发货，请勿重复提交');return}if(balance<totalCost(o)){auditShipping(o[0],'余额不足',0,'确认前余额变化，未扣款');toast('钱包余额不足，请充值后重试');return}let before=balance;opsShip(i);if(sent.includes(o[0])){auditShipping(o[0],'发货成功',balance-before,'流水 SH'+o[0]+' · 物流 LG'+o[0]);render()}};
 const opsListProduct=listProduct;
 listProduct=function(i){if(opsScenario!=='接单中'){toast('当前店铺状态暂不支持上架');return}opsListProduct(i)};
@@ -277,6 +277,7 @@ function merchantWalletPageView(){
   return head('钱包管理','',`<div class="table-actions">${action('联系客服充值','support()')}${action('申请提现','withdrawModal()',true)}</div>`)
     + securityCard
     + stats
+    + '<p class="small wallet-profit-note" style="margin:-6px 0 14px">钱包余额为已赚取的订单利润（售价 − 成本），可随时申请提现。</p>'
     + `<section class="card" style="margin-bottom:22px"><div class="cardhead"><h2>提现申请记录</h2></div>${withdrawTable}</section>`
     + `<section class="card"><div class="cardhead"><h2>资金明细</h2><select id="merchantWalletFilter" aria-label="资金类型" onchange="merchantWalletType=this.value;merchantWalletPage=1;render()">${['全部类型','提现申请','充值入账','订单发货','订单回款','推荐返佣'].map(t=>'<option '+(merchantWalletType===t?'selected':'')+'>'+t+'</option>').join('')}</select></div>${fundRows.length?table(['时间','交易类型','关联订单 / 单号','金额变动','账户','状态'],fundRows):'<p class="empty-state">暂无匹配记录</p>'}${pagerFoot(walletTotal,walletPageSize,merchantWalletPage,walletPages,walletLoading,'merchantWalletPage--;render()','merchantWalletPage++;render()')}</section>`
 }
