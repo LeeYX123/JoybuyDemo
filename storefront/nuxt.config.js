@@ -64,6 +64,9 @@ export default defineNuxtConfig({
         { name: 'robots', content: 'noindex, nofollow' },
         { name: 'color-scheme', content: 'light' },
       ],
+      // S04 favicon：品牌图标（红底白字 J）本地托管在 public/favicon.svg，
+      // 不引第三方 CDN，也不作为 Nuxt 打包资源（public 原样拷到 .output/public）。
+      link: [{ rel: 'icon', type: 'image/svg+xml', href: '/favicon.svg' }],
     },
   },
 })

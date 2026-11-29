@@ -9820,3 +9820,72 @@ M04 徽标是否含驳回重申；S06/S07「今日」时区；C09 清空前是�
    入驻审核页与**编辑商家页同步**；数据库仍 nullable（只允许存量 NULL），存量 NULL 商家标【待补折扣】并拦新增上架。
    旧的"空 = 减免 0%"（成本=零售价）口径作废，`compute_listing_cost` 的 `rate=0` 分支只剩存量兼容意义。
    遗留：折扣 100（成本=0）是否允许、活动折扣在无活动时是否也必须填，见文档遗留 6/7/8。
+
+## S04 口径纠正为 favicon + 三端补 favicon（2026-11-30 01:2x，✅ 完成，未部署）
+
+**任务**：用户纠正「S04 的 logo 说错地方了，应该是 favicon，而不是 logo。改回去。」→ 已确认做法：
+**改需求文档 + 三端补 favicon；页面内左上角 logo 保持不动（归 C04）**。
+
+**已完成**
+
+1. **需求文档 `功能需求迭代文档04.md`**
+   - 第 230 行起 `## S04` 整节改写为 **favicon（浏览器标签页图标）**，含「口径纠正」引用块：
+     S04 只管 favicon，页面内左上角 logo/名称归 C04，两者不要混做。
+   - 规则：三端统一红底 `--red` #df2636 + 白色字母 J、8px 圆角；本地托管、`<link rel="icon">` 声明；
+     验收 = 标签页可见 + View Source 有本地 link + 网络 200 非 404 + 切语言不变。
+   - 第 341 行 C04 规则句尾改「图形与 S04 favicon 同一视觉（红底白字 J）」。
+   - 第 416 行 E 组「页脚/Logo」→「页脚/favicon」；第 418 行 G 组「三端 Logo」→
+     「三端 logo（C04）与三端 favicon（S04）」。
+   - 第十一章部署清单同步：`merchant-web/index.html` 行补「head 加 `<link rel="icon">` → /favicon.svg」，
+     新增 `merchant-web/public/favicon.svg` 行；`boot.css`/`i18n.js`/`locale-en.js` 里 logo 相关归属改 C04。
+   - ⚠️ 注意：这份文档的前半段改动曾被**并行会话 `cbfb506` 一起提交**（它 add 了整份文档），
+     本次只提交后面这 9 行差异。
+
+2. **三端 favicon（同一份 355B SVG，md5 `41d87ebb251edba8e2a0bdc801f3fcf6`）**
+   - `storefront/public/favicon.svg`、`merchant-web/public/favicon.svg`、`admin-web/public/favicon.svg`
+     （merchant/admin 原来**没有** `public/` 目录，新建）。
+   - SVG：36×36 viewBox、`rect rx=8 fill=#df2636`、白色 J 用 `<path>`（竖杆 + 半圆钩 + 短上挑，
+     `stroke-width=4.4`）。**不用 `<text>`**：字体跨平台不一致，16px 会糊。
+     选型对比截图 `var/favicon_20261130/icon-variants.png`（带顶横的版本在 16px 像「U 加一横」，弃用）。
+   - `storefront/nuxt.config.js`：`app.head.link` 加 `{ rel: 'icon', type: 'image/svg+xml', href: '/favicon.svg' }`。
+   - `merchant-web/index.html`：该 link 在 `4f3af1f`（并行会话的 S01-S06）里**已有**，但仓库缺文件
+     → 之前一直 404；本次补文件即生效，未再改这一行。
+   - `merchant-web/mobile.html`：`<title>` 后新增同一行 link。
+   - `admin-web/index.html`：`<meta color-scheme>` 后新增 `<link rel="icon" type="image/svg+xml" href="/favicon.svg" />`。
+   - **未改**任何页面内 logo（`admin-brand__mark`、`brand`/`logo-mark`）与 C04 文案。
+
+**验证（按验证纪律仅做针对性验证）**
+
+- 构建（全部 exit 0）：
+  - `cd merchant-web && npm run build` → `dist/favicon.svg` + `dist/index.html`/`dist/mobile.html` 均有 link。
+  - `cd admin-web && MSYS_NO_PATHCONV=1 npx vite build --base=/admin18vm6u4b83sf/` →
+    `dist/favicon.svg` + `dist/index.html` link = `/admin18vm6u4b83sf/favicon.svg`。
+  - `node storefront/node_modules/nuxt/bin/nuxt.mjs build storefront` →
+    `.output/public/favicon.svg`，SSR 首屏含 `/favicon.svg`。
+  - 四份 favicon 副本（三端 public + 三端产物）md5 一致。
+- 浏览器实测（`var/favicon_20261130/verify_favicon.cjs` → `results.json`，Playwright chromium）：
+  9 个场景（storefront dev 3000 / merchant dev 5174 桌面+手机 / admin dev 5173 / admin dev 带 base 5177 /
+  三端 preview 构建产物 3199·4174·4180）全部：head 有 `<link rel="icon">`；解析地址
+  **HTTP 200 + `image/svg+xml` + 355B**；**dev 场景 console error 0**。
+- 遗留/说明：storefront preview（直接跑 `.output/server/index.mjs`）有 14 条 `/media/*.webp` 404，
+  是没有 `/media` 代理导致，与 favicon 无关（dev 0 条）。
+
+**坑（本轮新增，勿踩）**
+
+1. **Git Bash 会把 `--base=/admin18vm6u4b83sf/` 当 Windows 路径**：直接跑得到
+   `/Program Files/Git/admin18vm6u4b83sf/`，产物全错。本地构建 admin **必须**
+   `MSYS_NO_PATHCONV=1 npx vite build --base=/admin18vm6u4b83sf/`（Linux 服务器无此问题）。
+2. **admin `index.html` 不要写 `%BASE_URL%favicon.svg`**：build 正确，但 dev 下 Vite 把它替换成
+   `/base/favicon.svg` 后再按 base 重写一次 → `/base/base/favicon.svg`（实测 404）。写根绝对路径
+   `/favicon.svg`：build 自动重写成 `/admin18vm6u4b83sf/favicon.svg`，dev（无 base）保持 `/favicon.svg`，
+   dev（带 base 启动）也重写成正确路径 —— 三种都 200。
+3. 商家端 dev/preview 在**无 staff 会话**时会 `location.replace` 回购物端（既有行为），
+   验证 favicon 要在 DOMContentLoaded 时取 head，或直接看首屏 HTML；别误判「favicon 没生效」。
+4. 只声明 SVG、**没有 `.ico` 回退**：老浏览器（IE、旧 Safari）可能不显示标签页图标；
+   需要时补 32×32 `.ico` 并放在 SVG link 之前。
+5. 改了 `nuxt.config.js` 的 head 必须**重启** Nuxt dev（HMR 不会重算 app.head）；本次已重启 3000 端口，
+   当前跑的是新配置。
+
+**下一步**：无（本任务闭环）。若要上线：三端重新构建并发布 `dist/`、`.output/`，nginx 不用改（`/favicon.svg`
+是各端根路径静态文件，管理端已由 base 重写成 `/admin18vm6u4b83sf/favicon.svg`）。**本轮未部署。**
+证据与复跑脚本：`var/favicon_20261130/`（README、results.json、verify_favicon.cjs、icon-*.png 截图）。

@@ -5,6 +5,11 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="robots" content="noindex, nofollow" />
     <meta name="color-scheme" content="light" />
+    <!-- S04 favicon：本地托管，不引 CDN。写根绝对路径 /favicon.svg：
+         build 时 Vite 会按 base 重写成 /admin18vm6u4b83sf/favicon.svg；
+         dev 同样按 base 重写（--base 启动时生效）。不要用 %BASE_URL%，
+         它在 dev 下会被再重写一次变成 /base/base/favicon.svg。 -->
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <title>Joybuy 管理平台</title>
   </head>
   <body>
