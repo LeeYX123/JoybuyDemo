@@ -443,7 +443,7 @@ async function fetchAll() {
     safe(apiRequest('/merchant/wallet/withdrawals?page=1&page_size=100'), { items: [] }),
     safe(apiRequest(`/merchant/deposit?${pageQuery(50)}`), { deposit: null, items: [] }),
     safe(apiRequest(`/merchant/catalog/products?page=1&page_size=${PAGE_SIZE}`), { items: [], total: 0 }),
-    safe(apiRequest(`/merchant/listings?page=1&page_size=${PAGE_SIZE}`), { items: [], total: 0 }),
+    safe(apiRequest(`/merchant/listings?page=1&page_size=${PAGE_SIZE}&group=spu`), { items: [], total: 0 }),
     safe(apiRequest(`/merchant/orders?page=1&page_size=${ORDERS_PAGE_SIZE}`), { items: [], total: 0, counts: {} }),
     safe(apiRequest(`/merchant/after-sales?${pageQuery(50)}`), { items: [] }),
     safe(apiRequest(`/merchant/activities?${pageQuery(50)}`), { items: [] }),
@@ -617,12 +617,15 @@ function syncPageNumbers() {
 }
 
 function buildProductRow(it, mode) {
+  // 商品管理按 SPU 聚合后没有单一 price/cost，用价区间端值兜底（订单/其他模板只读单值）。
+  const price = it.price == null ? (it.price_max == null ? it.price_min : it.price_max) : it.price
+  const cost = it.cost == null ? (it.cost_min == null ? it.cost_max : it.cost_min) : it.cost
   return {
     id: it.product_id || it.id || '',
     name: it.name,
     category: it.merchant_category_label || (it.category && it.category.name_zh) || '家居生活',
-    price: it.price,
-    cost: it.cost,
+    price,
+    cost,
     image: it.image_url || it.image || '',
     listed: mode === 'shop' ? true : Boolean(it.listed),
   }
@@ -755,6 +758,9 @@ async function loadListingsPage({ page, q, category: catLabel } = {}) {
       page: String(desired.page),
       page_size: String(target.size),
       status: 'ACTIVE',
+      // 2026-11-29（用户口径）：商家商品管理按商品（SPU）一行，规格收进详情，
+      // 与购物端店铺页同口径。后端不带 group 时仍是逐 Offer（旧前端兼容）。
+      group: 'spu',
     })
     if (desired.q) params.set('q', desired.q)
     const categoryId = await resolveCategoryId(desired.category)
@@ -1160,6 +1166,132 @@ async function refreshWallet() {
 }
 
 // ---------------------------------------------------------------------------
+// 商家端「店铺管理」= 商家商品管理：按商品（SPU）一行（2026-11-29 用户口径）
+//
+// 与购物端店铺页同口径：一套商品一行，规格（SKU）收进详情抽屉里看；
+// 「上架」= 该商品全部在售规格一起上（POST /merchant/listings），
+// 「下架」= 本店该商品全部规格一起下（POST /merchant/listings/unpublish）。
+// 数据来自 GET /merchant/listings?group=spu（见 loadListingsPage 的 group 参数）。
+// ---------------------------------------------------------------------------
+const SHOP_ITEM_STATUS_LABEL = {
+  LISTED: '已上架',
+  PARTIAL: '部分上架',
+  UNLISTED: '未上架',
+}
+const SHOP_VARIANT_STATUS_LABEL = {
+  LISTED: '在售',
+  UNLISTED: '已下架',
+  PLATFORM_REMOVED: '平台已下架',
+}
+
+function shopPageItems() {
+  return (state.listingsPage && state.listingsPage.items) || []
+}
+
+function shopItemByProductId(productId) {
+  return shopPageItems().find((item) => String(item.product_id) === String(productId)) || null
+}
+
+// 价格区间文案：单值就显示单值，区间用 en dash（与卡片其它文案同一套 money 格式）。
+function priceRangeText(min, max) {
+  const lo = min == null || min === '' ? null : num(min)
+  const hi = max == null || max === '' ? null : num(max)
+  if (lo === null && hi === null) return '—'
+  if (lo !== null && hi !== null && Math.abs(lo - hi) > 0.004) return `${money(lo)} – ${money(hi)}` // eslint-disable-line no-undef
+  return money(lo === null ? hi : lo) // eslint-disable-line no-undef
+}
+
+function specText(spec) {
+  if (!spec || typeof spec !== 'object') return '标准款'
+  const parts = Object.entries(spec)
+    .filter(([, value]) => value !== null && value !== undefined && String(value) !== '')
+    .map(([key, value]) => `${key}: ${value}`)
+  return parts.length ? parts.join(' · ') : '标准款'
+}
+
+function shopThumbHtml(item) {
+  // productThumb 读 p[5]（真实图 URL）与 p[4]（无图时的 SVG 类型）。
+  return productThumb([ // eslint-disable-line no-undef
+    item.name || '商品', '', 0, 0, artTypeOf(item.name), item.image_url || item.image || '',
+  ])
+}
+
+function shopCardHtml(item, index) {
+  const status = item.status || 'LISTED'
+  const statusLabel = SHOP_ITEM_STATUS_LABEL[status] || '已上架'
+  const skuCount = num(item.sku_count)
+  // 平台下架的规格不能复活：卡片上直接提示，详情里逐规格标注「平台已下架」。
+  const platformRemoved = (Array.isArray(item.variants) ? item.variants : [])
+    .some((variant) => variant.status === 'PLATFORM_REMOVED')
+  const buttons = [action('查看详情', `productDetail(${index})`)] // eslint-disable-line no-undef
+  if (status !== 'LISTED') {
+    // 未上架 / 部分上架：一次补齐该商品全部在售规格（后端幂等，已上架的会跳过）。
+    buttons.push(action('上架商品', `listProductFromShop('${item.product_id}')`, true)) // eslint-disable-line no-undef
+  }
+  if (skuCount > 0) {
+    buttons.push(action('下架商品', `unlistProduct('${item.product_id}')`)) // eslint-disable-line no-undef
+  }
+  const flag = platformRemoved ? ` ${tag('平台已下架')}` : '' // eslint-disable-line no-undef
+  return `<article class="card product"><button class="product-image" onclick="productDetail(${index})" aria-label="查看${esc(item.name || '商品')}详情">${shopThumbHtml(item)}</button><div class="body"><button class="product-name" onclick="productDetail(${index})">${esc(item.name || '平台商品')}</button><p class="small">${esc(item.merchant_category_label || '平台商品')}　·　${skuCount} 个规格　${tag(statusLabel)}${flag}</p><div class="product-prices"><div><label>成本价</label><b>${priceRangeText(item.cost_min, item.cost_max)}</b></div><div><label>零售价</label><b class="red">${priceRangeText(item.price_min, item.price_max)}</b></div></div><div class="actions">${buttons.join('')}</div></div></article>`
+}
+
+function shopCatalogueHtml() {
+  const items = shopPageItems()
+  const categories = ['全部品类', ...platformCategories] // eslint-disable-line no-undef
+  const select = `<select onchange="category=this.value;shopProductPage=1;render()">${categories
+    .map((name) => `<option${category === name ? ' selected' : ''}>${esc(name)}</option>`) // eslint-disable-line no-undef
+    .join('')}</select>`
+  const toolbar = `<section class="card" style="margin-bottom:22px"><div class="toolbar" style="margin-bottom:0"><label class="small">商品品类</label>${select}<input id="query" placeholder="输入商品名称搜索" value="${esc(search)}"${inputGuard()}><button class="primary" onclick="search=document.getElementById('query').value;shopProductPage=1;render()">查询</button><button onclick="search='';category='全部品类';shopProductPage=1;render()">重置</button></div></section>` // eslint-disable-line no-undef
+  const pager = `<div class="${pagerClass(window.shopPages, shopProductPage)}"><div>${action('上一页', 'shopProductPage--;render()', false, shopProductPage === 1 || window.shopLoading)}${pageWindow(window.shopPages, shopProductPage, (page) => action(String(page), `shopProductPage=${page};render()`, shopProductPage === page, window.shopLoading))}${action('下一页', 'shopProductPage++;render()', false, shopProductPage === window.shopPages || window.shopLoading)}</div></div>` // eslint-disable-line no-undef
+  return head('店铺管理', '管理本店已上架商品，查看商品信息与销售价格。', action('前往选品上架', 'go(2)', true)) // eslint-disable-line no-undef
+    + toolbar
+    + `<div class="section-label"><b>本店商品</b><span>共 ${num(window.shopTotal)} 件商品</span></div>`
+    + `<div class="products">${items.map(shopCardHtml).join('')}</div>`
+    + (items.length ? '' : '<div class="card empty-state">暂无符合条件的商品，请调整筛选或前往上架中心选品。</div>')
+    + pager
+}
+
+function shopVariantTableHtml(variants) {
+  if (!variants.length) return '<p class="small">暂无规格</p>'
+  const rows = variants.map((variant) => `<tr><td>${esc(specText(variant.specification))}</td><td>${money(num(variant.price))}</td><td>${tag(SHOP_VARIANT_STATUS_LABEL[variant.status] || variant.status)}</td></tr>`).join('') // eslint-disable-line no-undef
+  return `<div class="tablewrap"><table><thead><tr><th>规格</th><th>价格</th><th>状态</th></tr></thead><tbody>${rows}</tbody></table></div>`
+}
+
+function openShopProductDetail(index) {
+  const item = shopItemByProductId((state.productIds || [])[index])
+  if (!item) return
+  const variants = Array.isArray(item.variants) ? item.variants : []
+  const hasPlatformRemoved = variants.some((variant) => variant.status === 'PLATFORM_REMOVED')
+  const buttons = []
+  if (item.status !== 'LISTED') {
+    buttons.push(action('上架全部规格', `listProductFromShop('${item.product_id}')`, true)) // eslint-disable-line no-undef
+  }
+  if (num(item.sku_count) > 0) {
+    buttons.push(action('下架该商品', `unlistProduct('${item.product_id}')`)) // eslint-disable-line no-undef
+  }
+  // 注意：base-3 的 modal 会跑 compactCopy()，它会把 <div class="rule"> 整块按白名单
+  // 过滤掉（规格表会被吃掉）。规格区因此用 <p class="small"> + .tablewrap，不用 .rule。
+  const body = `<div class="product-detail-art">${shopThumbHtml(item)}</div><h3>${esc(item.name || '平台商品')}</h3><div class="info"><div><label>商品ID</label>${esc(item.product_id)}</div><div><label>商品品类</label>${esc(item.merchant_category_label || '—')}</div><div><label>零售价</label><b class="red">${priceRangeText(item.price_min, item.price_max)}</b></div><div><label>上架规格</label>${num(item.sku_count)} / ${num(item.total_sku_count)} 个</div></div><p class="small" style="margin-top:14px"><b>本店规格（${variants.length} 个）</b></p>${shopVariantTableHtml(variants)}${hasPlatformRemoved ? '<p class="small red" style="margin-top:8px">含平台已下架规格，不可重新上架。</p>' : ''}<p class="small" style="margin-top:10px">上架时该商品全部在售规格一起上架；下架时全部规格一起停止销售。</p>`
+  modal(esc(`商品详情 · ${item.name || ''}`), body, buttons.join('')) // eslint-disable-line no-undef
+}
+
+async function refreshShopListings() {
+  // 写操作后只重拉「店铺管理」当前页（保持页码与筛选），其它模块不重绘。
+  state.listingsPage.stale = true
+  state.catalogPage.stale = true
+  if (current === 1) { // eslint-disable-line no-undef
+    await loadListingsPage({
+      page: state.listingsPage.page,
+      q: search, // eslint-disable-line no-undef
+      category, // eslint-disable-line no-undef
+    })
+    render() // eslint-disable-line no-undef
+  } else {
+    render() // eslint-disable-line no-undef
+  }
+}
+
+// ---------------------------------------------------------------------------
 // 演示逻辑停用 + 动作函数真实化
 // ---------------------------------------------------------------------------
 function overrideActions() {
@@ -1273,6 +1405,66 @@ function overrideActions() {
     } catch (error) {
       closeModal() // eslint-disable-line no-undef
       toast(error.message || '上架失败') // eslint-disable-line no-undef
+    }
+  }
+
+  // 4b) 店铺管理（商家商品管理）→ 每个商品（SPU）一行，规格在详情里看/选
+  //     （2026-11-29 用户口径：与购物端店铺页同一套商品、规格在详情里选）。
+  const baseCatalogue = catalogue // eslint-disable-line no-undef
+  catalogue = function (own) { // eslint-disable-line no-undef
+    return own ? shopCatalogueHtml() : baseCatalogue(false)
+  }
+  const baseProductDetail = productDetail // eslint-disable-line no-undef
+  productDetail = function (i) { // eslint-disable-line no-undef
+    if (state.catalogMode === 'shop') {
+      openShopProductDetail(i)
+      return
+    }
+    return baseProductDetail(i)
+  }
+
+  // 上架：确认后一次上架该商品全部在售规格（后端按 SKU 幂等，已上架的跳过）。
+  window.listProductFromShop = function (productId) {
+    const item = shopItemByProductId(productId)
+    if (!item) { toast('商品数据缺失，无法上架'); return } // eslint-disable-line no-undef
+    modal( // eslint-disable-line no-undef
+      esc(`确认上架 · ${item.name || ''}`),
+      `<div class="review-product"><div class="review-product-art">${shopThumbHtml(item)}</div><div><h3>${esc(item.name || '')}</h3><p class="small">${esc(item.merchant_category_label || '')}　·　共 ${num(item.total_sku_count)} 个规格</p></div></div><div class="info"><div><label>零售价</label><b class="red">${priceRangeText(item.price_min, item.price_max)}</b></div><div><label>上架规格</label>${num(item.total_sku_count)} 个（全部在售规格）</div></div><p class="small" style="margin-top:14px">确认将该商品的全部在售规格上架至您的店铺？平台已下架的规格不会被上架。</p>`,
+      action('确认上架', `confirmShopListing('${item.product_id}')`, true), // eslint-disable-line no-undef
+    )
+  }
+  window.confirmShopListing = async function (productId) {
+    try {
+      const payload = await merchantWrite('/merchant/listings', { product_id: productId })
+      closeModal() // eslint-disable-line no-undef
+      const count = num(payload.listed)
+      toast(count ? `商品已上架至您的店铺（${count} 个规格）` : '该商品已在您的店铺在售') // eslint-disable-line no-undef
+      await refreshShopListings()
+    } catch (error) {
+      closeModal() // eslint-disable-line no-undef
+      toast(error.message || '上架失败') // eslint-disable-line no-undef
+    }
+  }
+
+  // 下架：按 SPU 一次性下架本店该商品的全部在售 Offer（与「全规格上架」对称）。
+  window.unlistProduct = function (productId) {
+    const item = shopItemByProductId(productId)
+    if (!item) { toast('商品数据缺失，无法下架'); return } // eslint-disable-line no-undef
+    modal( // eslint-disable-line no-undef
+      esc(`确认下架 · ${item.name || ''}`),
+      `<p class="small">下架后，本店该商品的 <b>全部 ${num(item.sku_count)} 个在售规格</b>将同时停止销售；平台已下架的规格不受影响。下架后可随时重新上架。</p>`,
+      action('确认下架', `confirmShopUnpublish('${item.product_id}')`, true), // eslint-disable-line no-undef
+    )
+  }
+  window.confirmShopUnpublish = async function (productId) {
+    try {
+      const payload = await merchantWrite('/merchant/listings/unpublish', { product_id: productId })
+      closeModal() // eslint-disable-line no-undef
+      toast(num(payload.unlisted) ? `已下架 ${num(payload.unlisted)} 个规格` : '该商品当前没有在售规格') // eslint-disable-line no-undef
+      await refreshShopListings()
+    } catch (error) {
+      closeModal() // eslint-disable-line no-undef
+      toast(error.message || '下架失败，请稍后重试') // eslint-disable-line no-undef
     }
   }
 

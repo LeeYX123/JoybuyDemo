@@ -12,14 +12,14 @@ WP-42（文档 M03 §2，2026-11-10 最终口径）：零售价 = 抓取到的�
 """
 
 from django.db import transaction
-from django.db.models import Exists, OuterRef, Prefetch, Q
+from django.db.models import Count, Exists, Max, Min, OuterRef, Prefetch, Q
 from django.utils import timezone
 from rest_framework.response import Response
 
 from accounts_staff.api_exceptions import StaffApiError
 from audit.services import record_audit
 from catalog.detail_views import _spec_options_payload
-from catalog.models import Spu, SpuTranslation
+from catalog.models import Sku, Spu, SpuTranslation
 from merchant_ops.api_utils import money_str, paginate, require
 from merchant_ops.localization import pick_title, request_locale
 from merchant_ops.merchant_context import MerchantAPIView
@@ -29,6 +29,7 @@ from merchant_ops.views_catalog import (
     _detail_summary,
     _primary_images,
     _spu_payload,
+    _title_for,
 )
 from offers.models import Market, Offer
 
@@ -108,6 +109,228 @@ def _spu_title(spu: Spu, locale: str | None = None) -> str:
             if translation.locale == code and translation.title:
                 return translation.title
     return translations[0].title if translations else f"SPU {str(spu.public_id)[:8]}"
+
+
+# ---------------------------------------------------------------------------
+# 2026-11-29（用户口径）：商家端「商品管理」按商品（SPU）一行展示。
+#
+# 与购物端店铺页同口径：一套商品一行，规格收进详情抽屉，不再每个 Offer 一行
+# （电子星星 iPad Air 7 个规格 = 7 行 → 1 行）。``GET /merchant/listings?group=spu``
+# 打开聚合模式；不带 ``group`` 时保持原逐 Offer 行为，旧前端/旧书签不受影响。
+#
+# 聚合在 SQL 里做（values + annotate），每页查询数与页大小无关：
+#   1) COUNT 聚合子查询（分页 total = SPU 数）
+#   2) 本页 SPU 聚合
+#   3) 本页 SPU 主档（含分类）
+#   4) 本页 SPU 翻译标题（prefetch）
+#   5) 主图 + 6) card 派生图（_primary_images 内部最多 2 条）
+#   7) 本页 SPU 的 ACTIVE SKU 数
+#   8) 本页 SPU 在本店的全部 Offer（规格抽屉 + 代表 offer）
+# ---------------------------------------------------------------------------
+SPU_LISTING_STATUS_LISTED = "LISTED"
+SPU_LISTING_STATUS_PARTIAL = "PARTIAL"
+SPU_LISTING_STATUS_UNLISTED = "UNLISTED"
+
+VARIANT_STATUS_LISTED = "LISTED"
+VARIANT_STATUS_UNLISTED = "UNLISTED"
+VARIANT_STATUS_PLATFORM_REMOVED = "PLATFORM_REMOVED"
+
+
+def _grouped_listing_queryset(request):
+    """本店 offer 按 SPU 聚合的 queryset（筛选/搜索语义与逐 Offer 口径一致）。"""
+
+    status = (request.query_params.get("status") or "ACTIVE").upper()
+    queryset = Offer.objects.filter(merchant=request.merchant)
+    # 迭代02：平台下架整品（SPU INACTIVE）后商家商品中心不可见——与逐 Offer 口径相同。
+    if status == "ACTIVE":
+        queryset = queryset.filter(sku__spu__status=Spu.Status.ACTIVE)
+    query = (request.query_params.get("q") or "").strip()
+    if query:
+        condition = Q(
+            sku__spu_id__in=SpuTranslation.objects.filter(title__icontains=query).values("spu_id")
+        )
+        try:
+            import uuid as uuid_module
+
+            condition |= Q(sku__spu__public_id=uuid_module.UUID(query))
+        except ValueError:
+            pass
+        queryset = queryset.filter(condition)
+    category = (request.query_params.get("category") or "").strip()
+    if category and category.upper() != "ALL":
+        if category.upper() == ACTIVITY_CATEGORY:
+            queryset = queryset.filter(sku__spu__is_activity=True)
+        else:
+            queryset = queryset.filter(sku__spu__merchant_category=category)
+
+    grouped = queryset.values("sku__spu_id").annotate(
+        active_count=Count("id", filter=Q(status=Offer.Status.ACTIVE)),
+        offer_total=Count("id"),
+        price_min=Min("current_price", filter=Q(status=Offer.Status.ACTIVE)),
+        price_max=Max("current_price", filter=Q(status=Offer.Status.ACTIVE)),
+        any_price_min=Min("current_price"),
+        any_price_max=Max("current_price"),
+        cost_min=Min("cost_price", filter=Q(status=Offer.Status.ACTIVE)),
+        cost_max=Max("cost_price", filter=Q(status=Offer.Status.ACTIVE)),
+        first_listed_at=Min("listed_at", filter=Q(status=Offer.Status.ACTIVE)),
+    )
+    # status 语义按 SPU：ACTIVE=本店至少一个规格在售；INACTIVE=本店全部规格已下架。
+    if status == "ACTIVE":
+        grouped = grouped.filter(active_count__gt=0)
+    elif status == "INACTIVE":
+        grouped = grouped.filter(active_count=0)
+    return grouped.order_by("-first_listed_at", "-sku__spu_id")
+
+
+def _spu_offer_variants(merchant, spu_ids: list) -> dict:
+    """一次查询取本店在这些 SPU 上的全部 Offer（含已下架/平台下架），按 SPU 分组。"""
+
+    grouped: dict = {}
+    if not spu_ids:
+        return grouped
+    offers = (
+        Offer.objects.filter(merchant=merchant, sku__spu_id__in=spu_ids)
+        .select_related("sku")
+        .only(
+            "public_id",
+            "status",
+            "current_price",
+            "cost_price",
+            "listed_at",
+            "removed_at",
+            "removed_by_platform",
+            "sku_id",
+            "sku__public_id",
+            "sku__spu_id",
+            "sku__specification",
+            "sku__status",
+        )
+        .order_by("sku__pk")
+    )
+    for offer in offers:
+        grouped.setdefault(offer.sku.spu_id, []).append(offer)
+    return grouped
+
+
+def _variant_payload(offer: Offer) -> dict:
+    """规格（SKU）在本店的状态：在售 / 商家已下架 / 平台已下架（不可复活）。"""
+
+    if offer.status == Offer.Status.ACTIVE:
+        variant_status = VARIANT_STATUS_LISTED
+    elif offer.removed_by_platform:
+        variant_status = VARIANT_STATUS_PLATFORM_REMOVED
+    else:
+        variant_status = VARIANT_STATUS_UNLISTED
+    return {
+        "offer_id": str(offer.public_id),
+        "sku_id": str(offer.sku.public_id),
+        "specification": offer.sku.specification or {},
+        "price": money_str(offer.current_price),
+        "cost": money_str(offer.cost_price) if offer.cost_price is not None else None,
+        "status": variant_status,
+        "removed_by_platform": offer.removed_by_platform,
+        "listed_at": offer.listed_at.isoformat() if offer.listed_at else None,
+    }
+
+
+def _spu_listing_payload(request) -> dict:
+    """``?group=spu``：每个商品（SPU）一行，规格收进 ``variants``。"""
+
+    rows, meta = paginate(_grouped_listing_queryset(request), request)
+    spu_ids = [row["sku__spu_id"] for row in rows]
+    if not spu_ids:
+        return {"items": [], **meta}
+
+    spus = {
+        spu.pk: spu
+        for spu in (
+            Spu.objects.filter(pk__in=spu_ids)
+            .select_related("local_category")
+            .prefetch_related(
+                Prefetch(
+                    "translations",
+                    queryset=SpuTranslation.objects.only("spu_id", "locale", "title"),
+                    to_attr="list_translations",
+                )
+            )
+            .only(
+                "id",
+                "public_id",
+                "local_category_id",
+                "merchant_category",
+                "is_activity",
+                "description",
+                "image_urls",
+                "status",
+                "local_category__public_id",
+                "local_category__name",
+                "local_category__name_zh",
+                "local_category__name_en",
+                "local_category__path",
+            )
+        )
+    }
+    images = _primary_images(spu_ids, prefer_variant=True)
+    total_sku_counts = dict(
+        Sku.objects.filter(spu_id__in=spu_ids, status=Sku.Status.ACTIVE)
+        .values_list("spu_id")
+        .annotate(total=Count("id"))
+    )
+    variants_by_spu = _spu_offer_variants(request.merchant, spu_ids)
+    locale = request_locale(request)
+
+    items = []
+    for row in rows:
+        spu_id = row["sku__spu_id"]
+        spu = spus.get(spu_id)
+        if spu is None:  # 并发删除的防御：跳过而不是 500
+            continue
+        offers = variants_by_spu.get(spu_id, [])
+        active_offers = [offer for offer in offers if offer.status == Offer.Status.ACTIVE]
+        sku_count = row["active_count"]
+        total_sku_count = total_sku_counts.get(spu_id, 0)
+        if sku_count <= 0:
+            listing_status = SPU_LISTING_STATUS_UNLISTED
+        elif sku_count >= total_sku_count:
+            listing_status = SPU_LISTING_STATUS_LISTED
+        else:
+            # 平台下架的规格仍算 SPU 的 ACTIVE SKU，故「部分上架」也包括「有规格不可售」。
+            listing_status = SPU_LISTING_STATUS_PARTIAL
+        representative = active_offers[0] if active_offers else (offers[0] if offers else None)
+        price_min = row["price_min"] if row["price_min"] is not None else row["any_price_min"]
+        price_max = row["price_max"] if row["price_max"] is not None else row["any_price_max"]
+        image = images.get(spu_id, "")
+        title = _title_for(spu, locale)
+        items.append(
+            {
+                "product_id": str(spu.public_id),
+                "name": title,
+                "title": title,
+                "category": _category_payload(spu.local_category),
+                "merchant_category": spu.merchant_category,
+                "merchant_category_label": Spu.merchant_category_label(spu.merchant_category),
+                "description": spu.description,
+                "image": image,
+                "image_url": image,
+                "sku_count": sku_count,
+                "total_sku_count": total_sku_count,
+                "price_min": money_str(price_min) if price_min is not None else None,
+                "price_max": money_str(price_max) if price_max is not None else None,
+                "cost_min": money_str(row["cost_min"]) if row["cost_min"] is not None else None,
+                "cost_max": money_str(row["cost_max"]) if row["cost_max"] is not None else None,
+                "status": listing_status,
+                "listed_at": row["first_listed_at"].isoformat()
+                if row["first_listed_at"]
+                else None,
+                "representative_offer_id": str(representative.public_id)
+                if representative is not None
+                else None,
+                "variants": [_variant_payload(offer) for offer in offers],
+                "activity": spu.is_activity,
+                "listed": listing_status != SPU_LISTING_STATUS_UNLISTED,
+            }
+        )
+    return {"items": items, **meta}
 
 
 class MerchantCatalogCategoriesView(MerchantAPIView):
@@ -292,6 +515,10 @@ class MerchantListingsView(MerchantAPIView):
     permission_any = ("merchant.listings.manage",)
 
     def get(self, request):
+        # 2026-11-29（用户口径）：?group=spu 按商品（SPU）一行返回，与购物端店铺页
+        # 同口径；不带 group 时保持原逐 Offer 行为（向后兼容）。
+        if (request.query_params.get("group") or "").strip().lower() == "spu":
+            return Response(_spu_listing_payload(request))
         queryset = (
             Offer.objects.select_related("sku__spu__local_category")
             .prefetch_related("sku__spu__translations")
@@ -510,4 +737,79 @@ class MerchantListingsView(MerchantAPIView):
                 "offer": first,
             },
             status=201 if listed_offers else 200,
+        )
+
+
+class MerchantListingsUnpublishView(MerchantAPIView):
+    """按 SPU 一次性下架本店该商品的全部在售 Offer（2026-11-29 用户口径）。
+
+    「上架」是全部规格一起上（见 ``MerchantListingsView.post``），「下架」对称地
+    全部规格一起下——商家商品中心一套商品一行，没有「只下某个规格」的入口。
+    平台下架（``removed_by_platform``）的关系本来就非 ACTIVE，不会被改动，也不会
+    被复活。权限与留痕沿用上架：``merchant.listings.manage`` + 每条 offer 一条
+    ``MERCHANT_PRODUCT_UNLISTED`` 审计。允许下架不受 ``can_operate`` 限制——
+    收缩动作（停止销售）不应因保证金/店铺状态被卡住。
+    """
+
+    permission_any = ("merchant.listings.manage",)
+
+    def post(self, request):
+        merchant = request.merchant
+        product_id = require(request.data or {}, "product_id", label="商品ID")
+        try:
+            spu = Spu.objects.get(public_id=product_id)
+        except (Spu.DoesNotExist, ValueError, TypeError) as exc:
+            raise StaffApiError(
+                business_code="PRODUCT_NOT_FOUND",
+                message="商品不存在。",
+                status_code=404,
+            ) from exc
+
+        removed: list[dict] = []
+        with transaction.atomic():
+            # 锁住本店该 SPU 的既有关系，避免与并发的上架请求交错。
+            offers = list(
+                Offer.objects.select_for_update()
+                .select_related("sku")
+                .filter(merchant=merchant, sku__spu=spu, status=Offer.Status.ACTIVE)
+                .order_by("pk")
+            )
+            now = timezone.now()
+            for offer in offers:
+                offer.status = Offer.Status.INACTIVE
+                offer.removed_at = now
+                offer.save(update_fields=["status", "removed_at", "updated_at"])
+                removed.append({"offer_id": str(offer.public_id), "sku_id": str(offer.sku.public_id)})
+                record_audit(
+                    request=request,
+                    actor=request.staff_account,
+                    action="MERCHANT_PRODUCT_UNLISTED",
+                    target_type="offer",
+                    target_id=str(offer.public_id),
+                    reason="",
+                    before_state={"status": "LISTED"},
+                    after_state={
+                        "status": "REMOVED",
+                        "merchant": str(merchant.public_id),
+                        "product": str(spu.public_id),
+                        "sku": str(offer.sku.public_id),
+                    },
+                    tenant_type="MERCHANT",
+                    tenant_id=str(merchant.public_id),
+                )
+        if removed:
+            # 下架后购物端该商家此商品不再展示：即时刷新搜索文档（与平台下架同口径）。
+            from catalog.search_services import refresh_spu_search_documents
+
+            refresh_spu_search_documents(spu)
+        remaining = Offer.objects.filter(
+            merchant=merchant, sku__spu=spu, status=Offer.Status.ACTIVE
+        ).count()
+        return Response(
+            {
+                "product_id": str(spu.public_id),
+                "unlisted": len(removed),
+                "remaining_active": remaining,
+                "offers": removed,
+            }
         )

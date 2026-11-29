@@ -526,6 +526,12 @@ urlpatterns = [
         views_merchant_catalog.MerchantListingsView.as_view(),
         name="merchant-listings",
     ),
+    # 2026-11-29：按 SPU 一次性下架本店该商品全部在售 Offer（与「全规格上架」对称）。
+    path(
+        "api/v1/merchant/listings/unpublish",
+        views_merchant_catalog.MerchantListingsUnpublishView.as_view(),
+        name="merchant-listings-unpublish",
+    ),
     # ---------- 商家端 M04 订单 ----------
     path(
         "api/v1/merchant/orders",

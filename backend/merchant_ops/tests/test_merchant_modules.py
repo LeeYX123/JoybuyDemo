@@ -439,6 +439,146 @@ class CatalogListingTests(MerchantModuleTestBase):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.json()["error"]["code"], "PRODUCT_NOT_AVAILABLE")
 
+    # ---- 2026-11-29（用户口径）：商家商品管理按商品（SPU）一行 ----
+    def test_listings_group_spu_returns_one_row_per_product(self):
+        """?group=spu：多规格商品一行，total=商品数（不是 Offer 数）。"""
+        product = self.make_multisku_product(sku_count=3)
+        other = self.make_product(price="30.00")
+        self.post("/api/v1/merchant/listings", {"product_id": str(product.public_id)})
+        self.post("/api/v1/merchant/listings", {"product_id": str(other.public_id)})
+
+        grouped = self.get("/api/v1/merchant/listings?group=spu&page_size=8")
+        self.assertEqual(grouped.status_code, 200, grouped.content)
+        payload = grouped.json()
+        self.assertEqual(payload["total"], 2)
+        self.assertEqual(len(payload["items"]), 2)
+        row = {item["product_id"]: item for item in payload["items"]}[str(product.public_id)]
+        self.assertEqual(row["sku_count"], 3)
+        self.assertEqual(row["total_sku_count"], 3)
+        self.assertEqual(row["status"], "LISTED")
+        self.assertEqual(row["price_min"], "20.00")
+        self.assertEqual(row["price_max"], "20.00")
+        self.assertEqual(len(row["variants"]), 3)
+        self.assertEqual(
+            {variant["status"] for variant in row["variants"]}, {"LISTED"}
+        )
+        self.assertTrue(row["representative_offer_id"])
+        self.assertIsNotNone(row["listed_at"])
+
+        # 向后兼容：不带 group 仍是每 Offer 一行（3 + 1 = 4）。
+        legacy = self.get("/api/v1/merchant/listings?page_size=20")
+        self.assertEqual(legacy.status_code, 200, legacy.content)
+        self.assertEqual(legacy.json()["total"], 4)
+
+    def test_listings_group_spu_marks_partial_and_platform_removed(self):
+        """部分在售 = PARTIAL；平台下架的规格标记不可复活，且不计入 sku_count。"""
+        product = self.make_multisku_product(sku_count=3)
+        self.post("/api/v1/merchant/listings", {"product_id": str(product.public_id)})
+        offers = list(
+            Offer.objects.filter(merchant=self.shop, sku__spu=product).order_by("sku__pk")
+        )
+        now = timezone.now()
+        # 商家自行下架一个规格
+        Offer.objects.filter(pk=offers[0].pk).update(status=Offer.Status.INACTIVE, removed_at=now)
+        # 平台下架另一个规格
+        Offer.objects.filter(pk=offers[1].pk).update(
+            status=Offer.Status.INACTIVE, removed_at=now, removed_by_platform=True
+        )
+
+        payload = self.get("/api/v1/merchant/listings?group=spu").json()
+        self.assertEqual(payload["total"], 1)
+        row = payload["items"][0]
+        self.assertEqual(row["sku_count"], 1)
+        self.assertEqual(row["total_sku_count"], 3)
+        self.assertEqual(row["status"], "PARTIAL")
+        variants = {variant["offer_id"]: variant for variant in row["variants"]}
+        self.assertEqual(variants[str(offers[0].public_id)]["status"], "UNLISTED")
+        self.assertEqual(variants[str(offers[1].public_id)]["status"], "PLATFORM_REMOVED")
+        self.assertTrue(variants[str(offers[1].public_id)]["removed_by_platform"])
+        self.assertEqual(variants[str(offers[2].public_id)]["status"], "LISTED")
+
+    def test_listings_group_spu_matches_keyword_and_category_filters(self):
+        product = self.make_multisku_product(sku_count=2)
+        self.make_product(price="99.00")
+        self.post("/api/v1/merchant/listings", {"product_id": str(product.public_id)})
+
+        hit = self.get("/api/v1/merchant/listings?group=spu&q=多规格").json()
+        self.assertEqual(hit["total"], 1)
+        self.assertEqual(hit["items"][0]["product_id"], str(product.public_id))
+        miss = self.get("/api/v1/merchant/listings?group=spu&q=不存在的商品").json()
+        self.assertEqual(miss["total"], 0)
+
+    def test_unpublish_product_unlists_every_offer(self):
+        product = self.make_multisku_product(sku_count=3)
+        self.post("/api/v1/merchant/listings", {"product_id": str(product.public_id)})
+
+        response = self.post(
+            "/api/v1/merchant/listings/unpublish", {"product_id": str(product.public_id)}
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        payload = response.json()
+        self.assertEqual(payload["unlisted"], 3)
+        self.assertEqual(payload["remaining_active"], 0)
+        self.assertEqual(
+            Offer.objects.filter(
+                merchant=self.shop, sku__spu=product, status=Offer.Status.ACTIVE
+            ).count(),
+            0,
+        )
+        inactive = Offer.objects.filter(
+            merchant=self.shop, sku__spu=product, status=Offer.Status.INACTIVE
+        )
+        self.assertEqual(inactive.count(), 3)
+        self.assertTrue(all(offer.removed_at for offer in inactive))
+        # 商家自行下架不标记平台下架，之后仍可重新上架。
+        self.assertTrue(all(not offer.removed_by_platform for offer in inactive))
+
+        # 幂等：再下架一次 200 + 0 条，不重复写时间。
+        again = self.post(
+            "/api/v1/merchant/listings/unpublish", {"product_id": str(product.public_id)}
+        )
+        self.assertEqual(again.status_code, 200, again.content)
+        self.assertEqual(again.json()["unlisted"], 0)
+
+        # 全部下架后 status=ALL 下该商品为 UNLISTED。
+        row = self.get("/api/v1/merchant/listings?group=spu&status=ALL").json()["items"][0]
+        self.assertEqual(row["status"], "UNLISTED")
+        self.assertEqual(row["sku_count"], 0)
+
+    def test_unpublish_only_touches_own_shop(self):
+        product = self.make_multisku_product(sku_count=2)
+        self.post("/api/v1/merchant/listings", {"product_id": str(product.public_id)})
+        Offer.objects.create(
+            merchant=self.other_shop,
+            sku=product.skus.first(),
+            market=self.market,
+            currency=self.currency,
+            current_price=Decimal("20.00"),
+            cost_price=Decimal("20.00"),
+            status=Offer.Status.ACTIVE,
+            listed_at=timezone.now(),
+        )
+
+        response = self.post(
+            "/api/v1/merchant/listings/unpublish", {"product_id": str(product.public_id)}
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()["unlisted"], 2)
+        self.assertEqual(
+            Offer.objects.filter(
+                merchant=self.other_shop, sku__spu=product, status=Offer.Status.ACTIVE
+            ).count(),
+            1,
+        )
+
+    def test_unpublish_unknown_product_returns_404(self):
+        response = self.post(
+            "/api/v1/merchant/listings/unpublish",
+            {"product_id": "00000000-0000-0000-0000-000000000000"},
+        )
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.json()["error"]["code"], "PRODUCT_NOT_FOUND")
+
 
 class MerchantOrderTests(MerchantModuleTestBase):
     def test_list_only_returns_own_orders(self):
