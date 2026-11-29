@@ -243,6 +243,10 @@ class AutoOrderTask(models.Model):
     # 2026-11-29：一键下单可选支付方式（不再固定余额）。取值校验用
     # ``Order.PAYMENT_METHODS``；历史任务回填 ``BALANCE``（与旧行为一致）。
     payment_method = models.CharField(max_length=32, blank=True, default="BALANCE")
+    # 迭代04 M01：收件人手填快照（不写 Address 表、不进买家地址簿）。
+    # 任务执行时原样组装成 place_order 的 address_snapshot。
+    recipient_name = models.CharField(max_length=60, blank=True, default="")
+    recipient_address = models.CharField(max_length=255, blank=True, default="")
     trigger_at = models.DateTimeField(db_index=True)
     status = models.CharField(
         max_length=16, choices=Status.choices, default=Status.PENDING, db_index=True
@@ -269,6 +273,42 @@ class AutoOrderTask(models.Model):
             models.Index(fields=["status", "trigger_at"], name="auto_order_due_idx"),
             models.Index(fields=["merchant", "status"], name="auto_order_merchant_idx"),
         ]
+
+
+class AutoOrderTaskItem(models.Model):
+    """迭代04 M02：一键下单任务的商品明细（1 任务 = N 明细）。
+
+    同一任务可包含多个商品/规格，每行独立数量；执行时生成**一个订单、
+    多条明细**。任务上的 offer/quantity/unit_price/product_title/specification
+    旧字段保留只读兼容一个版本（新任务额外把首条明细回写到旧字段）。
+    """
+
+    task = models.ForeignKey(
+        AutoOrderTask, on_delete=models.CASCADE, related_name="items"
+    )
+    offer = models.ForeignKey(
+        "offers.Offer",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="auto_order_items",
+    )
+    # 创建时快照（offer 被删后仍可读、任务页可回显）。
+    product_title = models.CharField(max_length=500, blank=True, default="")
+    specification = models.JSONField(default=dict, blank=True)
+    quantity = models.PositiveIntegerField(default=1)
+    unit_price = models.DecimalField(max_digits=18, decimal_places=4, null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "auto_order_task_item"
+        ordering = ["pk"]
+
+    @property
+    def subtotal(self):
+        if self.unit_price is None:
+            return None
+        return self.unit_price * self.quantity
 
 
 # --------------------------------------------------------------------------

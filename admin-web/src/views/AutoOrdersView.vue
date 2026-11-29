@@ -19,7 +19,14 @@ const TASK_STATUS_LABELS = {
   CANCELED: '已取消',
 }
 
-const STEP_LABELS = ['选择买家', '选择商家', '选择商品', '规格数量时间', '支付方式', '确认创建']
+const STEP_LABELS = ['选择买家', '选择商家', '选择商品', '收件人与时间', '支付方式', '确认创建']
+
+// 迭代04 M02：数量上限与购物车单件上限一致（cart.models.MAX_QTY_PER_ITEM）。
+const MAX_QTY_PER_ITEM = 99
+// 迭代04 M01：收件人字段长度与字符白名单（与后端校验同口径）。
+const RECIPIENT_NAME_MAX = 60
+const RECIPIENT_ADDRESS_MAX = 255
+const RECIPIENT_VALUE_PATTERN = /^[A-Za-z0-9\u3400-\u4dbf\u4e00-\u9fff\s\-.,/#()]+$/
 
 // 2026-11-29：一键下单不再固定余额支付，可选购物端支付页支持的支付方式。
 // 12 项 = 余额支付 + Google Pay / PayPal / Klarna + 银行卡 8 品牌，
@@ -55,6 +62,13 @@ function paymentMethodLabel(value) {
   return PAYMENT_METHOD_LABELS[value] || value
 }
 
+// 迭代04 铁律：金额统一 $、两位小数（新增展示不得直接拼字符串）。
+function formatMoney(value) {
+  if (value === null || value === undefined || value === '') return '—'
+  const number = Number(value)
+  return Number.isFinite(number) ? `$ ${number.toFixed(2)}` : `$ ${value}`
+}
+
 const state = reactive({
   status: 'ALL',
   q: '',
@@ -69,14 +83,19 @@ const state = reactive({
 const createOpen = ref(false)
 const createBusy = ref(false)
 const createError = ref('')
+const recipientNotice = ref('')
+let itemKeySeed = 0
 const wizard = reactive({
   step: 1,
   buyer: null,
   merchant: null,
   product: null,
-  offerId: '',
-  quantity: 1,
+  pendingOfferId: '',
+  pendingQuantity: 1,
+  items: [],
   triggerAt: '',
+  recipientName: '',
+  recipientAddress: '',
   paymentMethod: DEFAULT_PAYMENT_METHOD,
 })
 
@@ -162,16 +181,149 @@ function onBuyerPicked(option) {
 
 function onMerchantPicked(option) {
   wizard.merchant = option || null
-  // 换商家后清空商品/规格选择，并把商品区重置（第一页、清空搜索词）。
+  // 换商家后清空商品/规格选择与已选明细，并把商品区重置（第一页、清空搜索词）。
   wizard.product = null
-  wizard.offerId = ''
+  wizard.pendingOfferId = ''
+  wizard.items = []
   resetProductState()
 }
 
 function pickProductCard(row) {
   wizard.product = row
-  // 只有唯一规格时自动选中；多规格留给第 4 步手动选择（原契约保留）。
-  wizard.offerId = row.offers.length === 1 ? row.offers[0].offer_id : ''
+  // 只有唯一规格时自动选中；多规格在下方手动选择后点【添加到明细】。
+  wizard.pendingOfferId = row.offers.length === 1 ? row.offers[0].offer_id : ''
+  wizard.pendingQuantity = 1
+}
+
+// ===== 迭代04 M02：商品明细（多商品多规格、每行独立数量） =====
+function nextItemKey() {
+  itemKeySeed += 1
+  return `auto-order-item-${itemKeySeed}`
+}
+
+const pendingOffer = computed(() => {
+  if (!wizard.product) return null
+  return wizard.product.offers.find((offer) => offer.offer_id === wizard.pendingOfferId) || null
+})
+
+function normalizeQuantity(value) {
+  const number = Number.parseInt(value, 10)
+  return Number.isFinite(number) && number >= 1 ? number : 1
+}
+
+function addWizardItem() {
+  createError.value = ''
+  if (!wizard.product) {
+    createError.value = '请先选择一个商品。'
+    return
+  }
+  const offer = pendingOffer.value
+  if (!offer) {
+    createError.value = '请选择一个商品规格。'
+    return
+  }
+  const quantity = normalizeQuantity(wizard.pendingQuantity)
+  // 同一 offer 重复添加 → 数量累加到该行（不新增重复行）。
+  const existing = wizard.items.find((item) => item.offerId === offer.offer_id)
+  if (existing) {
+    existing.quantity += quantity
+  } else {
+    wizard.items.push({
+      key: nextItemKey(),
+      offerId: offer.offer_id,
+      productTitle: wizard.product.title,
+      spuId: wizard.product.id,
+      specification: offer.specification || {},
+      unitPrice: Number(offer.price),
+      quantity,
+      inventory: offer.inventory,
+    })
+  }
+  wizard.pendingQuantity = 1
+}
+
+function removeWizardItem(key) {
+  wizard.items = wizard.items.filter((item) => item.key !== key)
+}
+
+function onItemQuantityInput(item, event) {
+  item.quantity = normalizeQuantity(event.target.value)
+  event.target.value = String(item.quantity)
+}
+
+function itemSubtotal(item) {
+  return item.unitPrice * item.quantity
+}
+
+const itemTotalQuantity = computed(() =>
+  wizard.items.reduce((total, item) => total + Number(item.quantity || 0), 0),
+)
+const itemTotalAmount = computed(() =>
+  wizard.items.reduce((total, item) => total + itemSubtotal(item), 0),
+)
+
+function itemQuantityHint(item) {
+  if (item.quantity > MAX_QTY_PER_ITEM) {
+    return `单件上限 ${MAX_QTY_PER_ITEM} 件，提交时会被拒绝。`
+  }
+  if (item.quantity > item.inventory) {
+    return `该规格库存仅 ${item.inventory} 件，提交时可能不可售。`
+  }
+  return ''
+}
+
+// ===== 迭代04 M01：收件人手填（超长截断并提示） =====
+function onRecipientInput(field, max, event) {
+  const raw = event.target.value || ''
+  let value = raw
+  let message = ''
+  if (raw.length > max) {
+    value = raw.slice(0, max)
+    message = `${field === 'recipientName' ? '收件人姓名' : '收件人地址'}最多 ${max} 个字符，已截断。`
+  }
+  wizard[field] = value
+  // 受控输入：截断后把 DOM 值同步回去（AppPicker 踩过的坑）。
+  event.target.value = value
+  recipientNotice.value = message
+}
+
+function validateRecipient() {
+  const name = wizard.recipientName.trim()
+  const address = wizard.recipientAddress.trim()
+  if (!name) return '请填写收件人姓名。'
+  if (name.length > RECIPIENT_NAME_MAX) {
+    return `收件人姓名不能超过 ${RECIPIENT_NAME_MAX} 个字符。`
+  }
+  if (!RECIPIENT_VALUE_PATTERN.test(name)) {
+    return '收件人姓名只能包含中英文、数字、空格与 -,./#()。'
+  }
+  if (!address) return '请填写收件人地址。'
+  if (address.length > RECIPIENT_ADDRESS_MAX) {
+    return `收件人地址不能超过 ${RECIPIENT_ADDRESS_MAX} 个字符。`
+  }
+  if (!RECIPIENT_VALUE_PATTERN.test(address)) {
+    return '收件人地址只能包含中英文、数字、空格与 -,./#()。'
+  }
+  return ''
+}
+
+// 列表行兼容：新任务用 items 快照；历史任务回退到旧单条字段。
+function rowItems(row) {
+  return row.items?.length
+    ? row.items
+    : [
+        {
+          product_title: row.product_title,
+          specification: row.specification,
+          quantity: row.quantity,
+          unit_price: row.unit_price,
+          subtotal: null,
+        },
+      ]
+}
+
+function firstRowItem(row) {
+  return rowItems(row)[0] || {}
 }
 
 // AppPicker 的清空按钮只发 update:modelValue（空值），这里同步清理向导状态。
@@ -183,7 +335,8 @@ function onWizardMerchantCleared(id) {
   if (!id) {
     wizard.merchant = null
     wizard.product = null
-    wizard.offerId = ''
+    wizard.pendingOfferId = ''
+    wizard.items = []
     resetProductState()
   }
 }
@@ -230,12 +383,16 @@ function openCreate() {
     buyer: null,
     merchant: null,
     product: null,
-    offerId: '',
-    quantity: 1,
+    pendingOfferId: '',
+    pendingQuantity: 1,
+    items: [],
     triggerAt: '',
+    recipientName: '',
+    recipientAddress: '',
     paymentMethod: DEFAULT_PAYMENT_METHOD,
   })
   createError.value = ''
+  recipientNotice.value = ''
   createOpen.value = true
 }
 
@@ -256,13 +413,14 @@ function nextStep() {
     createError.value = '请先选择一个商家。'
     return
   }
-  if (wizard.step === 3 && !wizard.product) {
-    createError.value = '请先选择一个商品。'
+  if (wizard.step === 3 && !wizard.items.length) {
+    createError.value = '请至少添加一个商品明细。'
     return
   }
   if (wizard.step === 4) {
-    if (!wizard.offerId) {
-      createError.value = '请选择一个商品规格。'
+    const recipientError = validateRecipient()
+    if (recipientError) {
+      createError.value = recipientError
       return
     }
     if (!wizard.triggerAt) {
@@ -286,25 +444,26 @@ const footSummary = computed(() => {
   const parts = []
   if (wizard.buyer) parts.push(wizard.buyer.account || wizard.buyer.name)
   if (wizard.merchant) parts.push(wizard.merchant.name)
-  if (wizard.product) parts.push(`${wizard.product.title} × ${wizard.quantity}`)
-  if (wizard.step > 4) parts.push(paymentMethodLabel(wizard.paymentMethod))
+  if (wizard.items.length) {
+    parts.push(`${wizard.items.length} 个明细（${itemTotalQuantity.value} 件）`)
+  }
+  if (wizard.recipientName.trim()) parts.push(`收件人 ${wizard.recipientName.trim()}`)
+  if (wizard.step > 5) parts.push(paymentMethodLabel(wizard.paymentMethod))
   if (wizard.triggerAt) parts.push(`触发 ${wizard.triggerAt.replace('T', ' ')}`)
   return parts.length ? `已选：${parts.join(' · ')}` : '未选择买家'
 })
 
-const wizardSummary = computed(() => {
-  const offer = wizard.product?.offers.find((item) => item.offer_id === wizard.offerId)
-  return {
-    buyer: wizard.buyer?.account || '—',
-    merchant: wizard.merchant?.name || '—',
-    product: wizard.product?.title || '—',
-    spec: offer ? specText(offer) : '—',
-    price: offer?.price || '—',
-    quantity: wizard.quantity,
-    paymentMethod: paymentMethodLabel(wizard.paymentMethod),
-    triggerAt: wizard.triggerAt.replace('T', ' ') || '—',
-  }
-})
+const wizardSummary = computed(() => ({
+  buyer: wizard.buyer?.account || '—',
+  merchant: wizard.merchant?.name || '—',
+  recipientName: wizard.recipientName.trim() || '—',
+  recipientAddress: wizard.recipientAddress.trim() || '—',
+  items: wizard.items,
+  totalQuantity: itemTotalQuantity.value,
+  total: itemTotalAmount.value,
+  paymentMethod: paymentMethodLabel(wizard.paymentMethod),
+  triggerAt: wizard.triggerAt.replace('T', ' ') || '—',
+}))
 
 function specText(offer) {
   const spec = offer.specification || {}
@@ -320,12 +479,21 @@ async function submitCreate() {
   createBusy.value = true
   createError.value = ''
   try {
+    const recipientError = validateRecipient()
+    if (recipientError) {
+      createError.value = recipientError
+      return
+    }
     const triggerIso = wizard.triggerAt ? new Date(wizard.triggerAt).toISOString() : undefined
     await adminWrite('/auto-orders', {
       account_id: wizard.buyer.id,
       merchant_id: wizard.merchant.id,
-      offer_id: wizard.offerId,
-      quantity: Number(wizard.quantity),
+      items: wizard.items.map((item) => ({
+        offer_id: item.offerId,
+        quantity: Number(item.quantity),
+      })),
+      recipient_name: wizard.recipientName.trim(),
+      recipient_address: wizard.recipientAddress.trim(),
       trigger_at: triggerIso,
       payment_method: wizard.paymentMethod,
     })
@@ -339,18 +507,11 @@ async function submitCreate() {
   }
 }
 
-async function openDetail(row) {
+function openDetail(row) {
+  // 列表 payload 已含明细/收件人快照，直接用当前行渲染（不再按标题反查列表）。
   detail.open = true
-  detail.loading = true
-  detail.value = null
-  try {
-    const payload = await apiRequest(`/auto-orders?status=ALL&q=${row.product_title}`)
-    detail.value = payload.items.find((item) => item.id === row.id) || row
-  } catch {
-    detail.value = row
-  } finally {
-    detail.loading = false
-  }
+  detail.loading = false
+  detail.value = row
 }
 
 function askCancel(row) {
@@ -432,6 +593,7 @@ onMounted(load)
               <th>商家 / 商品</th>
               <th>规格</th>
               <th>数量</th>
+              <th>收件人</th>
               <th>支付方式</th>
               <th>触发时间</th>
               <th>状态</th>
@@ -452,10 +614,28 @@ onMounted(load)
               </td>
               <td>
                 <b>{{ row.merchant.name }}</b>
-                <span class="cell-sub">{{ row.product_title }}</span>
+                <span class="cell-sub">
+                  {{ firstRowItem(row).product_title }}
+                  <template v-if="row.item_count > 1">
+                    等（共 {{ row.item_count }} 个明细）</template
+                  >
+                </span>
               </td>
-              <td>{{ specText({ specification: row.specification }) }}</td>
-              <td class="num">{{ row.quantity }}</td>
+              <td>
+                {{ specText({ specification: firstRowItem(row).specification }) }}
+                <span v-if="row.item_count > 1" class="cell-sub">等 {{ row.item_count }} 项</span>
+              </td>
+              <td class="num">
+                {{ row.quantity_total ?? row.quantity }}
+                <span v-if="row.item_count > 1" class="cell-sub">{{ row.item_count }} 个明细</span>
+                <span v-if="row.total" class="cell-sub">{{ formatMoney(row.total) }}</span>
+              </td>
+              <td>
+                <b>{{ row.recipient_name || '—' }}</b>
+                <span v-if="row.recipient_address" class="cell-sub">{{
+                  row.recipient_address
+                }}</span>
+              </td>
               <td>{{ paymentMethodLabel(row.payment_method) }}</td>
               <td>{{ formatTime(row.trigger_at) }}</td>
               <td>
@@ -476,7 +656,7 @@ onMounted(load)
               </td>
             </tr>
             <tr v-if="!state.items.length">
-              <td colspan="8" class="data-table__empty">还没有任务，点右上角「新建任务」创建。</td>
+              <td colspan="9" class="data-table__empty">还没有任务，点右上角「新建任务」创建。</td>
             </tr>
           </tbody>
         </table>
@@ -632,7 +812,7 @@ onMounted(load)
                     >
                   </span>
                   <span class="card-foot">
-                    <span class="price">¥ {{ row.price }}</span>
+                    <span class="price">{{ formatMoney(row.price) }}</span>
                     <span class="sub">{{ row.offers.length }} 个规格可选</span>
                   </span>
                 </span>
@@ -650,35 +830,127 @@ onMounted(load)
               :has-next="productState.meta.has_next"
               @change="goProductPage"
             />
-          </template>
 
-          <!-- 步骤 4：规格数量时间 -->
-          <template v-else-if="wizard.step === 4">
-            <div class="wizard-field">
-              <span class="wizard-field__label">商品规格</span>
+            <!-- 迭代04 M02：选中卡片后选规格 + 数量 → 添加到明细（同一 offer 自动累加） -->
+            <div v-if="wizard.product" class="add-panel">
+              <div class="add-panel__head">
+                <b>{{ wizard.product.title }}</b>
+                <span class="cell-sub mono">{{ wizard.product.id }}</span>
+              </div>
+              <span class="wizard-field__label">选择规格</span>
               <label
-                v-for="offer in wizard.product?.offers || []"
+                v-for="offer in wizard.product.offers"
                 :key="offer.offer_id"
                 class="spec-row"
-                :class="{ 'is-sel': wizard.offerId === offer.offer_id }"
+                :class="{ 'is-sel': wizard.pendingOfferId === offer.offer_id }"
               >
                 <input
-                  v-model="wizard.offerId"
+                  v-model="wizard.pendingOfferId"
                   type="radio"
                   :value="offer.offer_id"
-                  name="wizard-offer"
+                  name="wizard-pending-offer"
                 />
                 <span class="spec-text">
                   {{ specText(offer) }}
-                  <em>¥ {{ offer.price }}</em>
+                  <em>{{ formatMoney(offer.price) }}</em>
                   <em class="muted">库存 {{ offer.inventory }}</em>
                 </span>
               </label>
-              <p class="field__hint">规格失效会在创建时与触发下单时校验并提醒。</p>
+              <div class="add-panel__qty">
+                <label class="wizard-field__label" for="wizard-pending-qty">数量</label>
+                <input
+                  id="wizard-pending-qty"
+                  v-model.number="wizard.pendingQuantity"
+                  type="number"
+                  min="1"
+                  step="1"
+                />
+                <button type="button" class="btn btn--primary btn--sm" @click="addWizardItem">
+                  添加到明细
+                </button>
+              </div>
+              <p class="field__hint">
+                同一商品可添加多个规格；同一规格重复添加时数量累加到该行（单件上限
+                {{ MAX_QTY_PER_ITEM }} 件）。
+              </p>
+            </div>
+
+            <div class="wizard-field">
+              <span class="wizard-field__label"
+                >已选明细（{{ wizard.items.length }} 项 /
+                {{ itemTotalQuantity }} 件，仅限同一商家）</span
+              >
+              <p v-if="!wizard.items.length" class="field__hint">
+                还没有明细：选商品 → 选规格 → 填数量 → 点【添加到明细】，可连续添加多个商品。
+              </p>
+              <div v-else class="item-list">
+                <div v-for="item in wizard.items" :key="item.key" class="item-row">
+                  <span class="item-main">
+                    <b>{{ item.productTitle }}</b>
+                    <span class="cell-sub">{{
+                      specText({ specification: item.specification })
+                    }}</span>
+                  </span>
+                  <span class="item-price">{{ formatMoney(item.unitPrice) }}</span>
+                  <input
+                    class="item-qty"
+                    type="number"
+                    min="1"
+                    step="1"
+                    :value="item.quantity"
+                    aria-label="数量"
+                    @input="onItemQuantityInput(item, $event)"
+                  />
+                  <span class="item-sub">{{ formatMoney(itemSubtotal(item)) }}</span>
+                  <button
+                    type="button"
+                    class="btn btn--sm btn--danger"
+                    @click="removeWizardItem(item.key)"
+                  >
+                    删除
+                  </button>
+                  <span v-if="itemQuantityHint(item)" class="item-hint">{{
+                    itemQuantityHint(item)
+                  }}</span>
+                </div>
+                <div class="item-total">
+                  任务合计：<b>{{ formatMoney(itemTotalAmount) }}</b>
+                </div>
+              </div>
+            </div>
+          </template>
+
+          <!-- 步骤 4：收件人（手填快照，不写地址簿）+ 触发时间 -->
+          <template v-else-if="wizard.step === 4">
+            <div class="wizard-field">
+              <label class="wizard-field__label" for="wizard-recipient-name">收件人姓名</label>
+              <input
+                id="wizard-recipient-name"
+                :value="wizard.recipientName"
+                type="text"
+                placeholder="必填，最多 60 个字符"
+                @input="onRecipientInput('recipientName', RECIPIENT_NAME_MAX, $event)"
+              />
+              <p class="field__hint">
+                {{ wizard.recipientName.length }}/{{ RECIPIENT_NAME_MAX }} · 仅中英文、数字、空格与
+                -,./#()
+              </p>
             </div>
             <div class="wizard-field">
-              <label class="wizard-field__label" for="wizard-qty">数量</label>
-              <input id="wizard-qty" v-model="wizard.quantity" type="number" min="1" step="1" />
+              <label class="wizard-field__label" for="wizard-recipient-address">收件人地址</label>
+              <input
+                id="wizard-recipient-address"
+                :value="wizard.recipientAddress"
+                type="text"
+                placeholder="必填，最多 255 个字符"
+                @input="onRecipientInput('recipientAddress', RECIPIENT_ADDRESS_MAX, $event)"
+              />
+              <p class="field__hint">
+                {{ wizard.recipientAddress.length }}/{{ RECIPIENT_ADDRESS_MAX }} ·
+                仅中英文、数字、空格与 -,./#()
+              </p>
+              <p v-if="recipientNotice" class="notice notice--error">{{ recipientNotice }}</p>
+              <p class="field__hint">收件人只在任务执行下单时写入订单快照，不写入买家地址簿。</p>
             </div>
             <div class="wizard-field">
               <label class="wizard-field__label" for="wizard-trigger"
@@ -743,16 +1015,12 @@ onMounted(load)
                 <dd>{{ wizardSummary.merchant }}</dd>
               </div>
               <div>
-                <dt>商品</dt>
-                <dd>{{ wizardSummary.product }}</dd>
+                <dt>收件人</dt>
+                <dd>{{ wizardSummary.recipientName }}</dd>
               </div>
               <div>
-                <dt>规格</dt>
-                <dd>{{ wizardSummary.spec }}</dd>
-              </div>
-              <div>
-                <dt>单价 / 数量</dt>
-                <dd>¥ {{ wizardSummary.price }} × {{ wizardSummary.quantity }}</dd>
+                <dt>收件人地址</dt>
+                <dd>{{ wizardSummary.recipientAddress }}</dd>
               </div>
               <div>
                 <dt>支付方式</dt>
@@ -763,8 +1031,30 @@ onMounted(load)
                 <dd>{{ wizardSummary.triggerAt }}</dd>
               </div>
             </dl>
+            <div class="wizard-field">
+              <span class="wizard-field__label"
+                >商品明细（{{ wizardSummary.items.length }} 项 /
+                {{ wizardSummary.totalQuantity }} 件）</span
+              >
+              <div class="item-list">
+                <div v-for="item in wizardSummary.items" :key="item.key" class="item-row">
+                  <span class="item-main">
+                    <b>{{ item.productTitle }}</b>
+                    <span class="cell-sub">{{
+                      specText({ specification: item.specification })
+                    }}</span>
+                  </span>
+                  <span class="item-price">{{ formatMoney(item.unitPrice) }}</span>
+                  <span class="item-qty-text">× {{ item.quantity }}</span>
+                  <span class="item-sub">{{ formatMoney(itemSubtotal(item)) }}</span>
+                </div>
+                <div class="item-total">
+                  任务合计：<b>{{ formatMoney(wizardSummary.total) }}</b>
+                </div>
+              </div>
+            </div>
             <p class="hint-text">
-              触发时间按电脑（服务器）时间判定；到点自动下单，若规格已失效，任务会标记失败并给出原因。
+              触发时间按电脑（服务器）时间判定；到点自动生成一个订单（多条明细）。若任一规格已失效或库存不足，任务会标记失败并给出原因。
             </p>
           </template>
         </div>
@@ -809,16 +1099,16 @@ onMounted(load)
             <dd>{{ detail.value.buyer.name }}（{{ detail.value.buyer.id }}）</dd>
           </div>
           <div>
-            <dt>商家 / 商品</dt>
-            <dd>{{ detail.value.merchant.name }} · {{ detail.value.product_title }}</dd>
+            <dt>商家</dt>
+            <dd>{{ detail.value.merchant.name }}</dd>
           </div>
           <div>
-            <dt>规格</dt>
-            <dd>{{ specText({ specification: detail.value.specification }) }}</dd>
+            <dt>收件人</dt>
+            <dd>{{ detail.value.recipient_name || '—' }}</dd>
           </div>
           <div>
-            <dt>数量 / 单价</dt>
-            <dd>{{ detail.value.quantity }} × ¥ {{ detail.value.unit_price || '—' }}</dd>
+            <dt>收件人地址</dt>
+            <dd>{{ detail.value.recipient_address || '—' }}</dd>
           </div>
           <div>
             <dt>支付方式</dt>
@@ -843,6 +1133,33 @@ onMounted(load)
             <dd class="mono">{{ detail.value.executed_order_id }}</dd>
           </div>
         </dl>
+        <div class="wizard-field">
+          <span class="wizard-field__label"
+            >商品明细（{{ rowItems(detail.value).length }} 项 /
+            {{ detail.value.quantity_total ?? detail.value.quantity }} 件）</span
+          >
+          <div class="item-list">
+            <div v-for="(item, index) in rowItems(detail.value)" :key="index" class="item-row">
+              <span class="item-main">
+                <b>{{ item.product_title }}</b>
+                <span class="cell-sub">{{ specText({ specification: item.specification }) }}</span>
+              </span>
+              <span class="item-price">{{ formatMoney(item.unit_price) }}</span>
+              <span class="item-qty-text">× {{ item.quantity }}</span>
+              <span class="item-sub">{{
+                formatMoney(
+                  item.subtotal ??
+                    (item.unit_price === null || item.unit_price === undefined
+                      ? null
+                      : Number(item.unit_price) * item.quantity),
+                )
+              }}</span>
+            </div>
+            <div class="item-total">
+              任务合计：<b>{{ formatMoney(detail.value.total) }}</b>
+            </div>
+          </div>
+        </div>
       </template>
     </AppDrawer>
 
@@ -855,7 +1172,7 @@ onMounted(load)
       @confirm="confirmCancel"
     >
       <p>
-        取消后该任务不会再自动下单（商品：{{ cancelTarget.product_title }}，触发时间
+        取消后该任务不会再自动下单（{{ cancelTarget.item_count || 1 }} 个明细，触发时间
         {{ formatTime(cancelTarget.trigger_at) }}）。已执行/失败的任务无法取消。
       </p>
     </AppModal>
@@ -1260,6 +1577,116 @@ onMounted(load)
 
 .pay-card.is-sel .pick-check {
   opacity: 1;
+}
+
+/* ===== 迭代04 M02：明细添加面板与已选明细 ===== */
+.add-panel {
+  margin-top: 14px;
+  padding: 12px;
+  border: 1px solid var(--border, #e2e8f0);
+  border-radius: 6px;
+  background: #f8fafc;
+}
+
+.add-panel__head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-bottom: 10px;
+}
+
+.add-panel__qty {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.add-panel__qty input {
+  width: 90px;
+  min-height: 32px;
+  padding: 5px 8px;
+  border: 1px solid var(--border, #e2e8f0);
+  border-radius: 3px;
+  font: inherit;
+  font-size: 13px;
+}
+
+.item-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.item-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 90px 64px 90px auto;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border, #e2e8f0);
+  border-radius: 6px;
+  background: #fff;
+}
+
+.item-main {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.item-main b {
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.item-price,
+.item-sub {
+  font-size: 13px;
+  color: var(--ink, #18263b);
+  text-align: right;
+  white-space: nowrap;
+}
+
+.item-sub {
+  font-weight: 600;
+}
+
+.item-qty,
+.item-qty-text {
+  width: 64px;
+  min-height: 30px;
+  padding: 4px 6px;
+  border: 1px solid var(--border, #e2e8f0);
+  border-radius: 3px;
+  font: inherit;
+  font-size: 13px;
+  text-align: center;
+}
+
+.item-qty-text {
+  display: inline-block;
+  border: 0;
+  background: transparent;
+}
+
+.item-hint {
+  grid-column: 1 / -1;
+  color: var(--red, #dc2638);
+  font-size: 12px;
+}
+
+.item-total {
+  padding: 6px 10px;
+  text-align: right;
+  color: var(--muted, #78869a);
+  font-size: 13px;
+}
+
+.item-total b {
+  color: var(--ink, #18263b);
+  font-size: 14px;
 }
 
 /* ===== 底部已选摘要栏 + 上一步/下一步 ===== */

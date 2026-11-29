@@ -8,6 +8,7 @@
 """
 
 import uuid
+from decimal import Decimal
 
 from django.db.models import Q
 from django.utils import timezone
@@ -53,8 +54,59 @@ def _payment_labels(value: str) -> tuple[str, str]:
     return PAYMENT_METHOD_LABELS.get(value, (value, value))
 
 
+def _item_payload(item) -> dict:
+    unit_price = item["unit_price"]
+    subtotal = unit_price * item["quantity"] if unit_price is not None else None
+    return {
+        "offer_id": item["offer_id"],
+        "product_title": item["product_title"],
+        "specification": item["specification"] or {},
+        "quantity": item["quantity"],
+        "unit_price": money_str(unit_price) if unit_price is not None else None,
+        "subtotal": money_str(subtotal) if subtotal is not None else None,
+    }
+
+
+def _task_item_rows(task: AutoOrderTask) -> list[dict]:
+    """任务明细快照；历史任务（无明细）回退到任务上的旧单条字段。"""
+
+    rows = list(task.items.all())
+    if rows:
+        return [
+            {
+                "offer_id": str(row.offer.public_id) if row.offer_id else "",
+                "product_title": row.product_title,
+                "specification": row.specification or {},
+                "quantity": row.quantity,
+                "unit_price": row.unit_price,
+            }
+            for row in rows
+        ]
+    if task.offer_id or task.product_title:
+        return [
+            {
+                "offer_id": str(task.offer.public_id) if task.offer_id else "",
+                "product_title": task.product_title,
+                "specification": task.specification or {},
+                "quantity": task.quantity,
+                "unit_price": task.unit_price,
+            }
+        ]
+    return []
+
+
 def _task_payload(task: AutoOrderTask) -> dict:
     label_zh, label_en = _payment_labels(task.payment_method)
+    items = [_item_payload(row) for row in _task_item_rows(task)]
+    total = sum(
+        (
+            (Decimal(str(item["subtotal"])) if item["subtotal"] is not None else Decimal("0"))
+            for item in items
+        ),
+        Decimal("0"),
+    )
+    total_quantity = sum(item["quantity"] for item in items)
+    first = items[0] if items else None
     return {
         "id": str(task.public_id),
         "buyer": {
@@ -63,10 +115,20 @@ def _task_payload(task: AutoOrderTask) -> dict:
             "balance": money_str(task.account.balance),
         },
         "merchant": {"id": str(task.merchant.public_id), "name": task.merchant.display_name},
-        "product_title": task.product_title,
-        "specification": task.specification or {},
-        "quantity": task.quantity,
-        "unit_price": money_str(task.unit_price) if task.unit_price is not None else None,
+        # 迭代04 M02：明细快照（多商品多规格）；旧单条字段保留兼容。
+        "items": items,
+        "item_count": len(items),
+        "quantity_total": total_quantity,
+        "total": money_str(total),
+        # 迭代04 M01：收件人快照（手填，不写地址簿）。
+        "recipient_name": task.recipient_name,
+        "recipient_address": task.recipient_address,
+        "product_title": first["product_title"] if first else task.product_title,
+        "specification": first["specification"] if first else task.specification or {},
+        "quantity": total_quantity,
+        "unit_price": first["unit_price"] if first else (
+            money_str(task.unit_price) if task.unit_price is not None else None
+        ),
         "payment_method": task.payment_method,
         "payment_method_label": label_zh,
         "payment_method_label_en": label_en,
@@ -102,7 +164,7 @@ class AdminAutoOrdersView(OpsAPIView):
         _run_due_lazily()
         queryset = AutoOrderTask.objects.select_related(
             "account", "merchant", "executed_order"
-        )
+        ).prefetch_related("items__offer")
         status = (request.query_params.get("status") or "").strip().upper()
         if status and status != "ALL" and status in AutoOrderTask.Status.values:
             queryset = queryset.filter(status=status)
@@ -149,15 +211,42 @@ class AdminAutoOrdersView(OpsAPIView):
             )
         merchant = Merchant.objects.filter(public_id__iexact=merchant_id).first()
         # 商品规格（Offer）仍是 UUID，保持原解析。
-        offer = Offer.objects.select_related("sku__spu").filter(
-            public_id=_uuid(payload.get("offer_id"), "商品规格")
-        ).first()
-        try:
-            quantity = int(payload.get("quantity") or 1)
-        except (TypeError, ValueError) as exc:
-            raise StaffApiError(
-                business_code="QUANTITY_INVALID", message="数量必须是正整数。", status_code=400
-            ) from exc
+        # 迭代04 M02：优先读 items（多商品多规格）；旧调用方仍可传
+        # offer_id + quantity，按单条明细处理。
+        raw_items = payload.get("items")
+        resolved_items = []
+        if isinstance(raw_items, list) and raw_items:
+            for index, entry in enumerate(raw_items, start=1):
+                entry = entry if isinstance(entry, dict) else {}
+                item_offer = (
+                    Offer.objects.select_related("sku__spu", "currency")
+                    .filter(public_id=_uuid(entry.get("offer_id"), "商品规格"))
+                    .first()
+                )
+                if item_offer is None:
+                    raise StaffApiError(
+                        business_code="OFFER_NOT_FOUND",
+                        message=f"第 {index} 个明细的商品规格不存在。",
+                        status_code=404,
+                    )
+                resolved_items.append(
+                    {"offer": item_offer, "quantity": entry.get("quantity")}
+                )
+            offer = resolved_items[0]["offer"]
+            quantity = resolved_items[0]["quantity"]
+        else:
+            offer = (
+                Offer.objects.select_related("sku__spu", "currency")
+                .filter(public_id=_uuid(payload.get("offer_id"), "商品规格"))
+                .first()
+            )
+            try:
+                quantity = int(payload.get("quantity") or 1)
+            except (TypeError, ValueError) as exc:
+                raise StaffApiError(
+                    business_code="QUANTITY_INVALID", message="数量必须是正整数。", status_code=400
+                ) from exc
+            resolved_items = [{"offer": offer, "quantity": quantity}]
         trigger_raw = payload.get("trigger_at")
         trigger_at = None
         if trigger_raw:
@@ -183,12 +272,16 @@ class AdminAutoOrdersView(OpsAPIView):
         # （与 place_order 的余额口径一致——BALANCE 仅记录支付方式，另行结算）。
         # 2026-11-29：支付方式随任务提交（非法值由服务层校验并返回 400）。
         payment_method = str(payload.get("payment_method") or "").strip().upper()
+        # 迭代04 M01：收件人两个输入框手填；空值/超长/非法字符由服务层校验。
+        recipient_name = str(payload.get("recipient_name") or "")
+        recipient_address = str(payload.get("recipient_address") or "")
         try:
             task = create_auto_order_task(
                 account=account,
                 merchant=merchant,
-                offer=offer,
-                quantity=quantity,
+                items=resolved_items,
+                recipient_name=recipient_name,
+                recipient_address=recipient_address,
                 trigger_at=trigger_at,
                 created_by=request.staff_account,
                 payment_method=payment_method,
@@ -209,8 +302,16 @@ class AdminAutoOrdersView(OpsAPIView):
             after_state={
                 "buyer": str(account.public_id),
                 "merchant": str(merchant.public_id),
-                "offer": str(offer.public_id),
-                "quantity": quantity,
+                "items": [
+                    {
+                        "offer": str(row["offer"].public_id),
+                        "quantity": row["quantity"],
+                    }
+                    for row in resolved_items
+                    if row.get("offer") is not None
+                ],
+                "recipient_name": task.recipient_name,
+                "recipient_address": task.recipient_address,
                 "payment_method": task.payment_method,
                 "trigger_at": iso(task.trigger_at),
             },

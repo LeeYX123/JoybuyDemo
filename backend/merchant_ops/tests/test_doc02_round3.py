@@ -84,6 +84,40 @@ class AutoOrderBase(TestCase):
             listed_at=timezone.now(),
         )
 
+    def _make_offer(
+        self,
+        *,
+        merchant=None,
+        spu=None,
+        spec=None,
+        signature="extra",
+        title="迭代04 商品",
+        price="20.00",
+        inventory=50,
+    ):
+        """迭代04 M02 测试辅助：同店再建一个 SPU/SKU/Offer（默认独立 SPU）。"""
+
+        if spu is None:
+            spu = Spu.objects.create(status=Spu.Status.ACTIVE)
+            SpuTranslation.objects.create(spu=spu, locale="zh-CN", title=title)
+        sku = Sku.objects.create(
+            spu=spu,
+            specification=spec or {"颜色": "黑"},
+            specification_signature=signature,
+        )
+        return Offer.objects.create(
+            merchant=merchant or self.shop,
+            sku=sku,
+            market=self.market,
+            currency=self.currency,
+            current_price=Decimal(price),
+            list_price=Decimal(price),
+            cost_price=Decimal("8.00"),
+            local_inventory=inventory,
+            status=Offer.Status.ACTIVE,
+            listed_at=timezone.now(),
+        )
+
     def _create(
         self,
         *,
@@ -93,6 +127,9 @@ class AutoOrderBase(TestCase):
         offer=None,
         balance=None,
         payment_method=None,
+        items=None,
+        recipient_name="张三",
+        recipient_address="上海市浦东新区世纪大道 1 号",
     ):
         account = account or self.buyer
         offer = offer or self.offer
@@ -103,10 +140,16 @@ class AutoOrderBase(TestCase):
         payload = {
             "account_id": str(account.public_id),
             "merchant_id": str(self.shop.public_id),
-            "offer_id": str(offer.public_id),
-            "quantity": quantity,
+            "recipient_name": recipient_name,
+            "recipient_address": recipient_address,
             "trigger_at": trigger.isoformat(),
         }
+        # 迭代04 M02：items 优先（多商品多规格）；否则旧单条 offer_id + quantity。
+        if items is not None:
+            payload["items"] = items
+        else:
+            payload["offer_id"] = str(offer.public_id)
+            payload["quantity"] = quantity
         # 2026-11-29：支付方式可选；None = 不传（走服务层默认余额支付）。
         if payment_method is not None:
             payload["payment_method"] = payment_method
@@ -263,6 +306,8 @@ class AutoOrderPaymentMethodTests(AutoOrderBase):
                 account=self.buyer,
                 merchant=self.shop,
                 offer=self.offer,
+                recipient_name="张三",
+                recipient_address="上海市浦东新区世纪大道 1 号",
                 product_title="R3 定时商品",
                 specification={"颜色": "黑"},
                 quantity=1,
@@ -290,6 +335,8 @@ class AutoOrderExecuteTests(AutoOrderBase):
             account=self.buyer,
             merchant=self.shop,
             offer=self.offer,
+            recipient_name="张三",
+            recipient_address="上海市浦东新区世纪大道 1 号",
             product_title="R3 定时商品",
             specification={"颜色": "黑"},
             quantity=2,
@@ -317,6 +364,8 @@ class AutoOrderExecuteTests(AutoOrderBase):
             account=self.buyer,
             merchant=self.shop,
             offer=self.offer,
+            recipient_name="张三",
+            recipient_address="上海市浦东新区世纪大道 1 号",
             quantity=1,
             trigger_at=trigger,
         )
@@ -335,6 +384,8 @@ class AutoOrderExecuteTests(AutoOrderBase):
             account=self.buyer,
             merchant=self.shop,
             offer=self.offer,
+            recipient_name="张三",
+            recipient_address="上海市浦东新区世纪大道 1 号",
             quantity=1,
             trigger_at=trigger,
         )
@@ -355,6 +406,8 @@ class AutoOrderExecuteTests(AutoOrderBase):
             account=self.buyer,
             merchant=self.shop,
             offer=self.offer,
+            recipient_name="张三",
+            recipient_address="上海市浦东新区世纪大道 1 号",
             quantity=1,
             trigger_at=trigger,
         )
@@ -367,7 +420,9 @@ class AutoOrderExecuteTests(AutoOrderBase):
         self.assertIn("支付权限", task.failure_reason)
         self.assertFalse(Order.objects.filter(auto_order_tasks=task).exists())
 
-    def test_task_fails_without_address(self):
+    def test_task_fails_when_recipient_missing(self):
+        # 迭代04 M01：收件人是创建时快照，缺失时失败原因必须识别为
+        # 「收件人为空」，不再回落到买家地址簿。
         trigger = timezone.now() - timedelta(minutes=1)
         task = AutoOrderTask.objects.create(
             account=self.buyer,
@@ -382,13 +437,17 @@ class AutoOrderExecuteTests(AutoOrderBase):
         execute_due_auto_orders()
         task.refresh_from_db()
         self.assertEqual(task.status, AutoOrderTask.Status.FAILED)
+        self.assertIn("收件人为空", task.failure_reason)
         self.assertIn("地址", task.failure_reason)
+        self.assertFalse(Order.objects.filter(auto_order_tasks=task).exists())
 
     def test_cancel_pending_task(self):
         task = AutoOrderTask.objects.create(
             account=self.buyer,
             merchant=self.shop,
             offer=self.offer,
+            recipient_name="张三",
+            recipient_address="上海市浦东新区世纪大道 1 号",
             quantity=1,
             trigger_at=timezone.now() + timedelta(hours=1),
         )
@@ -406,6 +465,8 @@ class AutoOrderExecuteTests(AutoOrderBase):
             account=self.buyer,
             merchant=self.shop,
             offer=self.offer,
+            recipient_name="张三",
+            recipient_address="上海市浦东新区世纪大道 1 号",
             quantity=1,
             trigger_at=timezone.now() + timedelta(hours=1),
         )
@@ -413,6 +474,195 @@ class AutoOrderExecuteTests(AutoOrderBase):
 
         result = execute_due_auto_orders()
         self.assertEqual(result["executed"], 0)
+
+
+class AutoOrderRecipientTests(AutoOrderBase):
+    """迭代04 M01：收件人两个输入框手填，下单快照不写地址簿。"""
+
+    def test_recipient_snapshot_lands_on_order_and_address_book_unchanged(self):
+        before = Address.objects.filter(account=self.buyer).count()
+        response = self._create(
+            trigger_minutes=-0.5,
+            recipient_name="张三",
+            recipient_address="上海市浦东新区世纪大道 1 号",
+        )
+        self.assertEqual(response.status_code, 201, response.content)
+        task = AutoOrderTask.objects.get()
+        self.assertEqual(task.recipient_name, "张三")
+
+        from orders.auto_order_services import execute_due_auto_orders
+
+        execute_due_auto_orders()
+        task.refresh_from_db()
+        self.assertEqual(task.status, AutoOrderTask.Status.EXECUTED)
+        order = Order.objects.get(auto_order_tasks=task)
+        self.assertEqual(order.shipping_address["full_name"], "张三")
+        self.assertEqual(
+            order.shipping_address["line1"], "上海市浦东新区世纪大道 1 号"
+        )
+        # GWT：该买家的地址簿条目数不变（不得写 Address 表）。
+        self.assertEqual(Address.objects.filter(account=self.buyer).count(), before)
+
+    def test_create_rejects_blank_recipient_name(self):
+        response = self._create(recipient_name="   ")
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assertEqual(response.json()["error"]["code"], "RECIPIENT_NAME_REQUIRED")
+        self.assertFalse(AutoOrderTask.objects.exists())
+
+    def test_create_rejects_blank_recipient_address(self):
+        response = self._create(recipient_address="  ")
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assertEqual(response.json()["error"]["code"], "RECIPIENT_ADDRESS_REQUIRED")
+        self.assertFalse(AutoOrderTask.objects.exists())
+
+    def test_detail_payload_echoes_recipient_snapshot(self):
+        self._create(recipient_name="李四", recipient_address="北京市朝阳区建国路 8 号")
+        task = AutoOrderTask.objects.get()
+        task_items = list(task.items.all())
+        self.assertEqual(len(task_items), 1)
+
+        row = self.client.get("/api/v1/admin/auto-orders?status=ALL").json()["items"][0]
+        self.assertEqual(row["recipient_name"], "李四")
+        self.assertEqual(row["recipient_address"], "北京市朝阳区建国路 8 号")
+        self.assertEqual(row["item_count"], 1)
+        self.assertEqual(row["items"][0]["quantity"], 1)
+
+
+class AutoOrderMultiItemTests(AutoOrderBase):
+    """迭代04 M02：多商品多规格、各规格独立数量。"""
+
+    def test_two_items_create_one_order_with_two_lines(self):
+        offer_b = self._make_offer(
+            signature="item-b", spec={"颜色": "白"}, title="商品 B", price="15.00"
+        )
+        response = self._create(
+            trigger_minutes=-0.5,
+            items=[
+                {"offer_id": str(self.offer.public_id), "quantity": 1},
+                {"offer_id": str(offer_b.public_id), "quantity": 2},
+            ],
+        )
+        self.assertEqual(response.status_code, 201, response.content)
+        task = AutoOrderTask.objects.get()
+        self.assertEqual(task.items.count(), 2)
+
+        from orders.auto_order_services import execute_due_auto_orders
+
+        execute_due_auto_orders()
+        task.refresh_from_db()
+        self.assertEqual(task.status, AutoOrderTask.Status.EXECUTED)
+        orders = Order.objects.filter(auto_order_tasks=task)
+        self.assertEqual(orders.count(), 1)
+        order = orders.get()
+        self.assertEqual(order.items.count(), 2)
+        quantities = {item.offer_id: item.quantity for item in order.items.all()}
+        self.assertEqual(quantities, {self.offer.pk: 1, offer_b.pk: 2})
+
+    def test_same_spu_two_specs_resolve_to_each_offer(self):
+        offer_white = self._make_offer(
+            spu=self.spu,
+            spec={"颜色": "白"},
+            signature="same-spu-white",
+            inventory=10,
+        )
+        response = self._create(
+            trigger_minutes=-0.5,
+            items=[
+                {"offer_id": str(self.offer.public_id), "quantity": 1},
+                {"offer_id": str(offer_white.public_id), "quantity": 1},
+            ],
+        )
+        self.assertEqual(response.status_code, 201, response.content)
+
+        from orders.auto_order_services import execute_due_auto_orders
+
+        execute_due_auto_orders()
+        task = AutoOrderTask.objects.get()
+        task.refresh_from_db()
+        self.assertEqual(task.status, AutoOrderTask.Status.EXECUTED)
+        order = Order.objects.get(auto_order_tasks=task)
+        self.assertEqual(
+            {item.offer_id for item in order.items.all()},
+            {self.offer.pk, offer_white.pk},
+        )
+        self.assertEqual(
+            sorted(
+                tuple(sorted(item.specification.items()))
+                for item in task.items.all()
+            ),
+            sorted([(("颜色", "黑"),), (("颜色", "白"),)]),
+        )
+
+    def test_inventory_shortage_blocks_entire_task(self):
+        offer_low = self._make_offer(
+            signature="low-stock", spec={"颜色": "灰"}, title="缺货商品", inventory=1
+        )
+        response = self._create(
+            items=[
+                {"offer_id": str(self.offer.public_id), "quantity": 1},
+                {"offer_id": str(offer_low.public_id), "quantity": 2},
+            ]
+        )
+        self.assertEqual(response.status_code, 400, response.content)
+        error = response.json()["error"]
+        self.assertEqual(error["code"], "OFFER_INVALID")
+        self.assertIn("库存不足", error["message"])
+        self.assertIn("缺货商品", error["message"])
+        self.assertFalse(AutoOrderTask.objects.exists())
+        self.assertFalse(Order.objects.exists())
+
+    def test_cross_merchant_items_rejected(self):
+        other_shop = Merchant.objects.create(
+            slug="r3-shop-b", display_name="R3 店 B", onboarding_status="ACTIVE"
+        )
+        other_offer = self._make_offer(
+            merchant=other_shop, signature="other-shop", title="别家商品"
+        )
+        response = self._create(
+            items=[
+                {"offer_id": str(self.offer.public_id), "quantity": 1},
+                {"offer_id": str(other_offer.public_id), "quantity": 1},
+            ]
+        )
+        self.assertEqual(response.status_code, 400, response.content)
+        error = response.json()["error"]
+        self.assertEqual(error["code"], "MERCHANT_MISMATCH")
+        self.assertEqual(error["message"], "一键下单任务只能包含同一商家的商品")
+        self.assertFalse(AutoOrderTask.objects.exists())
+
+    def test_duplicate_offer_quantities_accumulate(self):
+        response = self._create(
+            items=[
+                {"offer_id": str(self.offer.public_id), "quantity": 1},
+                {"offer_id": str(self.offer.public_id), "quantity": 2},
+            ]
+        )
+        self.assertEqual(response.status_code, 201, response.content)
+        task = AutoOrderTask.objects.get()
+        self.assertEqual(task.items.count(), 1)
+        self.assertEqual(task.items.get().quantity, 3)
+
+    def test_quantity_over_cap_rejected(self):
+        response = self._create(
+            items=[{"offer_id": str(self.offer.public_id), "quantity": 100}]
+        )
+        self.assertEqual(response.status_code, 400, response.content)
+        self.assertEqual(response.json()["error"]["code"], "QUANTITY_INVALID")
+        self.assertFalse(AutoOrderTask.objects.exists())
+
+    def test_payload_shows_item_subtotals_and_task_total(self):
+        offer_b = self._make_offer(signature="total-b", price="15.00")
+        self._create(
+            items=[
+                {"offer_id": str(self.offer.public_id), "quantity": 1},
+                {"offer_id": str(offer_b.public_id), "quantity": 2},
+            ]
+        )
+        row = self.client.get("/api/v1/admin/auto-orders?status=ALL").json()["items"][0]
+        self.assertEqual(row["item_count"], 2)
+        self.assertEqual(row["quantity_total"], 3)
+        self.assertEqual([item["subtotal"] for item in row["items"]], ["20.00", "30.00"])
+        self.assertEqual(row["total"], "50.00")
 
 
 class TimezoneDisplayTests(TestCase):

@@ -34,6 +34,7 @@ def place_order(
     payment_method: str = "",
     offer_public_id: str = "",
     quantity: int = 1,
+    allow_free_address: bool = False,
 ) -> Order:
     """Create a PAID order from a validated cart snapshot and split it into
     per-merchant fulfilment sub-orders.
@@ -95,15 +96,40 @@ def place_order(
 
     # 2026-11-28 用户拍板：余额支付不校验余额、不扣款，只记录支付方式
     # （白名单演示口径：订单用于后台统计，另行结算）。
-    balance_payment = False
 
     if cart_snapshot.get("needs_attention") or not cart_snapshot.get("items"):
         raise OrderError("CART_INVALID", "Your cart needs attention before checkout.")
 
-    address = Address.objects.filter(
-        account=account, public_id=str(address_snapshot.get("public_id") or "")
-    ).first()
-    if address is None or not address.is_serviceable:
+    # 收货地址：带 public_id 时按买家地址簿记录解析（购物端/购物车链路）；
+    # 迭代04 M01：一键下单传的是**自由字典快照**（无 public_id），只有调用方
+    # 显式传 ``allow_free_address=True`` 才接受（不读取也不写入 Address 表）。
+    # 买家下单接口不传该开关，无 public_id 仍按 ADDRESS_UNSUPPORTED 拒绝，
+    # 防止买家端用自由地址绕过地址簿（2026-11-29 主 agent 抽查回归修复）。
+    address_snapshot = address_snapshot or {}
+    public_id = str(address_snapshot.get("public_id") or "")
+    if public_id:
+        address = Address.objects.filter(account=account, public_id=public_id).first()
+        if address is None or not address.is_serviceable:
+            raise OrderError("ADDRESS_UNSUPPORTED", "We do not deliver to this address.")
+        shipping_address = address.as_snapshot()
+        recipient_region = address.country_code
+    elif allow_free_address:
+        shipping_address = {
+            "full_name": str(address_snapshot.get("full_name") or "").strip(),
+            "phone": str(address_snapshot.get("phone") or "").strip(),
+            "line1": str(address_snapshot.get("line1") or "").strip(),
+            "line2": str(address_snapshot.get("line2") or "").strip(),
+            "city": str(address_snapshot.get("city") or "").strip(),
+            "county": str(address_snapshot.get("county") or "").strip(),
+            "postcode": str(address_snapshot.get("postcode") or "").strip(),
+            "country_code": (
+                str(address_snapshot.get("country_code") or "").strip().upper() or "GB"
+            )[:2],
+        }
+        if not shipping_address["full_name"] or not shipping_address["line1"]:
+            raise OrderError("ADDRESS_UNSUPPORTED", "We do not deliver to this address.")
+        recipient_region = shipping_address["country_code"]
+    else:
         raise OrderError("ADDRESS_UNSUPPORTED", "We do not deliver to this address.")
 
     item_specs = []
@@ -144,7 +170,7 @@ def place_order(
             items_subtotal=subtotal,
             shipping_cost=Decimal(shipping_cost),
             total=subtotal + Decimal(shipping_cost),
-            shipping_address=address.as_snapshot(),
+            shipping_address=shipping_address,
             payment_expires_at=timezone.now() + timedelta(minutes=PAYMENT_WINDOW_MINUTES),
             status=Order.Status.PAID if paid_now else Order.Status.PENDING_PAYMENT,
             payment_method=payment_method,
@@ -173,7 +199,7 @@ def place_order(
                     items_total=Decimal("0"),
                     cost_total=Decimal("0"),
                     payment_method=payment_method,
-                    recipient_region=address.country_code,
+                    recipient_region=recipient_region,
                 )
                 merchant_orders[offer.merchant_id] = merchant_order
             quantity = entry["quantity"]

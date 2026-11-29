@@ -134,6 +134,24 @@ class OrderPlacementTests(CheckoutOrderTestBase):
             address_snapshot={"public_id": str(self.address.public_id)},
         )
 
+    def test_buyer_free_form_address_without_public_id_is_rejected(self):
+        # 迭代04 M01 回归（2026-11-29 主 agent 抽查）：自由字典地址快照只对
+        # 一键下单显式开关开放；买家下单接口不带 public_id 仍必须被地址簿校验拦下。
+        self.add_to_cart()
+        response = self.client.post(
+            reverse("orders"),
+            data=json.dumps(
+                {
+                    "address": {"full_name": "Free Form", "line1": "1 Free Street"},
+                    "payment_method": "BALANCE",
+                }
+            ),
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 404, response.content)
+        self.assertEqual(response.json()["error"]["code"], "ADDRESS_UNSUPPORTED")
+        self.assertFalse(Order.objects.exists())
+
     def test_order_creation_decrements_inventory_with_ledger(self):
         order = self.place(quantity=2)
         self.assertEqual(order.status, Order.Status.PENDING_PAYMENT)
