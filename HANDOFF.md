@@ -2,6 +2,79 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+## 0pk. 商家端商品品类错配：根因 + 映射规则加固 + 存量修复（2026-11-29，✅ dev 已修复，未部署）
+
+### 任务与根因（一句话）
+用户看到「电子产品 › 维生素&补充剂」这类不可能组合；根因是 **2026-11-27 的 `/c/tablets`、`/c/mobile-phones` 错归修复只改了 `Spu.local_category` + 重建搜索文档，没有同步 `Spu.merchant_category`**，而导入侧历来「只填空、绝不覆盖」、管理端只改本地类目也不重算，于是一批商品的商家端父品类停留在旧类目推导值。
+
+- 样例 `dd3da373-65b5-438a-831b-56f83c8e6875`（Swanson Water Balance，dev）：
+  - `local_category=nutrition-supplements`（根 `health-wellness`）✅；
+  - `product_category=Nutrition`（父 Health Wellness）✅；
+  - 原始 `merchant_category=ELECTRONICS` ❌（首导时源菜单 `l2:1418`「平板电脑」误映射到 `tablets` → ELECTRONICS；11-27 批量改类目后未重算）。
+- 链路证据：`catalog/product_services.py::merchant_category_from_local`（只取一层父级）、`get_or_create_spu_from_source`（仅 `merchant_category` 为空时补）、`merchant_ops/views_catalog.py::AdminProductPoolDetailView.patch`（只改 `local_category` 不重算）、`var/category_fix_phones_20261127/report.md`（85 SPU 只改 local_category）。
+- 商家端渲染证据（浏览器复现，店铺「电子星星」）：`/merchant/catalog/products` item 的 `merchant_category_label` 就是卡片/详情弹窗上的「Category」；payload `category`（local）只作为子品类/兜底。修复前卡片 `Electronics · SKU 00001`，修复后 `Health & Wellness · SKU 00001`。
+
+### 全量交叉表（修复前，dev 23,307 SPU）
+`merchant_category × local_category 根域` 明显错配 **383** 条；另有 **196** 条 `merchant_category` 为空但本地类目可推导。主要错配方向：
+
+| 旧值 → 应有值 | 数量 | 代表商品 |
+|---|---:|---|
+| BABY → OUTDOOR | 76 | 自行车头盔/口罩 |
+| PET → HEALTH | 66 | Canesten/NOW Foods 保健品 |
+| ELECTRONICS → HEALTH | 31 | Vitabiotics/Solgar/Centrum 维生素 |
+| BABY → PET | 26 | PawHut 宠物安全门 |
+| GAMES → COMPUTER | 21 | 鼠标垫、外设 |
+| APPAREL → ELECTRONICS | 20 | ULANZI/UGREEN/手机壳膜 |
+| COMPUTER → ELECTRONICS | 19 | 手机自拍监视屏 |
+| PET → BEAUTY | 19 | 美容仪/生发帽/护肤 |
+| HOME → SMALL_APPLIANCE | 13 | 空气炸锅/电压力锅 |
+| HOME → BEAUTY | 10 | 洁面/卸妆 |
+| ELECTRONICS → HOME | 10 | 清洁湿巾/洗涤片 |
+| 其余（≤9/组） | 亦为同类过期快照 | — |
+
+无法自动判定（只进清单，未改）：
+- `root-unmapped` **4,227**：本地根 `world-foods`（HIDDEN 食品旧根）在 12 个商家端品类里没有对应，现状 `HOME`，需运营拍板（本轮**不动**）；
+- `no-local-category` **409**：无本地类目，无法推导；
+- `activity-no-local-category` **159**：活动商品设计上无本地类目，无需动作。
+
+### 修复方式
+**规则（防复发，单点定义）**：`catalog.models.LOCAL_PARENT_MERCHANT_CATEGORY` 仍是唯一根域映射；`catalog.product_services.merchant_category_from_local()` 改为沿 `parent` 整链找到根域再查表（带环保护），未映射根域返回空串、绝不落到第一个枚举。
+1. `catalog/product_services.py`：
+   - `get_or_create_spu_from_source` 重导分支：本地类目**本轮刚补上**时按根域重算 `merchant_category`（旧值视为过期快照）；本地类目未变且已有值仍保留（尊重人工）；
+   - 建档分支：`local_category` 与重导分支同口径使用 `product_category.local_category` 兜底，再推导 `merchant_category`。
+2. `merchant_ops/views_catalog.py`：管理端新增/编辑商品时按本地类目根域校验；显式传入的 `merchant_category` 与根域冲突 → **400 `MERCHANT_CATEGORY_MISMATCH`**；只改本地类目时自动重算（根域未映射则置空=未分类）。
+3. `catalog/management/commands/assign_merchant_categories.py`：**删除关键词匹配**（历史会误判 tablets/care 等），改为根域显式映射；`--all` 也不会清空未映射根域的人工值。
+4. 批量改类目的落库入口一并加固：`seed_standard_categories --assign-demo-products`、`load_bestseller_demo`、`content/load_uk_bestsellers_demo` 改 `local_category` 时同步重算 `merchant_category`。
+5. **搜索文档不需要重建**：`ProductSearchDocument` 没有 `merchant_category` 字段（已核对 model 字段），商城类目/搜索只吃 `local_category`。
+
+**存量修复（已完成 dev 写库）**：`backend/var/category_fix_20261129/fix_merchant_category.py`
+- DRY_RUN（默认）→ 备份 → 500/批事务 → 批内复核。
+- **apply 结果：`updated=579`（383 错配 + 196 补空），`failed=[]`，`remaining_old_values=0`。**
+- 产物：`backup_before.json`（579 行）、`affected_before.csv`、`auto_fix_plan.csv`、`manual_review.csv`（4,795 行，带 reason）、`plan_summary.json`、`apply_result.json`、`crosstab_after.json`、`verification.json`、`rollback_merchant_category.py`。
+- 回滚：`cd backend && ../.venv/Scripts/python.exe -I var/category_fix_20261129/rollback_merchant_category.py --apply`（默认 DRY_RUN；条件更新，只还原仍是本批写入值的行）。
+
+### 验证（按验证纪律仅做针对性验证）
+| 项 | 结果 |
+|---|---|
+| 样例 API | `GET /api/v1/merchant/catalog/products?q=dd3da373…`：`mc=HEALTH`、`merchant_category_label=健康与保健`、`category.name_zh=维生素 & 补充剂` |
+| 商家端 UI（桌面 1280，店铺「电子星星」） | 卡片 `Health & Wellness · SKU 00001`；详情弹窗 `Category Health & Wellness`；截图 `var/category_fix_20261129/merchant_detail_after.png` |
+| 抽样 ≥10（实际 15，覆盖 14 个迁移方向） | 15/15 `merchant_category`/label 与本地根域一致（空气炸锅→小家电、PS5→游戏、摩托车护具→户外、宠物门→宠物、轮椅安全带→健康、淋浴椅→家居、袜子→服装、导航仪→计算机等） |
+| 商家端 11 类目筛选计数 | API total 与 DB `Spu.status=ACTIVE` 计数 **11/11 完全一致**（如 HEALTH 1,175、ELECTRONICS 1,735、HOME 2,656） |
+| 全局交叉表复算 | `auto_mismatches_remaining=0`，`backup_rows_not_at_new_value=0`（`verify_after.py` exit 0） |
+| 商城端 | `GET /api/v1/search?q=Swanson Water Balance` 仍命中且 `category_slug=nutrition-supplements`；PDP `/p/dd3da373…` **200** |
+| 单测 | `catalog.tests.test_standard_categories + test_bestseller_demo + crawler_control.tests.test_crawler_product_category` → **42/42 OK**；新增 admin 品类一致性/重算用例 → **17/17 OK**（sqlite+locmem） |
+| `manage.py check` / `makemigrations --check` | 0 issue / **No changes detected**（零迁移） |
+| ruff | 本次改动文件全过；`test_crawler_product_category.py` 的 import-order 报错为 **HEAD 既有**（已对比 HEAD 相同），未顺带改 |
+
+### 坑 / 注意事项（新会话必读）
+1. **任何批量改 `Spu.local_category` 的动作，必须同步重算 `Spu.merchant_category`**（或事后跑 `assign_merchant_categories --all --dry-run` 核对）。11-27 的错配就是只改 local 造成的；不要再复制该脚本口径。
+2. **`world-foods` 没有商家端品类对应**：不要为了方便把它映射到 HOME；4,227 行仍在 `manual_review.csv`，等业务拍板。
+3. `merchant_category` **不进** `ProductSearchDocument`，修它不需要重建搜索文档；但商家端筛选/卡片直接读它，必须核对筛选计数。
+4. sqlite 测试库没有 MySQL 的 `JSON_LENGTH`：`merchant_ops.tests.test_admin_commerce.ProductPoolApiTests` 中 2 个列表用例（`test_category_filter_includes_child_categories`、`test_create_and_list_product`）在 sqlite 下会报 `no such function: JSON_LENGTH`，是既有环境限制，与本批无关；本批新增用例已全部通过。
+5. 并行会话在途：`backend/merchant_ops/views_catalog.py`、`views_merchant_catalog.py`、`test_merchant_modules.py`、`HANDOFF.md` 在工作区/暂存区有其它会话的改动（index 里甚至有对 e60e840 的整段回退）。本次提交必须用**独立 `GIT_INDEX_FILE` + 路径限定**，只提交本批文件；`backend/catalog/models.py` 只保留了并行 i18n 的 `name_ja/ko/de/fr/nl`，**本批没有修改它**。
+6. 本批**未部署**；产线存量错配需在统一部署时执行 `fix_merchant_category.py --apply`（先 DRY_RUN，再备份/分批）。
+
+
 ## 0pj. 商家端【商品上架中心】商品卡显示真实商品图（2026-11-29，✅ 完成，未部署）
 
 **任务**：商家端商品卡原为静态稿 `art()` 的 8 款内联 SVG（headphones/watch/…，与真实商品无关），要求改显示商品真实图；无图回退原 SVG，桌面 + 手机 390 都不破版。

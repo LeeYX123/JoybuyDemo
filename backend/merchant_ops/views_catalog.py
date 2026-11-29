@@ -27,6 +27,7 @@ from catalog.models import (
     SpuTranslation,
     SpuVideo,
 )
+from catalog.product_services import merchant_category_from_local
 from media.models import MediaUsage, MediaVariant
 from media.storage import media_url
 from merchant_ops.api_utils import (
@@ -427,7 +428,9 @@ class AdminProductPoolView(OpsAPIView):
             )
         images, specs = _validated_media_payload(payload)
         category = _resolve_category(payload.get("category"))
-        merchant_category = _validated_merchant_category(payload.get("merchant_category"))
+        merchant_category = _consistent_merchant_category(
+            category, _validated_merchant_category(payload.get("merchant_category"))
+        )
 
         spu = Spu.objects.create(
             local_category=category,
@@ -586,7 +589,15 @@ class AdminProductPoolDetailView(OpsAPIView):
         if "category" in payload:
             spu.local_category = _resolve_category(payload.get("category"))
         if "merchant_category" in payload:
-            spu.merchant_category = _validated_merchant_category(payload.get("merchant_category"))
+            spu.merchant_category = _consistent_merchant_category(
+                spu.local_category,
+                _validated_merchant_category(payload.get("merchant_category")),
+            )
+        elif "category" in payload:
+            # 只改本地类目时同步重算商家端品类，避免留下「按旧类目推导」的过期值
+            # （2026-11-29 商家端商品品类错配的根因）。根域无映射时置空 = 未分类，
+            # 不用旧的父品类继续误导。
+            spu.merchant_category = merchant_category_from_local(spu.local_category)
         if "description" in payload:
             spu.description = (payload.get("description") or "").strip()
         if "activity" in payload:
@@ -988,6 +999,25 @@ def _validated_merchant_category(value) -> str:
             status_code=400,
         )
     return raw
+
+
+def _consistent_merchant_category(category: LocalCategory | None, provided: str) -> str:
+    """商家端品类必须等于本地类目根域的显式映射（2026-11-29）。
+
+    根域有映射时以映射为准并校验人工传入值；根域没有映射（如历史食品根
+    ``world-foods``）时保留人工值，不臆测兜底。
+    """
+
+    expected = merchant_category_from_local(category)
+    if expected:
+        if provided and provided != expected:
+            raise StaffApiError(
+                business_code="MERCHANT_CATEGORY_MISMATCH",
+                message="商家端品类必须与所选本地类目的根类目一致。",
+                status_code=400,
+            )
+        return expected
+    return provided
 
 
 def _refresh_search_documents(spu) -> None:
