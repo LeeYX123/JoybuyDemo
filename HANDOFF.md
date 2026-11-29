@@ -944,6 +944,24 @@ prettier（admin-web 4 文件 + merchant lib）全过。
 - 产物 `var/new_nodes_20261127/`（`migrate.py`、`plan.json`、`backup_before.json`、`rollback.py`、`report`/logs）。回滚：`PYTHONIOENCODING=utf-8 ./.venv/Scripts/python.exe var/new_nodes_20261127/rollback.py --apply`（先迁回商品再删节点，删前校验无引用）。
 - 坑：`json.dump` 不能序列化 `UUID`（`Spu.public_id`），首跑在写备份时抛错但事务已干净回滚（自增跳号 → 实际 id 240/241）；脚本里已改 `str(public_id)`，勿回退。
 
+## 0d1l. 商家禁止自行下架 + 管理端列表显示 SKU 规格（2026-11-29，✅ 已提交 fc1914d / 7a792d7 并推送）
+
+### 1. 商家端不允许自行下架（用户口径：只能找系统客服）
+- `POST /api/v1/merchant/listings/unpublish` **固定拒绝**：403 `UNLIST_VIA_SUPPORT`「下架商品需联系平台客服处理。」（权限校验仍先于拒绝）；原批量下架逻辑整块移除。
+- merchant folio：删卡片「下架商品」、详情「下架该商品」、`unlistProduct`/`confirmShopUnpublish` 与弹层；详情加「如需下架商品，请联系平台客服。」；**整套上架保留**。
+- 管理端 `unpublish`/`remove` 才是实际下架通道（新增对照用例）。实测：商家调接口 403 且该店 19 条 ACTIVE Offer 不变；admin 下架 200。
+- 证据 `backend/var/merchant_unlist_block_20261129/`。
+
+### 2. 管理端商家商品列表显示 SKU 规格（避免「7 行像重复上架」）
+- 事实：电子星星对 iPad Air 确有 **7 条 ACTIVE Offer = 7 个 SKU**，不是重复上架；问题只是列表没回规格。
+- 后端 `AdminMerchantListingsView`：每行新增 `sku{id, specification, label}` 与顶层 `spec_label`；`label` 形如 `Type: Wi-Fi · Colour: Starlight · Series: 11 inch · Storage: 128GB`（空值跳过、>120 截断）；`list_fields` 增加 `sku__public_id` / `sku__specification`，**查询数 6→6 不变**（勿删这两列）。
+- admin-web：商品名下方小字显示规格 + 页面说明「同一商品的不同规格各自是一条记录」；详情抽屉加规格项与本行规格表；下架弹窗文案「只影响这家店的这一个规格」。
+- 实测 7 条 label 两两不同、其它字段与改前逐字节一致；单条下架/还原正常（还原后该 offer `updated_at` 变化导致排序前移，属预期）。截图 `var/spec_label_20261129/`。
+
+### 环境坑（新增）
+- **:8000 曾同时有两个 runserver**（一个从仓库根、一个从 backend 起）→ 重启前先 `netstat -ano | grep :8000` 全停干净，只起一个 `--noreload`。
+- sqlite 下 `ProductPoolApiTests` 的 3 个用例会因 `JSON_LENGTH` 不支持报错（`views_catalog._detail_summaries`），属既有环境限制，同用例 MySQL 全过。
+
 ## 0d1k. 商家商品管理按 SPU 一行 + 存量规格补全（2026-11-29，✅ 已提交 b4b207d 并推送）
 
 ### 1. 商家商品管理：每个商品一行
