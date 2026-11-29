@@ -346,7 +346,9 @@ class ProductPoolApiTests(CommerceTestBase):
         self.assertEqual(second.status_code, 200)
         offer.refresh_from_db()
         self.assertEqual(offer.status, Offer.Status.INACTIVE)
-        self.assertTrue(offer.removed_by_platform)
+        # 2026-11-29 C4：管理端商家商品管理的下架是**商家侧下架**（可被整批上架
+        # 恢复）；平台下架只由商品池动作产生（removed_by_platform=True）。
+        self.assertFalse(offer.removed_by_platform)
 
     def test_admin_can_still_unlist_after_merchant_self_unpublish_removed(self):
         """对照：商家端已不能自助下架，平台管理端对同一条报价仍可下架。"""
@@ -361,7 +363,7 @@ class ProductPoolApiTests(CommerceTestBase):
         self.assertEqual(response.json()["listing"]["status"], "REMOVED")
         offer.refresh_from_db()
         self.assertEqual(offer.status, Offer.Status.INACTIVE)
-        self.assertTrue(offer.removed_by_platform)
+        self.assertFalse(offer.removed_by_platform)
         self.assertIsNotNone(offer.removed_at)
 
     def test_category_filter_includes_child_categories(self):

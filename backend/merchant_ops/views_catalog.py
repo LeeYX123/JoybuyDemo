@@ -1501,7 +1501,10 @@ class AdminMerchantListingActionsView(OpsAPIView):
         before = {"status": "LISTED"}
         offer.status = Offer.Status.INACTIVE
         offer.removed_at = timezone.now()
-        offer.removed_by_platform = True
+        # 与整批 unlist 同一语义：管理端「商家商品管理」的下架是**商家侧下架**
+        # （removed_by_platform=False），可由同一入口的整批【上架】恢复。
+        # 商品池（整品/规格级）的**平台下架**才置 True，两者互不干扰。
+        offer.removed_by_platform = False
         offer.save(update_fields=["status", "removed_at", "removed_by_platform", "updated_at"])
         # 迭代02：单商家下架后购物端该商家此商品不再展示——即时刷新搜索文档。
         from catalog.search_services import refresh_spu_search_documents
@@ -1586,13 +1589,17 @@ class AdminMerchantListingActionsView(OpsAPIView):
                 }
             )
 
-        # action == "unlist"：该商家该 SPU 的全部在售 Offer 平台下架。
+        # action == "unlist"：该商家该 SPU 的全部在售 Offer 一起下架。
+        # Q4 用户口径：整批下架 = **商家侧下架**（记录保留、状态标记），不是平台
+        # 下架；因此 ``removed_by_platform=False``。否则同一入口的【上架】会把它
+        # 当成「商家不能复活的平台下架」跳过，造成「整批下架后上架不回来」(C4)。
+        # 平台下架只由商品池（整品/规格级）负责，两套语义互不混淆。
         now = timezone.now()
         removed = Offer.objects.filter(
             merchant=merchant, sku__spu=spu, status=Offer.Status.ACTIVE
         ).update(
             status=Offer.Status.INACTIVE,
-            removed_by_platform=True,
+            removed_by_platform=False,
             removed_at=now,
             updated_at=now,
         )

@@ -426,6 +426,17 @@ class AdminMerchantListingSpuTests(AdminSessionMixin, MultiSkuDataMixin, TestCas
             ).count(),
             0,
         )
+        # Q4/C4：整批下架 = 商家侧下架（removed_by_platform=False，记录保留）；
+        # 只有商品池下架的那条（sku0）仍是平台下架 True。
+        self.assertEqual(
+            Offer.objects.filter(
+                merchant=self.merchant,
+                sku__spu=spu,
+                status=Offer.Status.INACTIVE,
+                removed_by_platform=False,
+            ).count(),
+            2,
+        )
         self.assertEqual(
             Offer.objects.filter(
                 merchant=self.merchant,
@@ -433,12 +444,156 @@ class AdminMerchantListingSpuTests(AdminSessionMixin, MultiSkuDataMixin, TestCas
                 status=Offer.Status.INACTIVE,
                 removed_by_platform=True,
             ).count(),
-            3,
+            1,
         )
         other_offer.refresh_from_db()
         self.assertEqual(other_offer.status, Offer.Status.ACTIVE)
         self.assertTrue(AuditLog.objects.filter(action="LISTING_BATCH_REMOVED").exists())
         self.assertTrue(AuditLog.objects.filter(action="LISTING_BATCH_LISTED").exists())
+
+    def test_batch_unlist_then_list_restores_all_offers_and_keeps_prices(self):
+        """C4：整批下架（商家侧）→ 整批上架必须全部复活，价格/成本不被覆盖。"""
+        spu, skus = self.make_spu(price="20.00", sku_count=3)
+        first = self.post_json(
+            f"/api/v1/admin/merchant-listings/{spu.public_id}/actions",
+            {"action": "list", "merchant_id": str(self.merchant.public_id)},
+        )
+        self.assertEqual(first.status_code, 200, first.content)
+        self.assertEqual(first.json()["listed"], 3)
+        offers = list(
+            Offer.objects.filter(merchant=self.merchant, sku__spu=spu).order_by("sku__pk")
+        )
+        # 模拟历史成交价 / 自定义成本：恢复后必须原样保留。
+        Offer.objects.filter(pk=offers[0].pk).update(
+            current_price=Decimal("15.00"),
+            list_price=Decimal("18.00"),
+            cost_price=Decimal("12.00"),
+        )
+        before = {
+            offer.pk: (offer.current_price, offer.list_price, offer.cost_price)
+            for offer in Offer.objects.filter(merchant=self.merchant, sku__spu=spu).order_by(
+                "sku__pk"
+            )
+        }
+
+        unlisted = self.post_json(
+            f"/api/v1/admin/merchant-listings/{spu.public_id}/actions",
+            {"action": "unlist", "merchant_id": str(self.merchant.public_id)},
+        )
+        self.assertEqual(unlisted.status_code, 200, unlisted.content)
+        self.assertEqual(unlisted.json()["removed_offers"], 3)
+        removed = list(
+            Offer.objects.filter(merchant=self.merchant, sku__spu=spu).order_by("sku__pk")
+        )
+        self.assertEqual({offer.status for offer in removed}, {Offer.Status.INACTIVE})
+        self.assertEqual({offer.removed_by_platform for offer in removed}, {False})
+        self.assertTrue(all(offer.removed_at for offer in removed))
+
+        # 聚合：全部为商家侧下架 → REMOVED + variants UNLISTED（不是 PLATFORM_REMOVED）。
+        row = self.client.get(
+            f"/api/v1/admin/merchant-listings?group=spu&merchant={self.merchant.public_id}"
+        ).json()["items"][0]
+        self.assertEqual(row["status"], "REMOVED")
+        self.assertEqual(row["listed_spec_count"], 0)
+        self.assertEqual({variant["status"] for variant in row["variants"]}, {"UNLISTED"})
+        self.assertEqual({variant["removed_by_platform"] for variant in row["variants"]}, {False})
+
+        listed = self.post_json(
+            f"/api/v1/admin/merchant-listings/{spu.public_id}/actions",
+            {"action": "list", "merchant_id": str(self.merchant.public_id)},
+        )
+        self.assertEqual(listed.status_code, 200, listed.content)
+        self.assertEqual(listed.json()["listed"], 3)  # C4：全部复活
+        self.assertEqual(listed.json()["skipped"], [])
+        after = {
+            offer.pk: (offer.current_price, offer.list_price, offer.cost_price)
+            for offer in Offer.objects.filter(merchant=self.merchant, sku__spu=spu).order_by(
+                "sku__pk"
+            )
+        }
+        self.assertEqual(after, before)  # 价格/成本未被覆盖
+        self.assertEqual(
+            Offer.objects.filter(
+                merchant=self.merchant, sku__spu=spu, status=Offer.Status.ACTIVE
+            ).count(),
+            3,
+        )
+        row = self.client.get(
+            f"/api/v1/admin/merchant-listings?group=spu&merchant={self.merchant.public_id}"
+        ).json()["items"][0]
+        self.assertEqual(row["status"], "LISTED")
+        self.assertEqual({variant["status"] for variant in row["variants"]}, {"LISTED"})
+
+    def test_pool_sku_removal_is_not_revived_by_admin_batch_list(self):
+        """隔离：商品池规格级下架（removed_by_platform=True）不能被管理端整批上架复活。"""
+        spu, skus = self.make_spu(sku_count=2)
+        self.make_offer(spu, sku=skus[0], merchant=self.merchant)
+        self.make_offer(spu, sku=skus[1], merchant=self.merchant)
+        pool_remove = self.post_json(
+            f"/api/v1/admin/skus/{skus[1].public_id}/actions", {"action": "unpublish"}
+        )
+        self.assertEqual(pool_remove.status_code, 200, pool_remove.content)
+        blocked = Offer.objects.get(merchant=self.merchant, sku=skus[1])
+        self.assertEqual(blocked.status, Offer.Status.INACTIVE)
+        self.assertTrue(blocked.removed_by_platform)
+
+        unlist = self.post_json(
+            f"/api/v1/admin/merchant-listings/{spu.public_id}/actions",
+            {"action": "unlist", "merchant_id": str(self.merchant.public_id)},
+        )
+        self.assertEqual(unlist.status_code, 200, unlist.content)
+        # 整批下架只命中还在售的 sku0，平台下架的 sku1 不受影响。
+        self.assertEqual(unlist.json()["removed_offers"], 1)
+        still_blocked = Offer.objects.get(merchant=self.merchant, sku=skus[1])
+        self.assertEqual(still_blocked.status, Offer.Status.INACTIVE)
+        self.assertTrue(still_blocked.removed_by_platform)
+
+        listed = self.post_json(
+            f"/api/v1/admin/merchant-listings/{spu.public_id}/actions",
+            {"action": "list", "merchant_id": str(self.merchant.public_id)},
+        )
+        self.assertEqual(listed.status_code, 200, listed.content)
+        body = listed.json()
+        self.assertEqual(body["listed"], 1)  # 只复活商家侧下架的 sku0
+        self.assertEqual(
+            body["skipped"],
+            [{"sku_id": str(skus[1].public_id), "reason": "REMOVED_BY_PLATFORM"}],
+        )
+        blocked.refresh_from_db()
+        self.assertEqual(blocked.status, Offer.Status.INACTIVE)
+        self.assertTrue(blocked.removed_by_platform)
+        row = self.client.get(
+            f"/api/v1/admin/merchant-listings?group=spu&merchant={self.merchant.public_id}"
+        ).json()["items"][0]
+        statuses = {variant["sku_id"]: variant["status"] for variant in row["variants"]}
+        self.assertEqual(statuses[str(skus[0].public_id)], "LISTED")
+        self.assertEqual(statuses[str(skus[1].public_id)], "PLATFORM_REMOVED")
+        self.assertEqual(row["status"], "PARTIAL")
+
+    def test_single_remove_is_merchant_side_and_batch_list_restores_it(self):
+        """旧单条下架同入口语义：商家侧下架，可被整批上架恢复。"""
+        spu, skus = self.make_spu(sku_count=2)
+        first = self.make_offer(spu, sku=skus[0], merchant=self.merchant)
+        self.make_offer(spu, sku=skus[1], merchant=self.merchant)
+        removed = self.post_json(
+            f"/api/v1/admin/merchant-listings/{first.public_id}/actions",
+            {"action": "remove"},
+        )
+        self.assertEqual(removed.status_code, 200, removed.content)
+        first.refresh_from_db()
+        self.assertEqual(first.status, Offer.Status.INACTIVE)
+        self.assertFalse(first.removed_by_platform)
+        self.assertIsNotNone(first.removed_at)
+
+        listed = self.post_json(
+            f"/api/v1/admin/merchant-listings/{spu.public_id}/actions",
+            {"action": "list", "merchant_id": str(self.merchant.public_id)},
+        )
+        self.assertEqual(listed.status_code, 200, listed.content)
+        first.refresh_from_db()
+        self.assertEqual(first.status, Offer.Status.ACTIVE)
+        self.assertIsNone(first.removed_at)
+        self.assertFalse(first.removed_by_platform)
 
     def test_batch_actions_require_merchant_and_existing_product(self):
         spu, _skus = self.make_spu(sku_count=1)

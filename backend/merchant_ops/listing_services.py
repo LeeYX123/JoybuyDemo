@@ -125,26 +125,25 @@ def list_spu_for_merchant(merchant, spu, *, request=None, actor=None, market=Non
                 skipped.append({"sku_id": str(sku.public_id), "reason": "ALREADY_LISTED"})
                 continue
             if existing is not None:
-                # 商家自己下架后再上架：复用原关系，保留历史流水，不新建一行。
+                # 商家侧下架后再上架（历史自助下架 / 管理端整批下架）：复用原关系，
+                # 保留历史流水，不新建一行。**成交价与成本价沿用原快照**：恢复
+                # 上架不应改写已成交价/自定义价（C4 验收：「价格/成本未被覆盖」）。
+                # 只有成本价为空的历史行才补算一次，避免订单利润算不出成本。
                 existing.status = Offer.Status.ACTIVE
                 existing.removed_at = None
                 existing.removed_by_platform = False
                 existing.listed_at = timezone.now()
-                existing.cost_price = listing_cost
-                existing.current_price = spu.retail_price
-                existing.list_price = spu.retail_price
-                existing.save(
-                    update_fields=[
-                        "status",
-                        "removed_at",
-                        "removed_by_platform",
-                        "listed_at",
-                        "cost_price",
-                        "current_price",
-                        "list_price",
-                        "updated_at",
-                    ]
-                )
+                update_fields = [
+                    "status",
+                    "removed_at",
+                    "removed_by_platform",
+                    "listed_at",
+                    "updated_at",
+                ]
+                if existing.cost_price is None:
+                    existing.cost_price = listing_cost
+                    update_fields.append("cost_price")
+                existing.save(update_fields=update_fields)
                 offer = existing
             else:
                 offer = Offer.objects.create(
