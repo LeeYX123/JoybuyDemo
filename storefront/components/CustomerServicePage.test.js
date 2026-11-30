@@ -101,17 +101,19 @@ describe('CustomerServicePage', () => {
     ])
   })
 
-  it('keeps only the Returns & Refunds chip in the browse list (both pages)', () => {
+  it('keeps only the Returns & Refunds chip in the browse list (payment page)', () => {
     const pay = mountPage('payment-and-invoice')
     expect(pay.find('.cs-page__browse-title').text()).toBe('Browse by categories')
     const payChips = pay.findAll('.cs-page__chip')
     expect(payChips.map((chip) => chip.text())).toEqual(['Returns & Refunds'])
     expect(pay.find('a.cs-page__chip').attributes('href')).toBe('/pages/returns-and-refunds')
+  })
 
+  it('removes the whole browse block on the returns page (文档 05 C2-05)', () => {
     const returns = mountPage('returns-and-refunds')
-    const retChips = returns.findAll('.cs-page__chip')
-    expect(retChips.map((chip) => chip.text())).toEqual(['Returns & Refunds'])
-    expect(returns.find('a.cs-page__chip').attributes('href')).toBe('/pages/returns-and-refunds')
+    expect(returns.find('.cs-page__browse').exists()).toBe(false)
+    expect(returns.find('.cs-page__browse-title').exists()).toBe(false)
+    expect(returns.findAll('.cs-page__chip')).toHaveLength(0)
   })
 
   it('hides the 24/7 right rail on both customer-service pages (文档 04 C11)', () => {

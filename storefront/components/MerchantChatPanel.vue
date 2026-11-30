@@ -9,8 +9,19 @@
 // 闭环、打开时锁 body 滚动、关闭后把焦点还给触发按钮。
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
+import { useChatUpload } from '../composables/useChatUpload'
 import { useLocale } from '../composables/useLocale'
+import { messageImageUrls } from '../utils/chatMedia'
+import { filterClearedMessages, readClearedAt, writeClearedAt } from '../utils/chatSession'
 import { noAutofill } from '../utils/noAutofill'
+
+import ImageLightbox from './chat/ImageLightbox.vue'
+
+// 迭代文档05 本轮改动（2026-12-01）：
+//   · C2-06/X2-06 买家会话支持发图（此前只有客服会话能发）：添加图片 / 拖拽 /
+//     粘贴截图，校验与进度与平台客服完全同一套（composables/useChatUpload）。
+//   · C2-11 商家会话**永不按时间自动清理**；新增【更多 → 清除】（二次确认），
+//     语义=仅清除消费者侧显示（软隐藏），商家端与售后取证不受影响。
 
 const props = defineProps({
   open: { type: Boolean, default: false },
@@ -39,6 +50,55 @@ const sending = ref(false)
 const composeError = ref('')
 const draft = ref('')
 
+// C2-06 图片附件（与平台客服同一套 composable）。
+const upload = useChatUpload()
+const { attachments, notice: uploadNotice, readyUrls, canAddMore } = upload
+const fileInputEl = ref(null)
+
+// X2-02 图片查看器。
+const lightboxOpen = ref(false)
+const lightboxImages = ref([])
+const lightboxIndex = ref(0)
+
+function openImages(urls, index = 0) {
+  lightboxImages.value = urls
+  lightboxIndex.value = index
+  lightboxOpen.value = true
+}
+
+// C2-11 手动清除：仅清消费者侧显示（软隐藏，按「清除时刻」过滤）。
+const clearedAt = ref(0)
+const moreOpen = ref(false)
+const clearDialogOpen = ref(false)
+const clearNotice = ref('')
+
+function clearStorageKey() {
+  return `merchant:${String(props.merchant?.slug || '')}`
+}
+
+const visibleMessages = computed(() => filterClearedMessages(messages.value, clearedAt.value))
+
+function openMore() {
+  moreOpen.value = !moreOpen.value
+}
+
+function openClearDialog() {
+  moreOpen.value = false
+  clearDialogOpen.value = true
+}
+
+function cancelClear() {
+  clearDialogOpen.value = false
+}
+
+function confirmClear() {
+  const now = Date.now()
+  clearedAt.value = now
+  writeClearedAt(clearStorageKey(), now)
+  clearDialogOpen.value = false
+  clearNotice.value = t('chat.clearDone')
+}
+
 const panel = ref(null)
 const listEl = ref(null)
 const closeButton = ref(null)
@@ -52,7 +112,7 @@ let scrollLocked = false
 
 const canSend = computed(
   () =>
-    Boolean(draft.value.trim()) &&
+    (Boolean(draft.value.trim()) || readyUrls.value.length > 0) &&
     draft.value.trim().length <= MAX_LENGTH &&
     !sending.value &&
     !loading.value &&
@@ -146,7 +206,8 @@ function serverMessage(raw, clientId = '') {
     support: raw.sender_kind === 'support',
     body: raw.body || '',
     // 需求 2：商家端可以发图片，买家侧同步展示（图片消息可能没有文字）。
-    image_url: raw.image_url || '',
+    // C2-06：本条消息可带多图（image_urls），兼容老的单图字段 image_url。
+    imageUrls: messageImageUrls(raw),
     created_at: raw.created_at || '',
     pending: false,
     failed: false,
@@ -188,7 +249,8 @@ function applyServerMessage(raw) {
             !message.serverId &&
             Boolean(message.clientId) &&
             message.mine &&
-            message.body === (raw.body || ''),
+            message.body === (raw.body || '') &&
+            (message.imageUrls?.length || 0) === messageImageUrls(raw).length,
         )
       : null
   if (optimistic) {
@@ -242,6 +304,9 @@ async function init() {
       return
     }
     messages.value = (payload?.messages || []).map(serverMessage)
+    // C2-11：商家会话**不按时间自动清理**，只应用「用户手动清除」的软隐藏标记。
+    clearedAt.value = readClearedAt(clearStorageKey())
+    clearNotice.value = ''
     startPolling()
     await scrollToBottom()
     await nextTick()
@@ -263,6 +328,8 @@ async function deliver(message) {
     const payload = await postJson(`/threads/${threadId.value}/messages`, {
       body: message.body,
       product: props.product || '',
+      // C2-06：图片以 URL 数组随同一条消息发送。
+      image_urls: message.imageUrls || [],
     })
     if (payload?.error) {
       handleAccessError(payload)
@@ -299,7 +366,9 @@ async function deliver(message) {
 
 async function send() {
   const body = draft.value.trim()
-  if (!body || !threadId.value || sending.value) return
+  // C2-06：图片也可单独成条（图片在前、文字在后）。
+  const images = [...readyUrls.value]
+  if ((!body && !images.length) || !threadId.value || sending.value) return
   if (body.length > MAX_LENGTH) {
     composeError.value = t('chat.tooLong', { max: MAX_LENGTH })
     return
@@ -312,12 +381,14 @@ async function send() {
     serverId: null,
     mine: true,
     body,
+    imageUrls: images,
     created_at: new Date().toISOString(),
     pending: true,
     failed: false,
   }
   messages.value.push(optimistic)
   draft.value = ''
+  upload.clear()
   await scrollToBottom()
   try {
     await deliver(optimistic)
@@ -414,7 +485,17 @@ function restoreFocus() {
 function onKeydown(event) {
   if (!props.open) return
   if (event.key === 'Escape') {
+    // 看图（X2-02）时 Esc 只关查看器，不关面板。
+    if (lightboxOpen.value) return
     event.preventDefault()
+    if (clearDialogOpen.value) {
+      clearDialogOpen.value = false
+      return
+    }
+    if (moreOpen.value) {
+      moreOpen.value = false
+      return
+    }
     close()
     return
   }
@@ -470,6 +551,10 @@ watch(
     authRequired.value = false
     composeError.value = ''
     draft.value = ''
+    moreOpen.value = false
+    clearDialogOpen.value = false
+    lightboxOpen.value = false
+    upload.clear()
   },
   { immediate: true },
 )
@@ -510,6 +595,30 @@ onBeforeUnmount(() => {
           <div class="merchant-chat__head-text">
             <h2 :id="TITLE_ID">{{ merchant?.display_name || t('chat.title') }}</h2>
             <p>{{ t('chat.subtitle') }}</p>
+          </div>
+          <!-- C2-11：【更多】里放【清除】（仅清消费者侧显示，二次确认）。 -->
+          <div class="merchant-chat__more">
+            <button
+              class="merchant-chat__more-btn"
+              type="button"
+              :aria-label="t('chat.more')"
+              :aria-expanded="moreOpen"
+              data-testid="merchant-chat-more"
+              @click="openMore"
+            >
+              ⋯
+            </button>
+            <div v-if="moreOpen" class="merchant-chat__more-menu" role="menu">
+              <button
+                class="merchant-chat__more-item"
+                type="button"
+                role="menuitem"
+                data-testid="merchant-chat-clear"
+                @click="openClearDialog"
+              >
+                {{ t('chat.clear') }}
+              </button>
+            </div>
           </div>
           <button
             ref="closeButton"
@@ -556,11 +665,14 @@ onBeforeUnmount(() => {
             </button>
           </div>
           <template v-else>
-            <p v-if="!messages.length" class="merchant-chat__status" role="status">
+            <p v-if="!visibleMessages.length" class="merchant-chat__status" role="status">
               {{ t('chat.empty') }}
             </p>
+            <p v-if="clearNotice" class="merchant-chat__status" role="status">
+              {{ clearNotice }}
+            </p>
             <div
-              v-for="message in messages"
+              v-for="message in visibleMessages"
               :key="message.key"
               class="merchant-chat__row"
               :class="{ 'merchant-chat__row--mine': message.mine }"
@@ -577,13 +689,19 @@ onBeforeUnmount(() => {
                 <p v-if="message.support" class="merchant-chat__tag">
                   {{ t('chat.supportLabel') }}
                 </p>
-                <img
-                  v-if="message.image_url"
-                  class="merchant-chat__image"
-                  :src="message.image_url"
-                  alt=""
-                  loading="lazy"
-                />
+                <!-- C2-06：图片消息在气泡内等比缩放，点击进大图查看器（多图可切换）。 -->
+                <div v-if="message.imageUrls?.length" class="merchant-chat__images">
+                  <button
+                    v-for="(url, imageIndex) in message.imageUrls"
+                    :key="url"
+                    class="merchant-chat__image-btn"
+                    type="button"
+                    :aria-label="t('media.imageLabel')"
+                    @click="openImages(message.imageUrls, imageIndex)"
+                  >
+                    <img class="merchant-chat__image" :src="url" :alt="t('media.imageLabel')" loading="lazy" />
+                  </button>
+                </div>
                 <p v-if="message.body" class="merchant-chat__text">{{ message.body }}</p>
                 <p class="merchant-chat__meta">
                   <span>{{ formatTime(message.created_at) }}</span>
@@ -601,7 +719,44 @@ onBeforeUnmount(() => {
           </template>
         </div>
 
-        <footer v-if="!blocked && !authRequired" class="merchant-chat__compose">
+        <footer
+          v-if="!blocked && !authRequired"
+          class="merchant-chat__compose"
+          @dragover.prevent
+          @drop.prevent="upload.onDrop($event)"
+          @paste="upload.onPaste($event)"
+        >
+          <!-- C2-06：待发图片托盘（点击选择 / 拖拽入框 / 粘贴截图）；上传中显示进度，
+               失败可重试，不阻塞文字发送。 -->
+          <div v-if="attachments.length" class="merchant-chat__tray" data-testid="merchant-chat-tray">
+            <figure
+              v-for="item in attachments"
+              :key="item.id"
+              class="merchant-chat__thumb"
+              :class="{ 'merchant-chat__thumb--error': item.status === 'error' }"
+            >
+              <img v-if="item.previewUrl" :src="item.previewUrl" alt="" />
+              <span v-if="item.status === 'uploading'" class="merchant-chat__thumb-progress">
+                {{ item.progress }}%
+              </span>
+              <button
+                v-if="item.status === 'error'"
+                class="merchant-chat__thumb-retry"
+                type="button"
+                @click="upload.retryAttachment(item.id)"
+              >
+                {{ t('media.uploadFailed') }}
+              </button>
+              <button
+                class="merchant-chat__thumb-remove"
+                type="button"
+                :aria-label="t('media.removeImage')"
+                @click="upload.removeAttachment(item.id)"
+              >
+                ×
+              </button>
+            </figure>
+          </div>
           <label class="visually-hidden" :for="INPUT_ID">{{ t('chat.messageAria') }}</label>
           <textarea
             :id="INPUT_ID"
@@ -615,14 +770,74 @@ onBeforeUnmount(() => {
             @keydown="onComposerKeydown"
           ></textarea>
           <div class="merchant-chat__compose-row">
+            <button
+              class="merchant-chat__image-add"
+              type="button"
+              :disabled="!canAddMore || loading || !threadId"
+              :aria-label="t('media.addImage')"
+              :title="t('media.addImage')"
+              data-testid="merchant-chat-image-open"
+              @click="fileInputEl?.click?.()"
+            >
+              {{ t('media.addImage') }}
+            </button>
+            <input
+              ref="fileInputEl"
+              class="visually-hidden"
+              type="file"
+              accept="image/jpeg,image/png,image/webp"
+              multiple
+              data-testid="merchant-chat-image-input"
+              @change="upload.addFiles($event.target.files); $event.target.value = ''"
+            />
             <span class="merchant-chat__count">{{ draft.length }}/{{ MAX_LENGTH }}</span>
             <button class="merchant-chat__send" type="button" :disabled="!canSend" @click="send">
               {{ sending ? t('chat.sending') : t('chat.send') }}
             </button>
           </div>
           <p v-if="composeError" class="merchant-chat__error" role="alert">{{ composeError }}</p>
+          <p v-if="uploadNotice" class="merchant-chat__error" role="alert" data-testid="merchant-chat-upload-notice">
+            {{ uploadNotice }}
+          </p>
         </footer>
       </section>
+
+      <!-- C2-11：清除二次确认（说清「仅清除你这边看到的记录，商家侧不受影响」）。 -->
+      <div
+        v-if="clearDialogOpen"
+        class="merchant-chat__dialog"
+        role="dialog"
+        aria-modal="true"
+        data-testid="merchant-chat-clear-dialog"
+        @click.self="cancelClear"
+      >
+        <div class="merchant-chat__dialog-card">
+          <h3 class="merchant-chat__dialog-title">{{ t('chat.clearTitle') }}</h3>
+          <p class="merchant-chat__dialog-text">{{ t('chat.clearBody') }}</p>
+          <div class="merchant-chat__dialog-actions">
+            <button type="button" data-testid="merchant-chat-clear-cancel" @click="cancelClear">
+              {{ t('chat.clearCancel') }}
+            </button>
+            <button
+              type="button"
+              class="merchant-chat__dialog-danger"
+              data-testid="merchant-chat-clear-confirm"
+              @click="confirmClear"
+            >
+              {{ t('chat.clearConfirm') }}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- X2-02：图片查看器。 -->
+      <ImageLightbox
+        :open="lightboxOpen"
+        :images="lightboxImages"
+        :index="lightboxIndex"
+        @update:index="lightboxIndex = $event"
+        @close="lightboxOpen = false"
+      />
     </div>
   </Transition>
 </template>
@@ -852,6 +1067,20 @@ onBeforeUnmount(() => {
   object-fit: contain;
 }
 
+/* C2-06：多图排布 + 点击放大按钮（按钮只包住图片，不改变原有气泡留白）。 */
+.merchant-chat__images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.merchant-chat__image-btn {
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: zoom-in;
+}
+
 .merchant-chat__image + .merchant-chat__text {
   margin-top: 6px;
 }
@@ -912,6 +1141,195 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: 12px;
   margin-top: 8px;
+}
+
+/* C2-06：【添加图片】按钮 + 待发缩略图托盘（上传进度/失败重试/单张移除）。 */
+.merchant-chat__image-add {
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--colour-border);
+  border-radius: var(--radius-sm);
+  background: var(--colour-surface);
+  color: var(--colour-text);
+  font: inherit;
+  font-size: var(--font-size-sm);
+  cursor: pointer;
+}
+
+.merchant-chat__image-add:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.merchant-chat__tray {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.merchant-chat__thumb {
+  position: relative;
+  width: 64px;
+  height: 64px;
+  margin: 0;
+  overflow: hidden;
+  border: 1px solid var(--colour-border);
+  border-radius: 6px;
+  background: var(--colour-surface-muted);
+}
+
+.merchant-chat__thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.merchant-chat__thumb--error {
+  border-color: var(--colour-error);
+}
+
+.merchant-chat__thumb-progress {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgb(0 0 0 / 45%);
+  color: #fff;
+  font-size: 12px;
+}
+
+.merchant-chat__thumb-retry {
+  position: absolute;
+  inset: auto 0 0;
+  padding: 2px 0;
+  border: 0;
+  background: rgb(0 0 0 / 60%);
+  color: #fff;
+  font: inherit;
+  font-size: 10px;
+  line-height: 1.3;
+  cursor: pointer;
+}
+
+.merchant-chat__thumb-remove {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 18px;
+  height: 18px;
+  border: 0;
+  border-radius: 0 0 0 6px;
+  background: rgb(0 0 0 / 55%);
+  color: #fff;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+/* C2-11：头部【更多 → 清除】与其二次确认弹层。 */
+.merchant-chat__more {
+  position: relative;
+  margin-left: auto;
+}
+
+.merchant-chat__more-btn {
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--colour-text-secondary);
+  font-size: 20px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.merchant-chat__more-btn:hover {
+  background: var(--colour-hover);
+}
+
+.merchant-chat__more-menu {
+  position: absolute;
+  top: 36px;
+  right: 0;
+  z-index: 3;
+  min-width: 120px;
+  padding: 4px;
+  border: 1px solid var(--colour-border);
+  border-radius: var(--radius-sm);
+  background: var(--colour-surface);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 12%);
+}
+
+.merchant-chat__more-item {
+  width: 100%;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--colour-text);
+  font: inherit;
+  font-size: var(--font-size-md);
+  text-align: left;
+  cursor: pointer;
+}
+
+.merchant-chat__more-item:hover {
+  background: var(--colour-hover);
+}
+
+.merchant-chat__dialog {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgb(0 0 0 / 45%);
+}
+
+.merchant-chat__dialog-card {
+  width: min(360px, 100%);
+  padding: 20px;
+  border-radius: var(--radius-md);
+  background: var(--colour-surface);
+}
+
+.merchant-chat__dialog-title {
+  margin: 0 0 8px;
+  font-size: var(--font-size-lg);
+}
+
+.merchant-chat__dialog-text {
+  margin: 0 0 16px;
+  color: var(--colour-text-secondary);
+  font-size: var(--font-size-sm);
+  line-height: 1.5;
+}
+
+.merchant-chat__dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 12px;
+}
+
+.merchant-chat__dialog-actions button {
+  min-height: 36px;
+  padding: 0 16px;
+  border: 1px solid var(--colour-border-strong, #9a9ca3);
+  border-radius: var(--radius-sm);
+  background: var(--colour-surface);
+  color: var(--colour-text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.merchant-chat__dialog-danger {
+  border-color: var(--colour-error) !important;
+  color: var(--colour-error) !important;
 }
 
 .merchant-chat__count {

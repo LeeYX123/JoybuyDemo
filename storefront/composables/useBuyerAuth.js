@@ -202,6 +202,27 @@ export function useBuyerAuth() {
   // 是否渲染【联系商家】入口（服务端仍会 403 兜底）。
   const purchaseWhitelisted = computed(() => Boolean(data.value?.account?.purchase_whitelisted))
 
+  // 迭代文档05 C2-01：登录渠道 + 「是否已设置平台密码」。
+  // `auth_provider` 缺失按 EMAIL 处理（老 payload 不回退成隐藏）；
+  // `has_password` 由后端下发（GET /api/v1/auth/buyer/session），顶层或 account
+  // 内均可；缺失时 EMAIL 账号视为已有密码（EMAIL 注册必然带密码），
+  // 第三方账号视为未设置（首次显示【设置登录密码】）。
+  const authProvider = computed(() => data.value?.account?.auth_provider || 'EMAIL')
+  const hasPassword = computed(() => {
+    const explicit =
+      data.value?.has_password ?? data.value?.account?.has_password ?? null
+    if (explicit !== null && explicit !== undefined) return Boolean(explicit)
+    return authProvider.value === 'EMAIL'
+  })
+
+  // 首次设置密码成功后立即翻转标志（入口文案无需重新登录即可变【修改密码】）。
+  // 后端下一次 /session 返回 has_password=true 时保持同一结果。
+  function markPasswordSet() {
+    if (!session.value) return
+    if (session.value.account) session.value.account.has_password = true
+    session.value.has_password = true
+  }
+
   async function post(path, body) {
     // Auth posts always happen in the browser: the CSRF cookie must live in
     // the browser jar, and an SSR-internal session fetch cannot set it. The
@@ -271,6 +292,9 @@ export function useBuyerAuth() {
     csrfToken,
     merchantApplicationStatus,
     purchaseWhitelisted,
+    authProvider,
+    hasPassword,
+    markPasswordSet,
     oauthProviders,
     loadOAuthProviders,
     ensureSession,

@@ -46,6 +46,9 @@ const categories = computed(() =>
 )
 // 文档 04 C11：支付和发票页移除右侧【24/7 客服】整块（数据开关，退货页保留）。
 const hideServiceAside = computed(() => Boolean(page.value?.hideServiceAside))
+// 文档 05 C2-05：退货与退款页移除多余模块「类目查询（Browse by categories）」整块
+// （数据开关；支付和发票页不受影响）。
+const hideBrowseCategories = computed(() => Boolean(page.value?.hideBrowseCategories))
 const CONTACT_EMAIL = 'Joybuyfumi@gmail.com'
 </script>
 
@@ -88,7 +91,7 @@ const CONTACT_EMAIL = 'Joybuyfumi@gmail.com'
           </NuxtLink>
         </div>
 
-        <div class="cs-page__browse">
+        <div v-if="!hideBrowseCategories" class="cs-page__browse">
           <h2 class="cs-page__browse-title">{{ t('help.csBrowseTitle') }}</h2>
           <div class="cs-page__categories">
             <template v-for="item in categories" :key="item.label">

@@ -40,6 +40,9 @@ vi.mock('../composables/useBuyerAuth', async () => {
   // 值按 EMAIL 处理（老 payload 语义），因此默认登录态是 6 行（含【修改密码】）。
   const DEFAULT_ACCOUNT = { email: 'buyer@example.com', display_name: 'user4323txlb' }
   const account = ref({ ...DEFAULT_ACCOUNT })
+  // 迭代05 C2-01：入口按「是否已设置过密码」切换（has_password 由后端下发）。
+  // 默认 true = EMAIL 账号语义；OAuth 未设过密码时传 false。
+  const hasPassword = ref(true)
   return {
     __setAuthenticated: (value) => {
       authenticated.value = value
@@ -53,12 +56,19 @@ vi.mock('../composables/useBuyerAuth', async () => {
         ? { ...DEFAULT_ACCOUNT, auth_provider: value }
         : { ...DEFAULT_ACCOUNT }
     },
+    __setHasPassword: (value) => {
+      hasPassword.value = value
+    },
     useBuyerAuth: () => ({
       isAuthenticated: authenticated,
       account,
+      hasPassword,
       merchantApplicationStatus: applicationStatus,
       logout: vi.fn(),
       refresh: vi.fn(async () => {}),
+      markPasswordSet: vi.fn(() => {
+        hasPassword.value = true
+      }),
     }),
   }
 })
@@ -67,6 +77,7 @@ import {
   __setApplicationStatus,
   __setAuthProvider,
   __setAuthenticated,
+  __setHasPassword,
 } from '../composables/useBuyerAuth'
 import AppHeader from './AppHeader.vue'
 
@@ -107,6 +118,7 @@ beforeEach(() => {
   __setApplicationStatus(null)
   // 每个用例回到缺省 session（无 auth_provider → 组件按 EMAIL 处理）。
   __setAuthProvider(null)
+  __setHasPassword(true)
 })
 
 afterEach(() => {
@@ -348,38 +360,53 @@ describe('AppHeader', () => {
     expect(wrapper.find('.account-menu__panel').text()).not.toContain('Merchant Center')
   })
 
-  // 需求 C（2026-11-28）：OAuth 渠道（GOOGLE/FACEBOOK）账号没有平台密码，
-  // 下拉不显示【修改密码】——此时 5 行；点其它行（链接行 + 头像/用户区块）不报错。
-  // 注：不点【退出登录】，它的 handler 走 navigateTo 重定向到登录页。
-  it('hides the change-password row for OAuth accounts (5 rows)', async () => {
+  // 迭代05 C2-01（推翻 04 C03）：第三方账号不再隐藏密码入口，而是按
+  // 「是否已设置过密码」切换【设置登录密码】/【修改密码】。
+  it('shows 【设置登录密码】 for an OAuth account without a password', async () => {
     __setAuthenticated(true)
     __setAuthProvider('GOOGLE')
+    __setHasPassword(false)
     const wrapper = mountHeader()
     await settle()
     await wrapper.get('.account-menu').trigger('mouseenter')
     await settle()
 
-    const panel = wrapper.get('.account-menu__panel')
     const rows = wrapper.findAll('.account-menu__item')
-    expect(rows.length).toBe(5)
-    expect(rows.map((row) => row.text().trim())).toEqual([
-      'My orders',
-      'Reviews and Q&A',
-      'Favourites',
-      'Addresses',
-      'Sign out',
-    ])
-    expect(panel.text()).not.toContain('Change password')
+    expect(rows).toHaveLength(6)
+    expect(wrapper.find('[data-testid="account-menu-setPassword"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="account-menu-changePassword"]').exists()).toBe(false)
-    // 修改密码弹窗也不应被打开（触发不了不存在的入口）。
-    expect(wrapper.find('.pwd-modal').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="account-menu-setPassword"]').text()).toContain(
+      'Set login password',
+    )
 
-    // 其余行照常可点：链接行不抛错、行结构完好（文字 + 右侧 icon）。
-    for (const row of rows) {
-      if (row.classes().includes('account-menu__item--sign-out')) continue
-      await row.trigger('click')
-      expect(row.find('.account-menu__icon').exists()).toBe(true)
-    }
+    // 弹窗形态：无旧密码字段，标题为「设置登录密码」。
+    await wrapper.get('[data-testid="account-menu-setPassword"]').trigger('click')
+    await settle()
+    // 弹窗 Teleport 到 body，断言要走 document。
+    expect(document.querySelector('.pwd-modal')).toBeTruthy()
+    expect(document.querySelector('[data-testid="pwd-old"]')).toBeNull()
+    expect(document.querySelector('.pwd-modal__title').textContent.trim()).toBe(
+      'Set login password',
+    )
+  })
+
+  it('shows 【修改密码】 for an OAuth account that already set a password', async () => {
+    __setAuthenticated(true)
+    __setAuthProvider('FACEBOOK')
+    __setHasPassword(true)
+    const wrapper = mountHeader()
+    await settle()
+    await wrapper.get('.account-menu').trigger('mouseenter')
+    await settle()
+
+    expect(wrapper.find('[data-testid="account-menu-changePassword"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="account-menu-setPassword"]').exists()).toBe(false)
+
+    await wrapper.get('[data-testid="account-menu-changePassword"]').trigger('click')
+    await settle()
+    // 已设过密码 → 走旧密码 + 新密码 + 确认。
+    expect(document.querySelector('[data-testid="pwd-old"]')).toBeTruthy()
+    expect(document.querySelector('.pwd-modal__title').textContent.trim()).toBe('Change password')
   })
 
   // -------------------------------------------------------------------------

@@ -16,6 +16,12 @@ export const returnsAndRefundsPage = {
   // 文档 04 C11/C12（2026-11-30 用户口径修正：这两条落到「退货与退款」页）：
   // 右侧【24/7 客服】整块移除，主栏独占整行。
   hideServiceAside: true,
+  // 文档 05 C2-05（2026-12-01）：本页「类目查询（Browse by categories）」整块移除。
+  // 04 C12 把该区块收到只剩【退货与退款】一项后，它变成"唯一选项=当前页自身"的原地
+  // 打转链接（点 chip 只是重新渲染本页），属于该页多余模块；C2-05 要求只保留退货与
+  // 退款相关内容并重排布局，故本页整块不渲染（支付和发票页仍照旧渲染）。
+  // 数据侧同 04 C12 口径保留 categories 最小集，只是不再展示。
+  hideBrowseCategories: true,
   customerService: {
     // 真站面包屑当前项 = 标题卡文案（EN Returns & Refunds / ZH 退货与退款）。
     category: { en: 'Returns & Refunds', zh: '退货与退款' },

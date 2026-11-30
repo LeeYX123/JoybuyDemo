@@ -4,6 +4,7 @@ import { useFetch, useHead, useRequestHeaders, useRouter, useRuntimeConfig } fro
 
 import { useBuyerAuth } from '../../composables/useBuyerAuth'
 import { useLocale } from '../../composables/useLocale'
+import { orderDisplayNumber } from '../../utils/orderNumbers'
 
 // Messages (docs/20 §5.7, mobile-only surface): the drawer「消息」row lands
 // here. Two tabs — 客服 (entry to /help/customer-service) and 订单 (order
@@ -55,7 +56,8 @@ const notifications = computed(() =>
     key: order.public_id,
     publicId: order.public_id,
     // 2026-11-27 全站编号改造：显示完整订单号（JYO+YYYYMMDD+6 位），不截断。
-    number: String(order.public_id || '').toUpperCase(),
+    // X2-01（迭代05）：面向用户的单号一律展示**子订单号**（多子单并列）。
+    number: orderDisplayNumber(order) || '',
     statusLabel: t(STATUS_KEYS[order.state] || 'orders.statusToShip'),
     statusClass: STATUS_CLASSES[order.state] || 'pending',
     date: String(order.created_at || '')

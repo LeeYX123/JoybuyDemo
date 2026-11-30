@@ -2,6 +2,8 @@
 import { computed, ref } from 'vue'
 
 import { useLocale } from '../../composables/useLocale'
+import { overlayStrings } from '../../utils/overlayStrings'
+import { staticPageCopy } from '../../content/staticPages.i18n.js'
 
 // 需求 12.1：JoyPlus = 真站 /membership（"Joybuy Plus"）落地页结构复刻：
 // hero（年省 $206 + 免费试用）→ JoyPlus exclusive deals（品类 tab + Plus Price 商品卡）
@@ -216,6 +218,9 @@ const T = computed(() => {
       ],
     },
   }
+  // ja/ko/de/fr/nl：以 en 为骨架做字符串覆盖（保留函数/图标等非字符串值）。
+  const copy = staticPageCopy[locale.value]
+  if (copy) return overlayStrings(en, copy)
   return locale.value === 'zh' ? zh : en
 })
 
@@ -296,7 +301,9 @@ useHead({ title: () => 'Joybuy Plus' })
             <h2 class="plus-deals__title">{{ T.deals.title }}</h2>
             <p class="plus-deals__subtitle">{{ T.deals.subtitle }}</p>
           </div>
-          <a class="plus-deals__all" href="#" @click.prevent>{{ T.deals.viewAll }}</a>
+          <!-- 文档05 C2-04：本项无落地页（原为空锚点，点击无反应）→ 按"跳不了的一律
+               不可点"改为纯文本，不可点击、无下划线、无手型光标、不可聚焦。 -->
+          <span class="plus-deals__all">{{ T.deals.viewAll }}</span>
         </div>
         <div class="plus-deals__tabs" role="tablist">
           <button
@@ -375,7 +382,8 @@ useHead({ title: () => 'Joybuy Plus' })
         </div>
         <p class="plus-plans__agree">
           {{ T.plans.agree }}
-          <a class="plus-plans__terms" href="#" @click.prevent>{{ T.plans.terms }}</a>
+          <!-- 文档05 C2-04：条款页本地不存在（原为空锚点）→ 纯文本，见上条同理。 -->
+          <span class="plus-plans__terms">{{ T.plans.terms }}</span>
         </p>
       </section>
 
@@ -486,10 +494,12 @@ useHead({ title: () => 'Joybuy Plus' })
   font-size: var(--font-size-sm);
 }
 
+/* 文档05 C2-04：无落地页的文字按纯文本渲染（无下划线、无手型光标、不可聚焦）。 */
 .plus-deals__all {
-  color: var(--colour-accent);
+  color: #505259;
   font-size: var(--font-size-sm);
-  text-decoration: underline;
+  text-decoration: none;
+  cursor: default;
 }
 
 .plus-deals__tabs {
@@ -769,9 +779,11 @@ useHead({ title: () => 'Joybuy Plus' })
   font-size: var(--font-size-sm);
 }
 
+/* 文档05 C2-04：同上，纯文本口径。 */
 .plus-plans__terms {
-  color: var(--colour-accent);
-  text-decoration: underline;
+  color: inherit;
+  text-decoration: none;
+  cursor: default;
 }
 
 /* FAQs */

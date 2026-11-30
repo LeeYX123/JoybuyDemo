@@ -46,6 +46,9 @@ function createFetchMock(overrides = {}) {
 }
 
 beforeEach(() => {
+  // C2-11 的「手动清除」标记存在 localStorage，用例之间要清干净（否则后续用例
+  // 读到上一个用例的清除时刻，历史消息会被软隐藏）。
+  if (typeof window !== 'undefined') window.localStorage.clear()
   requests = []
   fetchMock = createFetchMock()
   globalThis.$fetch = fetchMock
@@ -87,7 +90,8 @@ describe('MerchantChatPanel', () => {
       (call) => call.method === 'POST' && call.url === `${BASE}/threads`,
     )
     expect(createCall).toBeTruthy()
-    expect(createCall.options.body).toEqual({ merchant: 'demo-shop' })
+    // 会话创建带当前商品上下文（需求 3），断言只看商家 slug。
+    expect(createCall.options.body).toMatchObject({ merchant: 'demo-shop' })
 
     const bubbles = wrapper.findAll('.merchant-chat__bubble')
     expect(bubbles).toHaveLength(1)
@@ -105,7 +109,8 @@ describe('MerchantChatPanel', () => {
 
     const sendCall = requests.find((call) => call.method === 'POST' && call.url === MESSAGES_URL)
     expect(sendCall).toBeTruthy()
-    expect(sendCall.options.body).toEqual({ body: 'Do you ship to London?' })
+    // 迭代05 C2-06：图片数组随消息一起发送（无图时为空数组）。
+    expect(sendCall.options.body).toMatchObject({ body: 'Do you ship to London?', image_urls: [] })
     expect(sendCall.options.headers['X-CSRFToken']).toBe('csrf-token')
 
     const bubbles = wrapper.findAll('.merchant-chat__bubble')
@@ -114,6 +119,44 @@ describe('MerchantChatPanel', () => {
     expect(mine.text()).toContain('Do you ship to London?')
     expect(mine.classes()).toContain('merchant-chat__bubble--mine')
     expect(input.element.value).toBe('')
+  })
+
+  // 迭代05 C2-06：买家会话也要能发图（此前只有客服会话有入口）。
+  it('offers the image entry with the shared 10MB/JPG-PNG-WebP contract', async () => {
+    await mountPanel()
+
+    const button = wrapper.find('[data-testid="merchant-chat-image-open"]')
+    expect(button.exists()).toBe(true)
+    const input = wrapper.find('[data-testid="merchant-chat-image-input"]')
+    expect(input.exists()).toBe(true)
+    expect(input.attributes('accept')).toBe('image/jpeg,image/png,image/webp')
+    expect(input.attributes('multiple')).toBeDefined()
+  })
+
+  // 迭代05 C2-11：商家会话只能手动【清除】，二次确认说清「仅清你这边」。
+  it('clears only the buyer-side view after a confirmed 【清除】', async () => {
+    await mountPanel()
+    expect(wrapper.findAll('.merchant-chat__bubble')).toHaveLength(1)
+
+    await wrapper.find('[data-testid="merchant-chat-more"]').trigger('click')
+    await wrapper.find('[data-testid="merchant-chat-clear"]').trigger('click')
+    const dialog = wrapper.find('[data-testid="merchant-chat-clear-dialog"]')
+    expect(dialog.exists()).toBe(true)
+    expect(dialog.text()).toContain('This only clears the records you see on your side')
+
+    // 取消不清。
+    await wrapper.find('[data-testid="merchant-chat-clear-cancel"]').trigger('click')
+    expect(wrapper.findAll('.merchant-chat__bubble')).toHaveLength(1)
+
+    await wrapper.find('[data-testid="merchant-chat-more"]').trigger('click')
+    await wrapper.find('[data-testid="merchant-chat-clear"]').trigger('click')
+    await wrapper.find('[data-testid="merchant-chat-clear-confirm"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.findAll('.merchant-chat__bubble')).toHaveLength(0)
+    expect(wrapper.text()).toContain('Conversation cleared.')
+    // 不删数据：没有发出任何删除请求。
+    expect(requests.some((call) => call.method === 'DELETE')).toBe(false)
   })
 
   it('shows the whitelist notice, hides the composer and emits blocked on 403', async () => {

@@ -20,4 +20,20 @@ describe('European market locale options', () => {
     expect(belgium.locales.map((item) => item.code)).toEqual(['nl-BE', 'fr-BE', 'de-BE'])
     expect(luxembourg.locales.map((item) => item.code)).toEqual(['lb-LU', 'fr-LU', 'de-LU'])
   })
+
+  // 2026-11-28: GB gained Japanese and Korean after Dutch (7 locales total).
+  it('lists seven GB locales ending with Japanese and Korean', () => {
+    const gb = MARKET_OPTIONS.find((item) => item.code === 'GB')
+    expect(gb.locales).toHaveLength(7)
+    expect(gb.locales.map((item) => item.code)).toEqual([
+      'en-GB',
+      'zh-CN',
+      'de-DE',
+      'fr-FR',
+      'nl-NL',
+      'ja-JP',
+      'ko-KR',
+    ])
+    expect(gb.locales.slice(-2).map((item) => item.name)).toEqual(['日本語', '한국어'])
+  })
 })

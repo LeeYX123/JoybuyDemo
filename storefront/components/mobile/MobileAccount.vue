@@ -13,7 +13,7 @@ import EditDisplayNameModal from '../account/EditDisplayNameModal.vue'
 // Scope decisions from the user: no JoyPlus trial banner, no coupons row,
 // 活动与奖励 keeps only 评价, 更多 keeps 语言 + 设置&隐私 (no country/region).
 const { t } = useLocale()
-const { isAuthenticated, account } = useBuyerAuth()
+const { isAuthenticated, account, hasPassword } = useBuyerAuth()
 const { availableLocales, localeCode } = useMarketLocale()
 
 const displayName = computed(
@@ -25,9 +25,12 @@ const displayName = computed(
     '',
 )
 
-// 需求 C（2026-11-28）：【修改密码】入口——仅 EMAIL 登录渠道账号显示；
-// GOOGLE/FACEBOOK 账号没有平台密码，隐藏。
-const showChangePassword = computed(() => (account.value?.auth_provider || 'EMAIL') === 'EMAIL')
+// 迭代05 C2-01（推翻 04 C03）：密码入口一律显示，按「是否已设置过密码」切换
+// 文案与弹窗形态——EMAIL / 已设过密码 → 【修改密码】；第三方且未设过 →
+// 【设置登录密码】（无需旧密码）。判定读后端 `has_password`，兜底规则与桌面
+// AppHeader 完全一致（auth_provider 缺失按 EMAIL、EMAIL 视为已有密码）。
+const passwordMode = computed(() => (hasPassword?.value ? 'change' : 'set'))
+const showChangePassword = computed(() => Boolean(account.value))
 const showPwdModal = ref(false)
 // C05：编辑名称弹框（与桌面 /account 共用同一份组件）。
 const showNameModal = ref(false)
@@ -327,7 +330,7 @@ function iconFor(name) {
               <path d="m9 5 7 7-7 7" stroke-linecap="round" stroke-linejoin="round" />
             </svg>
           </NuxtLink>
-          <!-- 需求 C：EMAIL 账号在设置&隐私下方提供【修改密码】入口。 -->
+          <!-- C2-01：入口文案随「是否已设密码」切换（设置登录密码 / 修改密码）。 -->
           <button
             v-if="showChangePassword"
             class="m-acct__row"
@@ -349,7 +352,11 @@ function iconFor(name) {
                 stroke-linejoin="round"
               />
             </svg>
-            {{ t('accountMenu.changePassword') }}
+            {{
+              passwordMode === 'set'
+                ? t('accountMenu.setPassword')
+                : t('accountMenu.changePassword')
+            }}
           </button>
         </div>
       </section>
@@ -462,8 +469,12 @@ function iconFor(name) {
       </div>
     </section>
 
-    <!-- 需求 C：修改密码弹窗（Teleport 到 body；EMAIL 账号才可打开）。 -->
-    <ChangePasswordModal :open="showPwdModal" @close="showPwdModal = false" />
+    <!-- C2-01：密码弹窗（设置/修改由 has_password 决定，与桌面共用同一组件）。 -->
+    <ChangePasswordModal
+      :open="showPwdModal"
+      :mode="passwordMode"
+      @close="showPwdModal = false"
+    />
     <!-- C05：编辑名称弹窗。 -->
     <EditDisplayNameModal
       :open="showNameModal"

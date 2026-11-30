@@ -792,12 +792,12 @@ const zh = [
   },
 ]
 
-import { jaTitle as jaPageTitle, jaBlocks as jaPageBlocks } from './cookie-policy.ja.js'
+import { translations as localizedContent } from './cookie-policy.i18n.js'
 export const cookiePolicyPage = {
   slug: 'cookie-policy',
   title: { en: 'Cookie Policy', zh: 'Cookie 政策' },
   hasArchive: false,
   blocks: { en, zh },
-  jaTitle: jaPageTitle,
-  jaBlocks: jaPageBlocks,
+  // 多语内容（ja/ko/de/fr/nl），见 cookie-policy.i18n.js
+  localized: localizedContent,
 }

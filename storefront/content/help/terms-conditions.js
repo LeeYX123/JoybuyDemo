@@ -1914,12 +1914,12 @@ const zh = [
   },
 ]
 
-import { jaTitle as jaPageTitle, jaBlocks as jaPageBlocks } from './terms-conditions.ja.js'
+import { translations as localizedContent } from './terms-conditions.i18n.js'
 export const termsConditionsPage = {
   slug: 'terms-conditions',
   title: { en: 'Terms of Sale', zh: '销售条款' },
   hasArchive: false,
   blocks: { en, zh },
-  jaTitle: jaPageTitle,
-  jaBlocks: jaPageBlocks,
+  // 多语内容（ja/ko/de/fr/nl），见 terms-conditions.i18n.js
+  localized: localizedContent,
 }

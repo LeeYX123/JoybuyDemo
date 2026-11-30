@@ -812,9 +812,12 @@ const zh = [
   },
 ]
 
+import { translations as localizedContent } from './accessibility-statement.i18n.js'
 export const accessibilityStatementPage = {
   slug: 'accessibility-statement',
   title: { en: 'Accessibility Statement', zh: '无障碍声明' },
   hasArchive: false,
   blocks: { en, zh },
+  // 多语内容（ja/ko/de/fr/nl），见 accessibility-statement.i18n.js
+  localized: localizedContent,
 }

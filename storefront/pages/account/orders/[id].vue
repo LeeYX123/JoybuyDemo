@@ -5,6 +5,7 @@ import { useFetch, useRequestHeaders, useRouter, useRuntimeConfig } from '#impor
 import { useLocale } from '../../../composables/useLocale'
 import { useMobileView } from '../../../composables/useMobileView'
 import { formatDisplayPrice } from '../../../utils/display'
+import { orderDisplayNumber } from '../../../utils/orderNumbers'
 import {
   buildOrderSteps,
   formatStepTime,
@@ -65,7 +66,9 @@ const shipmentNumbers = computed(() =>
     .filter(Boolean),
 )
 
-const orderNumber = computed(() => String(order.value?.public_id || '').toUpperCase())
+// X2-01（2026-12-01）：详情页展示**子订单号**（多子单按逗号并列），父单号只用于
+// 路由与接口关联，不出现在界面上；缺子单号的老 payload 退回父单号。
+const orderNumber = computed(() => orderDisplayNumber(order.value))
 const placedAt = computed(() => order.value?.created_at?.slice(0, 16).replace('T', ' ') || '')
 
 const statusLabel = computed(() => t(orderStatusLabelKey(order.value)))
@@ -182,7 +185,8 @@ const mobileOrder = computed(() => {
   if (!order.value) return null
   const shipping = order.value.shipping_address
   return {
-    number: String(order.value.public_id || '').toUpperCase(),
+    // X2-01：手机端标题同样只展示子订单号。
+    number: orderDisplayNumber(order.value),
     statusLabel: statusLabel.value,
     placedAt: order.value.created_at?.slice(0, 16).replace('T', ' ') || '',
     paymentMethod: order.value.payment_method || '',

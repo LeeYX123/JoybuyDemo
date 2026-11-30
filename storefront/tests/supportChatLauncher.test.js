@@ -3,9 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import SupportChatLauncher from '../components/SupportChatLauncher.vue'
 
-// 面板（需求 23.3 / 批次 AB）：会话列表 → 会话视图首屏（头像/欢迎语/FAQ/
-// 发送订单/输入框）、FAQ 点击即发送、清除只清显示、订单弹层多选发送、
-// 5s 轮询在进入会话时启用、返回列表即停。
+// 面板（需求 23.3 / 批次 AB）：会话视图首屏（头像/欢迎语/FAQ/添加图片/输入框）、
+// FAQ 点击即发送、清除只清显示、5s 轮询在进入会话时启用、关闭即停。
+// 迭代05 C2-10：【发送订单】按钮与弹层已移除（历史订单文本消息仍照常展示）。
 //
 // useBuyerAuth 用 mock 固定已登录（未登录跳转由 e2e 覆盖）；HTTP 走
 // globalThis.$fetch 打桩（Nuxt 运行时里 $fetch 是全局函数，组件不导入它）。
@@ -21,27 +21,6 @@ const NuxtLinkStub = {
   props: ['to'],
   template: '<a :href="to"><slot /></a>',
 }
-
-const ORDERS = [
-  {
-    public_id: 'aaaa1111-0000-0000-0000-000000000001',
-    total: '12.50',
-    currency: 'GBP',
-    state: 'SHIPPED',
-  },
-  {
-    public_id: 'bbbb2222-0000-0000-0000-000000000002',
-    total: '40.00',
-    currency: 'GBP',
-    state: 'PENDING_PAYMENT',
-  },
-  {
-    public_id: 'cccc3333-0000-0000-0000-000000000003',
-    total: '7.99',
-    currency: 'GBP',
-    state: 'COMPLETED',
-  },
-]
 
 function installFetch({ messages = [], orders = [] } = {}) {
   const state = { messages: [...messages], orders, posts: [], gets: [] }
@@ -160,7 +139,9 @@ describe('SupportChatLauncher 直达对话', () => {
     expect(faqs).toHaveLength(3)
     expect(faqs[0].text()).toBe('Where is my parcel?')
 
-    expect(wrapper.get('[data-testid="support-chat-order-open"]').text()).toBe('Send order')
+    // C2-10：【发送订单】入口已移除；C2-06：输入区固定【添加图片】。
+    expect(wrapper.find('[data-testid="support-chat-order-open"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="support-chat-image-open"]').text()).toBe('Add image')
     const input = wrapper.get('[data-testid="support-chat-input"]')
     expect(input.attributes('placeholder')).toBe('Type your question')
     // 发送按钮在输入框容器内（框内右侧）且有 aria-label。
@@ -262,44 +243,34 @@ describe('SupportChatLauncher 清除', () => {
   })
 })
 
-describe('SupportChatLauncher 发送订单', () => {
-  it('lists the 3 most recent orders, sends the selected ones as one text message', async () => {
-    const state = installFetch({ messages: [], orders: ORDERS })
+describe('SupportChatLauncher 发送订单入口已移除（C2-10）', () => {
+  it('no longer offers the send-order entry or dialog, and keeps sent order messages readable', async () => {
+    const orderLine =
+      'Order enquiry — Order no.: JYO20261123000101, amount: $12.50, status: Shipped'
+    const state = installFetch({
+      messages: [
+        {
+          id: 1,
+          sender_kind: 'buyer',
+          body: orderLine,
+          created_at: '2026-11-23T09:00:00+00:00',
+        },
+      ],
+    })
     wrapper = mountLauncher()
     await openPanel(wrapper)
     await openConversation(wrapper)
 
-    await wrapper.get('[data-testid="support-chat-order-open"]').trigger('click')
-    await flushPromises()
-
-    const dialog = wrapper.get('[data-testid="support-chat-order-dialog"]')
-    const checkboxes = dialog.findAll('[data-testid="support-chat-order-checkbox"]')
-    expect(checkboxes).toHaveLength(3)
-    expect(dialog.text()).toContain('#AAAA1111')
-    expect(dialog.text()).toContain('$12.50')
-    expect(dialog.text()).toContain('Shipped')
-
-    const confirm = wrapper.get('[data-testid="support-chat-order-confirm"]')
-    expect(confirm.attributes('disabled')).toBeDefined()
-
-    await checkboxes[0].setValue(true)
-    await checkboxes[1].setValue(true)
-    expect(wrapper.get('[data-testid="support-chat-order-confirm"]').text()).toContain('(2)')
-    await wrapper.get('[data-testid="support-chat-order-confirm"]').trigger('click')
-    await flushPromises()
-
-    expect(state.posts).toHaveLength(1)
-    const lines = state.posts[0].split('\n')
-    expect(lines).toHaveLength(2)
-    expect(lines[0]).toContain(ORDERS[0].public_id)
-    expect(lines[0]).toContain('$12.50')
-    expect(lines[0]).toContain('Shipped')
-    expect(lines[1]).toContain(ORDERS[1].public_id)
-    expect(lines[1]).toContain('$40.00')
-    expect(lines[1]).toContain('Pending payment')
-    // 弹层关闭，消息流出现订单文本。
+    // 入口与弹层全部不存在（含勾选框）。
+    expect(wrapper.find('[data-testid="support-chat-order-open"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="support-chat-order-dialog"]').exists()).toBe(false)
-    expect(bubbleTexts(wrapper)).toContain(state.posts[0])
+    expect(wrapper.findAll('[data-testid="support-chat-order-checkbox"]')).toHaveLength(0)
+    // 也不再请求订单列表接口（它只服务于已被移除的弹层）。
+    expect(state.gets.some((url) => url.includes('/api/v1/orders'))).toBe(false)
+
+    // 已发送过的订单消息照常完整展示（不截断、不丢行），仍是可交互的普通消息气泡。
+    expect(bubbleTexts(wrapper)).toEqual([orderLine])
+    expect(wrapper.find('.support-chat__bubble--mine').exists()).toBe(true)
   })
 })
 

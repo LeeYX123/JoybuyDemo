@@ -2,6 +2,8 @@
 import { computed } from 'vue'
 
 import { useLocale } from '../../composables/useLocale'
+import { overlayStrings } from '../../utils/overlayStrings'
+import { staticPageCopy } from '../../content/staticPages.i18n.js'
 
 // 需求 12.1：关于我们 = 真站 /promo/welcome（"Get to know Joybuy" 落地页）
 // 的结构复刻：面包屑 + hero + 三支柱 + 楼层。
@@ -338,6 +340,9 @@ const T = computed(() => {
       },
     ],
   }
+  // ja/ko/de/fr/nl：以 en 为骨架做字符串覆盖（保留函数/图标等非字符串值）。
+  const copy = staticPageCopy[locale.value]
+  if (copy) return overlayStrings(en, copy)
   return locale.value === 'zh' ? zh : en
 })
 
@@ -380,7 +385,9 @@ useHead({ title: () => `Get to know Joybuy | Fast Delivery, Trust Brands & Every
           />
           <h2 class="about-pillar__title">{{ pillar.title }}</h2>
           <p class="about-pillar__text">{{ pillar.text }}</p>
-          <a class="about-pillar__more" href="#about-floors" @click.prevent>{{ T.pillarMore }}</a>
+          <!-- 文档05 C2-04：目标为本页真实锚点（#about-floors，见下方楼层区块），
+               原来 @click.prevent 把跳转拦掉 = "看着能点、点了没反应"，这里放开跳转。 -->
+          <a class="about-pillar__more" href="#about-floors">{{ T.pillarMore }}</a>
         </article>
       </section>
 

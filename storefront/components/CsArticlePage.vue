@@ -2,7 +2,9 @@
 import { computed } from 'vue'
 
 import { csArticleBySlug } from '../content/help/csArticles'
+import { translations as articleTranslations } from '../content/help/csArticles.i18n.js'
 import { helpPageBySlug } from '../content/helpPages'
+import { decorateBlocks } from '../content/help/policyLinks'
 import { useLocale } from '../composables/useLocale'
 
 // 批次 0am（2026-11-20）：真站 customer-service 文章详情页（/help/<slug>，支付 5 篇 +
@@ -26,14 +28,30 @@ const props = defineProps({
 
 const { locale, t } = useLocale()
 
-const article = computed(() => csArticleBySlug[props.slug] || null)
+// 2026-11-28：多语文章内容（ja/ko/de/fr/nl）优先取 articleTranslations[slug][locale]。
+const article = computed(() => {
+  const base = csArticleBySlug[props.slug] || null
+  if (!base) return null
+  const localized = articleTranslations[props.slug]?.[locale.value]
+  if (!localized) return base
+  return {
+    ...base,
+    title: { ...base.title, [locale.value]: localized.title },
+    blocks: { ...base.blocks, [locale.value]: localized.blocks },
+  }
+})
 const category = computed(() => {
   if (!article.value) return null
   const page = helpPageBySlug[article.value.category]
   return page ? page.customerService.category[locale.value] : null
 })
 const title = computed(() => article.value.title[locale.value] || article.value.title.en)
-const blocks = computed(() => article.value.blocks[locale.value] || article.value.blocks.en)
+// 文档05 C2-04：正文链接统一过判定层（content/help/policyLinks.js）。
+// 没有本地页的目标 seg.link = null → 模板渲染 <span>（纯文本、不可点、不可聚焦），
+// 有本地页的目标改写成本地路径，白名单外链新窗口打开。
+const blocks = computed(() =>
+  decorateBlocks(article.value.blocks[locale.value] || article.value.blocks.en),
+)
 
 // 面包屑分类项回清单页：与文章行一致用真站 URL 形态 /help/<category>（本地同路径可达）。
 const breadcrumbPath = computed(() => (article.value ? `/help/${article.value.category}` : '/'))
@@ -95,7 +113,12 @@ const breadcrumbPath = computed(() => (article.value ? `/help/${article.value.ca
               <li v-for="(item, itemIndex) in block.items" :key="itemIndex">
                 <template v-for="(seg, segIndex) in item" :key="segIndex">
                   <br v-if="seg.br" />
-                  <a v-else-if="seg.href" :href="seg.href">
+                  <a
+                    v-else-if="seg.link"
+                    :href="seg.link.href"
+                    :target="seg.link.external ? '_blank' : undefined"
+                    :rel="seg.link.external ? 'noopener' : undefined"
+                  >
                     <b v-if="seg.b">{{ seg.t }}</b>
                     <template v-else>{{ seg.t }}</template>
                   </a>
@@ -125,7 +148,12 @@ const breadcrumbPath = computed(() => (article.value ? `/help/${article.value.ca
             <p v-else class="cs-article__paragraph">
               <template v-for="(seg, segIndex) in block.segments" :key="segIndex">
                 <br v-if="seg.br" />
-                <a v-else-if="seg.href" :href="seg.href">
+                <a
+                  v-else-if="seg.link"
+                  :href="seg.link.href"
+                  :target="seg.link.external ? '_blank' : undefined"
+                  :rel="seg.link.external ? 'noopener' : undefined"
+                >
                   <b v-if="seg.b">{{ seg.t }}</b>
                   <template v-else>{{ seg.t }}</template>
                 </a>

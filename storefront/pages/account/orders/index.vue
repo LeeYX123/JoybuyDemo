@@ -6,6 +6,7 @@ import { useBuyerAuth } from '../../../composables/useBuyerAuth'
 import { useLocale } from '../../../composables/useLocale'
 import { useMobileView } from '../../../composables/useMobileView'
 import { formatDisplayPrice } from '../../../utils/display'
+import { orderDisplayNumber } from '../../../utils/orderNumbers'
 
 import AccountEmpty from '../../../components/account/AccountEmpty.vue'
 import AccountPager from '../../../components/account/AccountPager.vue'
@@ -117,6 +118,12 @@ function orderTotal(order) {
   return formatDisplayPrice(order.total)
 }
 
+// X2-01（2026-12-01）：面向用户的单号一律展示**子订单号**（多子单按逗号并列），
+// 父订单号不出现在界面上；详情页路由仍用父单号 `public_id`。
+function displayNumber(order) {
+  return orderDisplayNumber(order)
+}
+
 // Mobile order cards (docs/20 §5.1): status badge, first item image,
 // number/date/total, view-details link. Formatting reuses the desktop helpers.
 const mobileOrders = computed(() =>
@@ -126,7 +133,8 @@ const mobileOrders = computed(() =>
       publicId: order.public_id,
       // 2026-11-27 全站编号改造：订单号是 JYO+YYYYMMDD+6 位，截前 8 位会撞车，
       // 一律显示完整编号（CSS 用等宽字体 + nowrap 防换行）。
-      number: String(order.public_id || '').toUpperCase(),
+      // X2-01：显示子订单号（见 displayNumber）。
+      number: displayNumber(order) || '',
       date: formatDate(order.created_at),
       statusLabel: stateLabel(order),
       statusClass: stateClass(order),
@@ -188,7 +196,7 @@ useHead(() => ({ title: t('accountMenu.orders') }))
           <article class="order-card">
             <header class="order-card__head">
               <div class="order-card__meta">
-                <span class="order-card__number">#{{ String(order.public_id).toUpperCase() }}</span>
+                <span class="order-card__number">#{{ displayNumber(order) }}</span>
                 <span class="order-card__date">{{ formatDate(order.created_at) }}</span>
               </div>
               <span class="order-card__state" :class="`order-card__state--${stateClass(order)}`">

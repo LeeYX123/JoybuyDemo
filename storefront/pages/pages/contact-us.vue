@@ -2,6 +2,8 @@
 import { computed, ref } from 'vue'
 
 import { useLocale } from '../../composables/useLocale'
+import { overlayStrings } from '../../utils/overlayStrings'
+import { staticPageCopy } from '../../content/staticPages.i18n.js'
 import { useBuyerAuth } from '../../composables/useBuyerAuth'
 
 // 需求 12.1：1:1 复刻真站 discover/contact-us-for-web——
@@ -86,6 +88,9 @@ const T = computed(() => {
       sellerCta: '请点击此处填写合作意向，免费注册成为平台商家。',
     },
   }
+  // ja/ko/de/fr/nl：以 en 为骨架做字符串覆盖（保留函数/图标等非字符串值）。
+  const copy = staticPageCopy[locale.value]
+  if (copy) return overlayStrings(en, copy)
   return locale.value === 'zh' ? zh : en
 })
 

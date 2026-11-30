@@ -1775,12 +1775,12 @@ const zh = [
   },
 ]
 
-import { jaTitle as jaPageTitle, jaBlocks as jaPageBlocks } from './privacy-policy.ja.js'
+import { translations as localizedContent } from './privacy-policy.i18n.js'
 export const privacyPolicyPage = {
   slug: 'privacy-policy',
   title: { en: 'Privacy Policy', zh: '隐私政策' },
   hasArchive: true,
   blocks: { en, zh },
-  jaTitle: jaPageTitle,
-  jaBlocks: jaPageBlocks,
+  // 多语内容（ja/ko/de/fr/nl），见 privacy-policy.i18n.js
+  localized: localizedContent,
 }

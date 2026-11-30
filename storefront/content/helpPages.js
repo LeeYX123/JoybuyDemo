@@ -37,7 +37,11 @@ export const helpNav = [
   cookiePolicyPage,
   termsOfUsePage,
   accessibilityStatementPage,
-].map((page) => ({ slug: page.slug, title: page.title }))
+].map((page) => ({
+  slug: page.slug,
+  // 2026-11-28：ja 标题一并带出，左栏 tab 才能在日语下显示日文。
+  title: page.jaTitle ? { ...page.title, ja: page.jaTitle } : page.title,
+}))
 
 export function helpPagePath(slug) {
   return `/pages/${slug}`

@@ -2,6 +2,7 @@
 import { computed } from 'vue'
 
 import { helpNav, helpPageBySlug, helpPagePath } from '../content/helpPages'
+import { decorateBlocks } from '../content/help/policyLinks'
 import { useLocale } from '../composables/useLocale'
 
 // 批次 Q（需求 15.1）：真站 help 中心版式 —— 左栏政策/条款 tab 列表 + 右栏内容。
@@ -17,9 +18,18 @@ const props = defineProps({
 const { locale } = useLocale()
 
 const page = computed(() => helpPageBySlug[props.slug] || null)
-const title = computed(() => page.value.title[locale.value] || page.value.title.en)
-const blocks = computed(() => page.value.blocks[locale.value] || page.value.blocks.en)
-const ARCHIVE_LABEL = { en: 'Archived Version', zh: '存档版本' }
+// 2026-11-28：多语内容（ja/ko/de/fr/nl）优先取 page.localized，其次 title[locale]。
+const localized = computed(() => page.value.localized?.[locale.value] || null)
+const title = computed(
+  () => localized.value?.title || page.value.title[locale.value] || page.value.title.en,
+)
+// 文档05 C2-04：正文链接统一过判定层（content/help/policyLinks.js）。没有本地页的目标
+// seg.link = null → 渲染纯文本 <span>（不可点 / 无下划线 / 无手型光标 / 不可聚焦）；
+// 有本地页的目标改写成本地路径；白名单外链新窗口 + rel="noopener"。mailto: 原样保留。
+const blocks = computed(() =>
+  decorateBlocks(localized.value?.blocks || page.value.blocks[locale.value] || page.value.blocks.en),
+)
+const ARCHIVE_LABEL = { en: 'Archived Version', zh: '存档版本', ja: 'アーカイブ版' }
 const archiveLabel = computed(() => ARCHIVE_LABEL[locale.value] || ARCHIVE_LABEL.en)
 
 function label(item) {
@@ -100,7 +110,13 @@ function label(item) {
               <li v-for="(item, itemIndex) in block.items" :key="itemIndex">
                 <template v-for="(seg, segIndex) in item" :key="segIndex">
                   <br v-if="seg.br" />
-                  <a v-else-if="seg.href" :href="seg.href">{{ seg.t }}</a>
+                  <a
+                    v-else-if="seg.link"
+                    :href="seg.link.href"
+                    :target="seg.link.external ? '_blank' : undefined"
+                    :rel="seg.link.external ? 'noopener' : undefined"
+                    >{{ seg.t }}</a
+                  >
                   <b v-else-if="seg.b">{{ seg.t }}</b>
                   <i v-else-if="seg.i">{{ seg.t }}</i>
                   <span v-else>{{ seg.t }}</span>
@@ -121,7 +137,13 @@ function label(item) {
             >
               <template v-for="(seg, segIndex) in block.segments" :key="segIndex">
                 <br v-if="seg.br" />
-                <a v-else-if="seg.href" :href="seg.href">{{ seg.t }}</a>
+                <a
+                  v-else-if="seg.link"
+                  :href="seg.link.href"
+                  :target="seg.link.external ? '_blank' : undefined"
+                  :rel="seg.link.external ? 'noopener' : undefined"
+                  >{{ seg.t }}</a
+                >
                 <b v-else-if="seg.b">{{ seg.t }}</b>
                 <i v-else-if="seg.i">{{ seg.t }}</i>
                 <span v-else>{{ seg.t }}</span>

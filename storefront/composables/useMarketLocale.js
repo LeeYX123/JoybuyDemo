@@ -61,6 +61,11 @@ export const MARKET_OPTIONS = [
   },
 ]
 
+// 迭代文档05 C2-09：语言选择器只展示中文、英文两项，其余语言**隐藏但不删除**
+// （MARKET_OPTIONS 与 locales/messages.js 的资源全部保留）。翻译补齐后只需把
+// code 加回本数组即可放开，不用改任何组件。
+export const VISIBLE_LOCALE_CODES = ['en-GB', 'zh-CN']
+
 export function useMarketLocale() {
   const marketCookie = useCookie('joybuy-market', {
     default: () => 'GB',
@@ -75,7 +80,16 @@ export function useMarketLocale() {
   const marketOption = computed(
     () => MARKET_OPTIONS.find((item) => item.code === market.value) || MARKET_OPTIONS.at(-1),
   )
-  const availableLocales = computed(() => marketOption.value.locales)
+  // C2-09：下拉数据源唯一出口——头部、登录页、手机账号页、手机语言页都读它，
+  // 因此白名单外语言不会出现在任何入口。市场默认语言不在白名单时（如 DE 市场
+  // 只有 de-DE），退回「该市场默认语言」一项，保证下拉永不为空、不报错。
+  const availableLocales = computed(() => {
+    const all = marketOption.value.locales
+    const visible = all.filter((item) => VISIBLE_LOCALE_CODES.includes(item.code))
+    if (visible.length) return visible
+    const fallback = all.find((item) => item.code === marketOption.value.defaultLocale)
+    return fallback ? [fallback] : all.slice(0, 1)
+  })
 
   function setMarket(value) {
     const selected = MARKET_OPTIONS.find((item) => item.code === value)
@@ -90,11 +104,21 @@ export function useMarketLocale() {
     if (availableLocales.value.some((item) => item.code === value)) setLocale(value)
   }
 
+  // 选择器显示值：cookie 里残留隐藏语言（如 ja-JP）时，回落到可见项（英文优先），
+  // 保证下拉永远有选中态、不报错（C2-09「URL 带其他语言参数不报错」）。
+  const selectorLocaleCode = computed(() => {
+    const list = availableLocales.value
+    if (list.some((item) => item.code === localeCode.value)) return localeCode.value
+    const fallback = list.find((item) => item.code === 'en-GB') || list[0]
+    return fallback ? fallback.code : 'en-GB'
+  })
+
   const apiQuery = computed(() => ({ market: market.value, locale: localeCode.value }))
   return {
     market,
     marketOption,
     localeCode,
+    selectorLocaleCode,
     availableLocales,
     apiQuery,
     setMarket,

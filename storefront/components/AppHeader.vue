@@ -30,16 +30,20 @@ const props = defineProps({
 
 const route = useRoute()
 const { t, categoryName } = useLocale()
-const { localeCode, availableLocales, setMarketLocale } = useMarketLocale()
+const { selectorLocaleCode, availableLocales, setMarketLocale } = useMarketLocale()
 const { categories } = useCategoryTree()
-const { isAuthenticated, account, logout } = useBuyerAuth()
+const { isAuthenticated, account, hasPassword, logout } = useBuyerAuth()
 
 // 搜商家：一个搜索框 + 两个按键（WP-42 文档「三、购物端 → 搜索框」拍板形态）。
 const searchInput = ref(null)
 
 function searchMerchants() {
   const query = searchInput.value?.value?.trim() || ''
-  navigateTo(query ? `/merchants?q=${encodeURIComponent(query)}` : '/merchants')
+  // 迭代05 C2-08（04 C06 重复项）：空输入点【搜商家】**不得**列出全部商家。
+  // 之前空输入直接跳 /merchants（目录全量 browse=1）。现在带一个空的 q 参数跳到
+  // 搜索页，页面按「搜索态 + 空输入」渲染「请输入商家名称或 ID」提示，不发搜索、
+  // 也不回落到目录全量。
+  navigateTo(query ? `/merchants?q=${encodeURIComponent(query)}` : '/merchants?q=')
 }
 
 // 商品搜索不再依赖 <input name="q"> 原生 GET（name 改为客户端随机值防历史），
@@ -255,12 +259,16 @@ async function signOut() {
   await navigateTo(`/auth/login?next=${encodeURIComponent(next)}`)
 }
 
-// 需求 C（2026-11-28）：【修改密码】——仅 EMAIL 登录渠道账号显示；GOOGLE/
-// FACEBOOK 账号没有平台密码，隐藏该入口（session payload 带 auth_provider，
-// 缺省按 EMAIL 处理，老 payload 不回退显示）。
-const showChangePassword = computed(
-  () => (account.value?.auth_provider || 'EMAIL') === 'EMAIL',
-)
+// 迭代05 C2-01（推翻 04 C03 的「第三方隐藏」）：入口一律显示，按「是否已设置过
+// 密码」切换文案与弹窗形态。
+//   EMAIL 账号                          → 【修改密码】（旧+新+确认）
+//   GOOGLE / FACEBOOK 且 has_password=false → 【设置登录密码】（只要新+确认）
+//   GOOGLE / FACEBOOK 且 has_password=true  → 【修改密码】
+// 判定用后端 `has_password`，不看 `auth_provider` 单字段；`auth_provider` 缺失按
+// EMAIL 处理（老 payload 不回退成隐藏）。登录后 session 缺 has_password 时按
+// EMAIL 兜底（EMAIL 账号必然有密码）。
+const passwordMode = computed(() => (hasPassword.value ? 'change' : 'set'))
+const showChangePassword = computed(() => Boolean(account.value))
 const showPwdModal = ref(false)
 
 function openChangePassword() {
@@ -275,7 +283,7 @@ const accountLabel = computed(
 )
 
 // 头像下拉行（真站：左文字 + 右侧线性 icon；会员中心一项已按需求 1-6 移除）。
-// 需求 C：EMAIL 账号在【退出登录】上方插入【修改密码】。
+// 迭代05 C2-01：密码行文案随「是否已设密码」切换（设置登录密码 / 修改密码）。
 const accountMenuRows = computed(() => {
   const rows = [
     { key: 'orders', to: '/account/orders', icon: 'orders' },
@@ -284,7 +292,8 @@ const accountMenuRows = computed(() => {
     { key: 'addresses', to: '/account/addresses', icon: 'addresses' },
   ]
   if (showChangePassword.value) {
-    rows.push({ key: 'changePassword', action: true, icon: 'lock' })
+    // key 同时是 locales 的 `accountMenu.<key>`：changePassword / setPassword。
+    rows.push({ key: passwordMode.value === 'set' ? 'setPassword' : 'changePassword', action: true, icon: 'lock' })
   }
   rows.push({ key: 'signOut', action: true, icon: 'signOut' })
   return rows
@@ -324,7 +333,7 @@ const brandLogoUrl = '/images/logo.png'
           <label class="visually-hidden" for="locale-select">{{ t('header.language') }}</label>
           <select
             id="locale-select"
-            :value="localeCode"
+            :value="selectorLocaleCode"
             aria-label="Language"
             @change="setMarketLocale($event.target.value)"
           >
@@ -455,7 +464,7 @@ const brandLogoUrl = '/images/logo.png'
           <!-- 沉浸式（活动页/店铺页）：语言切换从黑条移到这里，位于【申请店铺】右侧。 -->
           <label v-if="isActivityRoute" class="header-locale" :aria-label="t('header.language')">
             <span class="visually-hidden">{{ t('header.language') }}</span>
-            <select :value="localeCode" @change="setMarketLocale($event.target.value)">
+            <select :value="selectorLocaleCode" @change="setMarketLocale($event.target.value)">
               <option v-for="option in availableLocales" :key="option.code" :value="option.code">
                 {{ option.code.slice(0, 2).toUpperCase() }}
               </option>
@@ -678,8 +687,12 @@ const brandLogoUrl = '/images/logo.png'
       </nav>
     </div>
   </header>
-  <!-- 需求 C：修改密码弹窗（桌面与移动共用组件，Teleport 到 body）。 -->
-  <ChangePasswordModal :open="showPwdModal" @close="showPwdModal = false" />
+  <!-- 迭代05 C2-01：密码弹窗（设置/修改由 has_password 决定，桌面与移动共用）。 -->
+  <ChangePasswordModal
+    :open="showPwdModal"
+    :mode="passwordMode"
+    @close="showPwdModal = false"
+  />
 </template>
 
 <style scoped>

@@ -933,12 +933,12 @@ const zh = [
   },
 ]
 
-import { jaTitle as jaPageTitle, jaBlocks as jaPageBlocks } from './terms-of-use.ja.js'
+import { translations as localizedContent } from './terms-of-use.i18n.js'
 export const termsOfUsePage = {
   slug: 'terms-of-use',
   title: { en: 'Terms of Use', zh: 'Joybuy 使用条款' },
   hasArchive: false,
   blocks: { en, zh },
-  jaTitle: jaPageTitle,
-  jaBlocks: jaPageBlocks,
+  // 多语内容（ja/ko/de/fr/nl），见 terms-of-use.i18n.js
+  localized: localizedContent,
 }

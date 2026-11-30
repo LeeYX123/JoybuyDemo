@@ -201,7 +201,7 @@ describe('SupportChatLauncher', () => {
 
     const sendCall = requests.find((call) => call.method === 'POST' && call.url === MESSAGES_URL)
     expect(sendCall).toBeTruthy()
-    expect(sendCall.options.body).toEqual({ body: 'Where is my order?' })
+    expect(sendCall.options.body).toMatchObject({ body: 'Where is my order?', image_urls: [] })
     expect(sendCall.options.headers['X-CSRFToken']).toBe('csrf-token')
 
     const bubbles = wrapper.findAll('.support-chat__bubble')
@@ -221,7 +221,7 @@ describe('SupportChatLauncher', () => {
     await flushPromises()
 
     const sendCall = requests.find((call) => call.method === 'POST' && call.url === MESSAGES_URL)
-    expect(sendCall.options.body).toEqual({ body: 'Where is my parcel?' })
+    expect(sendCall.options.body).toMatchObject({ body: 'Where is my parcel?', image_urls: [] })
     const bubbles = wrapper.findAll('.support-chat__bubble')
     expect(bubbles).toHaveLength(1)
     expect(bubbles[0].text()).toContain('Where is my parcel?')
@@ -245,30 +245,38 @@ describe('SupportChatLauncher', () => {
     expect(wrapper.findAll('.support-chat__bubble')).toHaveLength(1)
   })
 
-  it('lists the 3 most recent orders and sends the selected ones as one message', async () => {
+  // 迭代05 C2-10：【发送订单】按钮与弹窗都要移除；C2-06：改由【添加图片】占位。
+  it('no longer renders the send-order entry but offers the image entry', async () => {
     await mountLauncher()
     await openPanel()
     await enterConversation()
 
-    await wrapper.find('[data-testid="support-chat-order-open"]').trigger('click')
-    await flushPromises()
-
-    const checkboxes = wrapper.findAll('[data-testid="support-chat-order-checkbox"]')
-    expect(checkboxes).toHaveLength(3)
-    await checkboxes[0].setValue(true)
-    await checkboxes[1].setValue(true)
-    await wrapper.find('[data-testid="support-chat-order-confirm"]').trigger('click')
-    await flushPromises()
-
-    const sendCall = requests.find((call) => call.method === 'POST' && call.url === MESSAGES_URL)
-    const lines = sendCall.options.body.body.split('\n')
-    expect(lines).toHaveLength(2)
-    expect(lines[0]).toContain(ORDERS[0].public_id)
-    expect(lines[0]).toContain('$12.50')
-    expect(lines[0]).toContain('Shipped')
-    expect(lines[1]).toContain(ORDERS[1].public_id)
-    expect(lines[1]).toContain('$40.00')
+    expect(wrapper.find('[data-testid="support-chat-order-open"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="support-chat-order-dialog"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="support-chat-image-open"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="support-chat-image-input"]').attributes('accept')).toBe(
+      'image/jpeg,image/png,image/webp',
+    )
+    // 旧接口不再被请求（订单列表只服务于已被移除的【发送订单】）。
+    expect(requests.some((call) => call.url === ORDERS_URL)).toBe(false)
+  })
+
+  // 迭代05 C2-11：>24h 且无新消息（服务端时间）→ 打开时清空显示回欢迎语。
+  it('clears the visible history when the server clock says the thread is idle over 24h', async () => {
+    fetchMock = createFetchMock({
+      [`GET ${MESSAGES_URL}`]: () => ({
+        thread: { id: 'thread-1' },
+        server_time: '2026-11-23T12:00:00+00:00',
+        messages: [message(1, 'support', 'Old message', '2026-11-22T10:00:00+00:00')],
+      }),
+    })
+    globalThis.$fetch = fetchMock
+    await mountLauncher()
+    await openPanel()
+    await enterConversation()
+
+    expect(wrapper.findAll('.support-chat__bubble')).toHaveLength(0)
+    expect(wrapper.find('[data-testid="support-chat-welcome"]').exists()).toBe(true)
   })
 
   it('polls with the last timestamp and appends the support reply', async () => {
@@ -306,17 +314,20 @@ describe('SupportChatLauncher', () => {
     expect(bubbles[1].classes()).not.toContain('support-chat__bubble--mine')
   })
 
-  it('redirects signed-out visitors to login with the current page as next', async () => {
+  // 迭代05 C2-03：未登录也能直接进对话发消息（游客身份，不弹登录拦截），
+  // 且所有客服请求都带 X-Guest-Id 以便同设备续接会话。
+  it('lets signed-out visitors chat as a guest without a login gate', async () => {
     authState.value = false
     await mountLauncher()
     await wrapper.find('[data-testid="support-chat-launcher"]').trigger('click')
     await flushPromises()
+    await flushPromises()
 
-    const navigate = stubCalls.filter((call) => call.name === 'navigateTo').at(-1)
-    expect(navigate).toBeTruthy()
-    expect(navigate.args[0]).toBe(`/auth/login?next=${encodeURIComponent('/cart?ref=1')}`)
-    expect(wrapper.find('[data-testid="support-chat-panel"]').exists()).toBe(false)
-    expect(requests).toHaveLength(0)
+    expect(stubCalls.filter((call) => call.name === 'navigateTo')).toHaveLength(0)
+    expect(wrapper.find('[data-testid="support-chat-panel"]').exists()).toBe(true)
+    const threadCall = requests.find((call) => call.method === 'POST' && call.url === `${BASE}/thread`)
+    expect(threadCall).toBeTruthy()
+    expect(String(threadCall.options.headers['X-Guest-Id'] || '')).not.toBe('')
   })
 
   it('closes on Escape and stops polling', async () => {

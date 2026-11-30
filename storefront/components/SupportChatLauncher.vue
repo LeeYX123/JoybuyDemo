@@ -15,31 +15,33 @@
 // 会话内首屏真站未实测（需登录），按需求 23.3 + 用户描述实现（推定）。
 //
 // 数据仍走买家 ↔ 平台客服接口 /api/v1/account/support-chat/*（批次 X）；
-// 订单来自 /api/v1/orders。保留未登录引导、5s 轮询（打开面板即启用）、
-// 2000 字上限、乐观发送、失败重试、发送中禁用。
+// 保留 5s 轮询（打开面板即启用）、2000 字上限、乐观发送、失败重试、发送中禁用。
+//
+// 迭代文档05 本轮改动（2026-12-01）：
+//   · C2-03 未登录也可联系客服（游客身份）：不再点【客服】就跳登录页；游客请求
+//     统一带 `X-Guest-Id`（同设备刷新后会话可续接，且**不并入账号**）。
+//   · C2-06 客服对话支持发图：添加图片 / 拖拽 / 粘贴截图，校验与进度见
+//     composables/useChatUpload；图片点开走 X2-02 查看器。
+//   · C2-10 去掉【发送订单】按钮与弹窗（已发送过的订单文本消息照常展示）。
+//   · C2-11 24h 清理：以**服务端时间**判定（utils/chatSession），只清展示不删数据。
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { navigateTo, useRoute, useState } from '#imports'
+import { useRoute, useState } from '#imports'
 
 import { useBuyerAuth } from '../composables/useBuyerAuth'
+import { useChatUpload } from '../composables/useChatUpload'
+import { ensureGuestId } from '../composables/useGuestIdentity'
 import { useLocale } from '../composables/useLocale'
+import { messageImageUrls } from '../utils/chatMedia'
+import { filterSupportMessages, resolveServerClock } from '../utils/chatSession'
 import { noAutofill } from '../utils/noAutofill'
 
+import ImageLightbox from './chat/ImageLightbox.vue'
+
 const MAX_LENGTH = 2000
-const MAX_ORDERS = 3
 const POLL_INTERVAL_MS = 5000
 const TITLE_ID = 'support-chat-title'
-const ORDER_TITLE_ID = 'support-chat-order-title'
 const INPUT_ID = 'support-chat-input'
 const BASE = '/api/v1/account/support-chat'
-const ORDERS_URL = '/api/v1/orders'
-
-// 2026-11-29 用户口径：购物端没有「已取消」概念，买家侧不展示 CANCELED。
-const ORDER_STATUS_KEYS = {
-  PENDING_PAYMENT: 'orders.statusPendingPayment',
-  TO_SHIP: 'orders.statusToShip',
-  SHIPPED: 'orders.statusShipped',
-  COMPLETED: 'orders.statusCompleted',
-}
 
 const { t, localeCode } = useLocale()
 const { isAuthenticated } = useBuyerAuth()
@@ -62,12 +64,21 @@ const draft = ref('')
 // 后端历史拉回来。
 const cursor = ref('')
 
-// 【发送订单】弹层。
-const ordersOpen = ref(false)
-const ordersLoading = ref(false)
-const ordersError = ref(false)
-const orders = ref([])
-const selectedOrders = ref([])
+// 迭代05 C2-06：图片附件（校验/进度/重试统一在 composable 里，与商家会话同一套）。
+const upload = useChatUpload()
+const { attachments, notice: uploadNotice, readyUrls, canAddMore } = upload
+const fileInputEl = ref(null)
+
+// X2-02 图片查看器：同一消息内多图可左右切换。
+const lightboxOpen = ref(false)
+const lightboxImages = ref([])
+const lightboxIndex = ref(0)
+
+function openImages(urls, index = 0) {
+  lightboxImages.value = urls
+  lightboxIndex.value = index
+  lightboxOpen.value = true
+}
 
 const listEl = ref(null)
 const closeButton = ref(null)
@@ -86,14 +97,20 @@ const canClear = computed(() => messages.value.length > 0)
 
 const canSend = computed(
   () =>
-    Boolean(draft.value.trim()) &&
+    (Boolean(draft.value.trim()) || readyUrls.value.length > 0) &&
     draft.value.trim().length <= MAX_LENGTH &&
     !sending.value &&
     !loading.value &&
     !loadError.value &&
-    !authRequired.value &&
     Boolean(threadId.value),
 )
+
+// 游客身份：所有客服请求都带同一个 X-Guest-Id（已登录时后端忽略）。
+const guestId = computed(() => ensureGuestId())
+
+function guestHeaders() {
+  return guestId.value ? { 'X-Guest-Id': guestId.value } : {}
+}
 
 function loginUrl() {
   const next = route.fullPath || '/'
@@ -118,13 +135,21 @@ async function postJson(path, body) {
     method: 'POST',
     body,
     credentials: 'include',
-    headers: { 'X-CSRFToken': token, 'Content-Type': 'application/json' },
+    headers: {
+      'X-CSRFToken': token,
+      'Content-Type': 'application/json',
+      ...guestHeaders(),
+    },
     ignoreResponseError: true,
   })
 }
 
 async function getJson(path) {
-  return $fetch(`${BASE}${path}`, { credentials: 'include', ignoreResponseError: true })
+  return $fetch(`${BASE}${path}`, {
+    credentials: 'include',
+    headers: guestHeaders(),
+    ignoreResponseError: true,
+  })
 }
 
 function handleAccessError(payload) {
@@ -150,6 +175,8 @@ function serverMessage(raw, clientId = '') {
     serverId: raw.id,
     mine: raw.sender_kind === 'buyer',
     body: raw.body || '',
+    // C2-06：一条消息可带多图（image_urls），兼容老的单图字段 image_url。
+    imageUrls: messageImageUrls(raw),
     created_at: raw.created_at || '',
     pending: false,
     failed: false,
@@ -189,7 +216,8 @@ function applyServerMessage(raw) {
             !message.serverId &&
             Boolean(message.clientId) &&
             message.mine &&
-            message.body === (raw.body || ''),
+            message.body === (raw.body || '') &&
+            (message.imageUrls?.length || 0) === messageImageUrls(raw).length,
         )
       : null
   if (optimistic) {
@@ -259,7 +287,12 @@ async function init() {
       if (!handleAccessError(payload)) loadError.value = true
       return
     }
-    messages.value = (payload?.messages || []).map((raw) => serverMessage(raw))
+    // C2-11：以**服务端时间**判定 >24h 空闲 → 清空显示回欢迎语初始态。
+    // 只清展示不删数据（客服工作台仍可见全部历史）；缺服务端时间字段时不清，
+    // 避免拿本地时钟误清。
+    const clock = resolveServerClock(payload)
+    const raws = (payload?.messages || []).map((raw) => serverMessage(raw))
+    messages.value = filterSupportMessages(raws, clock)
     syncCursor()
     startPolling()
     await scrollToBottom()
@@ -277,7 +310,12 @@ async function deliver(message) {
   message.failed = false
   composeError.value = ''
   try {
-    const payload = await postJson('/messages', { body: message.body })
+    const payload = await postJson('/messages', {
+      body: message.body,
+      // C2-06：图片以 URL 数组随同一条消息发送（不把 Base64 塞进文本）。
+      image_urls: message.imageUrls || [],
+      ...(guestId.value && !isAuthenticated.value ? { guest_id: guestId.value } : {}),
+    })
     if (payload?.error) {
       handleAccessError(payload)
       if (!message.serverId) {
@@ -311,10 +349,11 @@ async function deliver(message) {
   }
 }
 
-// FAQ / 订单文本都走这里：与手动输入完全同一条发送链路（乐观气泡 + 失败重试）。
-async function sendText(rawBody) {
+// FAQ 文本走这里：与手动输入完全同一条发送链路（乐观气泡 + 失败重试）。
+async function sendText(rawBody, imageUrls = []) {
   const body = String(rawBody || '').trim()
-  if (!body || !threadId.value || sending.value) return
+  const images = Array.isArray(imageUrls) ? imageUrls.filter(Boolean) : []
+  if ((!body && !images.length) || !threadId.value || sending.value) return
   if (body.length > MAX_LENGTH) {
     composeError.value = t('support.tooLong', { max: MAX_LENGTH })
     return
@@ -327,6 +366,7 @@ async function sendText(rawBody) {
     serverId: null,
     mine: true,
     body,
+    imageUrls: images,
     created_at: new Date().toISOString(),
     pending: true,
     failed: false,
@@ -340,11 +380,15 @@ async function sendText(rawBody) {
   }
 }
 
+// 发送：文字与图片可同一条（图片在前、文字在后）；图片还没传完时**不阻塞**
+// 文字——只发已就绪的图片，未完成的上传由用户在托盘里重试或移除。
 async function send() {
   if (!canSend.value) return
   const body = draft.value.trim()
+  const images = [...readyUrls.value]
   draft.value = ''
-  await sendText(body)
+  upload.clear()
+  await sendText(body, images)
 }
 
 async function retry(message) {
@@ -425,95 +469,31 @@ function clearConversation() {
   composeError.value = ''
 }
 
-// ---------------------------- 发送订单 ----------------------------
+// ---------------------------- 发图（C2-06） ----------------------------
 
-// 2026-11-27 全站编号改造：订单号 JYO+YYYYMMDD+6 位，整号展示（截前 8 位会撞车）。
-function orderNumberLabel(value) {
-  return String(value || '').toUpperCase()
+function pickImages() {
+  fileInputEl.value?.click?.()
 }
 
-function orderAmount(order) {
-  const numeric = Number(order?.total)
-  if (!Number.isFinite(numeric)) return ''
-  try {
-    // 全站统一 $ 符号（2026-11-27 站点规则），不再按订单货币切换符号。
-    return new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(numeric)
-  } catch {
-    return String(order?.total ?? '')
-  }
+function onImagesChosen(event) {
+  const files = event?.target?.files
+  upload.addFiles(files)
+  // 允许重复选择同一张图（否则第二次 change 不触发）。
+  if (event?.target) event.target.value = ''
 }
 
-function orderStateLabel(order) {
-  return t(ORDER_STATUS_KEYS[order?.state] || 'orders.statusToShip')
+function onComposerPaste(event) {
+  upload.onPaste(event)
 }
 
-function orderLine(order) {
-  return t('support.orderMessage', {
-    id: order.public_id,
-    amount: orderAmount(order),
-    status: orderStateLabel(order),
-  })
-}
-
-async function loadOrders() {
-  ordersLoading.value = true
-  ordersError.value = false
-  try {
-    const payload = await $fetch(ORDERS_URL, {
-      credentials: 'include',
-      ignoreResponseError: true,
-    })
-    if (payload?.error || !Array.isArray(payload?.orders)) {
-      ordersError.value = true
-      return
-    }
-    orders.value = payload.orders.filter((order) => order.state !== 'CANCELED').slice(0, MAX_ORDERS)
-  } catch {
-    ordersError.value = true
-  } finally {
-    ordersLoading.value = false
-  }
-}
-
-function openOrders() {
-  if (!threadId.value || sending.value) return
-  ordersOpen.value = true
-  selectedOrders.value = []
-  ordersError.value = false
-  if (!orders.value.length) loadOrders()
-}
-
-function closeOrders() {
-  ordersOpen.value = false
-  selectedOrders.value = []
-}
-
-function toggleOrder(publicId) {
-  if (selectedOrders.value.includes(publicId)) {
-    selectedOrders.value = selectedOrders.value.filter((id) => id !== publicId)
-    return
-  }
-  selectedOrders.value = [...selectedOrders.value, publicId]
-}
-
-async function confirmOrders() {
-  if (!selectedOrders.value.length || sending.value) return
-  const chosen = orders.value.filter((order) => selectedOrders.value.includes(order.public_id))
-  if (!chosen.length) return
-  const body = chosen.map(orderLine).join('\n')
-  closeOrders()
-  await sendText(body)
+function onComposerDrop(event) {
+  upload.onDrop(event)
 }
 
 // ---------------------------- 开关与键盘 ----------------------------
 
-// 未登录：先去登录页，成功后由 AuthForm 的 ?next= 约定回到当前页。
+// C2-03：未登录也能直接进对话（游客身份，不再弹登录拦截）。
 function toggle() {
-  if (!isAuthenticated.value) {
-    open.value = false
-    navigateTo(loginUrl())
-    return
-  }
   open.value = !open.value
 }
 
@@ -522,16 +502,11 @@ function close() {
 }
 
 function onKeydown(event) {
-  if (event.key !== 'Escape') return
-  if (ordersOpen.value) {
-    event.preventDefault()
-    closeOrders()
-    return
-  }
-  if (open.value) {
-    event.preventDefault()
-    close()
-  }
+  if (event.key !== 'Escape' || !open.value) return
+  // 看图（X2-02）时 Esc 只关查看器，不关面板。
+  if (lightboxOpen.value) return
+  event.preventDefault()
+  close()
 }
 
 // Enter 发送、Shift+Enter 换行；输入法合成中的 Enter 不发送。
@@ -565,11 +540,8 @@ watch(open, async (isOpen) => {
   authRequired.value = false
   composeError.value = ''
   draft.value = ''
-  ordersOpen.value = false
-  orders.value = []
-  selectedOrders.value = []
-  ordersError.value = false
-  ordersLoading.value = false
+  upload.clear()
+  lightboxOpen.value = false
 })
 
 onMounted(() => {
@@ -741,7 +713,20 @@ onBeforeUnmount(() => {
                     'support-chat__bubble--failed': message.failed,
                   }"
                 >
-                  <p class="support-chat__text">{{ message.body }}</p>
+                  <!-- C2-06：图片在气泡内等比缩放（限最大宽高），点击进大图查看器。 -->
+                  <div v-if="message.imageUrls?.length" class="support-chat__images">
+                    <button
+                      v-for="(url, imageIndex) in message.imageUrls"
+                      :key="url"
+                      class="support-chat__image-btn"
+                      type="button"
+                      :aria-label="t('media.imageLabel')"
+                      @click="openImages(message.imageUrls, imageIndex)"
+                    >
+                      <img class="support-chat__image" :src="url" :alt="t('media.imageLabel')" loading="lazy" />
+                    </button>
+                  </div>
+                  <p v-if="message.body" class="support-chat__text">{{ message.body }}</p>
                   <p class="support-chat__meta">
                     <span>{{ formatTime(message.created_at) }}</span>
                     <button
@@ -757,33 +742,86 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
-            <footer class="support-chat__compose">
+            <!-- C2-10：【发送订单】按钮与弹窗已移除；已发送过的订单文本消息照常展示。 -->
+            <footer
+              class="support-chat__compose"
+              @dragover.prevent
+              @drop.prevent="onComposerDrop"
+              @paste="onComposerPaste"
+            >
+              <!-- C2-06：待发图片托盘（点击选择 / 拖拽入框 / 粘贴截图都会落在这里）；
+                   上传中显示占位 + 百分比，失败可点重试，**不阻塞**文字发送。 -->
+              <div v-if="attachments.length" class="support-chat__tray" data-testid="support-chat-tray">
+                <figure
+                  v-for="item in attachments"
+                  :key="item.id"
+                  class="support-chat__thumb"
+                  :class="{ 'support-chat__thumb--error': item.status === 'error' }"
+                >
+                  <img v-if="item.previewUrl" :src="item.previewUrl" alt="" />
+                  <span v-if="item.status === 'uploading'" class="support-chat__thumb-progress">
+                    {{ item.progress }}%
+                  </span>
+                  <button
+                    v-if="item.status === 'error'"
+                    class="support-chat__thumb-retry"
+                    type="button"
+                    @click="upload.retryAttachment(item.id)"
+                  >
+                    {{ t('media.uploadFailed') }}
+                  </button>
+                  <button
+                    class="support-chat__thumb-remove"
+                    type="button"
+                    :aria-label="t('media.removeImage')"
+                    @click="upload.removeAttachment(item.id)"
+                  >
+                    ×
+                  </button>
+                </figure>
+              </div>
               <div class="support-chat__toolbar">
                 <button
                   class="support-chat__order-btn"
                   type="button"
-                  data-testid="support-chat-order-open"
-                  :disabled="loading || sending || !threadId"
-                  @click="openOrders"
+                  data-testid="support-chat-image-open"
+                  :disabled="!canAddMore || loading || !threadId"
+                  :aria-label="t('media.addImage')"
+                  :title="t('media.addImage')"
+                  @click="pickImages"
                 >
                   <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+                    <rect
+                      x="1.5"
+                      y="2.5"
+                      width="13"
+                      height="11"
+                      rx="1.6"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.3"
+                    />
                     <path
-                      d="M3 1.5h10v13l-2.5-1.6L8 14.5 5.5 12.9 3 14.5v-13Z"
+                      d="m2.6 11.4 3.3-3.3 2.4 2.4 2-2 3.1 3.1"
                       fill="none"
                       stroke="currentColor"
                       stroke-width="1.3"
                       stroke-linejoin="round"
                     />
-                    <path
-                      d="M5.5 5h5M5.5 7.8h5"
-                      fill="none"
-                      stroke="currentColor"
-                      stroke-width="1.3"
-                    />
+                    <circle cx="10.7" cy="5.6" r="1.1" fill="currentColor" />
                   </svg>
-                  <span>{{ t('support.sendOrder') }}</span>
+                  <span>{{ t('media.addImage') }}</span>
                 </button>
               </div>
+              <input
+                ref="fileInputEl"
+                class="visually-hidden"
+                type="file"
+                accept="image/jpeg,image/png,image/webp"
+                multiple
+                data-testid="support-chat-image-input"
+                @change="onImagesChosen"
+              />
               <label class="visually-hidden" :for="INPUT_ID">{{ t('support.messageAria') }}</label>
               <div class="support-chat__field">
                 <textarea
@@ -823,80 +861,25 @@ onBeforeUnmount(() => {
                 {{ draft.length }}/{{ MAX_LENGTH }}
               </p>
               <p v-if="composeError" class="support-chat__error" role="alert">{{ composeError }}</p>
+              <!-- 图片校验/上传失败的即时提示（超格式、超 10MB、超 9 张、游客限流）。 -->
+              <p v-if="uploadNotice" class="support-chat__error" role="alert" data-testid="support-chat-upload-notice">
+                {{ uploadNotice }}
+              </p>
             </footer>
           </div>
         </div>
 
-        <!-- 【发送订单】弹层：最近 3 笔订单，可多选，拼成一条文本消息发送。 -->
-        <div
-          v-if="ordersOpen"
-          class="support-chat__overlay"
-          data-testid="support-chat-order-dialog"
-          role="dialog"
-          aria-modal="true"
-          :aria-labelledby="ORDER_TITLE_ID"
-          @click.self="closeOrders"
-        >
-          <div class="support-chat__sheet">
-            <h3 :id="ORDER_TITLE_ID" class="support-chat__sheet-title">
-              {{ t('support.orderDialogTitle') }}
-            </h3>
-            <p class="support-chat__sheet-desc">{{ t('support.orderDialogDesc') }}</p>
-            <p v-if="ordersLoading" class="support-chat__status" role="status">
-              {{ t('support.loading') }}
-            </p>
-            <div v-else-if="ordersError" class="support-chat__sheet-error" role="alert">
-              <p>{{ t('support.orderFailed') }}</p>
-              <button class="support-chat__retry" type="button" @click="loadOrders">
-                {{ t('support.retry') }}
-              </button>
-            </div>
-            <p v-else-if="!orders.length" class="support-chat__status" role="status">
-              {{ t('support.orderEmpty') }}
-            </p>
-            <ul v-else class="support-chat__orders">
-              <li v-for="order in orders" :key="order.public_id">
-                <label class="support-chat__order-item">
-                  <input
-                    type="checkbox"
-                    data-testid="support-chat-order-checkbox"
-                    :checked="selectedOrders.includes(order.public_id)"
-                    @change="toggleOrder(order.public_id)"
-                  />
-                  <span class="support-chat__order-main">
-                    <span class="support-chat__order-id"
-                      >#{{ orderNumberLabel(order.public_id) }}</span
-                    >
-                    <span class="support-chat__order-meta">
-                      {{ orderAmount(order) }} · {{ orderStateLabel(order) }}
-                    </span>
-                  </span>
-                </label>
-              </li>
-            </ul>
-            <div class="support-chat__sheet-actions">
-              <button
-                class="support-chat__sheet-btn"
-                type="button"
-                data-testid="support-chat-order-cancel"
-                @click="closeOrders"
-              >
-                {{ t('support.cancel') }}
-              </button>
-              <button
-                class="support-chat__sheet-btn support-chat__sheet-btn--primary"
-                type="button"
-                data-testid="support-chat-order-confirm"
-                :disabled="!selectedOrders.length || sending"
-                @click="confirmOrders"
-              >
-                {{ t('support.orderConfirm', { count: selectedOrders.length }) }}
-              </button>
-            </div>
-          </div>
-        </div>
       </section>
     </Transition>
+
+    <!-- X2-02：图片查看器（滚轮缩放 0.5x–5x、双击复位、拖拽、←/→ 切换、Esc 关闭）。 -->
+    <ImageLightbox
+      :open="lightboxOpen"
+      :images="lightboxImages"
+      :index="lightboxIndex"
+      @update:index="lightboxIndex = $event"
+      @close="lightboxOpen = false"
+    />
   </div>
 </template>
 
@@ -1335,6 +1318,97 @@ onBeforeUnmount(() => {
   margin: 6px 0 0;
   color: var(--colour-error);
   font-size: 13px;
+}
+
+/* C2-06 气泡内图片：等比缩放、限最大宽高，多图两列排布。 */
+.support-chat__images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 4px;
+}
+
+.support-chat__image-btn {
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: zoom-in;
+}
+
+.support-chat__image {
+  display: block;
+  max-width: 180px;
+  max-height: 180px;
+  border-radius: 6px;
+  object-fit: cover;
+}
+
+/* C2-06 待发图片托盘：缩略图 + 上传进度 + 失败重试 + 单张移除。 */
+.support-chat__tray {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.support-chat__thumb {
+  position: relative;
+  width: 64px;
+  height: 64px;
+  margin: 0;
+  overflow: hidden;
+  border: 1px solid #f0f1f2;
+  border-radius: 6px;
+  background: #f5f6fa;
+}
+
+.support-chat__thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.support-chat__thumb--error {
+  border-color: var(--colour-error);
+}
+
+.support-chat__thumb-progress {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgb(0 0 0 / 45%);
+  color: #fff;
+  font-size: 12px;
+}
+
+.support-chat__thumb-retry {
+  position: absolute;
+  inset: auto 0 0;
+  padding: 2px 0;
+  border: 0;
+  background: rgb(0 0 0 / 60%);
+  color: #fff;
+  font: inherit;
+  font-size: 10px;
+  line-height: 1.3;
+  cursor: pointer;
+}
+
+.support-chat__thumb-remove {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 18px;
+  height: 18px;
+  border: 0;
+  border-radius: 0 0 0 6px;
+  background: rgb(0 0 0 / 55%);
+  color: #fff;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
 }
 
 /* 【发送订单】弹层：覆盖在面板内，白底卡片。 */
