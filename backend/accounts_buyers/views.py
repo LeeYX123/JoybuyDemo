@@ -24,6 +24,7 @@ from accounts_buyers.domain import (
 )
 from accounts_buyers.models import BuyerAccount, VerificationCode
 from accounts_buyers.normalization import normalize_identifier
+from accounts_buyers.password_policy import PasswordPolicyError, validate_new_password
 from accounts_buyers.serializers import (
     BuyerLoginSerializer,
     BuyerRegisterSerializer,
@@ -94,6 +95,9 @@ def _account_payload(account: BuyerAccount) -> dict:
         "display_name": _ensure_display_name(account),
         # 迭代02：登录渠道（EMAIL / FACEBOOK / GOOGLE）。
         "auth_provider": account.auth_provider or BuyerAccount.AuthProvider.EMAIL,
+        # 迭代文档05 C2-01：是否已设过平台登录密码（决定下拉显示【设置登录密码】
+        # 还是【修改密码】；与 auth_provider 无关）。
+        "has_password": account.has_password,
         # docs/12 6-6: storefront gates Buy now / Add to cart on this flag.
         "purchase_whitelisted": account.purchase_whitelisted,
         # 余额仅作为支付方式记录，下单不校验、不扣款（2026-11-28 拍板）；
@@ -347,14 +351,76 @@ class BuyerLogoutView(BuyerCsrfAPIView):
         return response
 
 
+class BuyerSetPasswordView(BuyerCsrfAPIView):
+    """POST /api/v1/auth/buyer/set-password：首次设置平台登录密码（05 C2-01）。
+
+    适用对象：**从未设过密码**的第三方（Google / Facebook）账号——建号时写的是
+    Django unusable 哈希，所以这里不要求旧密码。规则与改密入口完全一致（同一份
+    ``accounts_buyers.password_policy``），错误码/文案同源。
+
+    * 不修改 ``auth_provider``、不动 ``BuyerIdentity``：第三方一键登录照旧可用；
+    * 成功后邮箱 + 密码也能登录（登录接口只看标识与密码哈希，不看渠道）；
+    * 拍板 10：**不做邮箱验证**，允许直接设置。
+    """
+
+    def post(self, request):
+        account = getattr(request, "buyer_account", None)
+        if account is None:
+            raise BuyerApiError(
+                business_code="AUTH_REQUIRED", message="请先登录后再操作。", status_code=401
+            )
+        if account.has_password:
+            raise BuyerApiError(
+                business_code="PASSWORD_ALREADY_SET",
+                message="该账号已设置登录密码，请使用「修改密码」。",
+                status_code=400,
+            )
+
+        payload = request.data or {}
+        try:
+            password = validate_new_password(
+                payload.get("new_password"),
+                confirm=payload.get("confirm_password"),
+                account=account,
+            )
+        except PasswordPolicyError as exc:
+            raise BuyerApiError(
+                business_code=exc.code, message=exc.message, status_code=exc.status_code
+            ) from exc
+
+        with transaction.atomic():
+            # 并发两次提交以第一次为准，避免后到的覆盖前面已设好的密码。
+            locked = BuyerAccount.objects.select_for_update().get(pk=account.pk)
+            if locked.has_password:
+                raise BuyerApiError(
+                    business_code="PASSWORD_ALREADY_SET",
+                    message="该账号已设置登录密码，请使用「修改密码」。",
+                    status_code=400,
+                )
+            locked.set_password(password)
+            locked.save(update_fields=["password", "updated_at"])
+
+        account.refresh_from_db()
+        return Response(
+            {
+                "account": _account_payload(account),
+                "password_set": True,
+                "has_password": account.has_password,
+            }
+        )
+
+
 class BuyerChangePasswordView(BuyerCsrfAPIView):
-    """POST /api/v1/account/change-password：已登录的 EMAIL 买家修改密码。
+    """POST /api/v1/account/change-password：已登录买家修改密码。
 
     校验旧密码（check_password）→ set_password → 撤销该账号全部未撤销会话
     （0d0u 口径：UPDATE buyer_session SET revoked_at=now() WHERE account_id=?
     AND revoked_at IS NULL）→ 立即为当前请求重新签发一个会话并写回 cookie：
     其他设备/标签页被安全登出，当前浏览器保持登录态不被踢出。
-    OAuth（GOOGLE/FACEBOOK）账号没有平台密码，前端隐藏入口，这里兜底拒绝。
+
+    迭代文档05 C2-01：不再按 ``auth_provider`` 拒绝。「是否已有密码」由
+    ``account.has_password`` 判定——三方账号设过密码后走这条同一路径；
+    从未设过密码的账号引导去 ``/auth/buyer/set-password``（不要求旧密码）。
     """
 
     def post(self, request):
@@ -363,37 +429,31 @@ class BuyerChangePasswordView(BuyerCsrfAPIView):
             raise BuyerApiError(
                 business_code="AUTH_REQUIRED", message="Sign in required.", status_code=401
             )
-        if (account.auth_provider or BuyerAccount.AuthProvider.EMAIL) != (
-            BuyerAccount.AuthProvider.EMAIL
-        ):
+        if not account.has_password:
             raise BuyerApiError(
-                business_code="OAUTH_ACCOUNT",
-                message="第三方登录账号不支持修改密码。",
+                business_code="PASSWORD_NOT_SET",
+                message="该账号还没有登录密码，请先设置登录密码。",
                 status_code=400,
             )
 
         payload = request.data or {}
         old_password = str(payload.get("old_password") or "")
-        new_password = str(payload.get("new_password") or "")
-        confirm_password = str(payload.get("confirm_password") or "")
-        if not old_password or not new_password:
+        if not old_password:
             raise BuyerApiError(
                 business_code="PASSWORD_REQUIRED",
                 message="请输入旧密码和新密码。",
                 status_code=400,
             )
-        if len(new_password) < 8:
-            raise BuyerApiError(
-                business_code="PASSWORD_TOO_SHORT",
-                message="密码至少 8 位。",
-                status_code=400,
+        try:
+            new_password = validate_new_password(
+                payload.get("new_password"),
+                confirm=payload.get("confirm_password"),
+                account=account,
             )
-        if new_password != confirm_password:
+        except PasswordPolicyError as exc:
             raise BuyerApiError(
-                business_code="PASSWORD_MISMATCH",
-                message="两次输入的新密码不一致。",
-                status_code=400,
-            )
+                business_code=exc.code, message=exc.message, status_code=exc.status_code
+            ) from exc
         if not account.check_password(old_password):
             raise BuyerApiError(
                 business_code="INVALID_CREDENTIALS",
@@ -484,6 +544,8 @@ class BuyerSessionView(BuyerCsrfAPIView):
             {
                 "authenticated": account is not None,
                 "account": _account_payload(account) if account else None,
+                # C2-01：顶层也放一份，前端两处都读（account.has_password 同值）。
+                "has_password": bool(account and account.has_password),
                 "csrf_token": get_token(request),
                 # C01：本端登录时间（本会话创建时间的毫秒值），前端与同域
                 # `logout_at` 对比即可判断是否已被另一端退出。

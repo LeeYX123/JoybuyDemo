@@ -113,9 +113,14 @@ class BuyerChangePasswordApiTests(TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.json()["error"]["code"], "PASSWORD_MISMATCH")
 
-    def test_oauth_account_rejected(self):
+    def test_account_without_password_is_guided_to_set_password(self):
+        """C2-01：三方账号未设过密码时不能走改密（没有旧密码可验），引导去设置。"""
+
+        from django.contrib.auth.hashers import make_password
+
         self.account.auth_provider = BuyerAccount.AuthProvider.GOOGLE
-        self.account.save(update_fields=["auth_provider"])
+        self.account.password = make_password(None)  # unusable：与 oauth 建号一致
+        self.account.save(update_fields=["auth_provider", "password"])
         response = self.post_json(
             {
                 "old_password": "OldPassword1!",
@@ -124,7 +129,7 @@ class BuyerChangePasswordApiTests(TestCase):
             }
         )
         self.assertEqual(response.status_code, 400)
-        self.assertEqual(response.json()["error"]["code"], "OAUTH_ACCOUNT")
+        self.assertEqual(response.json()["error"]["code"], "PASSWORD_NOT_SET")
 
     def test_requires_signin(self):
         anonymous = Client(enforce_csrf_checks=True)

@@ -16,6 +16,7 @@ KIND_PATH_PREFIX = {
     MediaAsset.Kind.REVIEW: "reviews",
     MediaAsset.Kind.CMS: "cms",
     MediaAsset.Kind.MERCHANT: "merchants",
+    MediaAsset.Kind.CHAT: "chats",
     MediaAsset.Kind.ICON: "icons",
     MediaAsset.Kind.FONT: "fonts",
     MediaAsset.Kind.VIDEO: "videos",

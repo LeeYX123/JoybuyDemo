@@ -125,15 +125,18 @@ class AdminUploadTests(UploadTestBase):
 
     def test_rejects_oversized_file(self):
         with self.temp_root():
-            # 评价图上限仍是 1MB，用噪声图（压缩率极低）必定超过
+            # 迭代文档05 拍板 6：所有用途统一 10MB（评价图原为 1MB），
+            # 因此这里要造一张真超过 10MB 的图才谈得上「超标」。
             import os
 
-            big = Image.frombytes("RGB", (900, 900), os.urandom(900 * 900 * 3))
+            big = Image.frombytes("RGB", (1900, 1900), os.urandom(1900 * 1900 * 3))
             buffer = io.BytesIO()
             big.save(buffer, format="PNG")
+            self.assertGreater(len(buffer.getvalue()), 10 * 1024 * 1024)
             response = self.upload(buffer.getvalue(), purpose="review", name="big.png")
             self.assertEqual(response.status_code, 413)
             self.assertEqual(response.json()["error"]["code"], "FILE_TOO_LARGE")
+            self.assertEqual(response.json()["error"]["message"], "图片不能超过 10MB")
 
     def test_product_image_limit_is_ten_megabytes(self):
         """商品图上限按运营要求放宽到 10MB：2MB 的高清实拍必须能上传。"""

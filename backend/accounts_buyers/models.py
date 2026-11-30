@@ -92,6 +92,20 @@ class BuyerAccount(models.Model):
         return check_password(raw_password, self.password)
 
     @property
+    def has_password(self) -> bool:
+        """账号是否已经设过平台登录密码（迭代文档05 C2-01）。
+
+        判定依据是密码哈希本身，**不看 ``auth_provider``**：三方注册的账号建号时
+        写入的是 Django 的 unusable 哈希（``make_password(None)``，以 ``!`` 开头），
+        一旦用户「设置登录密码」就变成可用哈希。这样既不需要额外维护一个布尔列，
+        也不会出现「标志说是、实际登不上」的漂移。
+        """
+
+        from django.contrib.auth.hashers import is_password_usable
+
+        return bool(self.password) and is_password_usable(self.password)
+
+    @property
     def is_active(self) -> bool:
         return self.status == self.Status.ACTIVE
 

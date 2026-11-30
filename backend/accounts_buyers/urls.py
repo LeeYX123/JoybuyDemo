@@ -1,6 +1,6 @@
 from django.urls import path
 
-from accounts_buyers import views
+from accounts_buyers import views, views_chat_media
 
 urlpatterns = [
     path(
@@ -16,6 +16,18 @@ urlpatterns = [
     ),
     path("api/v1/auth/buyer/login", views.BuyerLoginView.as_view(), name="buyer-login"),
     path("api/v1/auth/buyer/logout", views.BuyerLogoutView.as_view(), name="buyer-logout"),
+    # 首次设置登录密码（迭代文档05 C2-01）：三方账号无需旧密码，登录态必需。
+    path(
+        "api/v1/auth/buyer/set-password",
+        views.BuyerSetPasswordView.as_view(),
+        name="buyer-set-password",
+    ),
+    # 别名：前端若按账户页命名调用同一接口（同一视图，行为完全一致）。
+    path(
+        "api/v1/account/set-password",
+        views.BuyerSetPasswordView.as_view(),
+        name="buyer-set-password-alias",
+    ),
     # 修改密码（2026-11-28）：已登录 EMAIL 买家；撤销全部会话后重签当前会话。
     path(
         "api/v1/account/change-password",
@@ -27,6 +39,12 @@ urlpatterns = [
         "api/v1/account/profile",
         views.BuyerDisplayNameView.as_view(),
         name="buyer-profile",
+    ),
+    # 聊天图片上传（迭代文档05 X2-06 6.3 / C2-06 / C2-03）：登录买家与游客共用。
+    path(
+        "api/v1/account/chat/media",
+        views_chat_media.BuyerChatMediaView.as_view(),
+        name="buyer-chat-media",
     ),
     path(
         "api/v1/auth/buyer/merchant-handoff",

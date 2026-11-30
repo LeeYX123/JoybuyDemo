@@ -12,6 +12,9 @@ class MediaAsset(models.Model):
         MERCHANT = "MERCHANT", "Merchant"
         ICON = "ICON", "Icon"
         FONT = "FONT", "Font"
+        # 聊天图片（迭代文档05 X2-05 5.3-4）：聊天图此前借评价图的 reviews/
+        # 目录，语义错位；独立成 chats/，历史 URL 不迁移、继续可读。
+        CHAT = "CHAT", "Chat"
         # 爬虫画廊视频（2026-11-09）：与图片同库、同样内容寻址。
         VIDEO = "VIDEO", "Video"
 

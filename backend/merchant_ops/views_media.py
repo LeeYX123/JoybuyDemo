@@ -20,7 +20,14 @@ ADMIN_PURPOSE_PERMISSIONS = {
     "channel_banner": "cms.channel_banners.manage",
     "review": "notifications.manage",
     "activity": "activities.manage",
+    # A2-17 / X2-05 5.3-2：活动页 Hero 图、分区图（前端两处都传 purpose=cms），
+    # 权限沿用活动模块，避免再造一个新权限码让现有角色缺权。
+    "cms": "activities.manage",
     "avatar": "merchants.manage",
+    # X2-06 6.3：管理端客服工作台/工单回复带图（落 CHAT 桶）。
+    # 复用已存在的 support.manage（accounts_staff/migrations/0003 已种子给客服角色），
+    # 与「能发文字就能发图」的规则一致，不新造权限码。
+    "chat": "support.manage",
 }
 
 # 商家端只开放这几类：商品图、店铺头像、售后凭证（凭证复用 review 桶）、
@@ -65,7 +72,9 @@ def _run_upload(request, *, tenant_type: str, tenant_id: str) -> Response:
         tenant_type=tenant_type,
         tenant_id=tenant_id,
     )
-    return Response({"media": result}, status=201)
+    # 迭代文档05 X2-04：三端聊天/上传都以顶层 ``url`` 取图（购物端聊天上传接口
+    # 同形），``media`` 保留完整元数据，老的调用点不用改。
+    return Response({"url": result["url"], "media": result}, status=201)
 
 
 class AdminMediaUploadView(OpsAPIView):
