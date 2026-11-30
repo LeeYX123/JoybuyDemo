@@ -26,11 +26,14 @@ import base64
 import hashlib
 import json
 import logging
+import mimetypes
+import re
 import time
 import urllib.error
 import urllib.request
 import uuid
 from datetime import UTC, datetime
+from urllib.parse import urlsplit
 
 from django.conf import settings
 from django.db import transaction
@@ -68,6 +71,42 @@ STATUS_SKIPPED = "skipped"
 STATUS_SENT = "sent"
 STATUS_FAILED = "failed"
 STATUS_DUPLICATE = "duplicate"
+
+# ---------------------------------------------------------------------------
+# 图片（文件）消息
+#
+# 2026-12-01：用户实测「商家发图，Crisp 客服端只收到文字」。根因是这里只拼
+# ``type=text`` 的 payload。Crisp REST API v1「Send A Message In Conversation」
+# 的文件消息（文档里的 Send File Message 示例）是：
+#
+#   {"type": "file", "from": "operator", "origin": "chat",
+#    "content": {"name": "Thats awesome.jpg",
+#                "url": "https://storage.crisp.chat/.../x.jpg",
+#                "type": "image/jpeg"}}
+#
+# 即 ``content`` 是对象，``name`` / ``url`` / ``type``（MIME）三个键都是必需项；
+# 一条消息只能带一张图 → 本地一条含 N 张图的消息要发 N 条 file 消息。
+# Crisp 服务器要自己 GET 这个 ``url``，所以 localhost / 内网 / 相对 ``/media/``
+# 地址一律发不出去（必须拼成公网绝对地址或降级，见 ``public_file_url``）。
+# ---------------------------------------------------------------------------
+MESSAGE_TYPE_TEXT = "text"
+MESSAGE_TYPE_FILE = "file"
+# 同一本地消息拆成多条投递时的日志/指纹后缀（重试沿用同一指纹，不重复发）。
+IMAGE_PART_SUFFIX = ":img:"
+# 图片地址不可公网访问时的降级文案前缀（客服至少能看到「这条消息带图」）。
+IMAGE_DEGRADED_PREFIX = "[图片]"
+# 生产环境媒体对外的站点根（本仓库 /media/ 由 https://www.joyfumi.com 提供）。
+# 可用 env ``CRISP_MEDIA_PUBLIC_BASE_URL`` 覆盖（如换 CDN/对象存储域名）。
+DEFAULT_PUBLIC_MEDIA_BASE = "https://www.joyfumi.com"
+DEFAULT_FILE_NAME = "image"
+DEFAULT_IMAGE_MIME = "image/jpeg"
+# 本机 / 容器内 / 内网 / 局域网域名：Crisp 服务器一定访问不到，必须降级。
+# 注意：不拦 ``.test``/``.example`` 这类保留 TLD（生产不会用它们，测试里当公网域名用）。
+_LOCAL_HOSTNAMES = frozenset(
+    {"localhost", "127.0.0.1", "0.0.0.0", "::1", "host.docker.internal"}
+)
+_LOCAL_HOST_SUFFIXES = (".local", ".localhost", ".internal")
+_PRIVATE_HOST_RE = re.compile(r"^(10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)")
 
 # 新会话的第一条 from=user 消息：Crisp 收到它才会把会话推进 Inbox。
 SESSION_OPENING_MESSAGE = "Conversation started"
@@ -460,6 +499,119 @@ def _numeric_fingerprint(thread_key: str, message_id: str) -> int:
     return int(digest[:12], 16)
 
 
+def public_media_base_url() -> str:
+    """媒体对外可访问的站点根地址（``https://www.example.com``），空串 = 不可公网访问。
+
+    取值顺序：
+
+    1. ``settings.CRISP_MEDIA_PUBLIC_BASE_URL``（兼容 ``MEDIA_PUBLIC_BASE_URL``）—— env
+       显式覆盖，最可靠；
+    2. 生产（``APP_ENV`` 不是 development/test）默认 ``https://www.joyfumi.com``：
+       本仓库媒体对外就是 ``https://www.joyfumi.com/media/...``；
+    3. dev/test 一律空串 → ``/media/...`` 走降级分支（Crisp 抓不到 localhost）。
+    """
+
+    for name in ("CRISP_MEDIA_PUBLIC_BASE_URL", "MEDIA_PUBLIC_BASE_URL"):
+        value = str(getattr(settings, name, "") or "").strip().rstrip("/")
+        if value:
+            return value
+    app_env = str(getattr(settings, "APP_ENV", "development") or "").strip().lower()
+    if app_env in {"development", "test"}:
+        return ""
+    return DEFAULT_PUBLIC_MEDIA_BASE
+
+
+def is_public_host(host: str) -> bool:
+    """域名是否公网可达（localhost / 内网 IP / 保留域名一律 False）。"""
+
+    value = str(host or "").strip().strip("[]").lower()
+    if not value:
+        return False
+    if value in _LOCAL_HOSTNAMES:
+        return False
+    if value.endswith(_LOCAL_HOST_SUFFIXES):
+        return False
+    if _PRIVATE_HOST_RE.match(value):
+        return False
+    # 没有点的主机名（如 ``myserver``）在公网 DNS 里解析不到，按不可达处理。
+    return "." in value
+
+
+def public_file_url(url: str) -> str:
+    """图片地址 → Crisp 服务器可取到的绝对地址；取不到返回空串（调用方降级）。
+
+    - ``http(s)://`` 绝对地址：域名公网可达就原样使用（Crisp CDN / 外部图床直存外链）；
+    - ``/media/...`` 等站内相对地址：拼 ``public_media_base_url()``；站点根本身是本机/
+      内网时同样返回空串（dev 环境就是这种，Crisp 抓不到）。
+    """
+
+    value = str(url or "").strip()
+    if not value:
+        return ""
+    if value.startswith(("http://", "https://")):
+        return value if is_public_host(urlsplit(value).hostname or "") else ""
+    if value.startswith("/"):
+        base = public_media_base_url()
+        if not base or not is_public_host(urlsplit(base).hostname or ""):
+            return ""
+        return f"{base}{value}"
+    return ""
+
+
+def _file_name(url: str) -> str:
+    """文件消息里展示的文件名：取 URL 最后一段（取不到给 ``image``）。"""
+
+    name = (urlsplit(url).path or "").rsplit("/", 1)[-1].strip()
+    return name or DEFAULT_FILE_NAME
+
+
+def _file_mime(url: str) -> str:
+    """文件消息的 MIME（Crisp 文件消息必填）：按扩展名猜，猜不到按 JPEG。"""
+
+    guessed, _encoding = mimetypes.guess_type(urlsplit(url).path or url)
+    return guessed or DEFAULT_IMAGE_MIME
+
+
+def _apply_sender(payload: dict, sender_kind: str, sender_name: str) -> dict:
+    """把发送方身份写进消息体（``from`` + 消息级 ``user.nickname``）。
+
+    实测 operator 消息的 ``user.nickname`` 也会被 Crisp 原样保留并在气泡上显示，
+    正文不再带 ``[商家]``/``[平台]`` 前缀；客服端 Inbox 靠会话 meta 标题区分身份。
+    """
+
+    if sender_kind == SENDER_MERCHANT:
+        payload["from"] = "operator"
+        payload["user"] = {"type": "website", "nickname": sender_name or "商家"}
+    elif sender_kind == SENDER_MERCHANT_VISITOR:
+        # ``merchant:`` 线程：商家就是该 Crisp 会话的访客（Q8），平台客服仍是 operator。
+        payload["from"] = SENDER_USER
+        payload["user"] = {"type": "website", "nickname": sender_name or "商家"}
+    elif sender_kind == SENDER_PLATFORM:
+        payload["from"] = "operator"
+        payload["user"] = {"type": "website", "nickname": platform_nickname()}
+    elif sender_kind == SENDER_USER:
+        payload["from"] = "user"
+        payload["user"] = {"type": "website", "nickname": sender_name or "访客"}
+    else:
+        raise ValueError(f"unsupported sender_kind: {sender_kind}")
+    return payload
+
+
+def _message_envelope(
+    occurred_at: datetime | None, thread_key: str, message_id: str
+) -> dict:
+    """消息体公共部分：类型无关的时间戳 + 数字指纹。"""
+
+    when = occurred_at or timezone.now()
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    return {
+        "origin": "chat",
+        "timestamp": int(when.timestamp() * 1000),
+        "fingerprint": _numeric_fingerprint(thread_key, message_id),
+    }
+
+
 def build_message_payload(
     sender_kind: str,
     sender_name: str,
@@ -468,42 +620,39 @@ def build_message_payload(
     thread_key: str,
     message_id: str,
 ) -> dict:
-    """构造 Crisp 消息体。
+    """构造 Crisp 文本消息体（``type=text``，``content`` 是字符串）。"""
 
-    发送方身份统一由消息级 ``user.nickname`` 表达（实测 operator 消息也会被 Crisp
-    原样保留并在气泡上显示），正文不再带 ``[商家]``/``[平台]`` 前缀。
+    payload = {
+        "type": MESSAGE_TYPE_TEXT,
+        **_message_envelope(occurred_at, thread_key, message_id),
+        "content": body,
+    }
+    return _apply_sender(payload, sender_kind, sender_name)
+
+
+def build_file_payload(
+    sender_kind: str,
+    sender_name: str,
+    file_url: str,
+    occurred_at: datetime | None,
+    thread_key: str,
+    message_id: str,
+) -> dict:
+    """构造 Crisp 文件（图片）消息体：``type=file`` + ``content={name,url,type}``。
+
+    ``file_url`` 必须是 Crisp 服务器能抓到的公网绝对地址（见 ``public_file_url``）。
     """
 
-    when = occurred_at or timezone.now()
-    if when.tzinfo is None:
-        when = when.replace(tzinfo=UTC)
     payload = {
-        "type": "text",
-        "origin": "chat",
-        "timestamp": int(when.timestamp() * 1000),
-        "fingerprint": _numeric_fingerprint(thread_key, message_id),
+        "type": MESSAGE_TYPE_FILE,
+        **_message_envelope(occurred_at, thread_key, message_id),
+        "content": {
+            "name": _file_name(file_url),
+            "url": file_url,
+            "type": _file_mime(file_url),
+        },
     }
-
-    if sender_kind == SENDER_MERCHANT:
-        payload["from"] = "operator"
-        payload["content"] = body
-        payload["user"] = {"type": "website", "nickname": sender_name or "商家"}
-    elif sender_kind == SENDER_MERCHANT_VISITOR:
-        # ``merchant:`` 线程：商家就是该 Crisp 会话的访客（Q8），平台客服仍是 operator。
-        payload["from"] = SENDER_USER
-        payload["content"] = body
-        payload["user"] = {"type": "website", "nickname": sender_name or "商家"}
-    elif sender_kind == SENDER_PLATFORM:
-        payload["from"] = "operator"
-        payload["content"] = body
-        payload["user"] = {"type": "website", "nickname": platform_nickname()}
-    elif sender_kind == SENDER_USER:
-        payload["from"] = "user"
-        payload["content"] = body
-        payload["user"] = {"type": "website", "nickname": sender_name or "访客"}
-    else:
-        raise ValueError(f"unsupported sender_kind: {sender_kind}")
-    return payload
+    return _apply_sender(payload, sender_kind, sender_name)
 
 
 def _claim_log(thread_key: str, message_id: str, sender_kind: str) -> tuple[CrispMirrorLog, bool]:
@@ -530,6 +679,24 @@ def _mark(log: CrispMirrorLog, status: str, error: str = "", *, bump_attempts: b
     log.save(update_fields=["status", "error", "attempts", "updated_at"])
 
 
+def _log_parts(
+    message_id: str, text: str, image_urls: list[str]
+) -> list[tuple[str, str, str]]:
+    """一条本地消息要拆成的投递单元：``[(log_message_id, kind, value)]``。
+
+    ``kind`` 是 ``text`` / ``file``，``value`` 是正文或图片地址。图片部分的
+    ``log_message_id`` 用 ``{message_id}:img:{i}``（CrispMirrorLog 唯一约束据此
+    保证「重试不重复发」，指纹也从同一个键派生）。
+    """
+
+    parts: list[tuple[str, str, str]] = []
+    if text:
+        parts.append((message_id, MESSAGE_TYPE_TEXT, text))
+    for index, url in enumerate(image_urls):
+        parts.append((f"{message_id}{IMAGE_PART_SUFFIX}{index}", MESSAGE_TYPE_FILE, url))
+    return parts
+
+
 def mirror_message(
     thread_key: str,
     sender_kind: str,
@@ -541,55 +708,134 @@ def mirror_message(
     session_email: str = "",
     session_data: dict | None = None,
     session_segments: list[str] | None = None,
+    images: list[str] | None = None,
 ) -> dict:
-    """把一条聊天消息镜像到 Crisp（幂等、失败不抛异常）。
+    """把一条聊天消息（文字 + 最多 N 张图）镜像到 Crisp（幂等、失败不抛异常）。
+
+    ``images`` 是图片地址数组（站内 ``/media/...`` 或 http(s)）。每张图单独发一条
+    ``type=file`` 消息（Crisp 一条消息只能带一张），图片地址不是公网可达时**降级**
+    成一条 ``[图片] <地址>`` 文本消息并写 warning 日志 + 投递记录的 error 字段，
+    绝不静默丢弃。纯图片消息（``body`` 为空）不再额外发「[图片]」占位，文字为空时
+    只发文件消息。
 
     ``session_nickname``/``session_email``/``session_data``/``session_segments`` 只用于
     会话 meta：首次建会话时一次写入；已有会话仅在缺失时补写一次（见
     ``_backfill_conversation_meta``）。``session_data`` 是场景 + 双方 public_id。
 
-    返回 ``{"status": skipped|sent|failed|duplicate, "session_id": str, "error": str}``。
+    返回 ``{"status": skipped|sent|failed|duplicate, "session_id": str, "error": str}``；
+    多单元时取最差状态（有失败即 failed，全部已发过才是 duplicate）。
     """
 
     thread_key = str(thread_key or "").strip()
     if not thread_key:
         raise ValueError("thread_key is required")
     message_id = str(message_id or "").strip() or uuid.uuid4().hex
+    text = str(body or "").strip()
+    image_urls = [str(url).strip() for url in (images or []) if str(url or "").strip()]
 
-    log, created = _claim_log(thread_key, message_id, sender_kind)
-    if not created and log.status == CrispMirrorLog.Status.SENT:
-        return {"status": STATUS_DUPLICATE, "session_id": "", "error": ""}
-
-    if not is_configured():
-        # 未配置不是错误：只留一条 skipped 记录，绝不发 HTTP、不写 error 级别日志。
-        _mark(log, CrispMirrorLog.Status.SKIPPED, "", bump_attempts=False)
+    parts = _log_parts(message_id, text, image_urls)
+    if not parts:
+        # 既没有文字也没有图片：不发、不占日志（空消息本来就不该产生投递记录）。
         return {"status": STATUS_SKIPPED, "session_id": "", "error": ""}
 
-    try:
-        session_id = ensure_session(
-            thread_key,
-            # 开场 from=user 消息的访客名（同时作为 meta 昵称的兜底）。
-            nickname=(session_nickname or _opening_nickname(sender_kind, sender_name)),
-            occurred_at=occurred_at,
-            email=session_email,
-            data=session_data,
-            segments=session_segments,
-        )
-        payload = build_message_payload(
-            sender_kind, sender_name, body, occurred_at, thread_key, message_id
-        )
-        _post_with_retry(_conversation_path(session_id), payload)
-    except CrispRequestError as exc:
-        message = str(exc)
-        _mark(log, CrispMirrorLog.Status.FAILED, message, bump_attempts=True)
-        logger.warning(
-            "crisp mirror failed",
-            extra={"event": "crisp_mirror_failed", "thread_key": thread_key},
-        )
-        return {"status": STATUS_FAILED, "session_id": "", "error": message}
+    if not is_configured():
+        # 未配置不是错误：每个单元留一条 skipped 记录，绝不发 HTTP。
+        for log_message_id, _kind, _value in parts:
+            log, _created = _claim_log(thread_key, log_message_id, sender_kind)
+            if log.status != CrispMirrorLog.Status.SENT:
+                _mark(log, CrispMirrorLog.Status.SKIPPED, "", bump_attempts=False)
+        return {"status": STATUS_SKIPPED, "session_id": "", "error": ""}
 
-    _mark(log, CrispMirrorLog.Status.SENT, "", bump_attempts=True)
-    return {"status": STATUS_SENT, "session_id": session_id, "error": ""}
+    statuses: list[str] = []
+    errors: list[str] = []
+    session_id = ""
+    session_failed = ""
+
+    for log_message_id, kind, value in parts:
+        log, created = _claim_log(thread_key, log_message_id, sender_kind)
+        if not created and log.status == CrispMirrorLog.Status.SENT:
+            statuses.append(STATUS_DUPLICATE)
+            continue
+        if session_failed:
+            # 会话都建不出来：本单元直接失败，不再重复打 HTTP。
+            _mark(log, CrispMirrorLog.Status.FAILED, session_failed, bump_attempts=True)
+            statuses.append(STATUS_FAILED)
+            errors.append(session_failed)
+            continue
+
+        degraded = ""
+        if kind == MESSAGE_TYPE_TEXT:
+            payload = build_message_payload(
+                sender_kind, sender_name, value, occurred_at, thread_key, log_message_id
+            )
+        else:
+            public_url = public_file_url(value)
+            if public_url:
+                payload = build_file_payload(
+                    sender_kind,
+                    sender_name,
+                    public_url,
+                    occurred_at,
+                    thread_key,
+                    log_message_id,
+                )
+            else:
+                # dev / localhost / 内网：Crisp 抓不到这张图 → 降级成一条文字说明。
+                degraded = f"image url not publicly reachable: {value or '(empty)'}"
+                payload = build_message_payload(
+                    sender_kind,
+                    sender_name,
+                    f"{IMAGE_DEGRADED_PREFIX} {value}".strip(),
+                    occurred_at,
+                    thread_key,
+                    log_message_id,
+                )
+
+        try:
+            if not session_id:
+                session_id = ensure_session(
+                    thread_key,
+                    # 开场 from=user 消息的访客名（同时作为 meta 昵称的兜底）。
+                    nickname=(session_nickname or _opening_nickname(sender_kind, sender_name)),
+                    occurred_at=occurred_at,
+                    email=session_email,
+                    data=session_data,
+                    segments=session_segments,
+                )
+            _post_with_retry(_conversation_path(session_id), payload)
+        except CrispRequestError as exc:
+            message = str(exc)
+            _mark(log, CrispMirrorLog.Status.FAILED, message, bump_attempts=True)
+            statuses.append(STATUS_FAILED)
+            errors.append(message)
+            if not session_id:
+                session_failed = message
+            logger.warning(
+                "crisp mirror failed",
+                extra={"event": "crisp_mirror_failed", "thread_key": thread_key},
+            )
+            continue
+
+        _mark(log, CrispMirrorLog.Status.SENT, degraded, bump_attempts=True)
+        if degraded:
+            logger.warning(
+                "crisp image mirror degraded to text message",
+                extra={
+                    "event": "crisp_image_mirror_degraded",
+                    "thread_key": thread_key,
+                    "message_id": log_message_id,
+                    "reason": degraded,
+                },
+            )
+        statuses.append(STATUS_SENT)
+
+    if STATUS_FAILED in statuses:
+        overall = STATUS_FAILED
+    elif STATUS_SENT in statuses:
+        overall = STATUS_SENT
+    else:
+        overall = STATUS_DUPLICATE
+    return {"status": overall, "session_id": session_id, "error": "; ".join(errors)}
 
 
 def _opening_nickname(sender_kind: str, sender_name: str) -> str:
@@ -717,6 +963,9 @@ def queue_support_message_mirror(message: SupportMessage) -> None:
         "sender_kind": sender_kind,
         "sender_name": sender_name,
         "body": message.text,
+        # X2-06 6.4：一条商家消息可带多图（≤9 张）→ 每张图单独投递一条 Crisp
+        # 文件消息（``mirror_message(images=...)`` 负责切片、幂等与降级）。
+        "images": list(message.images or []),
         "occurred_at": message.created_at,
         "message_id": str(message.pk),
         # 这条线程的「访客」是商家：会话 meta 标题 = 「🟠 商家ID ➡️ JoyBuy客服」
@@ -871,14 +1120,17 @@ def queue_merchant_chat_mirror(message: MerchantChatMessage) -> None:
         return
 
     thread_key = thread_key_for_merchant_chat(thread)
-    # 需求 2：Crisp 镜像只发文字。纯图片消息给一个「[图片]」占位，图片本身
-    # 不上传 Crisp（不引入文件上传链路）；有文字时只镜像文字。
-    mirror_body = message.body or ("[图片]" if message.image_url else "")
+    # 2026-12-01：图片不再只发「[图片]」占位 —— 每张图单独投递一条 Crisp 文件消息
+    # （``mirror_message(images=...)``）；``image_url``（老字段/首图）也要带上。
+    image_urls = list(message.image_urls or [])
+    if not image_urls and message.image_url:
+        image_urls = [message.image_url]
     payload = {
         "thread_key": thread_key,
         "sender_kind": sender_kind,
         "sender_name": sender_name,
-        "body": mirror_body,
+        "body": message.body or "",
+        "images": image_urls,
         "occurred_at": message.created_at,
         "message_id": str(message.pk),
         # Inbox 会话标题：买家昵称-->店名（客服端只认这个，不认消息 user.nickname）；
@@ -971,6 +1223,8 @@ def queue_support_chat_mirror(message: SupportChatMessage) -> None:
         "sender_kind": sender_kind,
         "sender_name": sender_name,
         "body": message.body,
+        # X2-06 6.4：买家/客服一条消息可带多图 → 每张图一条 Crisp 文件消息。
+        "images": list(message.image_urls or []),
         "occurred_at": message.created_at,
         "message_id": str(message.pk),
         # Inbox 会话标题：始终买家昵称（客服端只认这个）；游客为「游客->Joyb客服」。

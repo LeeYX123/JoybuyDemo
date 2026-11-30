@@ -54,15 +54,19 @@ def _support_message_payload(message: SupportMessage) -> dict:
         "sender": message.sender,
         "author": message.author_label,
         "text": message.text,
-        # X2-06 6.4：多图数组 + 首图单字段（兼容旧前端）。
+        # X2-06 6.4：多图数组 + 首图单字段（兼容旧前端）；``image_urls`` 与购物端
+        # /商家端同名（Crisp 回复带图时三端字段口径一致）。
         "images": images,
+        "image_urls": images,
         "image_url": images[0] if images else "",
         "created_at": iso(message.created_at),
     }
 
 
 def _unread_count(conversation: SupportConversation) -> int:
-    since = conversation.platform_last_read_at
+    """平台侧未读（商家发来的消息）。从未读过时以会话创建时间为兜底起点。"""
+
+    since = conversation.platform_last_read_at or conversation.created_at
     queryset = conversation.messages.filter(sender=SupportMessage.Sender.MERCHANT)
     if since:
         queryset = queryset.filter(created_at__gt=since)

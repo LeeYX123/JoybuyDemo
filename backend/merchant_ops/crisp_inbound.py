@@ -63,6 +63,12 @@ CALL_BUDGET_SECONDS = 2.0
 FIRST_PULL_WINDOW_HOURS = 72
 # 与消息表 ``body`` 上限一致（Crisp 正文可能更长，落库前截断）。
 MAX_BODY_LENGTH = 2000
+# 与 ``image_url``/``image_urls`` 口径一致：单条 URL 上限 500 字符、单条消息最多 9 张。
+MAX_IMAGE_URL_LENGTH = 500
+MAX_INBOUND_IMAGES = 9
+# 入站只处理这几种 Crisp 消息类型：文本 + 文件（图片）。``note``（内部备注）、
+# ``picker``/``field``/``carousel``/``event`` 都不是客服对用户说的话，直接忽略。
+INBOUND_MESSAGE_TYPES = frozenset({"text", "file", "animation"})
 # 入站失败在 CrispMirrorLog 里共用一个 message_id（每线程一行，可反复覆盖）。
 INBOUND_LOG_MESSAGE_ID = "inbound_pull"
 
@@ -149,6 +155,8 @@ def is_operator_reply(item) -> bool:
     """是否"Crisp Inbox 里真实人工客服"的回复（见 findings A5）。
 
     - ``from`` 必须是 ``operator``；
+    - ``type`` 必须是用户可见的消息（``text`` / ``file`` / ``animation``）——
+      2026-12-01 起**文件（图片）消息也算回复**，只取文本会把纯图片回复整条丢掉；
     - ``user.user_id`` 必须存在 —— 这是**唯一可靠**判据：我们镜像过去的 operator
       消息 ``user={type:"website",nickname:店名}`` 没有 ``user_id``；
     - ``user_id`` 等于 ``session_id`` 的不要（那是访客自身）。
@@ -163,7 +171,8 @@ def is_operator_reply(item) -> bool:
         return False
     if str(item.get("from") or "").strip() != "operator":
         return False
-    if str(item.get("type") or "text").strip() != "text":
+    kind = str(item.get("type") or "text").strip().lower()
+    if kind not in INBOUND_MESSAGE_TYPES:
         return False
     user = item.get("user")
     if not isinstance(user, dict):
@@ -193,10 +202,56 @@ def _fingerprint(item: dict, session_id: str, body: str) -> int:
 
 
 def _message_body(item: dict) -> str:
+    """消息正文；文件消息（``content`` 是对象）没有正文，返回空串。
+
+    注意：Crisp 文件消息的 ``content`` 是 ``{"name","url","type"}``，直接 ``str()``
+    会得到 Python repr（``{'name': ...}``）灌进库里 —— 必须显式取 ``text`` 键。
+    """
+
     content = item.get("content")
+    if isinstance(content, dict):
+        return str(content.get("text") or "").strip()[:MAX_BODY_LENGTH]
     if content is None:
         return ""
     return str(content).strip()[:MAX_BODY_LENGTH]
+
+
+def _is_image_url(url: str) -> bool:
+    """只接受站内 ``/media/...`` 或 http(s) 绝对地址（与出站校验口径一致）。"""
+
+    return bool(url) and (
+        url.startswith("/media/") or url.startswith(("http://", "https://"))
+    )
+
+
+def _message_images(item: dict) -> list[str]:
+    """消息里的图片地址（Crisp 文件消息 / 文本消息的 ``attachments``）。
+
+    2026-12-01：客服在 Crisp 回复图片，商家/买家的面板必须能看到 —— 之前只取文本，
+    纯图片回复被整条丢弃。Crisp 的图片是外链（``content.url`` 指向 Crisp CDN），
+    直接存外链即可（前端 ``<img src>`` 能用），不下载到本地媒体库。
+    """
+
+    candidates: list[str] = []
+    content = item.get("content")
+    if isinstance(content, dict):
+        candidates.append(content.get("url"))
+    elif isinstance(content, str):
+        # 兼容把 content 直接写成 URL 的实现。
+        candidates.append(content)
+    for attachment in item.get("attachments") or []:
+        if isinstance(attachment, dict):
+            candidates.append(attachment.get("url"))
+
+    urls: list[str] = []
+    for raw in candidates:
+        url = str(raw or "").strip()
+        if not _is_image_url(url) or url in urls:
+            continue
+        urls.append(url[:MAX_IMAGE_URL_LENGTH])
+        if len(urls) >= MAX_INBOUND_IMAGES:
+            break
+    return urls
 
 
 def _operator_label(item: dict) -> str:
@@ -210,13 +265,22 @@ def _operator_label(item: dict) -> str:
 # --------------------------------------------------------------------------
 
 
-def _store_support_chat_reply(thread: SupportChatThread, body: str, fingerprint: int) -> bool:
+def _store_support_chat_reply(
+    thread: SupportChatThread,
+    body: str,
+    fingerprint: int,
+    images: list[str] | None = None,
+) -> bool:
+    """``bp:`` 线程的客服回复：正文与图片都落库（纯图片时 ``body`` 为空串）。"""
+
+    image_urls = list(images or [])
     try:
         with transaction.atomic():
             message = SupportChatMessage.objects.create(
                 thread=thread,
                 sender_kind=SupportChatMessage.SenderKind.SUPPORT,
                 body=body,
+                image_urls=image_urls,
                 source="crisp",
                 crisp_fingerprint=fingerprint,
             )
@@ -236,8 +300,20 @@ def _store_support_chat_reply(thread: SupportChatThread, body: str, fingerprint:
 
 
 def _store_platform_reply(
-    conversation: SupportConversation, body: str, fingerprint: int, author: str
+    conversation: SupportConversation,
+    body: str,
+    fingerprint: int,
+    author: str,
+    images: list[str] | None = None,
 ) -> bool:
+    """``merchant:`` 线程的客服回复：落 ``SupportMessage(sender=PLATFORM)``。
+
+    商家端未读由 ``views_merchant_inbox._merchant_unread()`` 按「晚于商家上次已读
+    时间（从未读过则按会话创建时间兜底）」实时计算，这里只需把消息落库 + 刷
+    ``last_message_at``（列表预览与红标都靠它）。
+    """
+
+    image_urls = list(images or [])
     try:
         with transaction.atomic():
             message = SupportMessage.objects.create(
@@ -245,6 +321,7 @@ def _store_platform_reply(
                 sender=SupportMessage.Sender.PLATFORM,
                 author_label=author,
                 text=body,
+                images=image_urls,
                 source="crisp",
                 crisp_fingerprint=fingerprint,
             )
@@ -261,23 +338,33 @@ def _store_platform_reply(
     return True
 
 
-def _store_merchant_chat_reply(thread: MerchantChatThread, body: str, fingerprint: int) -> bool:
+def _store_merchant_chat_reply(
+    thread: MerchantChatThread,
+    body: str,
+    fingerprint: int,
+    images: list[str] | None = None,
+) -> bool:
     """``bm:`` 线程的客服回复：落成 ``sender_kind=support``，买家/商家两端都可见。"""
 
+    image_urls = list(images or [])
     try:
         with transaction.atomic():
             message = MerchantChatMessage.objects.create(
                 thread=thread,
                 sender_kind=MerchantChatMessage.SenderKind.SUPPORT,
                 body=body,
+                image_url=image_urls[0] if image_urls else "",
+                image_urls=image_urls,
                 source="crisp",
                 crisp_fingerprint=fingerprint,
             )
     except IntegrityError:
         return False
-    # 买家是主要接收方：未读 +1；商家端打开会话即可看到（列表预览同步更新）。
+    # 客服回复对买卖双方都是「新消息」：两边未读都 +1（商家端消息中心靠
+    # ``merchant_unread`` 渲染红标，之前只加买家 → 商家永远看不到未读）。
     MerchantChatThread.objects.filter(pk=thread.pk).update(
         buyer_unread=F("buyer_unread") + 1,
+        merchant_unread=F("merchant_unread") + 1,
         last_message_at=message.created_at,
         updated_at=timezone.now(),
     )
@@ -294,15 +381,20 @@ def _import_messages(target: ThreadTarget, items: list, session_id: str) -> int:
         if not is_operator_reply(item):
             continue
         body = _message_body(item)
-        if not body:
+        images = _message_images(item)
+        # 2026-12-01：纯图片回复（无正文）也要入库，之前 ``if not body`` 直接丢掉。
+        if not body and not images:
             continue
-        fingerprint = _fingerprint(item, session_id, body)
+        # 指纹兜底时把图片地址也算进去，避免多条纯图片消息共用同一时间戳时误去重。
+        fingerprint = _fingerprint(item, session_id, body or "|".join(images))
         if target.kind == "bp":
-            created = _store_support_chat_reply(target.obj, body, fingerprint)
+            created = _store_support_chat_reply(target.obj, body, fingerprint, images)
         elif target.kind == "bm":
-            created = _store_merchant_chat_reply(target.obj, body, fingerprint)
+            created = _store_merchant_chat_reply(target.obj, body, fingerprint, images)
         else:
-            created = _store_platform_reply(target.obj, body, fingerprint, _operator_label(item))
+            created = _store_platform_reply(
+                target.obj, body, fingerprint, _operator_label(item), images
+            )
         if created:
             imported += 1
     return imported

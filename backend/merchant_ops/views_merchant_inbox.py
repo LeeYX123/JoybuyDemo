@@ -24,11 +24,17 @@ SUPPORT_PEER_NAME = "客服中心"
 
 
 def _merchant_unread(conversation: SupportConversation) -> int:
-    """商家侧未读：客服/买家发来、且晚于商家上次已读时间的消息。"""
+    """商家侧未读：客服/买家发来、且晚于商家上次已读时间的消息。
+
+    商家从未读过（``merchant_last_read_at`` 为空）时，以**会话创建时间**为兜底起点：
+    否则所有历史消息都会被算成未读，前端红标会出现一个巨大的假数字。用会话创建时间
+    兜底后，未读数只统计「会话创建之后的新消息」，量级正常且仍然能亮红点。
+    """
 
     queryset = conversation.messages.exclude(sender=SupportMessage.Sender.MERCHANT)
-    if conversation.merchant_last_read_at:
-        queryset = queryset.filter(created_at__gt=conversation.merchant_last_read_at)
+    since = conversation.merchant_last_read_at or conversation.created_at
+    if since:
+        queryset = queryset.filter(created_at__gt=since)
     return queryset.count()
 
 
@@ -36,6 +42,8 @@ def _conversation_payload(
     conversation: SupportConversation, *, detail=False, locale=None
 ) -> dict:
     last = conversation.messages.last()
+    unread = _merchant_unread(conversation)
+    last_images = list(last.images or []) if last else []
     payload = {
         "id": str(conversation.public_id),
         "kind": conversation.kind,
@@ -45,8 +53,16 @@ def _conversation_payload(
             if conversation.kind == SupportConversation.Kind.PLATFORM_SUPPORT
             else (conversation.peer_name or "买家")
         ),
-        "unread": _merchant_unread(conversation),
-        "last_message": last.text if last else "",
+        # 商家端未读数：``unread`` 是渲染红标的字段，``merchant_unread`` 是同一口径的
+        # 显式别名（2026-12-01：Crisp 回复后必须能亮红点，两个名字都给前端用）。
+        "unread": unread,
+        "merchant_unread": unread,
+        # 纯图片消息没有正文：``last_message`` 给「[图片]」占位，避免预览空白；
+        # 图片给三个口径（完整数组 / 数组别名 / 首图），前端任取其一即可。
+        "last_message": (last.text if last else "") or ("[图片]" if last_images else ""),
+        "last_message_images": last_images,
+        "last_message_image_urls": last_images,
+        "last_message_image": last_images[0] if last_images else "",
         "last_message_at": iso(conversation.last_message_at or conversation.created_at),
         "product": _product_payload(conversation, locale),
     }
@@ -104,6 +120,10 @@ class MerchantConversationsView(MerchantAPIView):
 
     def get(self, request):
         support = _ensure_support_conversation(request.merchant)
+        # 2026-12-01：列表页也要拉一次 Crisp 人工回复。之前只有「打开会话详情」才拉，
+        # 于是客服在 Crisp 的回复要等商家点进会话才可见（且点进去就立刻标记已读），
+        # 消息中心永远不亮红标。这里沿用同一套节流（5s）+ 限时（2s）、失败静默。
+        pull_conversation(support)
         queryset = (
             SupportConversation.objects.select_related("spu__local_category", "buyer")
             .prefetch_related("spu__translations")

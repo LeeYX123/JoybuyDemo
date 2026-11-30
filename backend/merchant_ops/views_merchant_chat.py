@@ -297,8 +297,13 @@ def _merchant_thread_payload(thread: MerchantChatThread, *, name: str = "") -> d
             "avatar_url": "",
         },
         "status": thread.status,
+        # 商家侧未读：``unread`` 是渲染红标的主字段，``merchant_unread`` 是显式别名
+        # （2026-12-01：Crisp 客服回复也会 +1，之前只加买家未读 → 商家端不亮红点）。
         "unread": thread.merchant_unread,
-        "last_message": last.body if last else "",
+        "merchant_unread": thread.merchant_unread,
+        # 纯图片消息没有正文：列表预览给一个「[图片]」占位，避免预览一片空白。
+        "last_message": (last.body if last else "")
+        or ("[图片]" if last and (last.image_urls or last.image_url) else ""),
         "last_message_kind": last.sender_kind if last else "",
         "last_message_image": (last.image_url if last else "") or "",
         # X2-06 6.4：列表预览要能显示「［图片 ×3］」，这里给完整数组。
