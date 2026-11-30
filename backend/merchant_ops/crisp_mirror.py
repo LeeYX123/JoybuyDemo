@@ -27,6 +27,7 @@ import hashlib
 import json
 import logging
 import mimetypes
+import os
 import re
 import time
 import urllib.error
@@ -87,7 +88,10 @@ STATUS_DUPLICATE = "duplicate"
 # 即 ``content`` 是对象，``name`` / ``url`` / ``type``（MIME）三个键都是必需项；
 # 一条消息只能带一张图 → 本地一条含 N 张图的消息要发 N 条 file 消息。
 # Crisp 服务器要自己 GET 这个 ``url``，所以 localhost / 内网 / 相对 ``/media/``
-# 地址一律发不出去（必须拼成公网绝对地址或降级，见 ``public_file_url``）。
+# 地址在生产一律发不出去（必须拼成公网绝对地址或降级，见 ``public_file_url``）。
+# 2026-12-01 补充：实测 Crisp 的发送接口**不校验** url 可达性（回环地址也 202 接受），
+# 图片是客服浏览器渲染时才去取的 → dev 用 ``CRISP_MEDIA_ALLOW_LOCAL`` 放行回环地址，
+# 生产仍禁止（见 ``media_allow_local``）。
 # ---------------------------------------------------------------------------
 MESSAGE_TYPE_TEXT = "text"
 MESSAGE_TYPE_FILE = "file"
@@ -98,8 +102,17 @@ IMAGE_DEGRADED_PREFIX = "[图片]"
 # 生产环境媒体对外的站点根（本仓库 /media/ 由 https://www.joyfumi.com 提供）。
 # 可用 env ``CRISP_MEDIA_PUBLIC_BASE_URL`` 覆盖（如换 CDN/对象存储域名）。
 DEFAULT_PUBLIC_MEDIA_BASE = "https://www.joyfumi.com"
+# dev（``APP_ENV=development/test``）的媒体站点根：本地 runserver。
+# 2026-12-01 修：以前 dev 默认返回空串 → ``/media/...`` 必然降级成「[图片] 路径」文本，
+# 客服在 Crisp 里永远看不到图。实测 Crisp API 接受 ``http://127.0.0.1:8000/media/...``
+# 的 file 消息（202 dispatched，不校验可达性），Inbox 在**客服自己的浏览器**里渲染时
+# 才去取这个地址 —— 本机 dev 场景下能取到。开关见 ``media_allow_local()``。
+DEFAULT_DEV_MEDIA_BASE = "http://127.0.0.1:8000"
 DEFAULT_FILE_NAME = "image"
 DEFAULT_IMAGE_MIME = "image/jpeg"
+# 回环地址：生产绝不允许（Crisp 客服浏览器访问不到），dev 由 ``CRISP_MEDIA_ALLOW_LOCAL``
+# 放行（默认 dev=true / 生产=false）。
+_LOOPBACK_HOSTNAMES = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0"})
 # 本机 / 容器内 / 内网 / 局域网域名：Crisp 服务器一定访问不到，必须降级。
 # 注意：不拦 ``.test``/``.example`` 这类保留 TLD（生产不会用它们，测试里当公网域名用）。
 _LOCAL_HOSTNAMES = frozenset(
@@ -499,25 +512,91 @@ def _numeric_fingerprint(thread_key: str, message_id: str) -> int:
     return int(digest[:12], 16)
 
 
+def app_env() -> str:
+    """当前运行环境（``development`` / ``test`` / 其它＝生产口径）。
+
+    ``settings.APP_ENV`` 由 ``config/settings.py`` 从 env 读一次；取不到时再回落到 env。
+    """
+
+    value = getattr(settings, "APP_ENV", "") or os.getenv("APP_ENV", "") or "development"
+    return str(value).strip().lower()
+
+
+def is_dev_env() -> bool:
+    """dev/test 口径（与 ``config/settings.py`` 里 ``APP_ENV not in {development, test}`` 一致）。"""
+
+    return app_env() in {"development", "test"}
+
+
+def _raw_setting_or_env(name: str):
+    """读一个配置项原值：先 ``settings``（可用 ``override_settings`` 在测试里改），再回落 env。
+
+    ``config/settings.py`` 没有声明 ``CRISP_MEDIA_*`` 这几个键（本次改动不允许动
+    settings.py），所以 env 回落是必要的：``settings.py`` 启动时已 ``load_dotenv``
+    把仓库根 ``.env`` 灌进 ``os.environ``，这里能读到。
+
+    注意不能写成 ``getattr(settings, name, "") or ""``：布尔 ``False`` 会被当成空值
+    而错误地回落到 env / 默认值。
+    """
+
+    value = getattr(settings, name, None)
+    if value is not None and str(value).strip() != "":
+        return value
+    return os.getenv(name, "")
+
+
+def _setting_or_env(name: str) -> str:
+    return str(_raw_setting_or_env(name) or "").strip()
+
+
+def _as_bool(value, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    text = str(value or "").strip().lower()
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off"}:
+        return False
+    return default
+
+
+def media_allow_local() -> bool:
+    """是否允许把**回环地址**（``127.0.0.1`` / ``localhost`` / ``[::1]``）发给 Crisp。
+
+    2026-12-01 新增开关 ``CRISP_MEDIA_ALLOW_LOCAL``：
+
+    - 默认 **dev/test = True、生产 = False**（沿用 ``APP_ENV`` 口径）；
+    - 显式配置（settings 或 env）优先，可强行打开/关闭；
+    - 打开后 ``public_file_url()`` 对回环地址也返回绝对地址。实测 Crisp API 收到
+      ``type=file`` + ``content.url=http://127.0.0.1:8000/media/...`` 返回 202 dispatched
+      （它不校验可达性），图片在**客服自己的浏览器**里渲染时才去取该地址 —— 本机 dev
+      场景下可达；生产仍禁止（客服浏览器访问不到开发机）。
+    """
+
+    default = is_dev_env()
+    return _as_bool(_raw_setting_or_env("CRISP_MEDIA_ALLOW_LOCAL"), default)
+
+
 def public_media_base_url() -> str:
     """媒体对外可访问的站点根地址（``https://www.example.com``），空串 = 不可公网访问。
 
     取值顺序：
 
-    1. ``settings.CRISP_MEDIA_PUBLIC_BASE_URL``（兼容 ``MEDIA_PUBLIC_BASE_URL``）—— env
+    1. ``CRISP_MEDIA_PUBLIC_BASE_URL``（兼容 ``MEDIA_PUBLIC_BASE_URL``）—— env/settings
        显式覆盖，最可靠；
     2. 生产（``APP_ENV`` 不是 development/test）默认 ``https://www.joyfumi.com``：
        本仓库媒体对外就是 ``https://www.joyfumi.com/media/...``；
-    3. dev/test 一律空串 → ``/media/...`` 走降级分支（Crisp 抓不到 localhost）。
+    3. dev/test 默认 ``http://127.0.0.1:8000``（本地 runserver）—— **前提**是
+       ``media_allow_local()`` 为真；关掉开关时仍返回空串 → ``/media/...`` 走降级分支
+       （与 2026-12-01 之前的行为一致）。
     """
 
     for name in ("CRISP_MEDIA_PUBLIC_BASE_URL", "MEDIA_PUBLIC_BASE_URL"):
-        value = str(getattr(settings, name, "") or "").strip().rstrip("/")
+        value = _setting_or_env(name).rstrip("/")
         if value:
             return value
-    app_env = str(getattr(settings, "APP_ENV", "development") or "").strip().lower()
-    if app_env in {"development", "test"}:
-        return ""
+    if is_dev_env():
+        return DEFAULT_DEV_MEDIA_BASE if media_allow_local() else ""
     return DEFAULT_PUBLIC_MEDIA_BASE
 
 
@@ -537,22 +616,35 @@ def is_public_host(host: str) -> bool:
     return "." in value
 
 
+def is_loopback_host(host: str) -> bool:
+    """回环地址（``127.0.0.1`` / ``localhost`` / ``::1`` / ``0.0.0.0``）。"""
+
+    return str(host or "").strip().strip("[]").lower() in _LOOPBACK_HOSTNAMES
+
+
+def _host_acceptable(host: str) -> bool:
+    """该主机能否出现在发给 Crisp 的图片地址里：公网永远可以；回环看 dev 开关。"""
+
+    return is_public_host(host) or (is_loopback_host(host) and media_allow_local())
+
+
 def public_file_url(url: str) -> str:
     """图片地址 → Crisp 服务器可取到的绝对地址；取不到返回空串（调用方降级）。
 
     - ``http(s)://`` 绝对地址：域名公网可达就原样使用（Crisp CDN / 外部图床直存外链）；
-    - ``/media/...`` 等站内相对地址：拼 ``public_media_base_url()``；站点根本身是本机/
-      内网时同样返回空串（dev 环境就是这种，Crisp 抓不到）。
+      回环地址仅在 ``CRISP_MEDIA_ALLOW_LOCAL`` 打开（dev 默认）时放行；
+    - ``/media/...`` 等站内相对地址：拼 ``public_media_base_url()``；站点根本身是回环/
+      内网时同样按上面的开关判定，不可用时返回空串（调用方降级成文本）。
     """
 
     value = str(url or "").strip()
     if not value:
         return ""
     if value.startswith(("http://", "https://")):
-        return value if is_public_host(urlsplit(value).hostname or "") else ""
+        return value if _host_acceptable(urlsplit(value).hostname or "") else ""
     if value.startswith("/"):
         base = public_media_base_url()
-        if not base or not is_public_host(urlsplit(base).hostname or ""):
+        if not base or not _host_acceptable(urlsplit(base).hostname or ""):
             return ""
         return f"{base}{value}"
     return ""

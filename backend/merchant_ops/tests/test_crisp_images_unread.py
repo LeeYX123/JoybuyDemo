@@ -13,6 +13,7 @@
    商家打开会话后归零；``merchant_last_read_at`` 为空时不许把历史全算未读。
 """
 
+import os
 from datetime import timedelta
 from unittest import mock
 
@@ -50,6 +51,9 @@ CONFIGURED = {
     "CRISP_API_TIER": "website",
     # 默认不给公网站点根：``/media/...`` 相对地址必须走降级分支。
     "CRISP_MEDIA_PUBLIC_BASE_URL": "",
+    # 显式关掉 dev 的回环放行开关（默认 dev=True），锁住「降级」这条老分支；
+    # 放行行为由 CrispMediaLocalUrlTests 单独覆盖。
+    "CRISP_MEDIA_ALLOW_LOCAL": False,
 }
 NOT_CONFIGURED = {**CONFIGURED, "CRISP_WEBSITE_ID": "", "CRISP_WEBSITE_TOKEN": ""}
 
@@ -392,6 +396,97 @@ class CrispMirrorImageTests(TestCase):
         self.assertEqual(
             CrispMirrorLog.objects.get(message_id=f"{message.pk}:img:0").status,
             CrispMirrorLog.Status.FAILED,
+        )
+
+
+class CrispMediaLocalUrlTests(TestCase):
+    """``CRISP_MEDIA_ALLOW_LOCAL``（2026-12-01）：dev 放行回环地址，生产保持禁止。
+
+    背景：Crisp 的发送接口不校验 url 可达性（实测 202 dispatched），图片是客服浏览器
+    渲染时才去取 → 本机 dev 把 ``http://127.0.0.1:8000/media/...`` 直给 Crisp 就能看到图。
+    """
+
+    def _clear_allow_local_env(self):
+        """env 里可能残留该开关：清掉，保证测的是「默认值」口径。"""
+
+        patcher = mock.patch.dict("os.environ", {}, clear=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop("CRISP_MEDIA_ALLOW_LOCAL", None)
+
+    @override_settings(
+        APP_ENV="development",
+        CRISP_MEDIA_PUBLIC_BASE_URL="",
+        CRISP_MEDIA_ALLOW_LOCAL="",
+    )
+    def test_dev_default_expands_relative_media_to_local_runserver(self):
+        self._clear_allow_local_env()
+        self.assertTrue(crisp_mirror.media_allow_local())
+        self.assertEqual(
+            crisp_mirror.public_file_url("/media/x.png"),
+            "http://127.0.0.1:8000/media/x.png",
+        )
+        # dev 下回环地址的绝对 URL 也放行（浏览器端可达）。
+        self.assertEqual(
+            crisp_mirror.public_file_url("http://localhost:8000/media/x.png"),
+            "http://localhost:8000/media/x.png",
+        )
+
+    @override_settings(
+        APP_ENV="development",
+        CRISP_MEDIA_PUBLIC_BASE_URL="",
+        CRISP_MEDIA_ALLOW_LOCAL=False,
+    )
+    def test_dev_with_allow_local_off_still_degrades(self):
+        self.assertFalse(crisp_mirror.media_allow_local())
+        self.assertEqual(crisp_mirror.public_file_url("/media/x.png"), "")
+        self.assertEqual(crisp_mirror.public_file_url("http://127.0.0.1:8000/media/x.png"), "")
+
+    @override_settings(
+        APP_ENV="production",
+        CRISP_MEDIA_PUBLIC_BASE_URL="",
+        CRISP_MEDIA_ALLOW_LOCAL="",
+    )
+    def test_production_never_allows_local_media(self):
+        self._clear_allow_local_env()
+        # 生产默认仍拒绝回环地址（客服浏览器访问不到开发机）。
+        self.assertFalse(crisp_mirror.media_allow_local())
+        self.assertEqual(crisp_mirror.public_file_url("http://127.0.0.1:8000/media/x.png"), "")
+        # 相对路径照旧拼公网站点根。
+        self.assertEqual(
+            crisp_mirror.public_file_url("/media/x.png"),
+            f"{crisp_mirror.DEFAULT_PUBLIC_MEDIA_BASE}/media/x.png",
+        )
+
+    @override_settings(
+        APP_ENV="production",
+        CRISP_MEDIA_PUBLIC_BASE_URL="http://127.0.0.1:8000/",
+        CRISP_MEDIA_ALLOW_LOCAL=False,
+    )
+    def test_base_url_is_loopback_but_allow_local_off_degrades(self):
+        """显式把 base 配成回环、但开关关闭 → 仍返回空串（生产不许自欺）。"""
+
+        self.assertEqual(crisp_mirror.public_file_url("/media/x.png"), "")
+
+    @override_settings(
+        APP_ENV="development",
+        CRISP_MEDIA_PUBLIC_BASE_URL="",
+        CRISP_MEDIA_ALLOW_LOCAL=True,
+    )
+    def test_public_absolute_url_is_untouched(self):
+        self.assertEqual(
+            crisp_mirror.public_file_url("https://cdn.x/y.png"), "https://cdn.x/y.png"
+        )
+
+    @override_settings(
+        APP_ENV="development",
+        CRISP_MEDIA_PUBLIC_BASE_URL="https://cdn.example.test/",
+        CRISP_MEDIA_ALLOW_LOCAL=True,
+    )
+    def test_explicit_public_base_wins_over_dev_default(self):
+        self.assertEqual(
+            crisp_mirror.public_file_url("/media/x.png"),
+            "https://cdn.example.test/media/x.png",
         )
 
 
