@@ -2,6 +2,83 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+## 0e0. 三端部署后冒烟测试套件（2026-12-01，✅ 已交付并实测，**未部署/纯测试资产**）
+
+> **任务**：用户要求基于当前代码生成购物端/商家端/管理端冒烟用例，**每次部署后必须跑**，防止再出现 2026-11-30「产线分类全空」事故。
+>
+> **交付文件**
+> - `playwright.smoke.config.js`：`testDir=./tests/smoke`、无 `webServer`（对已部署环境跑）、`workers:1`、`retries:0`、45s、chromium、失败截图、HTML 报告 `var/smoke-report/`。
+> - `tests/smoke/helpers.js`：三端 URL 注入（默认产线 www / merchant / `admin18vm6u4b83sf`）、状态码/JSON 断言（消息带 URL+状态码+实际值）、console/pageerror 收集、CSRF 登录封装。
+> - `tests/smoke/storefront.smoke.spec.js`（SMK-S01–S13）、`merchant.smoke.spec.js`（M01–M04）、`admin.smoke.spec.js`（A01–A05）。
+> - `docs/smoke-tests.md`：19 条必跑 + 2 条可选用例表（ID/优先级/前置/步骤/预期/风险点）、env 变量、dev/prod 运行方式、退出码、部署门禁流程。
+> - 根 `package.json`：新增 `"smoke": "playwright test --config playwright.smoke.config.js"`。
+> - `AGENTS.md`：新增《部署后冒烟纪律（2026-12-01 新增，硬性）》——部署后必须 `npm run smoke`，全绿才算完成；失败 = 部署失败，先记录再修/回滚；有凭据必须跑 M04/A05；顺带修正「未实现商家端」的过期范围描述。
+>
+> **用例覆盖（全部只读）**
+> - 购物端：S01 首页导航非空、S02 `/api/v1/health`、**S03 `/api/v1/categories` roots≥11 + children≥140 + name/slug 非空（11-30 事故守门）**、S04 `/c/home-living`、S05 `/search?q=iPhone18`、S06 未知词空态、S07 PDP（搜索取 SPU→`/p/<id>`）、S08 支付页（无 24/7、无 aside、1 chip）、S09 退货页（无 24/7、无 aside、**browse 块 = 0**）、S10 未登录 `/account` → 登录页、S11 `/merchants`、S12 logo/favicon、S13 console error=0。
+> - 商家端：M01 入口 200、M02 `/orders` `/wallet` `/activities` SPA 兜底、M03 `/api/v1/merchant/session` 非 5xx、M04（凭据可选）真实链路 `POST /api/v1/auth/buyer/login`（`identifier`）→ `POST /api/v1/account/merchant-console-session` → GET overview/listings/orders/wallet。
+> - 管理端：A01 混淆路径登录页含密码框、A02 打包 JS 200、A03 未认证访问 `/api/v1/admin/products` 401（**不是 5xx**）、A04 favicon、A05（凭据可选）CSRF 登录 → 商品池 items 数组。
+>
+> **实测结果（真实执行）**
+> - dev（3000 / 5174 / 5173，admin 用根路径）：**19 passed / 2 skipped / 0 failed（12.8s）**；skip = M04/A05 无凭据。
+> - 产线默认配置：**18 passed / 1 failed / 2 skipped（1.4m，跑两遍一致）**；唯一失败 = **S09 退货页**，产线仍含 `24/7`、`.cs-page__aside`、7 chips（`fdf33be` 及后续 doc05 未部署），dev 已绿 → 部署后应转绿。失败截图 `var/smoke-results/storefront.smoke-storefron-327f3-7-...`，报告 `var/smoke-report/index.html`。
+>
+> **重要口径变化（并行会话 doc05 已推进 HEAD）**
+> - 当前 HEAD 已到 `def6144`（迭代05 三端）。**退货页 `65ca294` 新增 `hideBrowseCategories: true`，整个「类目查询」区块移除** → 本套件 S09 断言 `chip = 0`（覆盖 `0du` 里「只留 1 个退货与退款 chip」的旧口径）；支付页仍为 1 chip。
+> - 产线仍是 `62e1511` + storefront 14:27 构建，**迭代05 全部未部署**；部署后先跑 `npm run smoke`，S09 应转绿。
+>
+> **已知限制**
+> - M04/A05 的成功路径**未用真实凭据实测**（dev 旧管理员口令已失效）；有商家负责人买家账号/管理端账号时，设 `SMOKE_STAFF_EMAIL/PASSWORD`、`SMOKE_ADMIN_EMAIL/PASSWORD` 再跑一次并把结果写回 HANDOFF。
+> - 商家端没有独立登录页/`/api/v1/merchant/login`（入口是购物端「切换商家端」handoff），M04 已按真实链路实现，勿再找不存在的登录接口。
+> - core `npm run smoke` 失败会让退出码非 0，可直接作为部署脚本的门禁条件。
+
+## 0dz. 文档05 测试用例集全流程完成（2026-12-01，**零源码变更**，产物在 gitignore 的 `var/tc-doc05/`）
+
+- **任务**：用新装的 skill `test-case-generator`，把《功能需求迭代文档05》v1.15（52 条需求）跑完 Phase 0–8，产出可执行测试用例集。**未改任何 Joybuy 源码、未改需求文档**。
+- **产物（全部在 `var/tc-doc05/`，`var/*` 已 gitignore，不入库）**
+  | 文件 | 内容 |
+  |---|---|
+  | `source/original.md` | 需求原文副本 |
+  | `source/requirements.md` | 52 条逐条（R1…Rn 规则编号、GWT 原文、边界常量、依赖、点名文件）+ `G-01…G-29` + `G-RK-01…12` + `Q-01…Q-35` |
+  | `analysis/test_analysis.md` | 48 功能点、正/反/边/异常场景、21 行等价类表、4 个状态机、50 条测试数据需求 |
+  | `analysis/test_strategy.md` | 策略决策、分档、36 个前缀表、**§7 环境与权限**（含客服工作台入口限制） |
+  | `cases/data/cases.json` | **229 条**用例（P0 54 / P1 116 / P2 59；functional 196 / api 33） |
+  | `cases/exports/testcases.xlsx` | 230 行 × 9 列（+表头），openpyxl 复核通过 |
+  | `cases/exports/testcases.md` | 183 KB，按 P0/P1/P2 分组 |
+  | `cases/exports/traceability_matrix.md` | 52/52 追溯（同步导出） |
+  | `cases/exports/README.md` | 交付说明（执行条件、45 条待确认 Q） |
+  | `traceability/traceability_matrix.md` | 追溯矩阵源文件 |
+  | `review/final_review.md` | 三视角终审报告 |
+  | `review/repair_log.md` | 终审修复明细（有修复才写） |
+- **流程与 Checkpoint 实况（不得篡改）**
+  - **Checkpoint 1（策略 5 项）已问、用户未答** → 按推荐档位继续（标准档、功能为主+接口断言、核心流程优先、Markdown+Excel），决策留痕在 `analysis/test_strategy.md` §0。
+  - **Checkpoint 2 用户已答**：覆盖满足继续、**保持现有 P0 分布**、三视角子代理终审。
+  - **Checkpoint 3 用户已答**：Markdown + Excel、追溯同步导出、通过立即导出。
+- **Phase 4 分工**：两个子代理并行（商家端+三端 102 条 / 管理端+购物端 116 条），主代理合并、校验、去重（218 → 终审修复后 229）。
+- **Phase 7 终审结果（3 个子代理）→ 修完再汇报**
+  - 完整性：6 项重要 → 补 `TC-PAY-001/002`（G-RK-08 买家侧负余额）、`TC-SUSP-013`（G-RK-07 标记）、`TC-STOR-007`（迁移抽检 20 条）、`TC-CHAT-009`/`TC-UPC-004`（格式负向）、`TC-VIEW-005`（移动端手势），补 `TC-LANG-001`/`TC-SHOP-002` 的 G-19/G-20 断言。
+  - 正确性：2 项重要 → `TC-SHIP-009`（R2「可附带」写成必过）、`TC-SUSP-009`（A2-02 允许「禁用**或**提示」）；另修 11 条 P0/P1 归位与口径。
+  - 可执行性：**1 项阻断** + 9 项重要 → 见下条「坑」。
+- **验证（针对性，本任务无构建/单测可跑）**
+  - `python C:/Users/lyx/.zcode/skills/test-case-generator/scripts/validate_cases.py -i var/tc-doc05/cases/data/cases.json` → **✅ 数据格式校验通过 / 用例数：229**
+  - ID 唯一 229/229、36 个前缀内序号连续、steps 全 3–8、test_data 值全字符串、需求覆盖 52/52、无多余编号。
+  - `render_cases.py -f markdown` / `-f excel` 各跑一次成功；Excel 用 openpyxl 复核 230 行 × 9 列。
+- **坑（新会话必须知道）**
+  1. **管理端客服工作台 `/support` 路由当前被 `admin-web/src/router/index.js` 的 `beforeEnter` 重定向关闭**（2026-11-28「暂不开放客服中心」）→ 8 条用例（`TC-CSES-004/008`、`TC-GUEST-002/003`、`TC-CIMG-001`、`TC-UCHAT-001`、`TC-REVN-003`、`TC-CHAT-001`）在路由恢复或产线执行前只能记 N/A。**写这类用例前先查路由可达性，别默认入口存在。**
+  2. skill 自带 `scripts/traceability_matrix.py` 只认 `FR-/REQ-/US-` 且只扫 `.md`，对 `S2-/A2-/C2-/X2-` + JSON 完全不适用 → 追溯矩阵改用一次性脚本从 `cases.json` 汇总。
+  3. skill 的 `validate_cases.py` 原包默认 schema 路径写错（`case-schema.json` vs `case_schema.json`），安装时已修（见 0dw）。
+  4. 需求侧 3 处自相矛盾已记 Q，**不要替它拍板**：Q-03（拍板 8 公开可读 vs X2-05 GWT3 要 403）、Q-23（X2-06 标题 6 个/表格 7 行）、S2-12 GWT2「6MB 超限」vs 统一 10MB（建议补 Q-36）。
+  5. 渲染输出目录由**输入路径**决定（`<input>/../exports`），必须在 `var/tc-doc05` 里跑，别在 skill 目录跑。
+- **下一步（如要继续）**
+  1. 需求侧关闭 `requirements.md` §5 的 Q（优先 Q-03/Q-05/Q-09/Q-17/Q-23/Q-24/Q-25），关闭后只回填受影响用例，不重跑全量。
+  2. 实现完成后按 `cases/exports/testcases.xlsx` 执行；产线 13 条不得用本地结果替代。
+  3. 若要重出 JSON/JIRA CSV：`python C:/Users/lyx/.zcode/skills/test-case-generator/scripts/render_cases.py -i var/tc-doc05/cases/data/cases.json -f all`（会同时覆盖 md/xlsx）。
+
+## 0ds. 每日媒体 sync 计划任务已撤销（2026-12-01，用户指令）
+
+- 用户拍板：**最近没有爬虫任务 → 本地无新增媒体 → 每日 sync 不再需要**。ZCode 计划任务 `automation-a81eea40`（每天 01:00 跑 `upload_media.sh`）**已删除**，2026-12-01 当轮运行（01:00 启动、尚在本地遍历阶段、`sync.log` 0 行 = 无文件需上传）**已中止**，无残留 aws 进程。
+- **恢复条件**：下次爬虫批次跑完、产生新媒体后，手动跑一轮收尾即可：`bash var/do_migration_20261124/upload_media.sh`（断点安全，详见 0dr 的 `--size-only` 与耗时认知）。如需再挂每日任务，重建计划任务引用同一条命令。
+
 ## 0dy. 文档05 用例生成 Phase 4 批次 1：商家端 S2-01~S2-18 + 三端统一 X2-01~X2-06（2026-12-01，**只产出用例 JSON，零源码变更**）
 
 - **任务**：按 `test_strategy.md` 标准档，为本批 25 个需求（S2 全 18 条 + A2-07 索引条 + X2 全 6 条）生成结构化用例 JSON 片段，**只写一个文件**，不写 Markdown/Excel、不改源码、不写 `cases/data/cases.json`（由主代理合并）。
@@ -10543,6 +10620,138 @@ M04 徽标是否含驳回重申；S06/S07「今日」时区；C09 清空前是�
    若管理端没有，本项要补一个**仅超管可用 + 留审计**的最小重置入口，否则补救路径是空的。
 2. **C2-04 巡检范围扩大**：不只 `/help/*`，**`/pages/*` 下所有静态说明页**（如 `/pages/payment-and-invoice`）与页脚政策链接
    一并查；**`mailto:` 邮箱链接除外**，保持可点。交付的清单表必须体现"扫了哪些页"，不能只列改过的几条。
+
+## 迭代需求文档06 出稿 · 多语言完整性专项（2026-12-01 02:35，✅ 文档完成，未写代码）
+
+**任务**：用户反馈 4 类多语言问题（中文商品缺英文 / 英译中有遗漏 / 界面文案混语言 / 商家端切语言商品不跟），
+产出独立专项文档 `功能需求迭代文档06.md`（12 项，L-01~L-12 + 7 项拍板）。
+
+**关键核对结论（这 4 个事实决定了方案，别再重查）**
+1. **翻译管道根本没有 `en` 这个目标语言**：`translation_agent/agent/settings.py:32` 的 `TARGET_LOCALES`
+   只有 `de/fr/nl/zh`。所以"中文商品没有英文"不是漏跑，是**能力缺失**；`zh→en` 路径从来不存在。
+2. 源语言顺序是 `en-GB → zh-CN`（`settings.py:56` + `db.py:227 _pick_source`）；入队按
+   `(entity, spu, target_lang)` 去重（`db.py:360`），存量缺失不会自动补，只能"检测 + 补入队"。
+3. **购物端字典不是问题**：`storefront/locales/messages.js` 的 7 个语言**各 761 键完全对齐**，
+   `ja` 抽样是真日文（`カテゴリー` / `品質保証付きです`）。混语言的真因是**硬编码未走 `t()`** +
+   **数据侧**（商品/类目/CMS/活动）缺该语言行后回退到源语言。
+4. 商家端是「中文源码 + 运行时字典/正则替换」（`merchant-web/src/folio/i18n.js` + `locale-en.js`），
+   漏词即残留中文；商品文本由后端按 locale 返回（`views_catalog.py`），切语言不重拉就还是旧语言。
+
+**拍板（7 项）**：①新增 `en` 目标语言（源 zh-CN）②覆盖率口径=按目标语言**行是否存在** ③验收 ≥99%（剩余 1% 须为下架/无源并列清单）
+④界面文案全站抽 `t()` + 巡检脚本 ⑤商家端保留运行时替换只补词 ⑥`ja` 也做商品数据 ⑦切语言**全量重拉**。
+
+**实现注意（写进文档，避免踩）**
+- 新增 `en` 目标后**必须跳过 `target_lang == source_locale`** 的单元，否则会生成 `en→en` / `zh→zh` 空转，白烧额度。
+- 全局源顺序是 en→zh，但**目标为 en 时源必须选 zh-CN**，否则永远取不到中文源。
+- 覆盖率分母 = 在售且有源文本的 SPU（下架/无源排除并单列），否则数字被长尾拉低。
+- "行存在"口径会虚高（行在但内容是原文），文档里补了"疑似未翻译"校验 + 30 条/语言人工抽检兜底。
+
+**2026-12-01 02:36（文档06 升 v1.1）**：用户明确语言清单与优先级 ——
+**英语 → 中文 → 日语 → 韩语 → 德语 → 法语 → 荷兰语（7 种，顺序即优先级）**。
+- 由此确认：现有管道 `TARGET_LOCALES` **缺 en / ja / ko 三种**（只有 de/fr/nl/zh），L-02 已从"只加 ja"扩为"ja + ko"。
+- **en 必须最先补齐**：它既是英文站内容，也是 de/fr/nl/ja/ko 的翻译源，en 不齐下游全歪（RKL-08）。
+- 回填顺序、覆盖率报告、抽检、验收矩阵全部改为按此优先级排序。
+- 韩语机翻质量风险单列（RKL-07）：敬语等级与复合名词，抽检不达标先修术语表不硬上。
+
+**2026-12-01 02:50（文档06 升 v1.2，拍板 9 + 商家端词条已交付）**
+1. **执行边界**（用户拍板）：**本专项只修问题，不执行批量翻译**。`translation_agent` 的跑批由**其他 agent** 承接；
+   如需测试数据，先**申请批准**再小批量（`--limit`）试跑，禁止直接全量。文档 06 的 L-04 已加"执行方为翻译任务 agent"。
+2. **商家端词条由本会话直接产出并已交付**（用户指定由我接）：
+   - `var/merchant_i18n_20261201/extract_missing.py`（可复跑扫描器）
+   - `missing_phrases.md/csv`：源码中文字面量 700 条 → 已覆盖 482 → **待补翻 218**
+   - `phrases_patch.js`：**122 条英文补丁** + 8 条 PATTERNS 建议；**122 条键与源码逐字校验 0 错**
+   - `README.md`：合入步骤 + 为什么只翻 122 条（演示数据/代码碎片/变量模板不翻）
+3. 顺带发现（需开发确认）：
+   - `base-3.js chooseShopAvatar` 仍校验 **2MB**、提示"2MB 以内"，与文档05 拍板 6（统一 10MB）冲突；补丁英文已按 10MB 写。
+   - 看板同时存在"第1周…第5周"与"一周/一月"两套口径，与 S05 只留一周可能冲突。
+
+**2026-12-01 02:58（用户授权"交给你开发"，商家端 i18n 已实际合入 ✅）**
+
+**改动文件（3 个）**
+1. `merchant-web/src/folio/locale-en.js`
+   - `PHRASES` **780 → 883**（净增 103 条；122 条补丁中 19 条原文此前已存在，未重复写入）
+   - `PATTERNS` **82 → 83**（新增 `/^发货成本\s*·\s*数量\s*(\d+)$/`；其余建议项既有正则已覆盖，未重复加）
+   - 键全部与源码**逐字一致**（脚本校验 0 不匹配）
+2. `merchant-web/src/folio/api.js`：两处 `2 * 1024 * 1024` → `10 * 1024 * 1024`（售后凭证 `addAfterProof`、店铺头像 `chooseShopAvatar`），提示文案 2MB→10MB
+3. `merchant-web/src/folio/base-3.js`：头像提示「最大2MB」→「最大10MB」（2 处）
+
+**验证（按验证纪律仅做针对性验证；未跑全量、未跑 e2e）**
+- `node --input-type=module` 导入 `locale-en.js`：无语法错误，`translateZh` 抽查通过
+  （'商家工作台'→Merchant workspace、'发货成本 · 数量2'→Shipping cost · Qty 2、'请选择10MB以内的…'→…under 10MB）
+- `npx eslint merchant-web/src/folio/locale-en.js` → **0 问题**
+- `npx vite build --outDir ../var/merchant_build_20261201` → **✓ built**，产物 `i18n-*.js` 含新键
+- 复跑 `var/merchant_i18n_20261201/extract_missing.py`：covered 482 → **605**，missing 218 → **95**
+- ❌ **未做**：浏览器实机切语言目视、10 页截图基线（需起 dev server，留给验收）
+
+**坑（本轮新增，勿踩）**
+1. **不要对这三个文件跑 `npx prettier --write`**：HEAD 版本本来就不符合 prettier（设计稿副本单行巨长），
+   格式化会产生几千行无关 diff。`prettier --check` 报警是既有状态，不是本次引入。
+2. **`vite build` 默认输出到 `dist/` 会被沙箱 safe-delete 拦截**（`prepare-out-dir` 清理 `dist/images` 失败，
+   trash 报 `Some operations were aborted`）。绕法：`--outDir ../var/<新目录>`，新目录无需删除即可通过。
+   同理 `rm -rf var/merchant_build_20261201` 也会被拦，临时产物先留着。
+3. **既有词表存在"一行两个条目"写法**（`'A': 'a',  商家工作台: 'B',`），任何逐行 `re.match` 的键解析
+   都只认第一个 → 会把第二个误判成缺译。已在 `extract_missing.py` 改成全文扫描。
+4. **按"键名全文出现 >1 次"去重会误删短词**（`成本`/`失败`/`一周` 出现在别的值或注释里）。
+   最终以 `Object.hasOwnProperty(PHRASES, key)` 复核，补回 9 条。
+5. 剩余 95 条**故意不翻**：约 80 条是演示数据（商品名/店铺名/时间轴样例）与代码碎片，
+   约 15 条由既有 PATTERNS 覆盖。演示数据若也翻，会让真实商品名被错误替换（属 L-10 数据侧的事）。
+
+**2026-12-01 03:05（实机核验完成，dev server 在线）**
+
+**怎么进商家端（下次直接用，别再试登录表单）**：5174 未登录会跳 3000。正确做法是后端签发会话：
+```bash
+cd backend && ../.venv/Scripts/python.exe manage.py shell -c "
+from accounts_staff.services import create_staff_session
+from accounts_staff.models import StaffAccount
+s=StaffAccount.objects.get(email='123456@joybuy.com')
+t,_=create_staff_session(staff=s, ip_address='127.0.0.1', user_agent='verify-ui', totp_verified=True)
+print('TOKEN='+t)"
+```
+然后 Playwright `addCookies([{name:'joybuy_staff_session', value:TOKEN, domain:'localhost', path:'/api/v1/'}])`，
+并 `localStorage['joybuy.merchant.locale']='en'` + `document.cookie='joybuy-locale=en-GB'` 强制英文。
+脚本：`var/merchant_i18n_20261201/verify_ui.mjs`（`TOKEN=xxx node <脚本>`）。
+
+**核验结果**：第一轮中文残留 **46 条** → 补 2 条 PHRASES + 7 条 PATTERNS 后 **40 条**，剩余全部为店铺名/演示数据。
+截图 `var/merchant_i18n_20261201/verify/en_*.png`（10 页英文态，已肉眼确认钱包页全英文）。pageerror 0。
+
+**第一轮暴露的 4 个真缺口（已修，别重复加）**
+- `近一周累计 N 笔/次`：既有正则只有「近7天」，S05 改文案后失配 → 新增 4 条（含近一月兜底）
+- `共 N 件商品`：既有只有「共 N 件」「已上架 N 件商品」 → 新增
+- `订单回款 <单号>`、`订单发货扣成本 <单号>`：流水 note 是后端拼单号，词表无法精确命中 → 新增 2 条正则
+- `（暂无消息）` → 补 PHRASES
+
+**遗留（下一轮，已知不要当 bug 重修）**
+1. **动态渲染晚于 i18n 扫描**：会话列表等异步内容（如仍显示 `（暂无消息）`）在翻译扫描之后才插入 DOM，
+   需在数据渲染后再调一次翻译或加 MutationObserver。与文档06 L-10 的"重拉后需重译"是同一件事。
+2. 侧栏徽标粘连（`Orders1`、`Messages1`）属 DOM 结构（badge 与文案同节点），不是词表问题。
+3. 门店侧 `prerender`/首屏闪中文：属 translate 执行时机，未验。
+
+**2026-12-01 03:10（用户指出"处理过程"漏翻 → 修复提取器 + 三个批次补词）**
+
+**根因不是个别漏词**：`handoff` 里的提取器把**所有含 HTML 标签的片段**当噪声丢掉（`NOISE` 含 `</`），
+而 folio 的文案几乎都写成 `` `<b>处理过程</b>` `` —— 一次性漏掉 **340 条**这类"标签内文案"。
+
+**修复**
+1. `var/merchant_i18n_20261201/extract_missing.py`：候选串先按 `<[^>]*>` 切段，再取纯文本过滤。
+2. `locale-en.js`：第二批 **72 条**（标签内文案）+ 第三批 **8 条**（处理过程时间轴状态词）
+   → `PHRASES` 883 → **965**；`PATTERNS` 83 → **96**
+   （新增：`X的提现申请已提交`、`待补缴N元`、`标准款 / 数量 N`、`MM-DD HH:MM <状态>`、
+   `YYYY-MM-DD[ HH:MM] <状态>`、`HH:MM <状态>`）。
+3. 新增 `check_patterns.mjs`：用真实 `translateZh` 判定缺词是否已被 PATTERNS 覆盖，
+   报告拆「真正未翻译 / PATTERNS 已覆盖」，避免再次误报。
+
+**验证（针对性）**
+- 提现处理明细弹窗：**中文残留 0**（`Processing history` / `Request submitted` / `Transferring`），
+  截图 `var/merchant_i18n_20261201/verify/modal_withdraw_detail_en.png`
+- 10 页复验：残留 40 条（全为店铺名/`[demo]` 数据/聊天正文）
+- `eslint locale-en.js` 0 问题；`vite build` 成功且产物含 `Processing history`
+- 提取器新口径：candidates 877 / 词表覆盖 760 / PATTERNS 覆盖 27 / 真正未翻译 90
+- 测试用的 1 条提现记录已删（`MerchantWithdrawal` merchant 800 现有 0 条）
+
+**坑（新增）**
+1. **只遍历页面不点弹窗 = 漏验**：处理明细/发货/售后处理都在弹窗里，必须单独驱动。
+   弹窗核验脚本：`verify_modal.mjs`（先 ORM 造 1 条提现，验完删）。
+2. 改词表后**必须跑 `check_patterns.mjs`**，否则报告会把 `第1周`、`近 累计 笔` 这类变量片段当缺译。
 
 ## 迭代需求文档05 全量落地（2026-12-01，✅ 52/52 实现，未部署）
 
