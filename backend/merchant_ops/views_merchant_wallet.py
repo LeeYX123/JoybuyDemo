@@ -75,6 +75,21 @@ def _withdrawal_serial(withdrawal: MerchantWithdrawal) -> str:
     return f"WD{withdrawal.created_at:%Y%m%d}{withdrawal.pk:06d}"
 
 
+def _ledger_reason(entry: MerchantWalletEntry) -> str:
+    """资金流水行的「原因 / 失败说明」：只有提现行有值，其它类型固定空串。
+
+    来源是提现单的 ``MerchantWithdrawal.reason``（审核打回原因 / 转账失败原因），
+    与管理端提现详情的 ``review_reason`` 同源（失败态下二者同值）。
+
+    **绝不能回落 ``note``**：note 是内部备注（如「提现申请 8D772880 占用余额」），
+    之前被当「原因」渲染给商家，正是本轮缺陷（商家看到的是流水备注而不是打回原因）。
+    """
+
+    if entry.kind != MerchantWalletEntry.Kind.WITHDRAWAL or not entry.withdrawal_id:
+        return ""
+    return str(entry.withdrawal.reason or "").strip()
+
+
 def _ledger_payload(entry: MerchantWalletEntry) -> dict:
     # X2-01：三端只展示**子订单号**（= MerchantOrder.public_id），父单号仍保留在
     # order_id 里供后台追溯；资金流水一行的 order 外键本来就指向商家子单。
@@ -100,6 +115,8 @@ def _ledger_payload(entry: MerchantWalletEntry) -> dict:
         # S08：充值单号（RC…），与管理端资金流水同一个号；其它类型为空串。
         "serial": entry.serial or "",
         "note": entry.note,
+        # 提现行的打回/失败原因（非提现行空串）；不要拿 note 顶替。
+        "reason": _ledger_reason(entry),
         "occurred_at": iso(entry.occurred_at),
         "order_snapshot": _order_snapshot(entry),
         # 05 S2-05：非合并行也要有这几个键，前端不必做缺键判断。
@@ -173,6 +190,9 @@ def _merged_row_payload(entries: list) -> dict:
         "withdrawal_id": str(withdrawal.public_id) if withdrawal is not None else None,
         "serial": withdrawal_no,
         "note": base.note,
+        # 合并行同样是提现行：带上该提现单的打回/失败原因，前端展开明细时退回行也要用
+        # （来源 = MerchantWithdrawal.reason，绝不回落 note）。
+        "reason": str(withdrawal.reason or "").strip() if withdrawal is not None else "",
         "occurred_at": iso(base.occurred_at),
         "order_snapshot": None,
         "merged": merged,
