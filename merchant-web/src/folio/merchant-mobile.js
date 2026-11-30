@@ -439,7 +439,7 @@
     // 恢复桌面版的订单搜索 + 下单日期区间（静态稿原码表单，真实订单数据本地筛选）。
     app.querySelector('.toolbar')?.classList.add('order-filters');
     if (!list) return;
-    const rows = list.querySelectorAll('tbody tr');
+    const rows = list.querySelectorAll('tbody tr:not(.order-list-detail)');
     if (rows.length === 0 && !app.textContent.includes('暂无')) {
       list.insertAdjacentHTML('afterend', '<p class="empty-state" role="status">暂无符合条件的订单，请尝试调整筛选条件。</p>');
     }
@@ -455,8 +455,11 @@
       const card = document.createElement('article');
       card.className = 'merchant-order';
       card.setAttribute('role', 'listitem');
+      // 2026-12-01：数量列 = 商品总件数；多商品订单在卡片上补一句「等 N 个商品」。
+      const itemCount = Number(order.orderMeta && order.orderMeta.itemCount) || 0;
+      const moreGoods = itemCount > 1 ? ' · 等 ' + itemCount + ' 个商品' : '';
       card.innerHTML = `<div class="order-top"><span>${esc(order[0])}</span>${tag(status(order))}</div>
-        <div class="order-item"><div class="order-art">${art(item[4])}</div><div><h2>${esc(item[0])}</h2><p>${esc(item[1])} · 数量 × ${qty(order)}</p><small>${esc(date.textContent.trim())}</small></div></div>
+        <div class="order-item"><div class="order-art">${art(item[4])}</div><div><h2>${esc(item[0])}</h2><p>${esc(item[1])} · 数量 × ${qty(order)}${moreGoods}</p><small>${esc(date.textContent.trim())}</small></div></div>
         <dl class="order-costs"><div><dt>订单金额</dt><dd>${money(totalPrice(order))}</dd></div><div><dt>发货成本</dt><dd>${money(totalCost(order))}</dd></div><div><dt>${orderIsConfirmed(order) ? '盈利' : '预估盈利'}</dt><dd>${money(totalPrice(order) - totalCost(order))}</dd></div></dl>`;
       const footer = document.createElement('div');
       footer.className = 'order-footer';

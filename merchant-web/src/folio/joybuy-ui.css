@@ -76,7 +76,7 @@ html.jy-viewer-open{overflow:hidden}
 .order-items .num{text-align:right;white-space:nowrap}
 .order-amount-warn{color:var(--red,#df2636);font-weight:600}
 .order-amount-warn-note{margin:8px 0 0;font-size:12px;color:var(--red,#df2636)}
-.od-address{white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;max-width:420px;line-height:1.7}
+.od-address{white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;max-width:none;line-height:1.7}
 .od-muted{color:#9aa2af}
 
 /* ---------------- 资金明细合并行（S2-05）---------------- */
@@ -93,6 +93,27 @@ html.jy-viewer-open{overflow:hidden}
 .wallet-detail-list b{font-weight:600;color:#202632}
 .wallet-amount-zero{color:#6b7280}
 .wallet-amount-zero em{font-style:normal;color:#8a909c;font-size:12px;margin-left:4px}
+
+/* ---------------- 订单列表「商品」列展开明细（2026-12-01，复用资金明细合并行样式） ---------------- */
+/* 摘要：「首商品名 + 等 N 件 + 【展开明细 ▼】」，行内展开一条明细行（同一张 table 内）。 */
+.order-goods-more{display:inline-block;margin-left:6px;color:#8a909c;font-size:12px;white-space:nowrap}
+/* 订单表列宽是 1/7 均分，展开按钮单独占一行，避免把商品名挤没。 */
+.orders-table .wallet-entry-toggle{display:block;margin:2px 0 0;padding-left:0;text-align:left;white-space:nowrap}
+.order-list-row.is-open{background:#fafbfd}
+.order-list-row td{vertical-align:top}
+/* 展开行：清掉 .orders-table 的省略号/裁切，明细用 .wallet-detail-list 的四列网格。 */
+.orders-table tr.order-list-detail td{overflow:visible;white-space:normal;text-overflow:clip;padding:12px 16px;background:#fafbfd}
+.orders-table tr.order-list-detail .wallet-detail-list li{grid-template-columns:minmax(0,1.6fr) minmax(0,1.2fr) 56px minmax(64px,auto)}
+/* 列表 items 是轻量版（只有 title + quantity）：商品名与「×数量」贴着排，
+   不留空的规格/小计位，也不把数量甩到表格最右侧。 */
+.orders-table tr.order-list-detail .wallet-detail-list li.is-lite{display:flex;gap:12px;align-items:baseline;grid-template-columns:none}
+.orders-table tr.order-list-detail .wallet-detail-list li.is-lite span{color:#5d6572;white-space:nowrap}
+.orders-table tr.order-list-detail .wallet-detail-list .num{text-align:right;white-space:nowrap}
+/* 发货确认弹窗里的多商品明细行 */
+.order-ship-items{margin:8px 0 2px;display:grid;gap:4px;font-size:12.5px;color:#5d6572}
+.order-ship-items>div{display:flex;justify-content:space-between;gap:16px;min-width:0}
+.order-ship-items span{min-width:0;overflow-wrap:anywhere}
+.order-ship-items b{flex:0 0 auto;font-weight:600;color:#202632}
 
 /* ---------------- 聊天发图（S2-12）---------------- */
 .chat-composer.drag-over{outline:2px dashed var(--red,#df2636);outline-offset:-4px;background:#fff8f9}
@@ -128,9 +149,15 @@ html.jy-viewer-open{overflow:hidden}
 .empty-state.jy-empty-host .jy-empty{min-height:190px}
 
 /* ---------------- 订单详情字段表 / 手机壳版面（S2-03/S2-04 两端一致）---------------- */
-.od-fields{margin:14px 0 0;display:grid;gap:10px}
-.od-fields>div{display:flex;gap:14px;align-items:flex-start}
-.od-fields dt{flex:0 0 84px;color:#8a909c;font-size:12.5px;line-height:1.75}
+/* 2026-12-01 用户实测：收货地址与上方字段左边缘没对齐。
+   根因 = index.html / mobile.html 里旧手机版详情残留的
+   `.od-fields{grid-template-columns:1fr 1fr}` 仍在命中这套「dt + dd」字段表，
+   5 个字段被塞进两列，收货地址独占半栏、长地址在半栏里换行，看起来就是
+   「多缩进/少缩进两个空格」，手机壳上更被挤成一列一个词。
+   这里显式收回单列：所有 dd 都从同一个列起点开始，换行后第二行自然与第一行齐左。 */
+.od-fields{margin:14px 0 0;display:grid;grid-template-columns:minmax(0,1fr);gap:10px}
+.od-fields>div{display:flex;gap:14px;align-items:flex-start;min-width:0}
+.od-fields dt{flex:0 0 84px;color:#8a909c;font-size:12.5px;line-height:1.75;white-space:nowrap}
 .od-fields dd{margin:0;flex:1;min-width:0;text-align:left;overflow-wrap:anywhere;line-height:1.75}
 .web-order-layout{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(0,1fr);gap:20px;align-items:start}
 .web-order-main{display:grid;gap:20px;min-width:0}

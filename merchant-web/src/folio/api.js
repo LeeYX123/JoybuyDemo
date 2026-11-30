@@ -152,6 +152,14 @@ const state = {
   shipErrors: {},
   // 文档05 S2-05：资金明细合并行的展开态（按服务端行 id 记，重新渲染后保持）。
   openEntries: new Set(),
+  // 2026-12-01 用户实测：订单列表「商品」列的展开态（按子单号记）。
+  // 交互与样式复用资金明细合并行（.wallet-entry-toggle / .wallet-detail-row）。
+  openOrderItems: new Set(),
+  // 订单商品总件数缓存：列表接口没给 total_quantity 时，用详情 items 求和后回填，
+  // 保证「点过展开/进过详情」的行之后数量列一直是对的（不必等后端发版）。
+  orderQty: {},
+  // 左侧导航切页时间戳（每个 route 一次）：30s 内切回复用缓存，超时重新拉数。
+  pageLoadedAt: {},
   // 文档05 S2-12：聊天待发送图片（单条 ≤9 张；每项 {key,file,url,localUrl,busy,failed}）。
   chatDrafts: [],
 }
@@ -1085,10 +1093,35 @@ async function refreshListings({ q = '', category: catLabel = '全部品类' } =
   return loadListingsPage({ page: 1, q, category: catLabel })
 }
 
+// 订单「商品总数量」：所有商品行数量之和（买 3 件就是 3，多商品订单是各行之和）。
+// 数据来源优先级（逐个兼容，缺就退下一个，绝不假装 1）：
+//   ① 后端列表直出 items_quantity_total（2026-12-01 契约字段，等价 total_quantity）
+//   ② 列表行自带 items[]（轻量版含 quantity）求和
+//   ③ 本地缓存：该单详情已拉过时用 items 求和（state.orderQty）
+//   ④ 旧字段 quantity（只有首行数量，单商品订单是对的）
+//   ⑤ 都没有才回落到 1
+function orderTotalQuantityOf(o) {
+  if (!o) return 1
+  const direct = firstCount(o.items_quantity_total, o.total_quantity, o.total_qty)
+  if (direct != null && direct > 0) return direct
+  const rows = Array.isArray(o.items) ? o.items : []
+  if (rows.length) {
+    const sum = rows.reduce((total, it) => total + (num(it && (it.quantity ?? it.qty)) || 1), 0)
+    if (sum > 0) return sum
+  }
+  const cached = num(state.orderQty[o.id])
+  if (cached > 0) return cached
+  const single = num(o.quantity)
+  return single > 0 ? single : 1
+}
+
 function buildOrders(built) {
   const list = []
   for (const o of (state.ordersPage && state.ordersPage.items) || []) {
-    const qtyN = Math.max(1, num(o.quantity) || 1)
+    // 2026-12-01 用户实测：列表「数量」列原来取 o.quantity（后端只给首行数量），
+    // 多商品订单（2 行 × 1 件）显示 1。改为商品总件数；单价/成本按总件数摊，
+    // 保证 totalPrice = unitPrice × qty = items_total 的口径不变。
+    const qtyN = Math.max(1, orderTotalQuantityOf(o))
     const unitPrice = Math.round((num(o.items_total) / qtyN) * 100) / 100
     const unitCost = Math.round((num(o.cost_total) / qtyN) * 100) / 100
     const pIdx = ensureProductIndex(built, {
@@ -1100,6 +1133,8 @@ function buildOrders(built) {
     })
     const progress = o.status === 'PENDING' ? -1 : o.status === 'COMPLETED' ? 7 : num(o.progress)
     const ord = [o.id, pIdx, fmtHM(o.created_at), unitPrice, '']
+    // 列表行自带的商品明细（后端给了就直接用，没给由展开动作按需拉详情）。
+    const rowItems = Array.isArray(o.items) ? orderItemsOf(o) : []
     ord.orderMeta = {
       progress,
       nodeTimes: (o.node_times || []).map((t) => fmtDT(t)),
@@ -1113,8 +1148,12 @@ function buildOrders(built) {
       itemsTotal: num(o.items_total),
       costTotal: num(o.cost_total),
       statusCode: o.status || '',
+      canShip: o.can_ship === true,
       title: o.title || '',
-      quantity: num(o.quantity) || qtyN,
+      quantity: qtyN,
+      // 列表行给得出多商品明细时先存着，展开无需再请求（契约：轻量版 items）。
+      items: rowItems.length ? rowItems : null,
+      itemCount: firstCount(o.items_count, rowItems.length),
       buyerId: null,
       settledAt: o.settled_at || '',
       autoRevision: 0,
@@ -1401,6 +1440,10 @@ function applyAfterDetail(index, detail) {
 function applyOrderDetail(od) {
   if (!od) return
   const ord = orders.find((x) => x[0] === od.id) // eslint-disable-line no-undef
+  const detailItems = orderItemsOf(od)
+  // 详情一拉到就记下商品总件数（列表接口没给 total_quantity 时的兜底来源）。
+  const totalQty = detailItems.reduce((sum, it) => sum + (num(it.quantity) || 1), 0)
+  if (totalQty > 0) state.orderQty[od.id] = totalQty
   if (!ord || !ord.orderMeta) return
   ord.orderMeta.progress = od.status === 'COMPLETED' ? 7 : od.status === 'PENDING' ? -1 : num(od.progress)
   ord.orderMeta.nodeTimes = (od.node_times || []).map((t) => fmtDT(t))
@@ -1409,8 +1452,22 @@ function applyOrderDetail(od) {
   ord.orderMeta.detail = od
   ord.orderMeta.recipient = recipientNameOf(od) || ord.orderMeta.recipient || ''
   ord.orderMeta.address = addressOf(od) || ord.orderMeta.address || ''
-  ord.orderMeta.items = orderItemsOf(od)
+  ord.orderMeta.items = detailItems
+  if (detailItems.length) {
+    ord.orderMeta.itemCount = detailItems.length
+    ord.orderMeta.qty = totalQty || ord.orderMeta.qty
+    // 数量口径变了，单价/成本要按新总件数重算，否则 金额 = 单价 × 数量 会对不上。
+    if (num(ord.orderMeta.itemsTotal)) {
+      ord.orderMeta.unitPrice = Math.round((num(ord.orderMeta.itemsTotal) / ord.orderMeta.qty) * 100) / 100
+      ord[3] = ord.orderMeta.unitPrice
+    }
+    if (num(ord.orderMeta.costTotal)) {
+      ord.orderMeta.unitCost = Math.round((num(ord.orderMeta.costTotal) / ord.orderMeta.qty) * 100) / 100
+    }
+  }
+  // 三态只信后端 status（2026-12-01）：发货后后端给 SHIPPED，前端不再按 progress 猜。
   ord.orderMeta.status = od.status || ''
+  ord.orderMeta.statusCode = od.status || ord.orderMeta.statusCode || ''
   ord.orderMeta.canShip = od.can_ship === true
 }
 
@@ -2523,12 +2580,49 @@ function installDoc05() {
   const desktop = window.__FOLIO_DESKTOP__ === true
   const money2 = (v) => money(num(v)) // eslint-disable-line no-undef
 
+  // ---------- 三态判定只信后端 status（2026-12-01 用户实测：发货后仍显示待发货） ----------
+  // 根因：静态稿 base-3.js:340 用 progress 推三态（progress>=1 才算已发货），
+  // 而后端 ship_merchant_order 发货后是 status=SHIPPED / progress=0（待出库），
+  // 于是商家发完货回列表还是【待发货】。这里按后端 status 枚举直接映射：
+  //   PENDING → 待发货 / SHIPPED → 已发货 / COMPLETED → 已完成
+  // 后端没给 status（老接口）时才回落到原来的 progress 推导。
+  const BACKEND_STATUS_LABEL = {
+    PENDING: '待发货',
+    SHIPPED: '已发货',
+    COMPLETED: '已完成',
+    CANCELED: '已取消',
+    CANCELLED: '已取消',
+  }
+  const statusBeforeBackend = status // eslint-disable-line no-undef
+  // 注意：window.status 是历史遗留的可写字符串属性，这里必须显式改全局绑定
+  // （function 声明已在 base-1 落地为可写全局函数），加 no-global-assign 豁免。
+  status = function (o) { // eslint-disable-line no-undef, no-global-assign
+    const code = String((o && o.orderMeta && o.orderMeta.statusCode) || '').trim().toUpperCase()
+    if (code && BACKEND_STATUS_LABEL[code]) return BACKEND_STATUS_LABEL[code]
+    return statusBeforeBackend(o)
+  }
+
+  // 已完成同样只信后端：status=COMPLETED 即已完成（progress 仅作旧接口兜底）。
+  const orderIsConfirmedBeforeBackend = orderIsConfirmed // eslint-disable-line no-undef
+  orderIsConfirmed = function (o) { // eslint-disable-line no-undef
+    const code = String((o && o.orderMeta && o.orderMeta.statusCode) || '').trim().toUpperCase()
+    if (code) return code === 'COMPLETED'
+    return orderIsConfirmedBeforeBackend(o)
+  }
+
+  // 能否发货 = 后端还是 PENDING；后端给了 can_ship 时以它为准（封店/can_ship=false
+  // 仍保留按钮给文案，所以这里只用来判断「已发货」不再显示发货入口）。
+  const unshippedBeforeBackend = unshipped // eslint-disable-line no-undef
+  unshipped = function (o) { // eslint-disable-line no-undef
+    const code = String((o && o.orderMeta && o.orderMeta.statusCode) || '').trim().toUpperCase()
+    if (code) return code === 'PENDING'
+    return unshippedBeforeBackend(o)
+  }
+
   // ---------- S2-03 / S2-04 / X2-01：订单详情 ----------
   function orderStatusLabel(o) {
-    const meta = o.orderMeta || {}
-    if (orderIsConfirmed(o)) return '已完成' // eslint-disable-line no-undef
-    if (meta.progress >= 0) return '已发货'
-    return '待发货'
+    // 文案统一走 status()（后端 status 优先，见上方覆盖），不再本地按 progress 推导。
+    return status(o) // eslint-disable-line no-undef
   }
 
   function itemThumbHtml(item) {
@@ -2642,14 +2736,135 @@ function installDoc05() {
 
   pages[4] = orderDetailHtml // eslint-disable-line no-undef
 
+  // ---------- 订单管理列表（2026-12-01 用户实测修复） ----------
+  // 1)「数量」列 = 该订单所有商品数量之和（见 orderTotalQuantityOf）；
+  // 2)「商品」列 = 首商品名 + 「等 N 件」摘要 + 【展开明细 ▼】，展开行在同一 table 内，
+  //    交互/样式复用钱包管理-资金明细的合并行（.wallet-entry-toggle / .wallet-detail-*）；
+  // 3) 明细数据优先用列表行自带 items（契约：轻量版 {title, quantity, spu_public_id}，
+  //    无图片/无单价/无小计），列表没给时才点一次按需拉该单详情（不逐单预取）。
+  function orderItemsFor(o) {
+    const meta = o.orderMeta || {}
+    if (Array.isArray(meta.items) && meta.items.length) return meta.items
+    const cached = state.orderDetails[o[0]]
+    if (cached) {
+      const rows = orderItemsOf(cached)
+      if (rows.length) return rows
+    }
+    return []
+  }
+
+  // 商品行数：契约 items_count 优先（列表没带 items 时也能显示「等 N 件」）。
+  function orderItemCount(o) {
+    const items = orderItemsFor(o)
+    const declared = num((o.orderMeta || {}).itemCount)
+    if (declared > 0) return declared
+    return items.length || 1
+  }
+
+  window.toggleOrderItems = async function (orderId) { // eslint-disable-line no-undef
+    if (!orderId) return
+    if (state.openOrderItems.has(orderId)) {
+      state.openOrderItems.delete(orderId)
+      render() // eslint-disable-line no-undef
+      return
+    }
+    state.openOrderItems.add(orderId)
+    render() // eslint-disable-line no-undef
+    // 列表没给明细就按需拉一次详情（只针对被点开的这一单，绝不批量预取）。
+    const o = orders.find((x) => x[0] === orderId) // eslint-disable-line no-undef
+    if (o && !orderItemsFor(o).length) {
+      await loadOrderDetail(orderId)
+      render() // eslint-disable-line no-undef
+    }
+  }
+
+  function orderItemsDetailRow(o, colspan) {
+    const items = orderItemsFor(o)
+    if (!items.length) {
+      return `<tr class="wallet-detail-row order-list-detail"><td colspan="${colspan}"><span class="small">商品明细加载中…</span></td></tr>`
+    }
+    const rows = items.map((item) => {
+      const qtyN = num(item.quantity) || 1
+      const spec = String(item.spec || '').trim()
+      const amount = num(item.amount)
+      // 契约里的列表 items 是轻量版（只有 title/quantity），没有单价与小计 —— 有才渲染。
+      if (!amount) return `<li class="is-lite"><b>${esc(item.title || '商品')}</b><span>× ${qtyN}</span></li>`
+      return `<li><b>${esc(item.title || '商品')}</b><span class="small">${esc(spec || '标准款')}</span><span>× ${qtyN}</span><span class="num">${money2(amount)}</span></li>`
+    }).join('')
+    return `<tr class="wallet-detail-row order-list-detail"><td colspan="${colspan}"><ul class="wallet-detail-list">${rows}</ul></td></tr>`
+  }
+
+  function orderListHtml() {
+    const rows = orders.slice() // eslint-disable-line no-undef
+    const headers = ['订单号', '商品名称', '数量', '下单时间', '订单金额', '成本价', '订单状态', '操作']
+    const body = rows.map((o) => {
+      const dt = o.orderMeta ? String(o.orderMeta.date) : ''
+      const listItems = orderItemsFor(o)
+      // 摘要商品名：契约 items[0].title 优先，其次列表行的首商品名。
+      const title = (listItems[0] && listItems[0].title) || (products[o[1]] && products[o[1]][0]) || '平台商品' // eslint-disable-line no-undef
+      const count = orderItemCount(o)
+      const open = state.openOrderItems.has(o[0])
+      // 展开入口常驻：列表行没带明细时点一下按需拉该单详情（用户主动触发，不是预取）；
+      // 单商品订单展开也只有一行，信息与摘要一致，不会误导。
+      const moreLabel = count > 1 ? `<span class="order-goods-more">等 ${count} 件</span>` : ''
+      const summary = `<span class="cell-ellipsis" title="${esc(title)}">${esc(title)}</span>${moreLabel}` +
+        `<button type="button" class="wallet-entry-toggle" aria-expanded="${open ? 'true' : 'false'}" onclick="event.stopPropagation();toggleOrderItems('${esc(o[0])}')">${open ? '收起明细 ▲' : '展开明细 ▼'}</button>`
+      const main = `<tr class="order-list-row${open ? ' is-open' : ''}">
+        <td><span class="mono">${esc(o[0])}</span></td>
+        <td>${summary}</td>
+        <td>${qty(o)}</td>
+        <td>${esc(dt).replace(' ', '<br>')}</td>
+        <td>${money(totalPrice(o))}</td>
+        <td>${money(totalCost(o))}</td>
+        <td>${opsTag(orderGroup(o))}</td>
+        <td><div class="table-actions">${action('查看详情', `selected=${orders.indexOf(o)};go(4)`)}${unshipped(o) ? action('发货', `selected=${orders.indexOf(o)};confirmShip()`, true) : ''}</div></td>
+      </tr>`
+      if (!open) return main
+      return main + orderItemsDetailRow(o, headers.length)
+    }).join('')
+    const tableHtml = `<div class="tablewrap"><table class="orders-table"><thead><tr>${headers.map((h) => `<th>${h}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table></div>`
+    return head('订单管理', '') // eslint-disable-line no-undef
+      + `<section class="card">${chips(['全部订单', '待发货', '已发货', '已完成'], orderFilter, (i) => `orderFilter=['全部订单','待发货','已发货','已完成'][${i}];ordersPageNo=1;render()`)}` // eslint-disable-line no-undef
+      + `<div class="toolbar"><input id="opsOrderSearch" placeholder="搜索订单号 / 商品名称" value="${esc(queryOrder)}"${inputGuard()}>${action('查询', "queryOrder=document.getElementById('opsOrderSearch').value.trim();ordersPageNo=1;render()", true)}${action('重置', "queryOrder='';orderFilter='全部订单';ordersPageNo=1;render()")}</div>` // eslint-disable-line no-undef
+      + tableHtml
+      + (rows.length ? '' : '<p class="empty-state">暂无匹配订单</p>')
+      + pagerFoot(window.ordersTotal, window.ordersPageSize, window.ordersPageNo, window.ordersPages, window.ordersLoading, 'ordersPageNo--;render()', 'ordersPageNo++;render()') // eslint-disable-line no-undef
+      + '</section>'
+  }
+
+  orderPage = orderListHtml // eslint-disable-line no-undef
+  pages[3] = orderListHtml // eslint-disable-line no-undef
+
   // 发货确认：封店优先（S2-02 文案原文），其余交给真实发货动作。
   const prevConfirmShip = confirmShip // eslint-disable-line no-undef
-  confirmShip = function () { // eslint-disable-line no-undef
+  confirmShip = function (retry) { // eslint-disable-line no-undef
     if (merchantSuspended()) { // eslint-disable-line no-undef
       modal('无法发货', '<p>您当前店铺状态是已封店，无法发货，如需发货请联系客服。</p>', action('联系客服', 'support()', true)) // eslint-disable-line no-undef
       return
     }
-    prevConfirmShip()
+    const o = orders[selected] // eslint-disable-line no-undef
+    if (!o || !o.orderMeta) {
+      prevConfirmShip()
+      return
+    }
+    if (!unshipped(o)) { toast('该订单已发货'); return } // eslint-disable-line no-undef
+    // 2026-12-01：弹窗里的商品数量也必须是商品总件数（原来是首行数量）。
+    // 注意：base-3 的 compactCopy() 用非贪婪正则 `<div class="rule">[\s\S]*?</div>` 过滤
+    // 弹窗正文，.rule 里**不能嵌 <div>**（会在第一个 </div> 处截断、整块被丢）。
+    // 所以多商品明细放在 .rule 之外。
+    const cost = totalCost(o) // eslint-disable-line no-undef
+    const items = orderItemsFor(o)
+    const rule = `<div class="rule">商品数量：<b>${qty(o)}</b> 件${items.length > 1 ? `（${items.length} 个商品）` : ''}<br>本次发货扣款：<b class="red">${money(cost)}</b><br>扣款后钱包余额：${money(balance - cost)}</div>` // eslint-disable-line no-undef
+    const lines = items.length > 1
+      ? `<div class="order-ship-items">${items.map((item) => `<div><span>${esc(item.title || '商品')}</span><b>× ${num(item.quantity) || 1}</b></div>`).join('')}</div>`
+      : ''
+    const body = `<p>订单 ${esc(o[0])}</p>${rule}${lines}`
+    // 列表行拿不到明细时按需拉一次详情再开弹窗（只这一单，且只重试一次，避免死循环）。
+    if (!items.length && !retry) {
+      loadOrderDetail(o[0]).then(() => confirmShip(true)).catch(() => {}) // eslint-disable-line no-undef
+      return
+    }
+    modal('确认发货', body, action('确认发货', `ship(${selected})`, true)) // eslint-disable-line no-undef
   }
 
   // ---------- S2-05 / S2-06 / S2-07：钱包管理 ----------
@@ -3441,6 +3656,134 @@ function installDoc05() {
       })
     })
   }
+
+  // ---------- 左侧导航切页重新拉数（2026-12-01 用户实测：切 tab 后还是旧数据） ----------
+  // 规则（按需求 6 的口径实现）：
+  //   · 每次切换左侧导航都重新拉该页数据（订单/钱包/售后/消息/看板/店铺商品/商品池/保证金/活动/通知）；
+  //   · 同一页面内重复点当前 tab 不刷（下面 target === prev 直接返回）；
+  //   · 30s 内切回可复用缓存（NAV_CACHE_MS），避免来回点导致狂刷；
+  //   · 切换时不清空 items，只置 loading，页面不会闪空（loader 内部旧数据留在原地）。
+  const NAV_CACHE_MS = 30_000
+
+  async function refreshRouteData(route) {
+    if (route === 3) {
+      state.ordersPage.stale = true
+      await loadOrdersPage({
+        page: window.ordersPageNo,
+        q: queryOrder, // eslint-disable-line no-undef
+        status: orderFilter, // eslint-disable-line no-undef
+        start: orderFrom, // eslint-disable-line no-undef
+        end: orderTo, // eslint-disable-line no-undef
+      })
+      return
+    }
+    if (route === 5) {
+      state.entriesPage.stale = true
+      await Promise.all([
+        refreshWallet(),
+        loadEntriesPage({
+          page: merchantWalletPage, // eslint-disable-line no-undef
+          kindLabel: merchantWalletType, // eslint-disable-line no-undef
+        }),
+      ])
+      render() // eslint-disable-line no-undef
+      return
+    }
+    if (route === 1) {
+      state.listingsPage.stale = true
+      await loadListingsPage({ page: shopProductPage, q: search, category }) // eslint-disable-line no-undef
+      return
+    }
+    if (route === 2) {
+      state.catalogPage.stale = true
+      await loadCatalogPage({ page: listingPage, q: search, category }) // eslint-disable-line no-undef
+      return
+    }
+    if (route === 4) {
+      const o = orders[selected] // eslint-disable-line no-undef
+      if (!o) return
+      await loadOrderDetail(o[0], { force: true })
+      render() // eslint-disable-line no-undef
+      return
+    }
+    if (route === 6) {
+      const payload = await safe(apiRequest(`/merchant/deposit?${pageQuery(50)}`), null)
+      if (payload) {
+        state.deposit = payload.deposit
+        state.depositItems = payload.items || []
+      }
+      populateGlobals()
+      render() // eslint-disable-line no-undef
+      return
+    }
+    if (route === 7) {
+      await window.reloadAfterSales()
+      return
+    }
+    if (route === 8) {
+      const payload = await safe(apiRequest(`/merchant/activities?${pageQuery(50)}`), null)
+      if (payload) state.activities = payload.items || []
+      populateGlobals()
+      // 活动页的筛选是纯 UI 态，重拉后回到「全部」，避免停在一个已无数据的分类上。
+      activityCategory = '全部' // eslint-disable-line no-undef
+      render() // eslint-disable-line no-undef
+      return
+    }
+    if (route === 9) {
+      const [conversationsPayload, threadsPayload] = await Promise.all([
+        safe(apiRequest(`/merchant/conversations?${pageQuery(30)}`), null),
+        safe(apiRequest('/merchant/chats'), null),
+      ])
+      if (conversationsPayload) {
+        state.conversations = conversationsPayload.items || []
+        state.supportUnreadApi = conversationsPayload.support_unread == null ? null : num(conversationsPayload.support_unread)
+      }
+      if (threadsPayload) state.chatThreads = threadsPayload.items || []
+      // 会话正文按会话懒加载：切回消息中心时清掉「已加载」标记，重新拉一次最新消息。
+      state.convLoaded = {}
+      state.threadLoadedFor = ''
+      populateGlobals()
+      render() // eslint-disable-line no-undef
+      return
+    }
+    if (route === 10) {
+      const payload = await safe(apiRequest(`/merchant/notifications?${pageQuery(50)}`), null)
+      if (payload) state.notifications = payload.items || []
+      populateGlobals()
+      render() // eslint-disable-line no-undef
+      return
+    }
+    // 0 = 经营看板：概览 + 钱包余额（侧栏徽标/统计卡都从这里来）。
+    const [overview, wallet] = await Promise.all([
+      safe(fetchOverview('week'), null),
+      safe(apiRequest('/merchant/wallet'), null),
+    ])
+    if (overview) {
+      state.overview = overview
+      state.charts.week = overview.charts
+      state.merchant = overview.merchant
+    }
+    if (wallet) state.wallet = wallet
+    populateGlobals()
+    render() // eslint-disable-line no-undef
+  }
+
+  const navGoInner = go // eslint-disable-line no-undef
+  go = function (route) { // eslint-disable-line no-undef
+    const prev = current // eslint-disable-line no-undef
+    const target = Number(route)
+    navGoInner(route)
+    // 同一页面重复点当前 tab 不刷。
+    if (!Number.isFinite(target) || target === Number(prev)) return
+    const last = num(state.pageLoadedAt[target])
+    if (last && Date.now() - last < NAV_CACHE_MS) return
+    state.pageLoadedAt[target] = Date.now()
+    Promise.resolve(refreshRouteData(target)).catch((error) => {
+      console.warn('[folio] 切页刷新失败:', error && error.message)
+    })
+  }
+  // 首屏数据已由 bootEngine 的 fetchAll 拉过，记一次时间戳，避免首次切回来又刷。
+  state.pageLoadedAt[current] = Date.now() // eslint-disable-line no-undef
 
   // ---------- render 收尾：详情预取 / 品牌同步 / 空态统一 ----------
   const doc05InnerRender = render // eslint-disable-line no-undef
