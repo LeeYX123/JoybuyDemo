@@ -179,7 +179,8 @@
     const counts = {
       // 订单徽标用接口聚合 counts.PENDING（不是当前页条数）。
       3: Number(FolioData.counts.pending) || 0,
-      9: conversations.reduce((sum, item) => sum + (item.unread || 0), 0),
+      9: conversations.reduce((sum, item) => sum + (item.unread || 0), 0) +
+        (Number(FolioData.supportUnreadCount?.()) || 0),
       10: systemNotices.filter((_, i) => !readNotices.includes(i)).length +
         merchantProductReviews().filter((review) => !review.merchantRead).length,
     };

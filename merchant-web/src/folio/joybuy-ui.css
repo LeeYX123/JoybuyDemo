@@ -86,7 +86,10 @@ html.jy-viewer-open{overflow:hidden}
 .wallet-entry-toggle:hover{color:var(--red,#df2636)}
 .wallet-detail-row td{background:#fafbfd;padding:12px 16px}
 .wallet-detail-list{margin:0;padding-left:0;list-style:none;font-size:12.5px;color:#5d6572;display:grid;gap:6px}
-.wallet-detail-list li{display:flex;gap:14px;flex-wrap:wrap}
+/* 类型 / 金额 / 时间 / 原因 四列对齐；原因列吃掉剩余宽度，窄屏自动落到下一行。 */
+.wallet-detail-list li{display:grid;grid-template-columns:96px 96px 132px minmax(0,1fr);gap:4px 14px;align-items:baseline}
+.wallet-detail-list .wallet-detail-time{white-space:nowrap}
+.wallet-detail-list .wallet-detail-reason{color:#8a909c;min-width:0}
 .wallet-detail-list b{font-weight:600;color:#202632}
 .wallet-amount-zero{color:#6b7280}
 .wallet-amount-zero em{font-style:normal;color:#8a909c;font-size:12px;margin-left:4px}
@@ -106,6 +109,8 @@ html.jy-viewer-open{overflow:hidden}
 .chat-bubble-images{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:4px}
 .chat-bubble-images img{max-width:190px;max-height:190px;border-radius:6px;object-fit:cover;cursor:zoom-in;display:block}
 .chat-image{max-width:190px;max-height:190px;border-radius:6px;object-fit:cover}
+/* 会话列表红标：沿用站点 .unread 圆形角标；三位数（99+）改成药丸，避免数字挤出圆圈。 */
+.conversation .unread.is-wide{min-width:24px;height:16px;padding:0 5px;border-radius:9px;font-size:10px}
 
 /* ---------------- 好评通知商品图（S2-10）---------------- */
 .review-product-images{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}
@@ -150,6 +155,9 @@ html.jy-viewer-open{overflow:hidden}
   .tablewrap table{min-width:540px}
   .wallet-entry-row td{white-space:nowrap}
   .wallet-detail-row td{white-space:normal}
+  /* 手机壳：明细行两列（类型+金额 / 时间），原因独占一行，避免挤压错位。 */
+  .wallet-detail-list li{grid-template-columns:minmax(56px,auto) minmax(64px,auto) minmax(0,1fr);gap:4px 10px}
+  .wallet-detail-list .wallet-detail-reason{grid-column:1 / -1}
   .jy-toast-host{top:calc(64px + env(safe-area-inset-top));width:calc(100% - 32px)}
   .toast.jy-toast{max-width:100%}
 }

@@ -114,6 +114,9 @@ const state = {
   catalogMode: 'catalog',
   catalogCount: 0,
   afterSales: [],
+  // 售后中心的加载/失败态：失败要渲染 error 空态 + 【重新加载】，不能当成「暂无数据」。
+  afterSalesError: '',
+  afterSalesLoading: false,
   activities: [],
   notifications: [],
   conversations: [],
@@ -121,6 +124,10 @@ const state = {
   // （/merchant/conversations）分开拉；商家端消息中心两者合并成一个列表。
   chatThreads: [],
   supportConvId: '',
+  // 平台客服会话未读数（/merchant/conversations 里 PLATFORM_SUPPORT 那一条）。
+  supportUnread: 0,
+  // /merchant/conversations 顶层 support_unread（null = 后端未提供，回落行内 unread）。
+  supportUnreadApi: null,
   referral: null,
   referralRecords: [],
   reviews: [],
@@ -297,6 +304,7 @@ window.FolioData = {
   },
 
   navUnreadCount() {
+    const support = num(state.supportUnread)
     let list = []
     try {
       // base 脚本里的全局 conversations 才是「打开会话即清零」的那份数据；
@@ -305,9 +313,20 @@ window.FolioData = {
     } catch {
       // 首帧 base 脚本还没执行，退回接口返回值
     }
+    // 平台客服会话不在 conversations 里（置顶单独渲染），单独加它的未读数。
+    if (list.length) return list.reduce((sum, c) => sum + num(c.unread), 0) + support
     // 首帧退回接口数据：平台客服会话 + 买家会话（需求 3 后买家会话在 chatThreads）。
-    const source = list.length ? list : [...state.conversations, ...state.chatThreads]
-    return (source || []).reduce((sum, c) => sum + num(c.unread), 0)
+    const convs = state.conversations
+      .filter((c) => c.kind !== 'PLATFORM_SUPPORT')
+      .reduce((sum, c) => sum + num(c.unread), 0)
+    const threads = state.chatThreads
+      .reduce((sum, t) => sum + num(t.merchant_unread == null ? t.unread : t.merchant_unread), 0)
+    return convs + threads + support
+  },
+
+  // 平台客服会话未读（手机壳底部模块徽标用，打开会话后归零）。
+  supportUnreadCount() {
+    return num(state.supportUnread)
   },
 
   // 顶部「平台通知」红标：普通通知看 readNotices，商品好评看 reviews[].merchantRead，
@@ -459,6 +478,20 @@ async function fetchOverview(range) {
   return payload
 }
 
+// 售后中心列表拉取：失败时记下错误文案（页面渲染 error 态 + 【重新加载】），
+// 成功则清空错误。首屏与【重新加载】共用同一条路径。
+async function loadAfterSalesData() {
+  try {
+    const payload = await apiRequest(`/merchant/after-sales?${pageQuery(50)}`)
+    state.afterSales = payload.items || []
+    state.afterSalesError = ''
+    return payload
+  } catch (error) {
+    state.afterSalesError = (error && error.message) || '售后记录加载失败，请稍后重试'
+    throw error
+  }
+}
+
 async function fetchAll() {
   // 每个模块独立容错：单个模块失败降级为空数据（页面显示空态），不阻断整个引擎。
   // 商品池/店铺商品/订单/钱包流水一律按服务端分页拉第 1 页，本地不再一次取 100 条。
@@ -476,7 +509,7 @@ async function fetchAll() {
     safe(apiRequest(`/merchant/catalog/products?page=1&page_size=${PAGE_SIZE}`), { items: [], total: 0 }),
     safe(apiRequest(`/merchant/listings?page=1&page_size=${PAGE_SIZE}&group=spu`), { items: [], total: 0 }),
     safe(apiRequest(`/merchant/orders?page=1&page_size=${ORDERS_PAGE_SIZE}`), { items: [], total: 0, counts: {} }),
-    safe(apiRequest(`/merchant/after-sales?${pageQuery(50)}`), { items: [] }),
+    safe(loadAfterSalesData(), { items: [] }),
     safe(apiRequest(`/merchant/activities?${pageQuery(50)}`), { items: [] }),
     safe(apiRequest(`/merchant/notifications?${pageQuery(50)}`), { items: [] }),
     safe(apiRequest(`/merchant/conversations?${pageQuery(30)}`), { items: [] }),
@@ -495,6 +528,8 @@ async function fetchAll() {
   state.activities = activities.items || []
   state.notifications = notifications.items || []
   state.conversations = conversations.items || []
+  // 客服中心总未读：后端顶层 support_unread；缺失时 buildConversations 回落行内 unread。
+  state.supportUnreadApi = conversations.support_unread == null ? null : num(conversations.support_unread)
   state.chatThreads = chatThreads.items || []
   state.referral = referral
 
@@ -744,6 +779,12 @@ function rebuildProducts() {
   const builtOrders = buildOrders(built)
   products.splice(0, products.length, ...built.products) // eslint-disable-line no-undef
   orders.splice(0, orders.length, ...builtOrders) // eslint-disable-line no-undef
+  // 切换筛选/翻页会重建订单行，orderMeta 全部重置；已缓存的详情要立刻回填，
+  // 否则收货人/地址/进度/商品明细会在重新进入详情时一起丢失（P0）。
+  for (const orderId of Object.keys(state.orderDetails || {})) {
+    const cached = state.orderDetails[orderId]
+    if (cached) applyOrderDetail(cached)
+  }
   state.productIds = built.ids
   listed = listedIdx // eslint-disable-line no-undef
   syncPagerGlobals()
@@ -1083,18 +1124,49 @@ function buildOrders(built) {
   return list
 }
 
+// 图片消息字段兼容：images[] / image_urls[] / image_url，单图也归一成数组。
+// crisp 客服回复的图片走这里（会话气泡 + 列表预览共用）。
+function messageImageUrls(payload) {
+  if (!payload) return []
+  const list = []
+  if (Array.isArray(payload.images)) list.push(...payload.images)
+  if (Array.isArray(payload.image_urls)) list.push(...payload.image_urls)
+  if (payload.image_url) list.push(payload.image_url)
+  return list
+    .map((url) => String(url == null ? '' : url).trim())
+    .filter(Boolean)
+    // images / image_urls / image_url 常同时给同一张图，去重避免「图片 ×3」。
+    .filter((url, index, all) => all.indexOf(url) === index)
+}
+
 function buildConversations() {
   const colors = ['#dfe8f4', '#ede3d9', '#e3e9de', '#efe1e6']
   const convs = []
   let supportMsgs = null
+  let supportUnread = 0
   // 平台客服会话（SupportConversation）：置顶那一条，走 /merchant/conversations/*。
   // 历史上买家商品咨询也落这张表（spu 外键），现在真实买家咨询走 /merchant/chats，
   // 这里保留列表兼容旧数据（chatKind=CONVERSATION，纯文字）。
   for (const c of state.conversations) {
     if (c.kind === 'PLATFORM_SUPPORT') {
-      supportMsgs = [['them', c.last_message || '您好，欢迎来到客服中心。', fmtHM(c.last_message_at)]]
+      // 后端顶层给 support_unread（客服中心总未读），没有才退回该行 unread/merchant_unread。
+      supportUnread = state.supportUnreadApi == null
+        ? num(c.unread == null ? c.merchant_unread : c.unread)
+        : num(state.supportUnreadApi)
+      const images = messageImageUrls({
+        images: c.last_message_images || c.last_images,
+        // 后端 2026-12-01 新增 last_message_image_urls（与 last_message_images 同值），一并兼容。
+        image_urls: c.last_message_image_urls || c.last_image_urls,
+        image_url: c.last_message_image,
+      })
+      supportMsgs = [['them', c.last_message || '', fmtHM(c.last_message_at), images[0] || '', images]]
       continue
     }
+    const images = messageImageUrls({
+      images: c.last_message_images || c.last_images,
+      image_urls: c.last_message_image_urls || c.last_image_urls,
+      image_url: c.last_message_image,
+    })
     convs.push({
       id: c.id,
       chatKind: 'CONVERSATION',
@@ -1107,8 +1179,8 @@ function buildConversations() {
       // 旧数据也可能带商品快照（后端 c.product），照常渲染商品上下文条。
       contextProduct: c.product || null,
       messages: [
-        c.last_message
-          ? ['them', c.last_message, fmtHM(c.last_message_at)]
+        (c.last_message || images.length)
+          ? ['them', c.last_message || '', fmtHM(c.last_message_at), images[0] || '', images]
           : ['them', '（暂无消息）', ''],
       ],
     })
@@ -1117,7 +1189,12 @@ function buildConversations() {
   // 商品上下文随买家最近一次发消息切换（context_product，覆盖式快照）。
   for (const t of state.chatThreads) {
     const buyer = t.buyer || {}
-    const preview = t.last_message || (t.last_message_image ? '[图片]' : '（暂无消息）')
+    const images = messageImageUrls({
+      images: t.last_message_images || t.last_message_image_urls,
+      image_urls: t.last_message_image_urls,
+      image_url: t.last_message_image,
+    })
+    const preview = t.last_message || (images.length ? '' : '（暂无消息）')
     convs.push({
       id: t.id,
       chatKind: 'THREAD',
@@ -1126,13 +1203,39 @@ function buildConversations() {
       order: '',
       color: colors[convs.length % colors.length],
       initial: (buyer.display_name || '客').slice(0, 1),
-      unread: num(t.unread),
+      // 契约：买家会话每行给 merchant_unread；缺失时回落 unread。
+      unread: num(t.merchant_unread == null ? t.unread : t.merchant_unread),
       contextProduct: t.context_product || null,
-      messages: [['them', preview, fmtHM(t.last_message_at)]],
+      messages: [['them', preview, fmtHM(t.last_message_at), images[0] || '', images]],
     })
   }
   if (!supportMsgs) supportMsgs = [['them', '您好，欢迎来到客服中心。充值、保证金、店铺及订单问题，都可以在这里咨询。', '09:00']]
-  return { convs, supportMsgs }
+  return { convs, supportMsgs, supportUnread }
+}
+
+// 售后列表：接口数据 → 静态稿全局行（afterRows）+ 处理记录缓存（afterAudit）。
+// 首屏由 populateGlobals 调用；【重新加载】走 reloadAfterSales 再次调用。
+function syncAfterRows() {
+  afterRows = (state.afterSales || []).map((a) => ({ // eslint-disable-line no-undef
+    id: a.id,
+    // X2-01：售后列表的「关联订单」只展示**子单号**。后端字段兼容
+    // merchant_order_id / merchant_order_no / sub_order_id，缺省才退回父单号。
+    order: a.merchant_order_id || a.merchant_order_no || a.sub_order_id || a.order_id,
+    type: a.kind === 'RETURN' ? '退货订单' : '用户投诉',
+    issue: a.issue || '',
+    state: AFTER_STATE[a.state] || a.state,
+    progress: a.progress || '',
+  }))
+  const audit = {}
+  for (const a of state.afterSales || []) {
+    audit[a.id] = {
+      // 已加载过的处理记录不因重新加载而丢（详情接口回填的历史）。
+      history: (afterAudit && afterAudit[a.id] && afterAudit[a.id].history) || [], // eslint-disable-line no-undef
+      proof: (a.proof || []).map((url, j) => ({ name: `凭证${j + 1}`, data: url })),
+      result: a.result || '',
+    }
+  }
+  afterAudit = audit // eslint-disable-line no-undef
 }
 
 function buildNotices() {
@@ -1163,7 +1266,8 @@ function populateGlobals() {
   window.FolioData.counts = {
     pending: num(ordersCounts.PENDING),
     pendingShipment: num(stats.pending_shipment_count),
-    unread: state.conversations.reduce((s, c) => s + num(c.unread), 0),
+    unread: state.conversations.filter((c) => c.kind !== 'PLATFORM_SUPPORT').reduce((s, c) => s + num(c.unread), 0)
+      + num(state.supportUnread),
   }
   const pending = num(deposit.pending)
   window.FolioData.deposit = {
@@ -1172,7 +1276,7 @@ function populateGlobals() {
     statusHint: pending > 0 ? '余额不足，请联系客服补缴' : '无需补缴',
   }
 
-  const { convs, supportMsgs } = buildConversations()
+  const { convs, supportMsgs, supportUnread } = buildConversations()
   const { notices, readIdx } = buildNotices()
 
   // —— 全局状态对象（base 脚本声明的 let/const 绑定）——
@@ -1213,6 +1317,8 @@ function populateGlobals() {
 
   conversations = convs // eslint-disable-line no-undef
   supportMessages = supportMsgs // eslint-disable-line no-undef
+  // 平台客服会话的未读不在 conversations 里（它被置顶单独渲染），单独存一份。
+  state.supportUnread = supportUnread
   activeConversation = -1 // eslint-disable-line no-undef
 
   systemNotices.splice(0, systemNotices.length, ...notices) // eslint-disable-line no-undef
@@ -1238,25 +1344,8 @@ function populateGlobals() {
   fundFrom = '' // eslint-disable-line no-undef
   fundTo = '' // eslint-disable-line no-undef
 
-  afterRows = state.afterSales.map((a) => ({ // eslint-disable-line no-undef
-    id: a.id,
-    // X2-01：售后列表的「关联订单」只展示**子单号**。后端字段兼容
-    // merchant_order_id / merchant_order_no / sub_order_id，缺省才退回父单号。
-    order: a.merchant_order_id || a.merchant_order_no || a.sub_order_id || a.order_id,
-    type: a.kind === 'RETURN' ? '退货订单' : '用户投诉',
-    issue: a.issue || '',
-    state: AFTER_STATE[a.state] || a.state,
-    progress: a.progress || '',
-  }))
+  syncAfterRows()
   afterFilter = '全部售后' // eslint-disable-line no-undef
-  afterAudit = {} // eslint-disable-line no-undef
-  for (const a of state.afterSales) {
-    afterAudit[a.id] = { // eslint-disable-line no-undef
-      history: [],
-      proof: (a.proof || []).map((url, j) => ({ name: `凭证${j + 1}`, data: url })),
-      result: a.result || '',
-    }
-  }
 
   activityItems.splice(0, activityItems.length, ...state.activities.map((a) => { // eslint-disable-line no-undef
     const timeRange = a.kind === 'PERMANENT' || !a.start
@@ -1416,7 +1505,11 @@ function orderItemsOf(od) {
 
 async function loadOrderDetail(orderId, { force = false } = {}) {
   if (!orderId) return null
-  if (!force && state.orderDetails[orderId]) return state.orderDetails[orderId]
+  if (!force && state.orderDetails[orderId]) {
+    // 缓存命中也要回填当前行：列表重建后 orderMeta 是新的空对象。
+    applyOrderDetail(state.orderDetails[orderId])
+    return state.orderDetails[orderId]
+  }
   if (!force && state.orderDetailError[orderId]) return null
   if (state.orderDetailLoading[orderId]) return null
   state.orderDetailLoading[orderId] = true
@@ -2037,18 +2130,21 @@ function overrideActions() {
     const path = isThread ? `/merchant/chats/${convId}/messages` : `/merchant/conversations/${convId}`
     apiRequest(path).then((payload) => {
       const rows = isThread ? (payload.messages || []) : ((payload.conversation || {}).messages || [])
-      const msgs = rows.map((m) => [
-        m.sender === 'MERCHANT' || m.sender_kind === 'merchant' ? 'me' : 'them',
-        isThread ? (m.body || '') : m.text,
-        fmtHM(m.created_at),
-        isThread ? (m.image_url || '') : '',
-      ])
+      const msgs = rows.map((m) => {
+        // crisp / 买家图片消息：images[] / image_urls[] / image_url 单图都归一。
+        const images = messageImageUrls(m)
+        const role = m.sender === 'MERCHANT' || m.sender_kind === 'merchant' ? 'me' : 'them'
+        const text = isThread ? (m.body || '') : (m.text || '')
+        return [role, text, fmtHM(m.created_at), images[0] || '', images]
+      })
       if (conv) {
         conv.messages = msgs.length ? msgs : conv.messages
         conv.unread = 0
         if (isThread && payload.thread) conv.contextProduct = payload.thread.context_product || conv.contextProduct || null
       } else {
         supportMessages = msgs.length ? msgs : supportMessages // eslint-disable-line no-undef
+        // 平台客服会话的未读红标只在商家主动点开会话时清零（openSupportConversation）；
+        // 这里的详情拉取是首帧预取，不能顺手把红标抹掉。
       }
       if (isThread) state.threadLoadedFor = convId
       else state.convLoaded[convId] = true
@@ -2473,7 +2569,10 @@ function installDoc05() {
     const meta = o.orderMeta || {}
     const orderId = o[0]
     const detail = state.orderDetails[orderId] || meta.detail || null
-    const items = meta.items && meta.items.length ? meta.items : []
+    // 商品明细优先取详情接口（state.orderDetails 缓存），列表行 meta.items 只作兜底：
+    // 切换筛选会重建 orders 行，orderMeta 变成空对象，此时只有详情缓存里还有 items。
+    const detailItems = detail ? orderItemsOf(detail) : []
+    const items = detailItems.length ? detailItems : (Array.isArray(meta.items) ? meta.items : [])
     const itemsSum = items.reduce((sum, item) => sum + num(item.amount), 0)
     // 金额以服务端为准：优先详情 items_total，退回列表 items_total，最后才用列表单价×数量。
     const orderTotal = num(
@@ -2561,6 +2660,28 @@ function installDoc05() {
     return WD_STATE[raw] || String(entry.state_label || '').trim() || raw || '—'
   }
 
+  // 打回/转账失败才需要向商家解释原因；其它状态只显示状态本身。
+  // 注意：后端流水的 note 是内部备注（「提现申请 8D772880 占用余额」），
+  // 里面带提现单 UUID 前 8 位，对商家没有意义，绝不能回落到状态列展示。
+  const WALLET_FAILED_RE = /打回|拒绝|失败|REJECT|FAIL|DENIED/i
+
+  function walletFailureReason(entry, stateLabel) {
+    const rawStatus = String(entry.status || entry.state || '')
+    if (!WALLET_FAILED_RE.test(`${rawStatus} ${stateLabel}`)) return ''
+    const direct = String(entry.reason || entry.review_reason || '').trim()
+    if (direct) return direct
+    // 合并行的 reason 由提现单维护，按提现单号回查（不读 note）。
+    const serial = entry.withdrawal_no || entry.serial || ''
+    const hit = (state.withdrawalsDraft || []).find((w) => w.id === entry.withdrawal_id || (serial && w.serial === serial))
+    return hit ? String(hit.reason || '').trim() : ''
+  }
+
+  function withdrawalReasonOf(entry) {
+    const serial = entry.withdrawal_no || entry.serial || ''
+    const hit = (state.withdrawalsDraft || []).find((w) => w.id === entry.withdrawal_id || (serial && w.serial === serial))
+    return hit ? String(hit.reason || '').trim() : ''
+  }
+
   function entryRowsOf() {
     return (state.entries || []).map((e) => {
       const details = Array.isArray(e.details) ? e.details : []
@@ -2572,6 +2693,7 @@ function installDoc05() {
         || (kind === 'WITHDRAWAL' && details.length > 0 && Math.abs(num(e.amount)) < 0.005)
       const original = details.length ? num(details[0].amount) : num(e.amount)
       const amountNote = String(e.amount_note || '').trim()
+      const stateLabel = entryStateLabel(e)
       return {
         id: e.id || `${e.occurred_at}-${withdrawalNo}`,
         time: fmtDT(e.occurred_at),
@@ -2583,8 +2705,11 @@ function installDoc05() {
         amountNote,
         merged,
         details,
-        stateLabel: entryStateLabel(e),
-        reason: String(e.reason || e.reason_text || e.note || ''),
+        stateLabel,
+        reason: walletFailureReason(e, stateLabel),
+        // 退回行的原因：优先流水行自带 reason（后端 2026-12-01 补充，提现行才有值），
+        // 缺失才按提现单回查；两者都没有就显示「—」。
+        refundReason: String(e.reason || e.review_reason || '').trim() || withdrawalReasonOf(e),
       }
     })
   }
@@ -2626,7 +2751,19 @@ function installDoc05() {
       if (!row.merged || !open) return main
       const detailRows = row.details.map((d) => {
         const amount = num(d.amount)
-        return `<li><b>${d.type === 'WITHDRAWAL' || /WITHDRAW/i.test(String(d.type || '')) ? '提现申请' : (d.type === 'ADJUSTMENT' ? '提现退回' : (WALLET_TYPE[d.type] || d.type || '—'))}</b><span>${amount > 0 ? '+' : amount < 0 ? '−' : ''}${money2(Math.abs(amount))}</span><span>${esc(fmtDT(d.occurred_at || d.time))}</span></li>`
+        const label = d.type === 'WITHDRAWAL' || /WITHDRAW/i.test(String(d.type || ''))
+          ? '提现申请'
+          : (d.type === 'ADJUSTMENT' ? '提现退回' : (WALLET_TYPE[d.type] || d.type || '—'))
+        const refund = label === '提现退回'
+        const tone = amount > 0 ? 'green' : amount < 0 ? 'red' : ''
+        // 退回行在时间右侧显示打回原因；申请行不需要原因。
+        const reasonText = refund
+          ? (String(d.reason || d.review_reason || '').trim() || row.refundReason || '—')
+          : ''
+        const reasonHtml = refund
+          ? `<span class="wallet-detail-reason" style="white-space:normal;overflow-wrap:anywhere">原因：${esc(reasonText)}</span>`
+          : ''
+        return `<li><b>${label}</b><span class="${tone}">${amount > 0 ? '+' : amount < 0 ? '−' : ''}${money2(Math.abs(amount))}</span><span class="wallet-detail-time">${esc(fmtDT(d.occurred_at || d.time))}</span>${reasonHtml}</li>`
       }).join('')
       return main + `<tr class="wallet-detail-row"><td colspan="5"><ul class="wallet-detail-list">${detailRows}</ul></td></tr>`
     }).join('')
@@ -2668,6 +2805,76 @@ function installDoc05() {
   }
 
   pages[5] = merchantWalletPageDoc05 // eslint-disable-line no-undef
+
+  // ---------- S2-15 / X2-03：售后中心（全部售后 / 用户投诉 / 退货订单）三态 ----------
+  // 原设计稿在列表为空时整块白板；这里统一：无数据 → 按 tab 区分的空态；
+  // 筛选后为空 → 「没有符合条件的数据」+【清除筛选】；加载失败 → error 态 +【重新加载】。
+  const AFTER_TABS = ['全部售后', '用户投诉', '退货订单']
+  const AFTER_EMPTY_TEXT = {
+    全部售后: '暂无售后记录',
+    用户投诉: '暂无用户投诉',
+    退货订单: '暂无退货订单',
+  }
+
+  function afterSalesPageDoc05() {
+    const all = Array.isArray(afterRows) ? afterRows : [] // eslint-disable-line no-undef
+    const tab = afterFilter // eslint-disable-line no-undef
+    const rows = all
+      .map((r, i) => [r, i])
+      .filter(([r]) => tab === '全部售后' || r.type === tab)
+    const chipsHtml = chips(AFTER_TABS, tab, (i) => `afterFilter=${JSON.stringify(AFTER_TABS).replace(/"/g, "'")}[${i}];render()`) // eslint-disable-line no-undef
+    let body
+    if (state.afterSalesLoading) {
+      body = '<p class="small" role="status">售后记录加载中…</p>'
+    } else if (state.afterSalesError) {
+      body = emptyState({ // eslint-disable-line no-undef
+        kind: 'error',
+        text: state.afterSalesError,
+        hint: '售后记录暂时无法读取，请稍后重试。',
+        action: { label: '重新加载', onclick: 'reloadAfterSales()' },
+      })
+    } else if (!rows.length) {
+      const filtered = all.length > 0
+      body = emptyState({ // eslint-disable-line no-undef
+        kind: filtered ? 'filtered' : 'empty',
+        text: filtered ? '没有符合条件的数据' : (AFTER_EMPTY_TEXT[tab] || '暂无售后记录'),
+        hint: filtered ? '' : '用户投诉与退货订单会显示在这里。',
+        action: filtered ? { label: '清除筛选', onclick: 'clearFilters()' } : null,
+      })
+    } else {
+      body = table( // eslint-disable-line no-undef
+        ['售后单号', '关联订单', '类型 / 问题', '售后状态', '当前处理进度', '操作'],
+        rows.map(([r, i]) => [
+          esc(r.id), // eslint-disable-line no-undef
+          esc(r.order || '—'), // eslint-disable-line no-undef
+          `${esc(r.type)}<br><span class="small">${esc(r.issue)}</span>`, // eslint-disable-line no-undef
+          tag(r.state), // eslint-disable-line no-undef
+          esc(r.progress || '—'), // eslint-disable-line no-undef
+          action(r.state === '已完成' ? '查看详情' : '处理售后', `handleAfter(${i})`, r.state !== '已完成'), // eslint-disable-line no-undef
+        ]),
+      )
+    }
+    return head('售后中心', '集中处理用户投诉与退货订单，持续跟进处理进度。') // eslint-disable-line no-undef
+      + '<div class="banner">ⓘ　收货成功后不可发起退货类售后，商家可继续跟进投诉和咨询。</div>'
+      + `<section class="card">${chipsHtml}${body}</section>`
+  }
+
+  window.reloadAfterSales = async function () {
+    state.afterSalesLoading = true
+    state.afterSalesError = ''
+    render() // eslint-disable-line no-undef
+    try {
+      await loadAfterSalesData()
+      syncAfterRows()
+    } catch {
+      // loadAfterSalesData 已写入错误文案，交给 error 空态渲染。
+    } finally {
+      state.afterSalesLoading = false
+      render() // eslint-disable-line no-undef
+    }
+  }
+
+  pages[7] = afterSalesPageDoc05 // eslint-disable-line no-undef
 
   // 封店时点【申请提现】：提示原文（后端同样校验）。
   const prevWithdrawModal = withdrawModal // eslint-disable-line no-undef
@@ -2938,7 +3145,7 @@ function installDoc05() {
     const list = []
     if (Array.isArray(message && message[4])) list.push(...message[4])
     else if (message && message[3]) list.push(message[3])
-    return list.filter((url) => typeof url === 'string' && (/^\/media\//.test(url) || /^https?:\/\//.test(url) || /^data:image\//.test(url)))
+    return list.filter((url) => typeof url === 'string' && (/^\/\S+$/.test(url) || /^https?:\/\//.test(url) || /^data:image\//.test(url)))
   }
 
   function chatMessageHtml(message) {
@@ -3077,15 +3284,49 @@ function installDoc05() {
     for (const file of files) acceptChatImage(file)
   }
 
+  // 会话列表红标：与站点其它角标同一套 .unread 样式，>99 显示 99+。
+  function unreadBadgeHtml(count) {
+    const value = num(count)
+    if (value <= 0) return ''
+    const text = value > 99 ? '99+' : String(value)
+    return `<span class="unread${text.length > 2 ? ' is-wide' : ''}" aria-label="${value} 条未读">${text}</span>`
+  }
+
+  // 后端对纯图片消息会给 "[图片]" 占位文案；有图时统一改成「［图片 ×N］」。
+  const CHAT_IMAGE_PLACEHOLDER = /^\[图片\]$|^［图片(?: ×\d+)?］$/
+
+  function chatPreviewOf(message) {
+    const images = chatImageListOf(message)
+    const text = String((message && message[1]) || '').trim()
+    if (text && !(images.length && CHAT_IMAGE_PLACEHOLDER.test(text))) return text
+    if (images.length) return `［图片 ×${images.length}］`
+    return ''
+  }
+
   function chatConversationListHtml() {
     const items = conversations.map((v, i) => ({ conv: v, index: i })) // eslint-disable-line no-undef
     const rows = items.map(({ conv, index }) => {
       const last = conv.messages[conv.messages.length - 1]
-      const images = chatImageListOf(last)
-      const preview = (last && last[1]) || (images.length ? `［图片${images.length > 1 ? ' ×' + images.length : ''}］` : '')
-      return `<button class="conversation ${index === activeConversation ? 'chosen' : ''}" onclick="activeConversation=${index};conversations[${index}].unread=0;persistV2();render()"><span class="user-avatar" style="background:${conv.color}">${esc(conv.initial)}</span><span class="conversation-text"><b>${esc(conv.name)}</b><small>${esc(preview)}</small></span>${conv.unread ? `<span class="unread">${conv.unread}</span>` : ''}</button>`
+      const preview = chatPreviewOf(last)
+      return `<button class="conversation ${index === activeConversation ? 'chosen' : ''}" onclick="activeConversation=${index};conversations[${index}].unread=0;persistV2();render()"><span class="user-avatar" style="background:${conv.color}">${esc(conv.initial)}</span><span class="conversation-text"><b>${esc(conv.name)}</b><small>${esc(preview)}</small></span>${unreadBadgeHtml(conv.unread)}</button>`
     }).join('')
-    return `<button class="conversation pinned ${activeConversation === -1 ? 'chosen' : ''}" onclick="activeConversation=-1;render()"><span class="user-avatar support-avatar">客</span><span class="conversation-text"><b>客服中心</b><small>平台专属客服 · 单独联系</small></span></button>${rows}`
+    // 平台客服会话置顶：未读红标 + 图片消息预览（crisp 客服回复的图）。
+    let supportLast = null
+    try {
+      if (Array.isArray(supportMessages) && supportMessages.length) supportLast = supportMessages[supportMessages.length - 1] // eslint-disable-line no-undef
+    } catch { /* base 脚本尚未加载 */ }
+    const supportImages = chatImageListOf(supportLast)
+    const supportPreview = supportImages.length
+      ? `［图片 ×${supportImages.length}］`
+      : (String((supportLast && supportLast[1]) || '').trim() || '平台专属客服 · 单独联系')
+    return `<button class="conversation pinned ${activeConversation === -1 ? 'chosen' : ''}" onclick="openSupportConversation()"><span class="user-avatar support-avatar">客</span><span class="conversation-text"><b>客服中心</b><small>${esc(supportPreview)}</small></span>${unreadBadgeHtml(state.supportUnread)}</button>${rows}`
+  }
+
+  // 打开平台客服会话：清零未读红标（服务端已读由会话详情接口顺带完成）。
+  window.openSupportConversation = function () {
+    activeConversation = -1 // eslint-disable-line no-undef
+    state.supportUnread = 0
+    render() // eslint-disable-line no-undef
   }
 
   function chatPageDoc05() {

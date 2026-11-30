@@ -113,7 +113,6 @@ const NO_TRANSLATE_EXCEPTIONS = [
 
 let lang = 'zh'
 let observer = null
-let timer = null
 let applying = false
 let titleOrig = null
 const textOrig = new WeakMap() // Text -> { raw }
@@ -255,6 +254,13 @@ function localizeTextNode(node) {
     if (!stored || stored.core !== core) {
       textOrig.set(node, { raw: node.nodeValue || core, core })
     }
+    // 2026-12-01 修复：<option> 没有显式 value 时，value 就是文本本身。翻译文本会
+    // 连带改掉 value，导致「category=this.value」拿到英文去比对中文品类 → 筛选失效
+    // （现象：英文态切换商品品类列表不变）。这里先把中文原文钉进 value 再改文本。
+    const parent = node.parentElement
+    if (parent && parent.tagName === 'OPTION' && !parent.hasAttribute('value')) {
+      parent.setAttribute('value', core)
+    }
     node.nodeValue = lead + en + trail
     return
   }
@@ -347,12 +353,11 @@ export function stripLocaleParam() {
 
 export function startAutoLocalize() {
   if (observer || typeof MutationObserver === 'undefined') return
+  // 2026-12-01：原先 30ms 防抖会让首帧先绘制中文、再被替换成英文（页面"闪一下"）。
+  // MutationObserver 回调在渲染前执行，改为同步 localize 即可消除闪烁；
+  // 多次 innerHTML 变更在同一回调里批量到达，不会放大开销。
   const schedule = () => {
-    if (timer) clearTimeout(timer)
-    timer = setTimeout(() => {
-      timer = null
-      if (getLang() === 'en') localize(document.body)
-    }, 30)
+    if (getLang() === 'en') localize(document.body)
   }
   observer = new MutationObserver(schedule)
   observer.observe(document.body, {
@@ -368,8 +373,6 @@ export function startAutoLocalize() {
 export function stopAutoLocalize() {
   if (observer) observer.disconnect()
   observer = null
-  if (timer) clearTimeout(timer)
-  timer = null
 }
 
 // 测试/调试入口：不参与业务逻辑。
