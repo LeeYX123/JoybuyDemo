@@ -2,6 +2,28 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+## 0du. 文档04 C11/C12 只读视觉取证：`/pages/payment-and-invoice` 浏览器实测（2026-11-30，✅ 取证完成，未改代码/未提交）
+
+> **背景**：用户反馈 C11/C12「没做」，但 curl SSR 已显示干净。本任务用 Playwright 取真值（只读，无代码/无提交/无部署）。
+>
+> **证据**：`var/c11c12_20261130/verify.mjs` + `prod_check.mjs`（仅新增 var 产物，业务代码零变更；C11 相关文件 `git diff HEAD` 为空 = 已入 HEAD）。
+> - 截图：`payment_1440_zh|en.png`、`payment_390_zh.png`、`returns_1440_zh|en.png`、`returns_390_zh.png`、`prod_payment_1440_en.png`、`prod_returns_1440_en.png`。
+> - 数据：`var/c11c12_20261130/measurements.json`（dev 6 组）、`prod_measurements.json`（产线 2 组）。
+>
+> **dev `http://127.0.0.1:3000` 实测（1440×900 / 390×844，zh-CN + en-GB）**
+> - 支付页：`24/7` **0**、`.cs-page__aside` **0**、搜索框/搜索钮/在线咨询按钮均 **0**；chips 只 1 个（zh 退货与退款 / en Returns & Refunds）；`cs-page__header--solo` 生效，header 与 main **同为 left 88 / right 1352 / width 1264**（无 319px 空洞）；`scrollWidth==innerWidth`（1440/390 均 0 溢出）；console error **0**。
+> - 退货页（对照）：aside **1** 个 319×164（left 1033–right 1352）、main 929、7 个 chip、`24/7` 1 处（`p.cs-page__service-title`）→ 未受影响。
+> - 390 中文支付页：aside 0、chip 1、main=header=358.8、无横溢、console 0。
+>
+> **产线 `https://www.joyfumi.com` 实测（1440 en）**：支付页同样 aside 0 / solo / main 1264 = header 1264 / chip 仅 Returns & Refunds；退货页 aside 1（319×164）+ 7 chips。**产线也已生效，用户「没做」不可复现。**
+>
+> **判定：C11 PASS / C12 PASS（dev 与产线一致）。**
+>
+> **坑 / 排查提示**
+> - 支付页右下角仍有一个**全局悬浮「客服/Support」按钮**（SupportChatLauncher，`position:fixed`，手机端会压在 chip 卡右下角）。它不是 `cs-page__aside`，C11 只要求移除右栏整块；若用户说「右边还有客服」，先确认是不是指这个悬浮件，别误判 C11 回退。
+> - 用 curl 数 class 名不可靠：产线把组件 CSS 内联，`cs-page__aside` 字符串仍出现 3 次（选择器），必须用浏览器数 DOM 元素。
+> - `html lang` 在中文页仍为 `en-GB`（既有 i18n 属性问题，不在 C11 范围）。
+
 ## 0dt. 生产分类全空紧急修复：`LocalCategory.name_ja/ko/de/fr/nl` 残缺提交（2026-11-30，✅ 已修复并产线验证）
 
 > **现象**：用户报「产线的分类怎么打开全没了」。产线 `https://www.joyfumi.com/api/v1/categories` 返回 **500**，购物端分类导航/`/c/*` 全空。**如实结论：没有对产线做自测；这是本项目的残缺提交，不是部署失败。**
