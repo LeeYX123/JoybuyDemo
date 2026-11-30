@@ -188,6 +188,52 @@ class CartServiceTests(CartTestBase):
         self.assertEqual(rows.get().offer_id, cheaper.pk)
         self.assertEqual(rows.get().quantity, 3)
 
+    def test_add_by_spu_public_id_prefers_self_operated_offer(self):
+        """2026-11-30 口径：无商家上下文按 SPU 加购 → 选自营 Offer（不选更便宜的商家）。"""
+
+        from catalog.product_services import get_or_create_sku_from_source
+        from offers.market_services import resolve_market_context
+        from offers.services import import_offer_from_source
+
+        second_sku, _ = get_or_create_sku_from_source(
+            spu=self.spu,
+            source_system="joybuy",
+            source_id="cart-sku-other-merchant",
+            specification={},
+            skip_attribute_validation=True,
+        )
+        other_merchant = Merchant.objects.create(
+            slug="cart-cheap-merchant",
+            display_name="Cheap Seller",
+            onboarding_status=Merchant.OnboardingStatus.ACTIVE,
+        )
+        cheaper, _ = import_offer_from_source(
+            sku=second_sku,
+            merchant=other_merchant,
+            market=self.market,
+            currency=self.currency,
+            source_system="joybuy",
+            source_id="cart-offer-other-cheap",
+            current_price="8.00",
+        )
+        Offer.objects.filter(pk=cheaper.pk).update(status=Offer.Status.ACTIVE)
+
+        request = self.factory.get("/api/v1/cart/items")
+        request.COOKIES = {"joybuy-market": "GB"}
+        market_context = resolve_market_context(request)
+        context = self.anonymous_context(token="tok-spu-self-operated")
+        add_item(
+            context,
+            spu_public_id=str(self.spu.public_id),
+            quantity=1,
+            market=market_context.market,
+        )
+
+        item = Cart.objects.get(anonymous_token="tok-spu-self-operated").items.get()
+        self.assertEqual(item.offer.merchant_id, self.merchant.pk)
+        self.assertEqual(item.offer.current_price, self.offer.current_price)
+        self.assertNotEqual(item.offer_id, cheaper.pk)
+
     def test_add_by_spu_public_id_rejects_spu_without_active_offer(self):
         from offers.market_services import resolve_market_context
 

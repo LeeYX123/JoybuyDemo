@@ -476,18 +476,18 @@ def _first_gallery_images(rows: list[ProductSearchDocument]) -> dict[int, str]:
 
 
 def _cart_offer_public_ids(rows: list[ProductSearchDocument], *, market) -> dict[int, str]:
-    """本页每张卡【+】应加购的 Offer（与卡片显示价同一口径，2026-11-29）。
+    """本页每张卡【+】应加购的 Offer（2026-11-30 自营口径）。
 
-    卡片显示价 = ``family_max_price``（同款族内最高价），缺失回退 ``price_min``；
-    历史实现里【+】只传 ``spu_public_id``，后端取本 SPU 最低价，于是「卡上
-    $17.99、购物车 $16.99」。这里为每个 item 预先解析出「显示价对应的可购买
-    Offer」：
+    业务口径（用户 2026-11-30 拍板）：全平台商品平台自营直售。卡片显示价 =
+    后台零售价（``ProductCard`` 优先 ``retail_price``），PDP 默认 offer/成交价
+    也必须是自营（``merchant_id=1``）Offer 的零售价，所以【+】直接加自营的
+    「ACTIVE + 有库存」Offer——卡上价格与购物车/订单价格同源，不会出现
+    「卡上商家折扣价、成交按自营零售价」的错位。
 
-    * 本 SPU 有 ACTIVE + 有库存 + ``current_price == 显示价`` 的 Offer → 用它；
-    * 否则按 ``family_key`` 到族内成员里找同样价格条件的 Offer（优先本 SPU）；
-    * 仍找不到（族内最高价那件已下架/无库存）→ 回退本 SPU 最低价的可购买
-      Offer（与 ``cart.services._offer_for_spu`` 同序：价格升序、pk 升序）；
-    * 连可购买 Offer 都没有 → 空串（前端回退传 ``spu_public_id`` 由后端处理）。
+    * 本 SPU 有 ``retail_price`` 且自营有可购买 Offer → 用它（正常态）；
+    * 否则退回 2026-11-29 的显示价口径（``family_max_price`` 对应 Offer →
+      本 SPU 最低价 → 族内同价 Offer），保证没有自营报价的存量商品仍能加购
+      （PDP 响应会带 ``self_operated_unavailable``，不静默变成商家单）。
 
     性能：全页固定 1 条 Offer 查询；只有存在「显示价不在本 SPU」的族卡时
     再加 1 条族内 Offer 查询（JOIN family_key，与页大小无关，绝无 per-item 查）。
@@ -495,6 +495,7 @@ def _cart_offer_public_ids(rows: list[ProductSearchDocument], *, market) -> dict
 
     if not rows or market is None:
         return {}
+    from merchants.services import SELF_OPERATED_MERCHANT_ID
     from offers.models import Offer
 
     spu_ids = {row.spu_id for row in rows}
@@ -507,6 +508,7 @@ def _cart_offer_public_ids(rows: list[ProductSearchDocument], *, market) -> dict
         "current_price",
         "local_inventory",
         "source_availability",
+        "merchant_id",
         "sku__spu_id",
     ):
         own_offers.setdefault(offer["sku__spu_id"], []).append(offer)
@@ -524,8 +526,18 @@ def _cart_offer_public_ids(rows: list[ProductSearchDocument], *, market) -> dict
     # family_key -> 该族卡的显示价（族内最高价）与所属 SPU。
     pending_families: dict[str, tuple] = {}
     for row in rows:
-        display_price = row.family_max_price if row.family_max_price is not None else row.min_price
         own = own_offers.get(row.spu_id, [])
+        # 2026-11-30：卡片显示零售价时，【+】锁自营 Offer（价格同源）。
+        if row.spu is not None and row.spu.retail_price is not None:
+            self_operated = [
+                offer
+                for offer in own
+                if offer["merchant_id"] == SELF_OPERATED_MERCHANT_ID and purchasable(offer)
+            ]
+            if self_operated:
+                resolved[row.spu_id] = str(best(self_operated)["public_id"])
+                continue
+        display_price = row.family_max_price if row.family_max_price is not None else row.min_price
         matched = [
             offer
             for offer in own

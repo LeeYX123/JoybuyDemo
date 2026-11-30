@@ -1,0 +1,35 @@
+{
+  "search_chain": {
+    "spu_public_id": "db03fd2d-16c9-4dc9-8cf5-5db9e2cbb2ea",
+    "title": "﻿ Intelligent Video Bird Feeder, IP65 Backyard Garden WIFI Bird Watch High-definition Camera",
+    "retail_price": "160.0000",
+    "card_cart_offer_public_id": "47d3ed1d-19c7-4c07-af70-cccb3732e10e",
+    "pdp_default_offer_merchant_slug": "joybuy-self-operated-import",
+    "pdp_default_offer_price": "160.0000",
+    "pdp_self_operated_unavailable": [],
+    "cart_item_merchant_slug": "JYM3AZZ3YRFB1",
+    "cart_item_price": "160.0000",
+    "order_merchant_ids": [
+      1
+    ],
+    "order_merchant_1_visible": true,
+    "order_other_merchant_visible": false,
+    "cleaned_up": true
+  },
+  "merchant_store_chain": {
+    "merchant_id": 11,
+    "merchant_slug": "source-fb92fa115546d74d1afabede",
+    "merchant_name": "CHiQ",
+    "store_page_product_count": 23,
+    "store_card_offer_public_id": "8631e633-a67e-4a58-8ac7-84e19f6698d5",
+    "spu_public_id": "461edb0b-2251-4439-a1ee-443059a37d3a",
+    "pdp_default_offer_merchant_slug": "source-fb92fa115546d74d1afabede",
+    "pdp_default_offer_price": "299.0000",
+    "order_merchant_ids": [
+      11
+    ],
+    "order_self_operated_visible": false,
+    "order_store_merchant_visible": true,
+    "cleaned_up": true
+  }
+}

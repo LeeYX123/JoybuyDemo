@@ -342,6 +342,43 @@ class CartOfferPriceTests(SearchFixtureBase):
         self.assertEqual(offer.current_price, Decimal("9.5000"))
         self.assertEqual(offer.sku.spu_id, document.spu_id)
 
+    def test_retail_priced_item_cart_offer_is_self_operated(self):
+        """2026-11-30：卡片显示零售价 → 【+】加自营 Offer，即使别家更便宜。"""
+
+        from merchants.models import Merchant
+
+        document = self.seed_product(
+            source_id="retail-self",
+            title="Retail Self Operated",
+            price="30.00",
+            category=self.electronics,
+        )
+        Spu.objects.filter(pk=document.spu_id).update(retail_price=Decimal("30.00"))
+        other_merchant = Merchant.objects.create(
+            slug="search-cheap-merchant",
+            display_name="Search Cheap Seller",
+            onboarding_status=Merchant.OnboardingStatus.ACTIVE,
+        )
+        cheap_offer = Offer.objects.create(
+            merchant=other_merchant,
+            sku=document.spu.skus.first(),
+            market=self.market,
+            currency=self.currency,
+            current_price=Decimal("20.00"),
+            status=Offer.Status.ACTIVE,
+        )
+
+        result = search_documents(market=self.market, category=self.electronics)
+        item = next(
+            row for row in result["items"] if row["spu_public_id"] == str(document.spu.public_id)
+        )
+
+        self.assertEqual(item["retail_price"], "30.0000")
+        offer = Offer.objects.get(public_id=item["cart_offer_public_id"])
+        self.assertEqual(offer.merchant_id, self.merchant.pk)
+        self.assertEqual(offer.current_price, Decimal("30.0000"))
+        self.assertNotEqual(offer.pk, cheap_offer.pk)
+
     def test_inactive_family_max_offer_falls_back_to_lowest_price(self):
         cheap, pricier = self.seed_family()
         # 族内最高价那件下架（不重建文档：卡片仍显示 17.99，模拟索引快照）。

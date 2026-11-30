@@ -1,0 +1,15 @@
+{
+  "generated_at": "2026-11-30T05:44:42.259160+00:00",
+  "self_operated_merchant_id": 1,
+  "active_spu_total": 17894,
+  "covered_spu_total": 7358,
+  "gap_spu_total": 10536,
+  "gap_sku_total": 20796,
+  "gap_sku_without_active_offer": 0,
+  "gap_sku_without_retail_price": 0,
+  "gap_sku_with_existing_self_offer": 1,
+  "gap_sku_by_market_currency": {
+    "GB/GBP": 20728,
+    "GB/EUR": 68
+  }
+}

@@ -91,6 +91,65 @@ class PlaceOrderWp42Tests(TestCase):
         self.assertEqual(item.merchant_order_id, suborder.pk)
         self.assertEqual(str(item.unit_cost), "21.0000")
 
+    # --- 2026-11-30：入口上下文决定 MerchantOrder 归属 ---
+
+    def _other_merchant_offer(self, price="9.00"):
+        other = MerchantForProgress.objects.create(
+            slug="wp42-other-seller",
+            display_name="WP42 Other Seller",
+            onboarding_status=MerchantForProgress.OnboardingStatus.ACTIVE,
+        )
+        offer, _ = import_offer_from_source(
+            sku=self.sku,
+            merchant=other,
+            market=self.market,
+            currency=self.market.default_currency,
+            source_system="joybuy",
+            source_id="wp42-offer-other",
+            current_price=price,
+        )
+        Offer.objects.filter(pk=offer.pk).update(status=Offer.Status.ACTIVE)
+        offer.refresh_from_db()
+        return other, offer
+
+    def test_spu_entry_without_merchant_context_orders_self_operated_only(self):
+        """无商家上下文（按 SPU 加购）→ 只有一条自营子单，商家单不出现。"""
+
+        other, cheap = self._other_merchant_offer()
+        context = resolve_cart_context(self.factory.get("/"))
+        context.account = self.account
+        add_item(
+            context,
+            spu_public_id=str(self.spu.public_id),
+            quantity=1,
+            market=self.market,
+        )
+        snapshot = serialize_cart(Cart.objects.get(account=self.account, status=Cart.Status.OPEN))
+        self.assertNotEqual(snapshot["items"][0]["offer_public_id"], str(cheap.public_id))
+
+        order = self._place(payment_method="CARD", snapshot=snapshot)
+
+        suborders = list(MerchantOrder.objects.filter(order=order))
+        self.assertEqual(len(suborders), 1)
+        self.assertEqual(suborders[0].merchant_id, self.merchant.pk)
+        self.assertNotEqual(suborders[0].merchant_id, other.pk)
+        self.assertEqual(order.items.get().offer_id, self.offer.pk)
+
+    def test_merchant_context_offer_orders_that_merchant(self):
+        """商家上下文（带该商家 offer）→ 子单归该商家，金额按该 offer 价格。"""
+
+        other, cheap = self._other_merchant_offer()
+        context = resolve_cart_context(self.factory.get("/"))
+        context.account = self.account
+        add_item(context, offer_public_id=str(cheap.public_id), quantity=2)
+        snapshot = serialize_cart(Cart.objects.get(account=self.account, status=Cart.Status.OPEN))
+
+        order = self._place(payment_method="CARD", snapshot=snapshot)
+
+        suborder = MerchantOrder.objects.get(order=order)
+        self.assertEqual(suborder.merchant_id, other.pk)
+        self.assertEqual(str(suborder.items_total), "18.0000")
+
     def test_invalid_payment_method_rejected(self):
         with self.assertRaises(OrderError) as raised:
             self._place(payment_method="BITCOIN")

@@ -1,0 +1,5 @@
+# 大体积 dev 证据 / 运行时数据（apply 时自动生成，不入库）
+backup_before*.json
+created_offers.json
+gap_skus*.csv
+__pycache__/

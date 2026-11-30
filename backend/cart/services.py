@@ -1,3 +1,4 @@
+import logging
 from dataclasses import dataclass
 
 from django.db import transaction
@@ -5,8 +6,10 @@ from django.db.models import Prefetch
 from django.utils import timezone
 
 from cart.models import MAX_QTY_PER_ITEM, Cart, CartItem, generate_anonymous_token
-from merchants.services import IMPORT_FALLBACK_SLUG
+from merchants.services import IMPORT_FALLBACK_SLUG, SELF_OPERATED_MERCHANT_ID
 from offers.models import Offer
+
+logger = logging.getLogger(__name__)
 
 ANONYMOUS_COOKIE_NAME = "joybuy_cart_token"
 CART_MAX_AGE_SECONDS = 60 * 60 * 24 * 30  # 30 days
@@ -81,13 +84,16 @@ def _validate_offer(offer) -> None:
 
 
 def _offer_for_spu(spu_public_id: str, market, *, lock: bool = False) -> Offer:
-    """按卡片 ``price_min`` 口径挑 SPU 的可购买 Offer（2026-11-28）。
+    """按卡片/自营口径挑 SPU 的可购买 Offer（2026-11-30 口径：自营优先）。
 
-    搜索接口的 item 不带 offer id，卡片【+】只能传 ``spu_public_id``。这里沿
-    请求市场的 offer 市场链（``market`` → 回退市场，与搜索索引 ``min_price``
-    同源）取「最低价 + ACTIVE + 有库存」的 Offer；链上没有可购买 Offer 时
-    抛既有的 ``SKU_NOT_AVAILABLE``。最低价那一行若缺货会顺延到下一条，避免
-    卡片有价却加不进车。
+    搜索接口的 item 不带 offer id，卡片【+】只能传 ``spu_public_id``。业务
+    口径（全平台商品平台自营直售）：购物链路上没有商家上下文时一律选
+    **自营（merchant_id=1）** 的可购买 Offer，价格即后台零售价。自营报价
+    缺失（补齐脚本跑完后应不存在）才回退到市场链上的最低价 Offer，并记
+    warning——不静默把订单变成商家单。
+
+    沿请求市场的 offer 市场链（``market`` → 回退市场）取「ACTIVE + 有库存」；
+    链上没有可购买 Offer 时抛既有的 ``SKU_NOT_AVAILABLE``。
     """
 
     from catalog.models import Spu
@@ -108,12 +114,24 @@ def _offer_for_spu(spu_public_id: str, market, *, lock: bool = False) -> Offer:
         )
         if lock:
             queryset = queryset.select_for_update()
+        queryset = queryset.exclude(source_availability=Offer.SourceAvailability.UNAVAILABLE)
         offer = (
-            queryset.exclude(source_availability=Offer.SourceAvailability.UNAVAILABLE)
+            queryset.filter(merchant_id=SELF_OPERATED_MERCHANT_ID)
             .order_by("current_price", "pk")
             .first()
         )
         if offer is not None:
+            return offer
+        offer = queryset.order_by("current_price", "pk").first()
+        if offer is not None:
+            logger.warning(
+                "No self-operated offer for SPU %s in market %s; falling back to "
+                "merchant %s offer %s.",
+                spu.public_id,
+                candidate_market.code,
+                offer.merchant_id,
+                offer.public_id,
+            )
             return offer
     raise CartItemInvalid("SKU_NOT_AVAILABLE", "This SKU is not available to buy.")
 

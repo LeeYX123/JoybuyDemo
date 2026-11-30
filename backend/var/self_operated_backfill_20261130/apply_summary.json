@@ -1,0 +1,15 @@
+{
+  "generated_at": "2026-11-30T06:06:13.538278+00:00",
+  "scope_rows": 1,
+  "offers_created": 1,
+  "offers_created_total_in_file": 20796,
+  "skipped": [],
+  "recheck_failed": [],
+  "search_documents": {
+    "spus_refreshed": 10536,
+    "documents_deleted": 0,
+    "price_changed_documents": 0,
+    "price_unchanged_documents": 10536,
+    "price_changed_samples": []
+  }
+}

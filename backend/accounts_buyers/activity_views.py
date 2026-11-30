@@ -56,6 +56,11 @@ def _serialize_cards(rows):
                 "title": title,
                 "image_path": image_paths.get(row.spu_id, ""),
                 "price_min": str(document.min_price) if document and document.min_price else None,
+                # 2026-11-30 价格口径：收藏/最近浏览卡片展示后台零售价（与 PDP/
+                # 成交价同源）；缺失时前端回退 price_min。
+                "retail_price": (
+                    str(row.spu.retail_price) if row.spu.retail_price is not None else None
+                ),
                 "currency": document.currency_code if document else "GBP",
                 "rating_average": (
                     str(document.rating_average)

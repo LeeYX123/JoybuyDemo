@@ -1,0 +1,13 @@
+{
+  "generated_at": "2026-11-30T06:06:51Z",
+  "self_operated_merchant_id": 1,
+  "active_spu_total": 17894,
+  "covered_spu_total": 17894,
+  "gap_spu_total": 0,
+  "gap_sku_total": 0,
+  "gap_sku_without_active_offer": 0,
+  "gap_sku_without_retail_price": 0,
+  "gap_sku_with_existing_self_offer": 0,
+  "gap_sku_by_market_currency": {},
+  "command": "report_gap.py --no-write（apply + revive 之后复核）"
+}

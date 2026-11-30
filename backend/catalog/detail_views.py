@@ -1,3 +1,4 @@
+import logging
 import uuid
 
 from django.db import OperationalError, ProgrammingError
@@ -8,6 +9,9 @@ from reviews.models import Review
 
 from catalog.localization_services import localized_specification, resolve_product_content
 from catalog.models import Sku, Spu, SpuDetailTranslation
+from merchants.services import SELF_OPERATED_MERCHANT_ID
+
+logger = logging.getLogger(__name__)
 
 
 def _offer_merchant_payload(offer: Offer) -> dict:
@@ -62,6 +66,11 @@ def _resolve_sku_offer(sku, market, preferred_offer_id):
 
     同一 SKU 可被多个商家上架（需求 20.1）：默认 ``.first()`` 会随机落到别的
     商家，从商家店铺页进来时必须选中链接里那个 offer。
+
+    2026-11-30 业务口径（全平台商品平台自营直售）：**没有商家上下文**
+    （URL 不带 ``?offer=``）时锁自营（``merchant_id=1``）的 offer，保证
+    「PDP 显示自营 → 加购/直购 offer 是自营 → 订单归自营」。没有自营报价时
+    回退旧口径（市场链上第一条），调用方会标 ``self_operated_unavailable``。
     """
 
     markets = offer_market_chain(market)
@@ -70,18 +79,23 @@ def _resolve_sku_offer(sku, market, preferred_offer_id):
             sku=sku,
             market__in=markets,
             status=Offer.Status.ACTIVE,
-        ).select_related("currency", "merchant")
+        )
+        .select_related("currency", "merchant")
+        .order_by("current_price", "pk")
     )
     if preferred_offer_id is not None:
         for offer in offers:
             if offer.public_id == preferred_offer_id:
                 return offer, offer.market
-    by_market = {}
-    for offer in offers:
-        by_market.setdefault(offer.market_id, offer)
-    for candidate_market in markets:
-        if candidate_market.pk in by_market:
-            return by_market[candidate_market.pk], candidate_market
+    for merchant_id in (SELF_OPERATED_MERCHANT_ID, None):
+        by_market = {}
+        for offer in offers:
+            if merchant_id is not None and offer.merchant_id != merchant_id:
+                continue
+            by_market.setdefault(offer.market_id, offer)
+        for candidate_market in markets:
+            if candidate_market.pk in by_market:
+                return by_market[candidate_market.pk], candidate_market
     return None, market
 
 
@@ -567,8 +581,17 @@ def product_detail(request, public_id):
     # 批次 DB（Q9）：每个 SKU 的**全部商家 offer**，供「规格 × 商家」两级选择。
     # 一次性取完，避免逐 SKU 查询（N+1）。
     offers_by_sku = _all_offers_by_sku([sku.pk for sku in sku_list], market)
+    # 2026-11-30：没有自营报价的 SKU 显式标记（补齐脚本跑完后应为空；防御
+    # 用，避免静默把买家带到商家 offer 却按「自营」展示）。
+    self_operated_unavailable_skus = []
     for sku in sku_list:
         offer, price_source_market = _resolve_sku_offer(sku, market, preferred_offer_id)
+        has_self_operated = any(
+            candidate.merchant_id == SELF_OPERATED_MERCHANT_ID
+            for candidate in offers_by_sku.get(sku.pk, [])
+        )
+        if not has_self_operated:
+            self_operated_unavailable_skus.append(str(sku.public_id))
         display_specification, specification_translated = localized_specification(sku, locale)
         sku_entry = {
             "public_id": str(sku.public_id),
@@ -576,6 +599,8 @@ def product_detail(request, public_id):
             "canonical_specification": sku.specification,
             "specification_locale": locale.code if specification_translated else None,
             "specification_translated": specification_translated,
+            # 防御标记：该规格没有平台自营报价，默认 offer 回退成旧口径（商家 offer）。
+            "self_operated_unavailable": not has_self_operated,
             "offer": (
                 _offer_payload(
                     offer,
@@ -680,6 +705,14 @@ def product_detail(request, public_id):
         "detail_language": detail_translation.language_code if detail_translation else None,
     }
 
+    if self_operated_unavailable_skus:
+        logger.warning(
+            "product %s has %s active SKU(s) without a self-operated offer: %s",
+            spu.public_id,
+            len(self_operated_unavailable_skus),
+            ",".join(self_operated_unavailable_skus[:20]),
+        )
+
     return JsonResponse(
         {
             "public_id": str(spu.public_id),
@@ -700,6 +733,8 @@ def product_detail(request, public_id):
             "gallery": gallery,
             "videos": _video_payload(spu),
             "skus": skus,
+            # 空列表 = 全部规格都有自营报价（正常态）；非空是防御标记。
+            "self_operated_unavailable_skus": self_operated_unavailable_skus,
             "variant_archive": _variant_archive_payload(spu, requested_sku_id, locale),
             # 批次 DB：族内兄弟商品（未合并族跳转 + 规格×商家两级选择）。
             # 合并族（1 SPU 多 SKU）为 null，仍走上面的 ?sku= 档案。

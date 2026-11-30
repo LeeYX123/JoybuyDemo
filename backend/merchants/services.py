@@ -10,6 +10,12 @@ from merchants.models import Merchant, MerchantMembership, MerchantSourceMapping
 IMPORT_FALLBACK_SLUG = "joybuy-self-operated-import"
 IMPORT_FALLBACK_NAME = "Joybuy自营"
 
+# 2026-11-30 用户拍板：全平台商品都是**平台自营直售**，商家只是把商品挂到
+# 自己的店铺卖。所以「Joybuy自营」= 这条系统导入商家，无商家上下文的下单
+# 一律归它。dev/产线这条种子行都是 pk=1（见 merchants/migrations/0002），
+# 全站没有单独的自营标记字段，判定口径就是 ``merchant_id == 1``。
+SELF_OPERATED_MERCHANT_ID = 1
+
 # 成本价减免百分比的上限（含）：文档 04 M05 v1.1「0 < 折扣 ≤ 100」。
 # 折扣 100 → 成本价 0（遗留 6 待评审），本组按文档口径实现，不收窄到 99.99。
 DISCOUNT_RATE_MAX = Decimal("100")

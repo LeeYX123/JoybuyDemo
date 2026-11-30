@@ -9944,3 +9944,123 @@ M04 徽标是否含驳回重申；S06/S07「今日」时区；C09 清空前是�
 **下一步**：无（本任务闭环）。若要上线：三端重新构建并发布 `dist/`、`.output/`，nginx 不用改（`/favicon.svg`
 是各端根路径静态文件，管理端已由 base 重写成 `/admin18vm6u4b83sf/favicon.svg`）。**本轮未部署。**
 证据与复跑脚本：`var/favicon_20261130/`（README、results.json、verify_favicon.cjs、icon-*.png 截图）。
+
+## 自营直售口径落地：补齐自营报价 + 无商家上下文归属自营 + 卡片零售价（2026-11-30，✅ 完成，未部署）
+
+**任务**：用户拍板「全平台商品都是**平台自营直售**；商家只是把商品挂到自己店铺卖」。本轮三件事：
+(A) 给缺自营 Offer 的在售 SPU 补报价（价格一律后台零售价）；(B) 无商家上下文的购买入口必须下自营单
+（merchant_id=1）；(C) 商品卡价格对齐零售价，消除「卡上商家价、成交零售价」错位。
+
+**口径/事实**
+- 「Joybuy自营」= `merchants.Merchant` pk=1（public_id `JYM3AZZ3YRFB1`，slug `joybuy-self-operated-import`）。
+  新常量 `backend/merchants/services.py:17 SELF_OPERATED_MERCHANT_ID = 1`，全站没有独立自营标记字段。
+- dev 基线（apply 前）：ACTIVE SPU **17,894**；有自营 Offer 覆盖 7,358；缺口 **10,536 SPU / 20,796 SKU**
+  （GB/GBP 20,728 + GB/EUR 68）。与任务给的 10,572/20,863 有少量漂移（期间数据变化），以本轮实测为准。
+- 所有 ACTIVE SPU 都有 `retail_price`（retail null = 0），补齐无 NO_RETAIL_PRICE 分支触发。
+
+### A. 数据脚本（`backend/var/self_operated_backfill_20261130/`）
+
+- `report_gap.py`（只读）：缺口 SPU/SKU 盘点 + `gap_skus.csv`；apply 前跑一次留基线。
+- `backfill_self_offers.py`：默认 DRY_RUN；`--apply` 才写库。500 条/批 + 批内复核；每批结束落盘
+  `created_offers.json`（进程中断可重入、可按已建行精确回滚；再次 apply 继承上次记录，不覆盖回滚清单）。
+  新建口径：`status=ACTIVE`、`listed_at=now`、`removed_by_platform=False`、
+  `current_price=list_price=spu.retail_price`、`cost_price=spu.cost_price`（null 保持 null）、
+  `local_inventory=999`、`source_availability=IN_STOCK`；market/currency 取该 SKU 现有 ACTIVE Offer
+  的市场默认币种优先组合。`--activate-existing-nonactive`（可选）：已有自营 Offer 但非 ACTIVE 的 SKU
+  不新建重复行（唯一约束），把既有行按零售价重新上架，原状态写 `prestate` 供回滚。
+- `rollback_self_offers.py`：只删本次 `CREATED` 的 Offer；`REVIVED` 按 prestate 还原；被订单/预留引用
+  （PROTECT）的降为 INACTIVE 并列出。默认 DRY_RUN。
+- **执行结果**
+  - run1 `--apply`：created **20,795**，skipped **1**（SKU 162 / SPU `3e75a502…` 已有 merchant=1 **DRAFT**
+    Offer），`recheck_failed` 1（同一 SKU）；刷新 10,535 个 SPU 的搜索文档，`min_price/max_price`
+    变化 **229** 条（min 基本不变；6 条由 null→值，其余是 max 被自营零售价抬高）。两次运行数字见
+    `apply_runs.json`（`apply_summary.json` 只保留最后一次 run）。
+  - run2 `--apply --activate-existing-nonactive`：复活 1 条（offer 172：DRAFT £149 → ACTIVE £4,999=零售价，
+    cost 3,999；prestate `{DRAFT,149,None,None}` 已存）。累计 `created_offers.json` **20,796** 条；
+    搜索文档无再变化。
+  - 复核 `report_gap.py --no-write`：**gap_spu_total=0、gap_sku_total=0**（17,894/17,894 全部覆盖）。
+  - 抽 5 个新建 Offer 核对：merchant=1、ACTIVE、current=list=retail、cost=spu.cost_price、inventory=999、
+    IN_STOCK、removed_by_platform=False、listed_at 非空 → **5/5 OK**；979 个带 cost 的样本 cost 与 SPU 一致。
+  - `backup_before*.json`（缺口 SKU 上既有 Offer 行快照）与 `created_offers.json`（9MB）是 dev 证据，
+    **未入库**；产线 apply 时会重新生成。生产执行前必须先整库备份（已在脚本输出里提示）。
+    ⚠️ run1 的 10MB 快照被 run2 覆盖过（脚本初版每次都写同一个 `backup_before.json`）——已修复为
+    「存在旧文件先改名归档」；run1 现场按 `gap_skus.before_apply.csv` + 现库 + `created_offers.json`
+    重建为 `backup_before.reconstructed_run1.json`（20,821 行，含 offer 172 的 prestate），run2 原始
+    快照为 `backup_before.run2.json`（2 行）。两份都只在本地。
+
+### B. 归属规则（后端；不动 admin-web / merchant-web）
+
+- `backend/catalog/detail_views.py:64 _resolve_sku_offer`：URL **不带** `?offer=`（无商家上下文）时，按市场
+  回退链优先选 `merchant_id=1` 的 ACTIVE Offer；没有自营才回退旧口径（价格升序、pk 升序）。
+  带 `?offer=`（商家店铺页链接）仍先匹配该 Offer，商家上下文行为不变。
+- 同文件 `:586-603`：每个 SKU 输出 `self_operated_unavailable`；顶层 `self_operated_unavailable_skus`
+  （正常为 `[]`）；存在无自营规格时 `logger.warning`，不静默变商家单。
+- `backend/cart/services.py:86 _offer_for_spu`（卡片只传 spu_public_id 的兜底路径）：市场链上优先自营
+  Offer；没有自营才回退最低价并 warning。
+- `backend/catalog/search_services.py:478 _cart_offer_public_ids`（卡片【+】）：SPU 有 `retail_price` 且自营
+  有可购买 Offer → 直接加自营 Offer（卡片价=成交价同源）；否则回退 2026-11-29 的显示价口径。
+- `place_order`（`backend/orders/order_services.py:189-210`）**未改**：仍按 `offer.merchant_id` 拆单；归属
+  由入口选定的 Offer 决定，已用 e2e 校验（见下）。
+- 前端 PDP（`storefront/pages/p/[id].vue`、`utils/*`）**未改**：后端 `skus[].offer` 默认变自营后，
+  `purchasableSkus/selectedSku/resolveActiveOffer` 自动跟随；商家上下文的 `?offer=` 过滤逻辑原样保留。
+
+### C. 价格展示一致性
+
+- `storefront/components/ProductCard.vue:59-90`：价格**一律优先 `retail_price`**（缺失回退
+  `family_max_price → price_min → price`）；有零售价时不出划线原价。`useRetailPrice` prop 保留
+  （额外关闭促销徽标/划线）。
+- `storefront/pages/account/favourites.vue`、`recently-viewed.vue`：展示 `retail_price ?? price_min`；
+  后端 `backend/accounts_buyers/activity_views.py:61` 增 `retail_price` 字段。
+- **影响面**：GB 站 17,798 个搜索文档中 **1,826 个 SPU 的卡片展示价变化**（1,148 个是族卡）。
+  全量前后对比 `price_display_changes.csv`（1,826 行：spu / old_display / new_display_retail / is_family_card）；
+  apply 前口径计数与 30 个样本另见 `price_display_compare_before.json`（1,825，差 1 条为 null→值边界）。
+  例：Addis Clip Tight Square Food Storage 2.99→**6.29**、Rectangular 2.49→**5.29**（SSR 实测已显示
+  6.29/5.29，与 PDP 自营价一致）。影响页面：首页/搜索/类目/频道/营销/CMS/购物车推荐卡（ProductCard）、
+  收藏、最近浏览。
+- ⚠️ **遗留（需用户拍板）**：**389 个 SPU / 755 条既有（11-15 及更早创建）自营 Offer 的 current_price
+  ≠ SPU 零售价**：404 条高于零售、351 条低于；247 条差 >50%；1 条零售价疑似坏数据（SPU `c5130796…`
+  power bank 零售 4,899 / offer 24.19）。这些 SPU 卡显示零售价、PDP 成交仍按既有 offer 价，错位仍存在。
+  **本轮未批量改价**（零售价本身不可靠，且超出「补齐报价」授权）。建议单开「既有自营报价 vs 零售价」
+  审计脚本，逐条确认后再改。
+
+### 验证（按验证纪律，只做针对性验证；命令与结果如实）
+
+- 后端单测（每个 app 用全新 test DB）：`catalog` **154 OK**；`cart` **13 OK**；`orders` 40 例
+  **37 OK + 3 既有失败**（`AdminRefundApiTests` 401 `STAFF_AUTH_REQUIRED`，HANDOFF 第 180/340 行已记录
+  为 HEAD 同失败，与本轮无关）。新增用例：detail 3（默认锁自营 / `?offer=` 仍锁商家 / 无自营标记）、
+  cart 1（SPU 加购优先自营）、search 1（零售价卡片【+]→自营）、orders 2（SPU 入口只出自营子单 /
+  商家 offer 入口归该商家）。
+- `manage.py check`：0 issues。ruff 改后文件：仅 9 个 `I001`（detail_views 3 / search_services 5 /
+  test_product_detail_api 1），均 HEAD 已存在，本轮未新增。
+- storefront：受影响 5 个 vitest 文件 **34 tests OK**；`eslint ProductCard.vue` 0；`nuxt build` **exit 0**
+  （Build complete；build 后 3000 dev 仍 200）。
+- e2e（`e2e_attribution_verify.py` → `e2e_results.json`；测试买家/地址/订单用完即删）：
+  - 搜索链路（无商家上下文）：SPU `db03fd2d…`，卡片 `cart_offer_public_id` = PDP 默认 offer（自营，
+    £160.00 = retail）；加购 → 下单 `MerchantOrder=[1]`，非自营子单 `false`，清理完成。
+  - 商家链路（CHiQ pk=11，`/api/v1/merchants/source-fb92…`，店铺页 23 个商品）：卡片 offer → PDP
+    `?offer=` 默认 CHiQ £299.00 → 直购 `MerchantOrder=[11]`，自营子单 `false`，清理完成。
+  - 清理复核：`selfop-e2e-*` 买家 0、地址 0、无 selfop 订单。
+- 页面回归（dev 3000）：`/`、`/search?q=iphone`、`/c/home-living`、`/p/befd2e23…`、`/cart`、`/checkout`
+  全部 **200**；PDP 自营默认价 2.99 = retail。
+- 徽标：搜索结果页卡片有 `Sold by Joybuy`（18 个自营块）；`/merchants/<CHiQ slug>` 店铺页 **0** 个自营
+  徽标（`shop-product-card` 207 处，自营块 0）。PDP 本身不渲染自营徽标（原样）。
+
+### 坑（本轮新增，勿踩）
+
+1. **dev 后端是 `--noreload`**：改后端代码必须重启 8000。本次重启时 Windows 曾出现两个 `runserver`
+   同时监听 8000；已 kill 两个只保留 1 个（200 正常）。别用「端口还在 Listen 就以为只有一个进程」。
+2. **测试不要混跑 + `--keepdb`**：`TransactionTestCase` 会 flush 迁移种子，之后跑别的 app/类会
+   `Market matching query does not exist` 假失败。按 app 单独跑、每次全新 test DB。
+3. **`created_offers.json` 跨 run 累积**：否则第二次 apply 会覆盖第一次的回滚清单；`apply_summary.json`
+   只保留最后一次 run，历史数字看 `apply_runs.json`。
+4. `backfill_self_offers.py` 对「已有自营 Offer 但非 ACTIVE」默认**只跳过**；要补齐覆盖需显式
+   `--activate-existing-nonactive`（本轮 dev 已用一次，复原信息在 `created_offers.json` 的 prestate）。
+5. 搜索文档 `min_price/max_price` 仍是 **offer 口径**，价格排序/筛选也用它；卡片展示已改零售价 →
+   「按价格排序/筛选」与展示价可能不一致（本轮未改，属同一口径遗留）。
+6. **快照文件会互相覆盖**：`backfill_self_offers.py` 初版第二次运行直接把 `backup_before.json` 覆盖成
+   1KB（只含最后一个 SKU 的 2 行）。已修复为「存在即改名归档」；以后新增 apply 脚本都要按这个模式写。
+   `created_offers.json` 同理必须跨 run 继承，否则回滚清单丢历史。
+
+**下一步 / 部署**：本轮**未部署**。产线补数据等用户统一部署时另行确认：先整库备份 →
+`report_gap.py`（留基线）→ `backfill_self_offers.py --apply` → `report_gap.py` 复核 gap=0 →
+按需 `rollback_self_offers.py --apply`。既有 755 条自营报价与零售价的差异需用户先拍板是否改价。

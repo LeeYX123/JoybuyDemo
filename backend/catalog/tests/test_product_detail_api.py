@@ -400,6 +400,57 @@ class ProductDetailApiTests(TestCase):
             offer = response.json()["skus"][0]["offer"]
             self.assertEqual(offer["public_id"], str(own_offer.public_id))
 
+    # --- 2026-11-30：全平台商品平台自营直售，无商家上下文默认锁自营 ---
+
+    def test_default_offer_prefers_self_operated_over_cheaper_merchant(self):
+        """无 ``?offer=``（首页/搜索/类目直达）→ 默认 offer 必须是自营的。"""
+
+        sku, own_offer = self.make_sku("sku-black", "19.99")
+        _other, other_offer = self._other_merchant_offer(sku, price="9.99")
+
+        data = self._detail().json()
+        offer = data["skus"][0]["offer"]
+
+        self.assertEqual(offer["public_id"], str(own_offer.public_id))
+        self.assertEqual(offer["merchant"]["public_id"], self.merchant.public_id)
+        self.assertEqual(offer["price"], "19.9900")
+        self.assertNotEqual(offer["public_id"], str(other_offer.public_id))
+        self.assertEqual(data["self_operated_unavailable_skus"], [])
+        self.assertFalse(data["skus"][0]["self_operated_unavailable"])
+
+    def test_merchant_offer_param_still_locks_that_merchant(self):
+        """商家上下文（店铺页带 ``?offer=``）仍锁该商家，不被自营默认抢走。"""
+
+        sku, own_offer = self.make_sku("sku-black", "19.99")
+        other, other_offer = self._other_merchant_offer(sku, price="9.99")
+
+        offer = self._detail(offer=str(other_offer.public_id)).json()["skus"][0]["offer"]
+
+        self.assertEqual(offer["public_id"], str(other_offer.public_id))
+        self.assertEqual(offer["merchant"]["public_id"], other.public_id)
+        self.assertNotEqual(offer["public_id"], str(own_offer.public_id))
+
+    def test_sku_without_self_operated_offer_is_flagged(self):
+        """防御：没有自营报价的规格回退旧逻辑并显式标记，不静默变商家单。"""
+
+        from catalog.product_services import get_or_create_sku_from_source
+
+        sku, _ = get_or_create_sku_from_source(
+            spu=self.spu,
+            source_system="joybuy",
+            source_id="sku-other-only",
+            specification={"colour": "Blue"},
+            skip_attribute_validation=True,
+        )
+        _other, other_offer = self._other_merchant_offer(sku, price="12.00")
+
+        data = self._detail().json()
+        entry = next(row for row in data["skus"] if row["public_id"] == str(sku.public_id))
+
+        self.assertTrue(entry["self_operated_unavailable"])
+        self.assertEqual(entry["offer"]["public_id"], str(other_offer.public_id))
+        self.assertEqual(data["self_operated_unavailable_skus"], [str(sku.public_id)])
+
 
 class DetailTranslationOverlayTests(TransactionTestCase):
     """detail payload 译文覆盖（``spu_detail_translation`` 只读接入，2026-11-17）。

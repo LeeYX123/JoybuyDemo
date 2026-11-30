@@ -1,0 +1,157 @@
+{
+  "market": "GB",
+  "docs_with_retail": 17798,
+  "display_price_changed": 1825,
+  "samples": [
+    {
+      "spu": "7d71da85-314a-48ae-a700-efbb912844ca",
+      "old_display": "17.9900",
+      "new_display": "16.9900"
+    },
+    {
+      "spu": "c5130796-7145-4e59-b54c-17870608cce7",
+      "old_display": "24.1900",
+      "new_display": "4899.0000"
+    },
+    {
+      "spu": "6357a4c8-735e-44db-8cc2-606530c646cc",
+      "old_display": "12.0000",
+      "new_display": "11.3600"
+    },
+    {
+      "spu": "befd2e23-5c0f-46f6-ba85-4e8d26d5499a",
+      "old_display": "5.9900",
+      "new_display": "2.9900"
+    },
+    {
+      "spu": "5e5ee970-bc70-4c44-b9ee-866f32e410a4",
+      "old_display": "49.9900",
+      "new_display": "42.9900"
+    },
+    {
+      "spu": "26137569-92b9-4367-a394-60751a07a8a7",
+      "old_display": "11.9900",
+      "new_display": "12.9900"
+    },
+    {
+      "spu": "1d649d7b-a52d-4cfb-bba1-5bbf209ef85c",
+      "old_display": "49.9900",
+      "new_display": "38.9900"
+    },
+    {
+      "spu": "b199c406-3412-4718-937f-b60089fd961f",
+      "old_display": "9.9900",
+      "new_display": "8.1900"
+    },
+    {
+      "spu": "38ef91e8-eb5b-4813-a2c2-8a1b9c73ecd4",
+      "old_display": "5.9900",
+      "new_display": "3.9900"
+    },
+    {
+      "spu": "7cd06ff0-51b9-48da-a936-dfa019ff7d77",
+      "old_display": "66.7800",
+      "new_display": "51.0000"
+    },
+    {
+      "spu": "a8f6c3a7-cbe2-4875-95d8-21ad20fdb54c",
+      "old_display": "79.2400",
+      "new_display": "39.0000"
+    },
+    {
+      "spu": "0e93ce64-9ca8-432a-8bf5-c867f311c269",
+      "old_display": "23.0200",
+      "new_display": "62.7100"
+    },
+    {
+      "spu": "06f5701d-848e-4ab7-8db0-73451cf658d8",
+      "old_display": "27.1700",
+      "new_display": "47.0300"
+    },
+    {
+      "spu": "01f7c969-8f52-46f3-bab3-ef61e825c94a",
+      "old_display": "19.9900",
+      "new_display": "12.9900"
+    },
+    {
+      "spu": "21fd072f-7755-4bdf-bd42-b1d2928ceda3",
+      "old_display": "10.3800",
+      "new_display": "7.8800"
+    },
+    {
+      "spu": "deb371f5-975d-4318-8653-20a267f3f65f",
+      "old_display": "23.9900",
+      "new_display": "22.9900"
+    },
+    {
+      "spu": "3d86da99-f9a2-40ca-a56b-09830a71c445",
+      "old_display": "129.9900",
+      "new_display": "99.9900"
+    },
+    {
+      "spu": "f6d58a08-9deb-41a6-accc-292a7e86e6ba",
+      "old_display": "93.9600",
+      "new_display": "107.9600"
+    },
+    {
+      "spu": "4d052e9e-5260-4c60-939c-470f40867b4e",
+      "old_display": "60.2400",
+      "new_display": "54.3600"
+    },
+    {
+      "spu": "b58ef10c-2cef-4e78-8d47-7433ac00df01",
+      "old_display": "60.2400",
+      "new_display": "57.5600"
+    },
+    {
+      "spu": "27ad16e3-71b9-486e-98a5-b6ad5453ea11",
+      "old_display": "87.8000",
+      "new_display": "75.8000"
+    },
+    {
+      "spu": "69decd8e-0364-405b-a96d-0d16555bc1de",
+      "old_display": "87.8000",
+      "new_display": "59.8000"
+    },
+    {
+      "spu": "2f7cc85d-6db1-4b29-93cd-72807b775b43",
+      "old_display": "13.8600",
+      "new_display": "11.9000"
+    },
+    {
+      "spu": "53e70c1d-a85b-4134-b6fd-3ad00f8cf887",
+      "old_display": "13.8600",
+      "new_display": "11.9000"
+    },
+    {
+      "spu": "e583b222-0d50-4b84-bf06-c4ab752c80f5",
+      "old_display": "26.5900",
+      "new_display": "19.2900"
+    },
+    {
+      "spu": "bfc97e69-83a5-43d9-bd8f-80e5af20ee5b",
+      "old_display": "23.1900",
+      "new_display": "18.3900"
+    },
+    {
+      "spu": "578024af-64a6-4209-ba6e-a34e29f1ab43",
+      "old_display": "353.6300",
+      "new_display": "320.0000"
+    },
+    {
+      "spu": "34a100a9-ca14-4975-a0aa-b19a8237be87",
+      "old_display": "50.0000",
+      "new_display": "127.0000"
+    },
+    {
+      "spu": "102ca5f1-17c6-4cfb-bd16-6c9eb8a51750",
+      "old_display": "98.0000",
+      "new_display": "59.8800"
+    },
+    {
+      "spu": "a4d192ec-f218-4969-acda-968a7e3e5507",
+      "old_display": "9.7500",
+      "new_display": "10.0000"
+    }
+  ]
+}

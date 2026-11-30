@@ -35,8 +35,9 @@ const props = defineProps({
     type: Boolean,
     default: true,
   },
-  // 频道页楼层卡价格口径（2026-11-23 用户拍板）：优先后台零售价
-  // retail_price，缺失回退 price_min；不乘折扣、不显示划线原价/Promo 标签。
+  // 频道页楼层卡价格/徽标口径（2026-11-23 用户拍板）：价格一律后台零售价
+  // retail_price（2026-11-30 起全站默认口径，见下方 `price`），该 prop 额外
+  // 关闭促销徽标与划线原价；不乘折扣。
   useRetailPrice: {
     type: Boolean,
     default: false,
@@ -56,13 +57,22 @@ const props = defineProps({
   },
 })
 
+// 全站价格口径（2026-11-30 用户拍板）：商品卡一律展示**后台零售价**
+// （``retail_price``）——与 PDP 默认 offer / 成交价同源（自营 Offer 的
+// ``current_price = retail_price``），避免「卡上商家折扣价、点进去按零售价
+// 成交」。``retail_price`` 缺失（老载荷 / 未配零售价的商品）时回退
+// ``family_max_price`` → ``price_min`` → ``price``，渲染结果与改前一致。
+const retailPriceText = computed(() => {
+  const raw = props.product.retail_price
+  return raw === null || raw === undefined || String(raw).trim() === ''
+    ? ''
+    : String(raw).trim()
+})
+
 const price = computed(() => {
-  if (props.useRetailPrice) {
-    const raw = props.product.retail_price
-    if (raw !== null && raw !== undefined && String(raw).trim() !== '') {
-      // retail_price 契约是十进制字符串；万一带币种符号则原样展示。
-      return formatDisplayPrice(raw) ?? String(raw).trim()
-    }
+  if (retailPriceText.value) {
+    // retail_price 契约是十进制字符串；万一带币种符号则原样展示。
+    return formatDisplayPrice(retailPriceText.value) ?? retailPriceText.value
   }
   return formatDisplayPrice(
     // 批次 DB（2026-11-27）：同款族卡片显示族内最高价；不在族里/缺价回退 price_min。
@@ -73,8 +83,9 @@ const price = computed(() => {
 // 划线原价：只在数据里真的带有更高的原价时渲染（真站折扣卡 14/500/20
 // line-through）。搜索/推荐接口目前不返回原价字段，因此首页与搜索页的卡片
 // 渲染结果不变；频道页的配色/字号由该页 :deep() 覆盖。
-// 频道楼层走零售价口径 → 一律不出划线价（用户明确：不显示折扣）。
+// 零售价口径下一律不出划线价（用户明确：不显示折扣）。
 const originalPrice = computed(() => {
+  if (retailPriceText.value) return null
   if (props.useRetailPrice) return null
   const raw = props.product.original_price ?? props.product.compare_at_price ?? null
   if (raw === null || raw === undefined || raw === '') return null
