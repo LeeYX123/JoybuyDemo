@@ -6,6 +6,8 @@ import AppModal from '@/components/AppModal.vue'
 import AppPager from '@/components/AppPager.vue'
 import AppPicker from '@/components/AppPicker.vue'
 import DiscountRateFields from '@/components/DiscountRateFields.vue'
+import EmptyState from '@/components/EmptyState.vue'
+import ImageLightbox from '@/components/ImageLightbox.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import { adminWrite } from '@/composables/useAdminApi'
 import { refreshMerchantApplicationBadge } from '@/composables/useMerchantApplicationBadge'
@@ -330,6 +332,10 @@ function toggleDiscountOnly() {
   load(true)
 }
 
+// X2-03：空态区分筛选无结果与真的没有商家。
+const merchantHasFilters = computed(() => Boolean(state.tab || state.q.trim() || state.discountOnly))
+const clearMerchantFilters = resetFilters
+
 function closeDetail() {
   detail.value = null
   detailLoading.value = false
@@ -356,8 +362,13 @@ const appDocTypeLabels = {
   DRIVER_LICENSE: '驾照',
 }
 
-// 审核弹窗里点击 logo / 证件照后的放大预览（空串 = 关闭）。
-const appPreview = ref('')
+// 审核弹窗里点击 logo / 证件照后的放大预览（A2-10：统一走 ImageLightbox）。
+const appBox = reactive({ open: false, images: [], index: 0 })
+function openAppLightbox(url) {
+  const value = String(url || '').trim()
+  if (!value) return
+  Object.assign(appBox, { open: true, images: [value], index: 0 })
+}
 
 const applications = reactive({
   tab: 'PENDING',
@@ -408,7 +419,7 @@ function openAppModal(application) {
   appModal.application = application
   appModal.busy = false
   appModal.error = ''
-  appPreview.value = ''
+  appBox.open = false
   appForm.approved = true
   appForm.require_deposit = true
   appForm.deposit_amount = '500.00'
@@ -625,7 +636,13 @@ onMounted(() => {
               </td>
             </tr>
             <tr v-if="!state.loading && state.items.length === 0">
-              <td colspan="9" class="data-table__empty">当前筛选条件下没有商家。</td>
+              <td colspan="9">
+                <EmptyState
+                  :variant="state.error ? 'error' : merchantHasFilters ? 'filtered' : 'empty'"
+                  :title="state.error || merchantHasFilters ? '' : '还没有商家。'"
+                  @action="state.error ? load(true) : clearMerchantFilters()"
+                />
+              </td>
             </tr>
             <tr v-if="state.loading">
               <td colspan="9" class="data-table__empty">加载中…</td>
@@ -704,7 +721,13 @@ onMounted(() => {
               </td>
             </tr>
             <tr v-if="!applications.loading && applications.items.length === 0">
-              <td colspan="8" class="data-table__empty">当前筛选条件下没有入驻申请。</td>
+              <td colspan="8">
+                <EmptyState
+                  :variant="applications.error ? 'error' : 'empty'"
+                  :title="applications.error ? '' : '当前没有入驻申请。'"
+                  @action="loadApplications(true)"
+                />
+              </td>
             </tr>
             <tr v-if="applications.loading">
               <td colspan="8" class="data-table__empty">加载中…</td>
@@ -825,7 +848,7 @@ onMounted(() => {
             </tr>
           </tbody>
         </table>
-        <p v-else class="empty-state">暂无扣分记录。</p>
+        <EmptyState v-else compact title="暂无扣分记录。" />
       </template>
     </AppDrawer>
 
@@ -1022,7 +1045,7 @@ onMounted(() => {
                   :src="appModal.application.logo_image_url"
                   alt="店铺logo"
                   class="app-image-thumb"
-                  @click="appPreview = appModal.application.logo_image_url"
+                  @click="openAppLightbox(appModal.application.logo_image_url)"
                 />
                 <span v-else>—</span>
               </td>
@@ -1035,7 +1058,7 @@ onMounted(() => {
                   :src="appModal.application.id_document_image_url"
                   alt="证件照片（点击放大）"
                   class="app-image-thumb app-image-thumb--doc"
-                  @click="appPreview = appModal.application.id_document_image_url"
+                  @click="openAppLightbox(appModal.application.id_document_image_url)"
                 />
                 <span v-else>—</span>
                 <span class="app-image-hint">（敏感信息，仅供入驻审核使用）</span>
@@ -1117,7 +1140,7 @@ onMounted(() => {
     <AppModal
       v-if="banConfirm.pending.value"
       title="确认修改自动封店天数"
-      confirm-text="确认修改并封店"
+      confirm-text="确认修改"
       :busy="modal.busy"
       @cancel="banConfirm.pending.value = false"
       @confirm="confirmBanShrink"
@@ -1125,13 +1148,20 @@ onMounted(() => {
       <p class="notice notice--warn">
         该店铺有超过 {{ banConfirm.days.value }} 天未处理的订单，是否要修改？
       </p>
-      <p>确认修改后店铺将立即置为【已封店】；超时订单发完后由客服在管理端手动解封。</p>
+      <!-- A2-01：保存不承诺「立即封店」——是否封店以系统判定为准 -->
+      <p>
+        保存后由系统按新的天数重新判定：若仍有超过该天数未处理的订单，店铺可能被自动封店（以判定结果为准）；超时订单发完后由客服在管理端手动解封。
+      </p>
     </AppModal>
 
-    <!-- 入驻审核：点击 logo / 证件照后的放大预览（点击遮罩关闭） -->
-    <div v-if="appPreview" class="app-image-lightbox" @click="appPreview = ''">
-      <img :src="appPreview" alt="申请图片放大预览" />
-    </div>
+    <!-- 入驻审核：点击 logo / 证件照后的放大预览（A2-10 统一图片查看器） -->
+    <ImageLightbox
+      v-if="appBox.open"
+      :images="appBox.images"
+      :start-index="appBox.index"
+      downloadable
+      @close="appBox.open = false"
+    />
   </section>
 </template>
 
@@ -1216,22 +1246,7 @@ onMounted(() => {
   font-size: 12px;
 }
 
-.app-image-lightbox {
-  position: fixed;
-  inset: 0;
-  z-index: 1200;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 32px;
-  background: rgba(15, 23, 32, 0.72);
-  cursor: zoom-out;
-}
-
-.app-image-lightbox img {
-  max-width: 100%;
-  max-height: 100%;
-  border-radius: 8px;
-  background: #fff;
+.app-image-thumb {
+  cursor: zoom-in;
 }
 </style>

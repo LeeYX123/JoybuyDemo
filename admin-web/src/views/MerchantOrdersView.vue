@@ -1,12 +1,42 @@
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+// 管理端订单管理（需求 05 A2-11 ~ A2-16 / X2-01 / X2-03 / X2-04）。
+//
+// 本页核心是「节点时间就地编辑 + 暂存 + 统一提交」：
+//   - 改时间只改内存并打「未保存」标记，不调接口（A2-15 第 2 条）；
+//   - 底部【保存】把所有暂存一次性原子提交，失败保留暂存态并定位出错节点；
+//   - 有未保存修改时，关闭 / 刷新 / 遮罩 / Esc / 切单 / 切路由 / 关标签页
+//     都要先问「当前有修改未保存，是否要保存？」；没有修改时绝不打扰（A2-15 第 6 条）。
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { onBeforeRouteLeave, useRouter } from 'vue-router'
 
 import AppDrawer from '@/components/AppDrawer.vue'
 import AppModal from '@/components/AppModal.vue'
 import AppPager from '@/components/AppPager.vue'
+import AppToast from '@/components/AppToast.vue'
+import EmptyState from '@/components/EmptyState.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import { adminWrite } from '@/composables/useAdminApi'
+import { useToast } from '@/composables/useToast'
 import { apiRequest } from '@/lib/api'
+import { formatUsd } from '@/lib/money'
+import {
+  buildLegacyTimePatch,
+  buildTimePatch,
+  formatNodeTime,
+  hasStagedChanges,
+  ONLY_COMPLETED_HINT,
+  ONLY_SHIPPED_HINT,
+  PROGRESS_CONFLICT_TEXT,
+  PROGRESS_END_HINT,
+  stagedNodeCodes,
+  toInputValue,
+  UNSAVED_CONFIRM_TEXT,
+  validateNodeChain,
+  validateNodeEdit,
+} from '@/lib/nodeTimes'
+
+const router = useRouter()
+const { notify } = useToast()
 
 const TABS = [
   { key: '', label: '全部订单' },
@@ -17,7 +47,7 @@ const TABS = [
   { key: 'COMPLETED', label: '已完成' },
 ]
 
-// 三态阈值（progress = 8 节点里已到达的节点下标，-1 = 未发货）：
+// 三态阈值（progress = 节点下标里已到达的节点，-1 = 未发货）：
 //   progress < 1            → 待发货（含「待出库」）
 //   1 <= progress <= 6      → 已发货（已出库 → 已签收）
 //   progress >= 7 / 已完成  → 已完成（用户确认收货）
@@ -35,6 +65,8 @@ function threeState(row) {
   return 'TO_SHIP'
 }
 
+// 8 个节点：0 待出库 → 6 已签收 → 7 用户确认收货。
+// A2-14 的「单步推进」只覆盖 0–6；第 7 个节点由既有确认收货/一键完成链路处理。
 const NODE_LABELS = [
   '待出库',
   '已出库',
@@ -45,6 +77,7 @@ const NODE_LABELS = [
   '已签收',
   '用户确认收货',
 ]
+const LAST_ADVANCE_INDEX = 6
 
 const state = reactive({
   status: '',
@@ -63,17 +96,89 @@ const detailLoading = ref(false)
 const actionError = ref('')
 const busy = ref(false)
 
-const nodeForm = reactive({ node_index: '', reference: '' })
-const timeForm = reactive({ created_at: '', nodes: Array(8).fill('') })
-const confirmComplete = ref(false)
-// 保存节点时间前的确认弹框（迭代02：点保存先弹框确认再提交）。
-const confirmSaveTimes = ref(false)
+// —— 节点时间暂存区（A2-12 / A2-16） ——
+const timeState = reactive({ created: '', baselineCreated: '', nodes: [] })
+const editingKey = ref('')
+const editingValue = ref('')
+const timeError = ref('')
+const errorNodeCode = ref('')
+const nodeRefs = new Map()
 
-const nextNodes = computed(() => {
-  if (!detail.value) return []
-  return NODE_LABELS.map((label, index) => ({ label, index })).filter(
-    (item) => item.index > detail.value.progress,
-  )
+const confirmComplete = ref(false)
+
+// —— 未保存拦截（A2-15） ——
+const guard = reactive({ open: false, busy: false })
+const guardCancelRef = ref(null)
+let pendingTask = null
+let pendingRoute = ''
+let allowRouteLeave = false
+
+// 后端 `node_time_fields.created_at` / `progress_update` 直接驱动禁用态与推进面板。
+const createdEditable = ref(false)
+const createdHint = ref('(仅已完成可改)')
+const createdDisabledReason = ref(ONLY_COMPLETED_HINT)
+const progressState = ref(null)
+
+const dirty = computed(() =>
+  hasStagedChanges({
+    created: timeState.created,
+    baselineCreated: timeState.baselineCreated,
+    nodes: timeState.nodes,
+  }),
+)
+const stagedCodes = computed(() => stagedNodeCodes(timeState.nodes))
+const stagedCreated = computed(() => timeState.created !== timeState.baselineCreated)
+const canEditCreated = computed(() => {
+  if (!detail.value) return false
+  return createdEditable.value
+})
+
+// —— A2-14 单步推进（数据来自后端 progress_update，前端只兜底推导） ——
+const advanceNext = computed(() => {
+  if (!detail.value) return null
+  if (progressState.value) {
+    const next = progressState.value.next
+    return next ? { index: Number(next.index), name: next.label, code: `node_${next.index}` } : null
+  }
+  const progress = Number(detail.value.progress)
+  if (!Number.isFinite(progress) || progress < 0) return null
+  const nextIndex = progress + 1
+  if (nextIndex > LAST_ADVANCE_INDEX) return null
+  const node = (detail.value.nodes || [])[nextIndex]
+  return { index: nextIndex, name: node?.name || NODE_LABELS[nextIndex], code: node?.code || '' }
+})
+// 只有「已发货」（内部 status=SHIPPED）可推进；待发货 / 已完成 / 已取消都不可操作。
+const advanceAllowed = computed(() => {
+  if (progressState.value) return Boolean(progressState.value.allowed && advanceNext.value)
+  return detail.value?.status === 'SHIPPED' && Boolean(advanceNext.value)
+})
+const advanceHint = computed(() => {
+  if (!detail.value) return ''
+  if (progressState.value) {
+    const state = progressState.value
+    if (state.blocked_reason) return state.blocked_reason
+    if (!state.next) return state.finished_hint || PROGRESS_END_HINT
+    return ''
+  }
+  if (detail.value.status !== 'SHIPPED') return ONLY_SHIPPED_HINT
+  if (!advanceNext.value) return PROGRESS_END_HINT
+  return ''
+})
+const currentNodeName = computed(() => {
+  if (!detail.value) return '—'
+  if (progressState.value) {
+    const current = progressState.value.current
+    return current ? current.label : '尚未发货'
+  }
+  const progress = Number(detail.value.progress)
+  if (!Number.isFinite(progress) || progress < 0) return '尚未发货'
+  return (detail.value.nodes || [])[progress]?.name || NODE_LABELS[progress] || '—'
+})
+
+const emptyVariant = computed(() => {
+  if (state.error) return 'error'
+  if (state.status || state.q.trim() || state.start || state.end) return 'filtered'
+  return 'empty'
 })
 
 async function load(resetPage = false) {
@@ -96,49 +201,319 @@ async function load(resetPage = false) {
   }
 }
 
-function toLocalInput(value) {
-  if (!value) return ''
-  return value.replace('T', ' ').slice(0, 16).replace(' ', 'T')
+// 详情 → 可编辑节点列表。
+// 正式契约（be-ops 已实现）：`node_time_fields`（含 rule/每节点 editable+disabled_reason）
+// + 平铺的 `nodes[]`；更早的 payload 只有 `node_times` 下标数组。三者按优先级吃下。
+function buildEditorNodes(order) {
+  const labels =
+    Array.isArray(order.node_labels) && order.node_labels.length ? order.node_labels : NODE_LABELS
+  const fields =
+    order.node_time_fields && Array.isArray(order.node_time_fields.nodes)
+      ? order.node_time_fields
+      : null
+  const source = fields?.nodes?.length ? fields.nodes : order.nodes
+  if (Array.isArray(source) && source.length) {
+    return source.map((node, index) => {
+      const value = toInputValue(node.occurred_at ?? node.value)
+      return {
+        code: node.code || `node_${index}`,
+        name: node.name || node.label || labels[index] || `节点 ${index + 1}`,
+        value,
+        baseline: value,
+        editable: node.editable === undefined ? Boolean(value) : Boolean(node.editable),
+        disabledReason: node.disabled_reason || '节点尚未发生，不能设置时间',
+      }
+    })
+  }
+  const times = Array.isArray(order.node_times) ? order.node_times : []
+  return labels.map((label, index) => {
+    const value = toInputValue(times[index])
+    return {
+      code: `node_${index}`,
+      name: label,
+      value,
+      baseline: value,
+      editable: Boolean(value),
+      disabledReason: '节点尚未发生，不能设置时间',
+    }
+  })
 }
 
-async function openDetail(row) {
-  detail.value = null
+function applyDetail(order) {
+  detail.value = order
+  const fields = order?.node_time_fields
+  timeState.nodes = buildEditorNodes(order)
+  timeState.created = toInputValue(fields?.created_at?.value ?? order.created_at)
+  timeState.baselineCreated = timeState.created
+  // 禁用态/提示直接吃后端 `node_time_fields`，不再自行推导。
+  createdEditable.value =
+    fields?.created_at?.editable === undefined
+      ? order.status === 'COMPLETED'
+      : Boolean(fields.created_at.editable)
+  createdHint.value = fields?.created_at?.hint || '(仅已完成可改)'
+  createdDisabledReason.value =
+    fields?.created_at?.disabled_reason || ONLY_COMPLETED_HINT
+  progressState.value = order?.progress_update || null
+  editingKey.value = ''
+  editingValue.value = ''
+  errorNodeCode.value = ''
+}
+
+async function loadDetail(row) {
   detailLoading.value = true
   actionError.value = ''
+  timeError.value = ''
   try {
     const payload = await apiRequest(`/merchant-orders/${row.id}`)
-    detail.value = payload.order
-    nodeForm.node_index = String(payload.order.progress + 1 > 7 ? 7 : payload.order.progress + 1)
-    nodeForm.reference = payload.order.tracking_reference || ''
-    timeForm.created_at = toLocalInput(payload.order.created_at)
-    timeForm.nodes = NODE_LABELS.map((_, index) =>
-      toLocalInput((payload.order.node_times || [])[index]),
-    )
+    applyDetail(payload.order)
   } catch (error) {
-    state.error = error.message
+    actionError.value = error.message
+    if (!detail.value) state.error = error.message
   } finally {
     detailLoading.value = false
   }
 }
 
-async function advance() {
-  if (!detail.value) return
+function openDetail(row) {
+  if (detail.value && String(detail.value.id) === String(row.id)) return
+  requestGuard(() => loadDetail(row))
+}
+
+function closeDetail() {
+  detail.value = null
+  detailLoading.value = false
+  actionError.value = ''
+  timeError.value = ''
+  editingKey.value = ''
+  editingValue.value = ''
+  errorNodeCode.value = ''
+  timeState.nodes = []
+  timeState.created = ''
+  timeState.baselineCreated = ''
+  progressState.value = null
+  createdEditable.value = false
+  createdHint.value = '(仅已完成可改)'
+  createdDisabledReason.value = ONLY_COMPLETED_HINT
+  nodeRefs.clear()
+}
+
+// ---------------------------------------------------------------------------
+// 就地编辑：只改内存（A2-12 / A2-16）
+// ---------------------------------------------------------------------------
+
+function onEditInput(event) {
+  editingValue.value = event.target.value
+}
+
+function startEditNode(node) {
+  if (!node.editable) return
+  editingKey.value = node.code
+  editingValue.value = node.value
+  timeError.value = ''
+  errorNodeCode.value = ''
+}
+
+function startEditCreated() {
+  if (!canEditCreated.value) return
+  editingKey.value = 'created_at'
+  editingValue.value = timeState.created
+  timeError.value = ''
+  errorNodeCode.value = ''
+}
+
+function cancelEdit() {
+  editingKey.value = ''
+  editingValue.value = ''
+  timeError.value = ''
+}
+
+function reject(value, code) {
+  timeError.value = value
+  errorNodeCode.value = code || ''
+  notify(value, 'warn')
+}
+
+function commitEdit() {
+  const key = editingKey.value
+  if (!key) return
+  const value = toInputValue(editingValue.value)
+  if (!value) {
+    // 清空输入等于放弃本次改动（节点时间不允许被抹掉）。
+    cancelEdit()
+    return
+  }
+  if (key === 'created_at') {
+    if (value === timeState.created) {
+      // 没改动（例如刚被拦回原值）：只收起选择器，保留已有的错误提示。
+      editingKey.value = ''
+      editingValue.value = ''
+      return
+    }
+    const check = validateNodeEdit({ code: 'created_at', created: value, nodes: timeState.nodes })
+    if (!check.ok) {
+      reject(check.message, check.code)
+      editingValue.value = timeState.created
+      return
+    }
+    timeState.created = value
+    editingKey.value = ''
+    editingValue.value = ''
+    timeError.value = ''
+    errorNodeCode.value = ''
+    return
+  }
+  const node = timeState.nodes.find((item) => item.code === key)
+  if (!node) return
+  if (value === node.value) {
+    editingKey.value = ''
+    editingValue.value = ''
+    return
+  }
+  const check = validateNodeEdit({
+    code: key,
+    created: timeState.created,
+    nodes: timeState.nodes.map((item) => (item.code === key ? { ...item, value } : item)),
+  })
+  if (!check.ok) {
+    // 暂存时就拦：非法值不写入，原值保留（A2-12 验收第 1 条）。
+    reject(check.message, check.code)
+    editingValue.value = node.value
+    return
+  }
+  node.value = value
+  editingKey.value = ''
+  editingValue.value = ''
+  timeError.value = ''
+  errorNodeCode.value = ''
+}
+
+function isStaged(node) {
+  return stagedCodes.value.has(node.code)
+}
+
+function setNodeRef(code, element) {
+  if (element) nodeRefs.set(code, element)
+  else nodeRefs.delete(code)
+}
+
+function focusNode(code) {
+  if (!code) return
+  nextTick(() => {
+    const element = nodeRefs.get(code)
+    if (element?.scrollIntoView) element.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  })
+}
+
+// ---------------------------------------------------------------------------
+// 统一提交（A2-15 第 3 条）
+// ---------------------------------------------------------------------------
+
+function matchNodeCodeFromMessage(message) {
+  const text = String(message || '')
+  const hit = timeState.nodes.find((node) => node.name && text.includes(node.name))
+  return hit?.code || ''
+}
+
+async function submitStagedChanges() {
+  if (!detail.value) return true
+  const patch = buildTimePatch({
+    created: timeState.created,
+    baselineCreated: timeState.baselineCreated,
+    nodes: timeState.nodes,
+  })
+  if (!patch) {
+    notify('没有需要保存的修改')
+    return true
+  }
+  // 提交前把整条链再校验一次（防止多处修改叠加后倒挂）。
+  const check = validateNodeChain({ created: timeState.created, nodes: timeState.nodes })
+  if (!check.ok) {
+    reject(check.message, check.code)
+    focusNode(check.code)
+    return false
+  }
+  busy.value = true
+  timeError.value = ''
+  const path = `/merchant-orders/${detail.value.id}`
+  const legacy = buildLegacyTimePatch({
+    created: timeState.created,
+    baselineCreated: timeState.baselineCreated,
+    nodes: timeState.nodes,
+  })
+  try {
+    let response
+    try {
+      response = await adminWrite(path, patch, 'PATCH')
+    } catch (error) {
+      // 只有「后端不认 nodes 写法」才退回旧的 8 位下标数组；其余 400 是真正的业务错误。
+      if (!legacy || error?.code !== 'NODE_TIMES_INVALID') throw error
+      response = await adminWrite(path, legacy, 'PATCH')
+    }
+    // 老后端会把未知的 nodes 键静默忽略（updated 为空）——此时补一次旧写法提交。
+    if (
+      legacy &&
+      Array.isArray(response?.updated) &&
+      response.updated.length === 0 &&
+      Array.isArray(patch.nodes) &&
+      patch.nodes.length > 0
+    ) {
+      await adminWrite(path, legacy, 'PATCH')
+    }
+    const payload = await apiRequest(path)
+    applyDetail(payload.order)
+    notify('节点时间已保存')
+    await load()
+    return true
+  } catch (error) {
+    // 失败保留暂存态（不能丢用户改的内容），并定位到出错节点。
+    const code = error?.details?.node_code || matchNodeCodeFromMessage(error.message)
+    reject(error.message, code)
+    focusNode(code)
+    return false
+  } finally {
+    busy.value = false
+  }
+}
+
+// ---------------------------------------------------------------------------
+// A2-14 更新订单进度：只做单步正向推进
+// ---------------------------------------------------------------------------
+
+function isProgressConflict(error) {
+  if (!error) return false
+  if (error.status === 409) return true
+  if (
+    ['PROGRESS_CHANGED', 'ORDER_PROGRESS_CHANGED', 'PROGRESS_CONFLICT'].includes(error.code)
+  ) {
+    return true
+  }
+  return String(error.message || '').includes('进度已变更')
+}
+
+async function doAdvance() {
+  if (!detail.value || !advanceAllowed.value) return
   busy.value = true
   actionError.value = ''
+  const target = advanceNext.value
+  const currentProgress = Number(detail.value.progress)
   try {
-    const payload = await adminWrite(
-      `/merchant-orders/${detail.value.id}/actions`,
-      {
-        action: 'advance',
-        node_index: Number(nodeForm.node_index),
-        reference: nodeForm.reference,
-      },
-      'POST',
-    )
-    detail.value = payload.order
+    // A2-14 正式契约：action=advance（advance_progress 是别名）；
+    // current_progress 当作乐观锁，进度被人抢先后端回 409 ORDER_PROGRESS_CHANGED。
+    const payload = await adminWrite(`/merchant-orders/${detail.value.id}/actions`, {
+      action: 'advance',
+      node_index: target.index,
+      node_code: target.code,
+      current_progress: Number.isFinite(currentProgress) ? currentProgress : undefined,
+    })
+    if (payload?.order) applyDetail(payload.order)
+    else await loadDetail({ id: detail.value.id })
+    notify('订单进度已更新')
     await load()
   } catch (error) {
-    actionError.value = error.message
+    actionError.value = isProgressConflict(error) ? PROGRESS_CONFLICT_TEXT : error.message
+    notify(actionError.value, 'warn')
+    // 进度已被别人改动：拉一次最新详情，让节点时间与可推进项立刻对齐。
+    if (isProgressConflict(error)) await loadDetail({ id: detail.value.id })
   } finally {
     busy.value = false
   }
@@ -152,47 +527,121 @@ async function completeAll() {
     const payload = await adminWrite(`/merchant-orders/${detail.value.id}/actions`, {
       action: 'complete_all',
     })
-    detail.value = payload.order
+    if (payload?.order) applyDetail(payload.order)
+    else await loadDetail({ id: detail.value.id })
     confirmComplete.value = false
+    notify('已推进到用户确认收货')
     await load()
   } catch (error) {
     actionError.value = error.message
+    notify(error.message, 'warn')
   } finally {
     busy.value = false
   }
 }
 
-async function saveTimes() {
+// ---------------------------------------------------------------------------
+// 未保存拦截（A2-15 第 4–7 条）
+// ---------------------------------------------------------------------------
+
+function openGuard() {
+  guard.open = true
+  nextTick(() => guardCancelRef.value?.focus())
+}
+
+function requestGuard(task) {
+  if (!dirty.value) return task()
+  pendingTask = task
+  openGuard()
+  return null
+}
+
+async function resolveGuard(choice) {
+  if (guard.busy) return
+  if (choice === 'cancel') {
+    // 默认焦点就在【取消】：误触不丢数据。
+    guard.open = false
+    pendingTask = null
+    pendingRoute = ''
+    return
+  }
+  const task = pendingTask
+  const route = pendingRoute
+  if (choice === 'save') {
+    guard.busy = true
+    const ok = await submitStagedChanges()
+    guard.busy = false
+    if (!ok) {
+      // 保存失败：留在当前页，暂存态仍保留。
+      guard.open = false
+      pendingTask = null
+      pendingRoute = ''
+      return
+    }
+  }
+  guard.open = false
+  pendingTask = null
+  pendingRoute = ''
+  if (task) await task()
+  if (route) {
+    allowRouteLeave = true
+    router.push(route)
+  }
+}
+
+function refreshDetail() {
   if (!detail.value) return
-  busy.value = true
-  actionError.value = ''
-  try {
-    const payload = await adminWrite(
-      `/merchant-orders/${detail.value.id}`,
-      {
-        created_at: timeForm.created_at || undefined,
-        node_times: timeForm.nodes.map((value) => value || null),
-      },
-      'PATCH',
-    )
-    detail.value = payload.order
-    confirmSaveTimes.value = false
-    await load()
-  } catch (error) {
-    actionError.value = error.message
-  } finally {
-    busy.value = false
+  const id = detail.value.id
+  requestGuard(() => loadDetail({ id }))
+}
+
+function handleBeforeUnload(event) {
+  if (!dirty.value) return
+  // 浏览器文案不可自定义，属预期行为（A2-15 第 4 条）。
+  event.preventDefault()
+  event.returnValue = ''
+}
+
+function handleKeydown(event) {
+  if (event.key !== 'Escape') return
+  if (guard.open) {
+    event.stopPropagation()
+    resolveGuard('cancel')
+    return
   }
+  if (confirmComplete.value) {
+    confirmComplete.value = false
+    return
+  }
+  if (editingKey.value) {
+    cancelEdit()
+    return
+  }
+  if (!detail.value) return
+  requestGuard(closeDetail)
 }
 
-async function openDetailById(id) {
-  await openDetail({ id })
-}
+onBeforeRouteLeave((to) => {
+  if (allowRouteLeave || !dirty.value) {
+    allowRouteLeave = false
+    return true
+  }
+  pendingTask = null
+  pendingRoute = to.fullPath
+  openGuard()
+  return false
+})
 
-function formatTime(value) {
-  if (!value) return '—'
-  return value.replace('T', ' ').slice(0, 16)
-}
+onMounted(() => {
+  load()
+  window.addEventListener('beforeunload', handleBeforeUnload)
+  document.addEventListener('keydown', handleKeydown)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('beforeunload', handleBeforeUnload)
+  document.removeEventListener('keydown', handleKeydown)
+})
 
 function exportCsv() {
   const params = new URLSearchParams()
@@ -221,13 +670,6 @@ function resetFilters() {
   load(true)
 }
 
-function closeDetail() {
-  detail.value = null
-  detailLoading.value = false
-}
-
-onMounted(load)
-
 // 支付方式展示（2026-11-28）：卡品牌直记值 → 友好文案。
 const PAYMENT_METHOD_LABELS = {
   BALANCE: '余额支付',
@@ -253,7 +695,6 @@ function formatPaymentMethod(value) {
   if (!value) return '—'
   return PAYMENT_METHOD_LABELS[value] || value
 }
-
 </script>
 
 <template>
@@ -295,15 +736,12 @@ function formatPaymentMethod(value) {
         <button type="button" class="btn" @click="resetFilters">重置</button>
       </div>
 
-      <p v-if="state.error" class="notice notice--error" style="margin: 16px 20px">
-        {{ state.error }}
-      </p>
-
       <div class="data-table-wrap">
         <table class="data-table">
           <thead>
             <tr>
-              <th>子单号 / 父订单号</th>
+              <!-- X2-01：只展示子单号，父订单号不对外展示。 -->
+              <th>子单号</th>
               <th>商家</th>
               <th>成交金额</th>
               <th>发货成本</th>
@@ -316,20 +754,17 @@ function formatPaymentMethod(value) {
           </thead>
           <tbody>
             <tr v-for="row in state.items" :key="row.id">
-              <!-- 2026-11-27 全站编号改造：子单/父单号（JYO+YYYYMMDD+6 位）整号展示。
-                   两者是不同层级：子单=商家履约单元，父单=买家整体订单，加标签避免混淆。 -->
               <td>
                 <span class="cell-strong mono">{{ row.id }}</span>
-                <span class="cell-sub mono"><em class="cell-prefix">父单</em>{{ row.order_id }}</span>
               </td>
               <td>{{ row.merchant.name }}</td>
-              <td class="num">¥ {{ row.items_total }}</td>
-              <td class="num">¥ {{ row.cost_total }}</td>
+              <td class="num">{{ formatUsd(row.items_total) }}</td>
+              <td class="num">{{ formatUsd(row.cost_total) }}</td>
               <td
                 class="num"
                 :style="{ color: Number(row.profit) < 0 ? 'var(--colour-error)' : 'var(--green)' }"
               >
-                ¥ {{ row.profit }}
+                {{ formatUsd(row.profit) }}
               </td>
               <!-- 状态列统一展示对外三态（待发货/已发货/已完成），
                    与买家端订单页、商家端口径一致；内部子单状态放副行备查。 -->
@@ -341,18 +776,24 @@ function formatPaymentMethod(value) {
                 {{ row.progress >= 0 ? NODE_LABELS[row.progress] : '未发货' }}
                 <span v-if="row.settled" class="cell-sub">已回款</span>
               </td>
-              <td>{{ formatTime(row.created_at) }}</td>
+              <td>{{ formatNodeTime(row.created_at) }}</td>
               <td>
                 <div class="row-actions">
                   <button type="button" class="btn btn--sm" @click="openDetail(row)">详情</button>
                 </div>
               </td>
             </tr>
-            <tr v-if="!state.loading && state.items.length === 0">
-              <td colspan="9" class="data-table__empty">没有匹配的订单。</td>
-            </tr>
             <tr v-if="state.loading">
               <td colspan="9" class="data-table__empty">加载中…</td>
+            </tr>
+            <tr v-else-if="!state.items.length">
+              <td colspan="9">
+                <EmptyState
+                  :variant="emptyVariant"
+                  :title="emptyVariant === 'error' ? state.error : ''"
+                  @action="emptyVariant === 'error' ? load() : resetFilters()"
+                />
+              </td>
             </tr>
           </tbody>
         </table>
@@ -371,24 +812,27 @@ function formatPaymentMethod(value) {
       v-if="detail || detailLoading"
       :title="detail ? `订单 ${detail.id}` : '订单详情'"
       wide
-      @close="closeDetail"
+      @close="requestGuard(closeDetail)"
     >
       <p v-if="detailLoading" class="inline-loading">加载中…</p>
       <template v-if="detail">
         <p v-if="actionError" class="notice notice--error">{{ actionError }}</p>
+        <p v-if="timeError" class="notice notice--error">{{ timeError }}</p>
 
         <div class="stat-row">
           <div class="stat-card">
             <div class="stat-card__label">订单金额</div>
-            <div class="stat-card__value">¥ {{ detail.items_total }}</div>
+            <div class="stat-card__value">{{ formatUsd(detail.items_total) }}</div>
           </div>
           <div class="stat-card">
             <div class="stat-card__label">发货成本合计</div>
-            <div class="stat-card__value" style="color: var(--red)">¥ {{ detail.cost_total }}</div>
+            <div class="stat-card__value" style="color: var(--red)">
+              {{ formatUsd(detail.cost_total) }}
+            </div>
           </div>
           <div class="stat-card">
             <div class="stat-card__label">{{ detail.settled ? '盈利' : '回款后预估盈利' }}</div>
-            <div class="stat-card__value">¥ {{ detail.profit }}</div>
+            <div class="stat-card__value">{{ formatUsd(detail.profit) }}</div>
           </div>
         </div>
 
@@ -396,10 +840,6 @@ function formatPaymentMethod(value) {
           <div>
             <dt>商家</dt>
             <dd>{{ detail.merchant.name }}</dd>
-          </div>
-          <div>
-            <dt>父订单</dt>
-            <dd>{{ detail.order_id }}</dd>
           </div>
           <div>
             <dt>买家</dt>
@@ -414,10 +854,6 @@ function formatPaymentMethod(value) {
             <dd>{{ detail.recipient_region || '—' }}</dd>
           </div>
           <div>
-            <dt>物流凭证</dt>
-            <dd>{{ detail.tracking_reference || '—' }}</dd>
-          </div>
-          <div>
             <dt>状态</dt>
             <dd>
               <StatusTag :value="threeState(detail)" :labels="STATE_LABELS" />
@@ -428,16 +864,44 @@ function formatPaymentMethod(value) {
             </dd>
           </div>
           <div>
-            <dt>下单时间</dt>
-            <dd>{{ formatTime(detail.created_at) }}</dd>
+            <!-- A2-16：下单时间就地可改，但仅【已完成】可编辑（禁用但可见）。 -->
+            <dt>下单时间 <span class="flag-inline">{{ createdHint }}</span></dt>
+            <dd>
+              <div class="time-line">
+                <template v-if="editingKey === 'created_at'">
+                  <input
+                    class="time-input"
+                    type="datetime-local"
+                    step="60"
+                    :value="editingValue"
+                    @input="onEditInput"
+                    @change="commitEdit"
+                  />
+                  <button type="button" class="btn btn--sm btn--primary" @click="commitEdit">
+                    确定
+                  </button>
+                  <button type="button" class="btn btn--sm" @click="cancelEdit">取消</button>
+                </template>
+                <span v-else class="mono" :class="{ 'time-staged': stagedCreated }">
+                  {{ formatNodeTime(timeState.created) }}
+                </span>
+                <span v-if="stagedCreated" class="time-badge">未保存</span>
+                <button
+                  v-if="editingKey !== 'created_at'"
+                  type="button"
+                  class="link-btn"
+                  :disabled="!canEditCreated"
+                  :title="canEditCreated ? '修改下单时间' : createdDisabledReason"
+                  @click="startEditCreated"
+                >
+                  ✎ 修改时间
+                </button>
+              </div>
+            </dd>
           </div>
           <div>
             <dt>发货时间</dt>
-            <dd>{{ formatTime(detail.shipped_at) }}</dd>
-          </div>
-          <div>
-            <dt>回款时间</dt>
-            <dd>{{ formatTime(detail.settled_at) }}</dd>
+            <dd>{{ formatNodeTime(detail.shipped_at) }}</dd>
           </div>
         </dl>
 
@@ -449,13 +913,13 @@ function formatPaymentMethod(value) {
           <div v-for="payment in detail.payments || []" :key="payment.public_id">
             <dt>支付单号</dt>
             <dd class="mono">
-              {{ payment.public_id }} · {{ payment.status }} · ¥ {{ payment.amount }}
+              {{ payment.public_id }} · {{ payment.status }} · {{ formatUsd(payment.amount) }}
             </dd>
           </div>
           <div v-for="refund in detail.refunds || []" :key="refund.public_id">
             <dt>退款单号</dt>
             <dd class="mono">
-              {{ refund.public_id }} · {{ refund.status }} · ¥ {{ refund.amount }}
+              {{ refund.public_id }} · {{ refund.status }} · {{ formatUsd(refund.amount) }}
             </dd>
           </div>
           <div v-for="shipment in detail.shipments || []" :key="shipment.public_id">
@@ -468,7 +932,7 @@ function formatPaymentMethod(value) {
             </dd>
           </div>
         </dl>
-        <p v-else class="empty-state">暂无支付 / 退款 / 物流记录。</p>
+        <p v-else class="field__hint">暂无支付 / 退款 / 物流记录。</p>
 
         <h3 class="section-title">订单商品</h3>
         <table class="data-table">
@@ -486,10 +950,10 @@ function formatPaymentMethod(value) {
             <tr v-for="item in detail.items" :key="item.title">
               <td>{{ item.title }}</td>
               <td class="num">{{ item.quantity }}</td>
-              <td class="num">¥ {{ item.unit_price }}</td>
-              <td class="num">{{ item.unit_cost ? `¥ ${item.unit_cost}` : '—' }}</td>
-              <td class="num">¥ {{ item.amount }}</td>
-              <td class="num">¥ {{ item.cost_amount }}</td>
+              <td class="num">{{ formatUsd(item.unit_price) }}</td>
+              <td class="num">{{ item.unit_cost ? formatUsd(item.unit_cost) : '—' }}</td>
+              <td class="num">{{ formatUsd(item.amount) }}</td>
+              <td class="num">{{ formatUsd(item.cost_amount) }}</td>
             </tr>
           </tbody>
         </table>
@@ -497,98 +961,132 @@ function formatPaymentMethod(value) {
         <h3 class="section-title">物流进度</h3>
         <ol class="timeline">
           <li
-            v-for="(label, index) in NODE_LABELS"
-            :key="label"
+            v-for="(node, index) in timeState.nodes"
+            :key="node.code"
+            :ref="(element) => setNodeRef(node.code, element)"
             :class="{
-              'is-done': index < detail.progress,
-              'is-current': index === detail.progress,
+              'is-done': index < Number(detail.progress),
+              'is-current': index === Number(detail.progress),
+              'is-error': errorNodeCode === node.code,
             }"
           >
-            <div class="timeline__title">{{ label }}</div>
-            <div class="timeline__time">{{ formatTime((detail.node_times || [])[index]) }}</div>
+            <div class="node-head">
+              <span class="timeline__title">{{ node.name }}</span>
+              <span v-if="isStaged(node)" class="time-badge">未保存</span>
+              <button
+                v-if="node.editable && editingKey !== node.code"
+                type="button"
+                class="link-btn"
+                @click="startEditNode(node)"
+              >
+                ✎ 修改时间
+              </button>
+            </div>
+            <div v-if="editingKey === node.code" class="time-line">
+              <input
+                class="time-input"
+                type="datetime-local"
+                step="60"
+                :value="editingValue"
+                @input="onEditInput"
+                @change="commitEdit"
+              />
+              <button type="button" class="btn btn--sm btn--primary" @click="commitEdit">
+                确定
+              </button>
+              <button type="button" class="btn btn--sm" @click="cancelEdit">取消</button>
+            </div>
+            <div
+              v-else
+              class="timeline__time"
+              :class="{ 'time-staged': isStaged(node) }"
+              :title="node.editable ? '' : node.disabledReason"
+            >
+              {{ formatNodeTime(node.value) }}
+            </div>
           </li>
         </ol>
+        <p class="field__hint">
+          点击「修改时间」就地调整；改动先暂存（带「未保存」标记），点底部【保存】一次性提交。
+          任一节点时间不得早于上一节点（允许相同）；下单时间是最早节点，仅【已完成】订单可改。
+        </p>
 
         <h3 class="section-title">更新订单进度</h3>
         <div class="form-grid form-grid--tight">
           <div class="field">
-            <label for="node-select">目标节点</label>
-            <select id="node-select" v-model="nodeForm.node_index">
-              <option v-for="node in nextNodes" :key="node.index" :value="String(node.index)">
-                {{ node.label }}
-              </option>
-            </select>
+            <label for="node-current">当前节点</label>
+            <input id="node-current" type="text" :value="currentNodeName" readonly />
           </div>
           <div class="field">
-            <label for="node-reference">物流凭证</label>
-            <input id="node-reference" v-model="nodeForm.reference" type="text" maxlength="120" />
+            <label for="node-select">推进到（只可前进一个节点）</label>
+            <select id="node-select" :disabled="!advanceAllowed" :value="advanceNext ? 'next' : ''">
+              <option v-if="advanceNext" value="next">{{ advanceNext.name }}</option>
+              <option v-else value="">—</option>
+            </select>
           </div>
           <div class="field">
             <span class="field__label">&nbsp;</span>
             <button
               type="button"
               class="btn btn--primary"
-              :disabled="busy || detail.status === 'PENDING' || nextNodes.length === 0"
-              @click="advance"
+              :disabled="busy || !advanceAllowed"
+              @click="requestGuard(doAdvance)"
             >
               推进节点
             </button>
           </div>
         </div>
-        <p v-if="detail.status === 'PENDING'" class="field__hint">
-          订单尚未发货，需由商家端「确认发货」后才会进入物流节点。
-        </p>
-
-        <h3 class="section-title">修改时间（后台留痕）</h3>
-        <p class="field__hint" style="margin: 0 0 8px">
-          下单时间仅【已完成】订单可改；节点时间只能改已出现的节点，必须晚于上一节点且不晚于当前系统时间。
-        </p>
-        <div class="form-grid form-grid--tight">
-          <div class="field">
-            <label for="created-at">下单时间（仅已完成可改）</label>
-            <input
-              id="created-at"
-              v-model="timeForm.created_at"
-              type="datetime-local"
-              :disabled="detail.status !== 'COMPLETED'"
-            />
-          </div>
-          <div v-for="(label, index) in NODE_LABELS" :key="label" class="field">
-            <label :for="`node-time-${index}`">{{ label }}</label>
-            <input
-              :id="`node-time-${index}`"
-              v-model="timeForm.nodes[index]"
-              type="datetime-local"
-              :disabled="!(detail.node_times || [])[index]"
-            />
-          </div>
-        </div>
-        <div class="form-actions">
-          <button type="button" class="btn" :disabled="busy" @click="confirmSaveTimes = true">
-            保存节点时间
-          </button>
-        </div>
+        <p v-if="advanceHint" class="field__hint">{{ advanceHint }}</p>
       </template>
 
       <template v-if="detail" #footer>
         <button
           type="button"
           class="btn"
+          style="margin-right: auto"
           :disabled="detail.progress >= 7"
-          @click="confirmComplete = true"
+          @click="requestGuard(() => (confirmComplete = true))"
         >
           一键完成全部节点
+        </button>
+        <button type="button" class="btn" :disabled="busy" @click="refreshDetail">刷新</button>
+        <button type="button" class="btn btn--primary" :disabled="busy" @click="submitStagedChanges">
+          {{ busy ? '保存中…' : '保存' }}
+        </button>
+      </template>
+    </AppDrawer>
+
+    <!-- 未保存拦截：三选项，默认焦点在【取消】 -->
+    <AppModal v-if="guard.open" title="未保存的修改" @cancel="resolveGuard('cancel')">
+      <p>{{ UNSAVED_CONFIRM_TEXT }}</p>
+      <template #footer>
+        <button
+          ref="guardCancelRef"
+          type="button"
+          class="btn"
+          :disabled="guard.busy"
+          @click="resolveGuard('cancel')"
+        >
+          取消
+        </button>
+        <button
+          type="button"
+          class="btn btn--danger"
+          :disabled="guard.busy"
+          @click="resolveGuard('discard')"
+        >
+          不保存
         </button>
         <button
           type="button"
           class="btn btn--primary"
-          :disabled="busy"
-          @click="openDetailById(detail.id)"
+          :disabled="guard.busy"
+          @click="resolveGuard('save')"
         >
-          刷新
+          {{ guard.busy ? '保存中…' : '保存' }}
         </button>
       </template>
-    </AppDrawer>
+    </AppModal>
 
     <AppModal
       v-if="confirmComplete"
@@ -604,15 +1102,75 @@ function formatPaymentMethod(value) {
       </p>
     </AppModal>
 
-    <AppModal
-      v-if="confirmSaveTimes"
-      title="确认保存节点时间"
-      confirm-text="确认保存"
-      :busy="busy"
-      @cancel="confirmSaveTimes = false"
-      @confirm="saveTimes"
-    >
-      <p>确认保存修改后的节点时间？下一个节点时间必须大于上一个节点，且不能晚于当前系统时间。</p>
-    </AppModal>
+    <AppToast />
   </section>
 </template>
+
+<style scoped>
+/* 就地编辑时间的行内布局（列表窄屏会换行，不撑破详情栅格）。 */
+.time-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.time-input {
+  min-height: 30px;
+  padding: 4px 8px;
+  border: 1px solid #d7e0ec;
+  border-radius: 3px;
+  font-size: 12px;
+}
+
+/* 文本型按钮：修改时间入口（铅笔 + 文字）。 */
+.link-btn {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--primary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.link-btn:disabled {
+  color: #a9b6c8;
+  cursor: not-allowed;
+}
+
+/* 暂存但未提交：文字变主色 + 「未保存」小标签。 */
+.time-staged {
+  color: var(--primary);
+  font-weight: 600;
+}
+
+.time-badge {
+  padding: 1px 6px;
+  border-radius: 9px;
+  background: #2563eb1a;
+  color: var(--primary);
+  font-size: 10px;
+  line-height: 16px;
+}
+
+.flag-inline {
+  color: #9aa8bb;
+  font-weight: 400;
+}
+
+.node-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* 出错节点：整行左侧加红色描边，配合自动滚动定位。 */
+.timeline li.is-error {
+  background: #fff4f4;
+}
+
+.timeline li.is-error::before {
+  background: var(--colour-error, #d63b3b);
+}
+</style>

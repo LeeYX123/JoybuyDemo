@@ -1,12 +1,20 @@
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 
 import AppDrawer from '@/components/AppDrawer.vue'
 import AppModal from '@/components/AppModal.vue'
 import AppPager from '@/components/AppPager.vue'
+import EmptyState from '@/components/EmptyState.vue'
+import ImageLightbox from '@/components/ImageLightbox.vue'
+import ImageUploader from '@/components/ImageUploader.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import { adminWrite } from '@/composables/useAdminApi'
 import { apiRequest } from '@/lib/api'
+
+// A2-17：活动图改上传（存 Spaces，禁止第三方外链）。提示尺寸以商家端平台活动中心
+// 列表实际取图规格为准——商家端卡片图是 width=150 / height=100（3:2），
+// 不再是文档里先写的 64×64，这里按实际渲染尺寸提示。
+const ACTIVITY_IMAGE_SIZE_HINT = '推荐尺寸 150×100 像素（3:2 等比）；JPG / PNG / WebP，单张 ≤ 10MB'
 
 const TABS = [
   { key: 'activities', label: '平台活动' },
@@ -223,9 +231,43 @@ function formatTime(value) {
   return value.replace('T', ' ').slice(0, 16)
 }
 
+// A2-17：替换活动图——先清空再唤起选图（ImageUploader 单图模式下有图时隐藏上传按钮）。
+const activityImageUploader = ref(null)
+async function replaceActivityImage() {
+  editor.image = ''
+  await nextTick()
+  activityImageUploader.value?.pick?.()
+}
+
+// A2-10 / X2-02：活动图点击放大（表格内缩略图同样可点）。
+const box = reactive({ open: false, images: [], index: 0 })
+function openLightbox(images, index = 0) {
+  const list = (Array.isArray(images) ? images : [images])
+    .map((url) => String(url || '').trim())
+    .filter(Boolean)
+  if (!list.length) return
+  Object.assign(box, { open: true, images: list, index })
+}
+
 function goPage(page) {
   state.page = page
   load()
+}
+
+// X2-03：空态区分「无数据 / 筛选无结果 / 加载失败」。
+const activityHasFilters = computed(() => Boolean(state.kind || state.state))
+const commissionHasFilters = computed(() => Boolean(commissionState.value || commissionPeriod.value))
+
+function clearActivityFilters() {
+  state.kind = ''
+  state.state = ''
+  load(true)
+}
+
+function clearCommissionFilters() {
+  commissionState.value = ''
+  commissionPeriod.value = ''
+  load(true)
 }
 
 onMounted(load)
@@ -310,7 +352,13 @@ onMounted(load)
               <tr v-for="row in state.items" :key="row.id">
                 <td>
                   <div style="display: flex; gap: 10px; align-items: center">
-                    <img v-if="row.image" :src="row.image" alt="" class="thumb" />
+                    <img
+                      v-if="row.image"
+                      :src="row.image"
+                      alt="活动图片"
+                      class="thumb thumb--clickable"
+                      @click="openLightbox([row.image])"
+                    />
                     <div>
                       <span class="cell-strong">{{ row.title }}</span>
                       <span v-if="row.is_referral" class="cell-sub">推荐返佣常驻活动</span>
@@ -334,7 +382,13 @@ onMounted(load)
                 </td>
               </tr>
               <tr v-if="!state.loading && state.items.length === 0">
-                <td colspan="6" class="data-table__empty">还没有创建活动。</td>
+                <td colspan="6">
+                  <EmptyState
+                    :variant="state.error ? 'error' : activityHasFilters ? 'filtered' : 'empty'"
+                    :title="state.error || activityHasFilters ? '' : '还没有创建活动。'"
+                    @action="state.error ? load(true) : clearActivityFilters()"
+                  />
+                </td>
               </tr>
               <tr v-if="state.loading">
                 <td colspan="6" class="data-table__empty">加载中…</td>
@@ -487,7 +541,13 @@ onMounted(load)
                 </td>
               </tr>
               <tr v-if="!state.loading && state.items.length === 0">
-                <td colspan="9" class="data-table__empty">当前筛选条件下没有返佣记录。</td>
+                <td colspan="9">
+                  <EmptyState
+                    :variant="state.error ? 'error' : commissionHasFilters ? 'filtered' : 'empty'"
+                    :title="state.error || commissionHasFilters ? '' : '还没有返佣记录。'"
+                    @action="state.error ? load(true) : clearCommissionFilters()"
+                  />
+                </td>
               </tr>
               <tr v-if="state.loading">
                 <td colspan="9" class="data-table__empty">加载中…</td>
@@ -527,9 +587,8 @@ onMounted(load)
           </tr>
         </tbody>
       </table>
-      <p v-else class="empty-state">还没有商家参与该活动。</p>
+      <EmptyState v-else title="还没有商家参与该活动。" />
     </AppDrawer>
-
     <AppModal
       v-if="editorOpen"
       :title="editorId ? '编辑活动' : '创建活动'"
@@ -574,13 +633,44 @@ onMounted(load)
         </div>
       </div>
       <div class="field" style="margin-top: 12px">
-        <label for="activity-image">活动图片 URL</label>
-        <input id="activity-image" v-model="editor.image" type="text" />
+        <span class="field__label">活动图片（上传，不支持填写外链）</span>
+        <ImageUploader
+          ref="activityImageUploader"
+          v-model="editor.image"
+          purpose="cms"
+          :max-size-mb="10"
+          label="活动图片"
+          :hint="ACTIVITY_IMAGE_SIZE_HINT"
+        />
+        <!-- A2-17：已上传时给一个直白的替换入口（先清空再唤起选图）。 -->
+        <button
+          v-if="editor.image"
+          type="button"
+          class="btn btn--sm"
+          style="margin-top: 8px"
+          @click="replaceActivityImage"
+        >
+          替换图片
+        </button>
       </div>
       <div class="field" style="margin-top: 12px">
         <label for="activity-desc">活动说明</label>
         <textarea id="activity-desc" v-model="editor.description" rows="3" />
       </div>
     </AppModal>
+
+    <!-- A2-10 / X2-02：活动图点击放大。 -->
+    <ImageLightbox
+      v-if="box.open"
+      :images="box.images"
+      :start-index="box.index"
+      @close="box.open = false"
+    />
   </section>
 </template>
+
+<style scoped>
+.thumb--clickable {
+  cursor: zoom-in;
+}
+</style>

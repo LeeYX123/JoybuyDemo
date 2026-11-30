@@ -1,12 +1,29 @@
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 
 import AppDrawer from '@/components/AppDrawer.vue'
 import AppModal from '@/components/AppModal.vue'
 import AppPager from '@/components/AppPager.vue'
 import AppPicker from '@/components/AppPicker.vue'
+import EmptyState from '@/components/EmptyState.vue'
 import { adminWrite } from '@/composables/useAdminApi'
+import { useStaffAuth } from '@/composables/useStaffAuth'
 import { apiRequest } from '@/lib/api'
+
+// C2-01 配套（拍板 10）：客服侧补救路径——重置用户密码，仅超级管理员可见可用。
+const { session } = useStaffAuth()
+const isSuperAdmin = computed(() =>
+  (session.value?.staff?.roles || []).includes('platform_admin'),
+)
+
+const quickReset = reactive({
+  open: false,
+  row: null,
+  note: '',
+  busy: false,
+  error: '',
+  result: '',
+})
 
 const state = reactive({
   q: '',
@@ -219,6 +236,45 @@ async function resetPassword(generate) {
 
 const AUTH_PROVIDER_LABELS = { EMAIL: '邮箱', FACEBOOK: 'Facebook', GOOGLE: 'Google' }
 
+// C2-01：列表级【重置密码】——二次确认 + 必填审计备注 + 仅超管。
+function openQuickReset(row) {
+  if (!row) return
+  quickReset.open = true
+  quickReset.row = row
+  quickReset.note = ''
+  quickReset.error = ''
+  quickReset.result = ''
+}
+
+function closeQuickReset() {
+  quickReset.open = false
+  quickReset.busy = false
+}
+
+async function confirmQuickReset() {
+  if (!quickReset.row) return
+  quickReset.busy = true
+  quickReset.error = ''
+  quickReset.result = ''
+  try {
+    // 后端生成临时密码（明文只回一次），备注写入审计日志（BUYER_RESET_PASSWORD）。
+    const response = await adminWrite(`/buyers/accounts/${quickReset.row.id}/reset-password`, {
+      generate: true,
+      note: quickReset.note.trim() || '客服协助重置密码',
+    })
+    const revoked = Number(response.revoked_sessions) || 0
+    quickReset.result = response.generated_password
+      ? `临时密码：${response.generated_password}（只显示一次，请立即告知用户）`
+      : '密码已重置，请让用户使用新密码登录。'
+    if (revoked > 0) quickReset.result += ` 已强制下线 ${revoked} 个登录会话。`
+    await load()
+  } catch (error) {
+    quickReset.error = error.message
+  } finally {
+    quickReset.busy = false
+  }
+}
+
 function formatTime(value) {
   return value ? value.replace('T', ' ').slice(0, 16) : '—'
 }
@@ -229,6 +285,8 @@ function resetFilters() {
   state.status = ''
   load(true)
 }
+
+const buyerHasFilters = computed(() => Boolean(state.q.trim() || state.whitelisted || state.status))
 
 function goPage(page) {
   state.page = page
@@ -346,11 +404,26 @@ onMounted(load)
                   <button type="button" class="btn btn--sm" @click="toggleStatus(row)">
                     {{ row.enabled ? '停用' : '启用' }}
                   </button>
+                  <!-- C2-01 配套：重置用户密码（仅超管，二次确认 + 审计）。 -->
+                  <button
+                    v-if="isSuperAdmin"
+                    type="button"
+                    class="btn btn--sm btn--danger"
+                    @click="openQuickReset(row)"
+                  >
+                    重置密码
+                  </button>
                 </div>
               </td>
             </tr>
             <tr v-if="!state.loading && state.items.length === 0">
-              <td colspan="8" class="data-table__empty">没有匹配的用户。</td>
+              <td colspan="8">
+                <EmptyState
+                  :variant="state.error ? 'error' : buyerHasFilters ? 'filtered' : 'empty'"
+                  :title="state.error || buyerHasFilters ? '' : '还没有注册用户。'"
+                  @action="state.error ? load(true) : resetFilters()"
+                />
+              </td>
             </tr>
           </tbody>
         </table>
@@ -433,7 +506,7 @@ onMounted(load)
               <th>类型</th>
               <th>金额</th>
               <th>变动后</th>
-              <th>关联订单</th>
+              <th>关联子订单号</th>
               <th>备注</th>
             </tr>
           </thead>
@@ -456,7 +529,10 @@ onMounted(load)
                 ¥ {{ entry.amount }}
               </td>
               <td class="num">¥ {{ entry.balance_after }}</td>
-              <td class="mono">{{ entry.order_id || '—' }}</td>
+              <td class="mono">
+                <!-- X2-01：只展示子订单号，父订单号 order_id 不渲染（后端未给子单时显示「—」）。 -->
+                {{ entry.merchant_order_no || entry.merchant_order_id || '—' }}
+              </td>
               <td>{{ entry.note || '—' }}</td>
             </tr>
           </tbody>
@@ -575,6 +651,33 @@ onMounted(load)
           自动生成并重设
         </button>
       </div>
+    </AppModal>
+
+    <!-- C2-01 配套：重置用户密码（仅超管；二次确认；备注写审计） -->
+    <AppModal
+      v-if="quickReset.open"
+      title="重置用户密码"
+      :confirm-text="quickReset.result ? '完成' : '确认重置'"
+      :busy="quickReset.busy"
+      @cancel="closeQuickReset"
+      @confirm="quickReset.result ? closeQuickReset() : confirmQuickReset()"
+    >
+      <p class="notice notice--warn">
+        将为用户「{{ quickReset.row?.account || '—' }}」重置登录密码，该用户所有已登录设备会立即失效。此操作会写入审计日志，且不可撤销。
+      </p>
+      <div v-if="!quickReset.result" class="field">
+        <label for="buyer-reset-note">操作原因（写入审计日志）</label>
+        <input
+          id="buyer-reset-note"
+          v-model="quickReset.note"
+          type="text"
+          maxlength="255"
+          placeholder="例如：用户忘记密码，客服电话核实身份后重置"
+        />
+        <span class="field__hint">系统会生成一次性临时密码，关闭后不再显示，请当场告知用户。</span>
+      </div>
+      <p v-if="quickReset.error" class="notice notice--error">{{ quickReset.error }}</p>
+      <p v-if="quickReset.result" class="notice notice--ok">{{ quickReset.result }}</p>
     </AppModal>
   </section>
 </template>

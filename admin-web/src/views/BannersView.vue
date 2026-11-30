@@ -2,6 +2,8 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 
 import AppModal from '@/components/AppModal.vue'
+import EmptyState from '@/components/EmptyState.vue'
+import ImageLightbox from '@/components/ImageLightbox.vue'
 import ImageUploader from '@/components/ImageUploader.vue'
 import { adminWrite } from '@/composables/useAdminApi'
 import { apiRequest } from '@/lib/api'
@@ -47,8 +49,7 @@ async function load(resetPage = false) {
   }
 }
 
-function openEditor(row = null) {
-  editorId.value = row?.id || ''
+function openEditor(row = null) {  editorId.value = row?.id || ''
   editor.title = row?.title || ''
   editor.description = row?.description || ''
   editor.image = row?.image || ''
@@ -115,6 +116,22 @@ function formatTime(value) {
   return value ? value.replace('T', ' ').slice(0, 16) : '—'
 }
 
+// A2-10 / X2-02：轮播图点击放大。
+const box = reactive({ open: false, images: [], index: 0 })
+function openLightbox(images, index = 0) {
+  const list = (Array.isArray(images) ? images : [images])
+    .map((url) => String(url || '').trim())
+    .filter(Boolean)
+  if (!list.length) return
+  Object.assign(box, { open: true, images: list, index })
+}
+
+// X2-03：筛选「启用中/已停用」后没结果时给「清除筛选」。
+function clearBannerFilters() {
+  state.enabled = ''
+  load(true)
+}
+
 onMounted(load)
 </script>
 
@@ -162,7 +179,15 @@ onMounted(load)
           </thead>
           <tbody>
             <tr v-for="row in state.items" :key="row.id">
-              <td><img v-if="row.image" :src="row.image" alt="" class="thumb" /></td>
+              <td>
+                <img
+                  v-if="row.image"
+                  :src="row.image"
+                  alt="轮播图片"
+                  class="thumb thumb--clickable"
+                  @click="openLightbox([row.image])"
+                />
+              </td>
               <td>
                 <b>{{ row.title }}</b>
                 <span v-if="row.description" class="cell-sub">{{ row.description }}</span>
@@ -188,7 +213,13 @@ onMounted(load)
               </td>
             </tr>
             <tr v-if="!state.loading && state.items.length === 0">
-              <td colspan="7" class="data-table__empty">还没有轮播图，先新增一张。</td>
+              <td colspan="7">
+                <EmptyState
+                  :variant="state.error ? 'error' : state.enabled ? 'filtered' : 'empty'"
+                  :title="state.error || state.enabled ? '' : '还没有轮播图，先新增一张。'"
+                  @action="state.error ? load(true) : clearBannerFilters()"
+                />
+              </td>
             </tr>
           </tbody>
         </table>
@@ -218,7 +249,17 @@ onMounted(load)
       </div>
       <div class="panel__body">
         <div class="banner-preview">
-          <img :src="enabledItems[previewIndex].image" alt="" />
+          <img
+            :src="enabledItems[previewIndex].image"
+            alt="轮播预览"
+            class="thumb--clickable"
+            @click="
+              openLightbox(
+                enabledItems.map((item) => item.image),
+                previewIndex,
+              )
+            "
+          />
           <div class="banner-preview__text">
             <strong>{{ enabledItems[previewIndex].title }}</strong>
             <span>{{ enabledItems[previewIndex].description }}</span>
@@ -255,7 +296,7 @@ onMounted(load)
         purpose="banner"
         :max-size-mb="2"
         label="轮播图图片"
-        hint="建议 16:9 横图，上传后存到服务器本地。"
+        hint="建议 16:9 横图，上传后自动保存到平台图片存储。"
       />
       <div class="field" style="margin-top: 12px">
         <label for="banner-href">跳转链接（选填）</label>
@@ -265,7 +306,12 @@ onMounted(load)
         <input v-model="editor.enabled" type="checkbox" /> 保存后立即启用
       </label>
       <div v-if="editor.image" class="banner-preview" style="margin-top: 14px">
-        <img :src="editor.image" alt="" />
+        <img
+          :src="editor.image"
+          alt="轮播预览"
+          class="thumb--clickable"
+          @click="openLightbox([editor.image])"
+        />
         <div class="banner-preview__text">
           <strong>{{ editor.title || '标题' }}</strong>
           <span>{{ editor.description }}</span>
@@ -283,10 +329,22 @@ onMounted(load)
     >
       <p>将删除「{{ removeTarget.title }}」，删除后不可恢复。若只是暂时下线，建议改用「停用」。</p>
     </AppModal>
+
+    <!-- A2-10 / X2-02：轮播图放大查看 -->
+    <ImageLightbox
+      v-if="box.open"
+      :images="box.images"
+      :start-index="box.index"
+      @close="box.open = false"
+    />
   </section>
 </template>
 
 <style scoped>
+.thumb--clickable {
+  cursor: zoom-in;
+}
+
 .banner-preview {
   position: relative;
   overflow: hidden;

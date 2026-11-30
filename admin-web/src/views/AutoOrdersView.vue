@@ -5,6 +5,8 @@ import AppDrawer from '@/components/AppDrawer.vue'
 import AppModal from '@/components/AppModal.vue'
 import AppPager from '@/components/AppPager.vue'
 import AppPicker from '@/components/AppPicker.vue'
+import EmptyState from '@/components/EmptyState.vue'
+import ImageLightbox from '@/components/ImageLightbox.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import { adminWrite } from '@/composables/useAdminApi'
 import { apiRequest } from '@/lib/api'
@@ -354,10 +356,11 @@ async function load(resetPage = false) {
     if (state.status && state.status !== 'ALL') params.set('status', state.status)
     if (state.q.trim()) params.set('q', state.q.trim())
     const payload = await apiRequest(`/auto-orders?${params}`)
-    state.items = payload.items
+    state.items = sortByCreatedDesc(payload.items)
     state.meta = payload
   } catch (error) {
     state.error = error.message
+    state.items = []
   } finally {
     state.loading = false
   }
@@ -536,6 +539,65 @@ function formatTime(value) {
   return value ? value.replace('T', ' ').slice(0, 16) : '—'
 }
 
+// A2-03 / X2-01：任务列表只展示子订单编号（父订单号不对外展示）。
+// 一个任务拆多个子单时全部列出，悬浮可见完整列表；未执行显示「—」。
+function childOrderNos(row) {
+  const raw =
+    row.child_order_nos ||
+    row.child_order_no ||
+    row.child_orders?.map((item) => item?.id).filter(Boolean) ||
+    row.merchant_order_nos ||
+    []
+  const list = Array.isArray(raw) ? raw : [raw]
+  return list.filter(Boolean).map((item) => (typeof item === 'string' ? item : String(item)))
+}
+
+function childOrderTitle(row) {
+  const list = childOrderNos(row)
+  return list.length ? list.join('、') : ''
+}
+
+function sortByCreatedDesc(items) {
+  // A2-04：默认创建时间倒序（最新在最前）；筛选/翻页后仍然保持。
+  return [...(items || [])].sort((left, right) =>
+    String(right.created_at || '').localeCompare(String(left.created_at || '')),
+  )
+}
+
+// X2-03：空态三态（无数据 / 筛选无结果 / 加载失败），加载中不显示空态。
+const emptyVariant = computed(() => {
+  if (state.error) return 'error'
+  if (state.status !== 'ALL' || state.q.trim()) return 'filtered'
+  return 'empty'
+})
+
+function resetFilters() {
+  state.status = 'ALL'
+  state.q = ''
+  load(true)
+}
+
+// A2-10：图片查看器（商品图点击放大；加载失败仍可点开看失败原因）。
+const lightbox = reactive({ open: false, images: [], index: 0, title: '' })
+
+function openLightbox(url, title = '商品图片') {
+  if (!url) return
+  lightbox.images = [url]
+  lightbox.index = 0
+  lightbox.title = title
+  lightbox.open = true
+}
+
+const brokenImages = ref(new Set())
+
+function markImageBroken(url) {
+  brokenImages.value = new Set([...brokenImages.value, url])
+}
+
+function isImageBroken(url) {
+  return brokenImages.value.has(url)
+}
+
 onMounted(load)
 </script>
 
@@ -596,7 +658,10 @@ onMounted(load)
               <th>收件人</th>
               <th>支付方式</th>
               <th>触发时间</th>
+              <th>创建时间</th>
               <th>状态</th>
+              <!-- A2-03 / X2-01：只展示子订单编号，父订单号不展示。 -->
+              <th>订单号</th>
               <th>操作</th>
             </tr>
           </thead>
@@ -606,10 +671,6 @@ onMounted(load)
                 <b>{{ row.buyer.name }}</b>
                 <span v-if="row.status === 'FAILED'" class="cell-sub" style="color: var(--red)">
                   {{ row.failure_reason }}
-                </span>
-                <!-- 2026-11-27 全站编号改造：执行后的平台订单号 JYO 整号展示。 -->
-                <span v-else-if="row.executed_order_id" class="cell-sub mono">
-                  订单 {{ row.executed_order_id }}
                 </span>
               </td>
               <td>
@@ -638,8 +699,21 @@ onMounted(load)
               </td>
               <td>{{ paymentMethodLabel(row.payment_method) }}</td>
               <td>{{ formatTime(row.trigger_at) }}</td>
+              <td>{{ formatTime(row.created_at) }}</td>
               <td>
                 <StatusTag :value="row.status" :labels="TASK_STATUS_LABELS" />
+              </td>
+              <td class="mono">
+                <template v-if="childOrderNos(row).length">
+                  <span
+                    v-for="orderNo in childOrderNos(row)"
+                    :key="orderNo"
+                    class="cell-sub mono order-no"
+                    :title="childOrderTitle(row)"
+                    >{{ orderNo }}</span
+                  >
+                </template>
+                <span v-else>{{ row.order_no_display || '—' }}</span>
               </td>
               <td>
                 <div class="row-actions">
@@ -656,7 +730,16 @@ onMounted(load)
               </td>
             </tr>
             <tr v-if="!state.items.length">
-              <td colspan="9" class="data-table__empty">还没有任务，点右上角「新建任务」创建。</td>
+              <td colspan="11">
+                <EmptyState
+                  :variant="emptyVariant"
+                  :title="emptyVariant === 'error' ? state.error : ''"
+                  :description="
+                    emptyVariant === 'empty' ? '点右上角「新建任务」创建一键下单任务。' : ''
+                  "
+                  @action="emptyVariant === 'error' ? load() : resetFilters()"
+                />
+              </td>
             </tr>
           </tbody>
         </table>
@@ -743,8 +826,13 @@ onMounted(load)
             </div>
             <div v-if="wizard.merchant" class="pick-list">
               <div class="pick-item is-sel">
-                <span class="ava">
-                  <img v-if="wizard.merchant.avatar" :src="wizard.merchant.avatar" alt="" />
+                <span class="ava" title="点击放大图片" @click.stop="openLightbox(wizard.merchant.avatar, wizard.merchant.name)">
+                  <img
+                    v-if="wizard.merchant.avatar && !isImageBroken(wizard.merchant.avatar)"
+                    :src="wizard.merchant.avatar"
+                    alt=""
+                    @error="markImageBroken(wizard.merchant.avatar)"
+                  />
                   <template v-else>{{ merchantInitial(wizard.merchant) }}</template>
                 </span>
                 <span class="meta">
@@ -792,9 +880,14 @@ onMounted(load)
                 :class="{ 'is-sel': wizard.product && wizard.product.id === row.id }"
                 @click="pickProductCard(row)"
               >
-                <span class="thumb">
-                  <img v-if="row.image" :src="row.image" alt="" />
-                  <span v-else class="thumb-empty">无图</span>
+                <span class="thumb" title="点击放大图片" @click.stop="openLightbox(row.image, row.title)">
+                  <img
+                    v-if="row.image && !isImageBroken(row.image)"
+                    :src="row.image"
+                    alt=""
+                    @error="markImageBroken(row.image)"
+                  />
+                  <span v-else class="thumb-empty">{{ row.image ? '图片加载失败' : '无图' }}</span>
                 </span>
                 <span class="cardbody">
                   <b>{{ row.title }}</b>
@@ -1128,9 +1221,16 @@ onMounted(load)
             <dt>失败原因</dt>
             <dd>{{ detail.value.failure_reason }}</dd>
           </div>
-          <div v-if="detail.value.executed_order_id">
-            <dt>生成订单</dt>
-            <dd class="mono">{{ detail.value.executed_order_id }}</dd>
+          <div v-if="childOrderNos(detail.value).length">
+            <dt>生成子订单</dt>
+            <dd class="mono">
+              <span
+                v-for="orderNo in childOrderNos(detail.value)"
+                :key="orderNo"
+                class="order-no"
+                >{{ orderNo }}</span
+              >
+            </dd>
           </div>
         </dl>
         <div class="wizard-field">
@@ -1176,6 +1276,16 @@ onMounted(load)
         {{ formatTime(cancelTarget.trigger_at) }}）。已执行/失败的任务无法取消。
       </p>
     </AppModal>
+
+    <!-- A2-10：图片查看器（点击放大、滚轮缩放、拖拽平移、Esc 关闭）。 -->
+    <ImageLightbox
+      v-if="lightbox.open"
+      :images="lightbox.images"
+      :start-index="lightbox.index"
+      :title="lightbox.title"
+      :downloadable="true"
+      @close="lightbox.open = false"
+    />
   </section>
 </template>
 
@@ -1186,6 +1296,17 @@ onMounted(load)
   gap: 12px;
   flex-wrap: wrap;
   margin-bottom: 12px;
+}
+
+/* A2-03：一个任务多个子单时逐行列出（列窄，不挤成一行）。 */
+.order-no {
+  display: block;
+}
+
+/* A2-10：缩略图点击放大（失败占位同样可点开看原因）。 */
+.product-card .thumb,
+.pick-item .ava {
+  cursor: zoom-in;
 }
 
 .toolbar input[type='search'] {

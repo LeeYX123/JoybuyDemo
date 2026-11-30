@@ -2,6 +2,8 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 
 import AppModal from '@/components/AppModal.vue'
+import EmptyState from '@/components/EmptyState.vue'
+import ImageLightbox from '@/components/ImageLightbox.vue'
 import ImageUploader from '@/components/ImageUploader.vue'
 import { adminWrite } from '@/composables/useAdminApi'
 import { apiRequest } from '@/lib/api'
@@ -187,6 +189,16 @@ async function toggle(row) {
   }
 }
 
+// A2-10 / X2-02：频道 banner 点击放大。
+const box = reactive({ open: false, images: [], index: 0 })
+function openLightbox(images, index = 0) {
+  const list = (Array.isArray(images) ? images : [images])
+    .map((url) => String(url || '').trim())
+    .filter(Boolean)
+  if (!list.length) return
+  Object.assign(box, { open: true, images: list, index })
+}
+
 onMounted(async () => {
   await loadChannels()
   await load()
@@ -231,9 +243,12 @@ onMounted(async () => {
           </div>
         </div>
 
-        <p v-if="!state.channels.length" class="empty-state">
-          暂无可配置的频道（一级类目没有 minihome 频道映射）。
-        </p>
+        <EmptyState
+          v-if="!state.channels.length"
+          variant="empty"
+          title="暂无可配置的频道"
+          description="一级类目没有 minihome 频道映射。"
+        />
         <p v-else-if="state.loading" class="inline-loading">加载中…</p>
         <table v-else-if="state.items.length" class="data-table">
           <thead>
@@ -252,7 +267,12 @@ onMounted(async () => {
               :class="{ 'row--off': !row.enabled }"
             >
               <td>
-                <img :src="row.image_url" alt="" class="channel-thumb" />
+                <img
+                  :src="row.image_url"
+                  alt="频道图"
+                  class="channel-thumb thumb--clickable"
+                  @click="openLightbox([row.image_url])"
+                />
               </td>
               <td class="mono">{{ row.href || '—' }}</td>
               <td>
@@ -291,7 +311,13 @@ onMounted(async () => {
             </tr>
           </tbody>
         </table>
-        <p v-else class="empty-state">该频道还没有 banner，频道页会显示默认渐变占位。</p>
+        <EmptyState
+          v-else
+          :variant="state.error ? 'error' : 'empty'"
+          :title="state.error ? '' : '该频道还没有 banner'"
+          description="频道页会显示默认渐变占位。"
+          @action="load"
+        />
       </div>
     </div>
 
@@ -355,10 +381,22 @@ onMounted(async () => {
         确定删除这张 banner？删除后频道页立即少一屏，该频道没有 banner 时回退为默认渐变占位。
       </p>
     </AppModal>
+
+    <!-- A2-10 / X2-02：频道 banner 放大查看 -->
+    <ImageLightbox
+      v-if="box.open"
+      :images="box.images"
+      :start-index="box.index"
+      @close="box.open = false"
+    />
   </section>
 </template>
 
 <style scoped>
+.thumb--clickable {
+  cursor: zoom-in;
+}
+
 .channel-toolbar {
   display: flex;
   align-items: flex-end;

@@ -1,9 +1,11 @@
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 
 import AppDrawer from '@/components/AppDrawer.vue'
 import AppModal from '@/components/AppModal.vue'
 import AppPager from '@/components/AppPager.vue'
+import EmptyState from '@/components/EmptyState.vue'
+import ImageLightbox from '@/components/ImageLightbox.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import { adminWrite } from '@/composables/useAdminApi'
 import { apiRequest } from '@/lib/api'
@@ -127,6 +129,19 @@ function closeDetail() {
   detailLoading.value = false
 }
 
+// A2-10 / X2-02：售后凭证点击放大（表格/详情同一套查看器）。
+const box = reactive({ open: false, images: [], index: 0 })
+function openLightbox(images, index = 0) {
+  const list = (Array.isArray(images) ? images : [images])
+    .map((url) => String(url || '').trim())
+    .filter(Boolean)
+  if (!list.length) return
+  Object.assign(box, { open: true, images: list, index })
+}
+
+// X2-03：空态三态（无数据 / 筛选无结果 / 加载失败）。
+const hasFilters = computed(() => Boolean(state.state || state.kind || state.q.trim()))
+
 onMounted(load)
 </script>
 
@@ -205,7 +220,13 @@ onMounted(load)
               </td>
             </tr>
             <tr v-if="!state.loading && state.items.length === 0">
-              <td colspan="8" class="data-table__empty">没有匹配的售后记录。</td>
+              <td colspan="8">
+                <EmptyState
+                  :variant="state.error ? 'error' : hasFilters ? 'filtered' : 'empty'"
+                  :title="state.error || hasFilters ? '' : '还没有售后记录。'"
+                  @action="state.error ? load(true) : resetFilters()"
+                />
+              </td>
             </tr>
             <tr v-if="state.loading">
               <td colspan="8" class="data-table__empty">加载中…</td>
@@ -237,8 +258,9 @@ onMounted(load)
             <dd>{{ detail.merchant.name }}</dd>
           </div>
           <div>
-            <dt>关联订单</dt>
-            <dd>{{ detail.order_id }}</dd>
+            <!-- X2-01：只展示子订单号；父订单号 order_id 一律不渲染。 -->
+            <dt>子订单号</dt>
+            <dd>{{ detail.merchant_order_no || detail.merchant_order_id || '—' }}</dd>
           </div>
           <div>
             <dt>类型</dt>
@@ -282,11 +304,17 @@ onMounted(load)
             </dd>
           </div>
         </dl>
-        <p v-else class="empty-state">暂无退款记录。</p>
-
+        <EmptyState v-else compact title="暂无退款记录。" />
         <h3 v-if="detail.proof?.length" class="section-title">凭证</h3>
         <div v-if="detail.proof?.length" class="thumb-row">
-          <img v-for="url in detail.proof" :key="url" :src="url" alt="" class="thumb thumb--lg" />
+          <img
+            v-for="(url, index) in detail.proof"
+            :key="url"
+            :src="url"
+            alt="售后凭证"
+            class="thumb thumb--lg thumb--clickable"
+            @click="openLightbox(detail.proof, index)"
+          />
         </div>
 
         <h3 v-if="detail.result" class="section-title">处理结果</h3>
@@ -302,7 +330,7 @@ onMounted(load)
             <p v-if="event.content" style="margin: 6px 0 0; font-size: 12px">{{ event.content }}</p>
           </li>
         </ol>
-        <p v-else class="empty-state">暂无处理记录。</p>
+        <EmptyState v-else compact title="暂无处理记录。" />
       </template>
 
       <template v-if="detail" #footer>
@@ -359,5 +387,19 @@ onMounted(load)
         <textarea id="decide-result" v-model="decideForm.result" rows="3" />
       </div>
     </AppModal>
+
+    <!-- A2-10 / X2-02：售后凭证放大查看 -->
+    <ImageLightbox
+      v-if="box.open"
+      :images="box.images"
+      :start-index="box.index"
+      @close="box.open = false"
+    />
   </section>
 </template>
+
+<style scoped>
+.thumb--clickable {
+  cursor: zoom-in;
+}
+</style>

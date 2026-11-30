@@ -4,6 +4,8 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import AppDrawer from '@/components/AppDrawer.vue'
 import AppModal from '@/components/AppModal.vue'
 import AppPicker from '@/components/AppPicker.vue'
+import EmptyState from '@/components/EmptyState.vue'
+import ImageLightbox from '@/components/ImageLightbox.vue'
 import ImageUploader from '@/components/ImageUploader.vue'
 import AppPager from '@/components/AppPager.vue'
 import AppToast from '@/components/AppToast.vue'
@@ -104,6 +106,19 @@ const detailGallery = computed(() => {
   if (detail.value?.gallery?.length) return detail.value.gallery
   return detail.value?.images || []
 })
+
+// A2-10 / X2-02：商品图（列表缩略图、详情画廊、图文详情、规格图）统一进图片查看器。
+const box = reactive({ open: false, images: [], index: 0 })
+function openLightbox(images, index = 0) {
+  const list = (Array.isArray(images) ? images : [images])
+    .map((url) => String(url || '').trim())
+    .filter(Boolean)
+  if (!list.length) return
+  Object.assign(box, { open: true, images: list, index })
+}
+
+// X2-03：筛选后无结果与真的没有商品要分开。
+const hasFilters = computed(() => Boolean(state.status || state.q.trim() || state.category))
 
 // 爬到的商品类目（最多两级），如「厨具餐具 / 锅具」。
 const productCategoryText = computed(() =>
@@ -496,6 +511,8 @@ function resetFilters() {
   load(true)
 }
 
+const clearPoolFilters = resetFilters
+
 function goPage(page) {
   state.page = page
   load()
@@ -601,8 +618,9 @@ onMounted(() => {
                     <img
                       v-if="entry.row.images?.length"
                       :src="entry.row.images[0]"
-                      alt=""
-                      class="thumb"
+                      alt="商品图片"
+                      class="thumb thumb--clickable"
+                      @click="openLightbox(entry.row.images, 0)"
                     />
                     <div class="pool-product__text">
                       <span class="cell-strong" :title="entry.row.name">{{ entry.row.name }}</span>
@@ -710,7 +728,13 @@ onMounted(() => {
               </tr>
             </template>
             <tr v-if="!state.loading && state.items.length === 0">
-              <td colspan="8" class="data-table__empty">没有匹配的商品。</td>
+              <td colspan="8">
+                <EmptyState
+                  :variant="state.error ? 'error' : hasFilters ? 'filtered' : 'empty'"
+                  :title="state.error || hasFilters ? '' : '还没有商品。'"
+                  @action="state.error ? load(true) : clearPoolFilters()"
+                />
+              </td>
             </tr>
             <tr v-if="state.loading">
               <td colspan="8" class="data-table__empty">加载中…</td>
@@ -737,7 +761,14 @@ onMounted(() => {
       <p v-if="detailLoading" class="inline-loading">加载中…</p>
       <template v-if="detail">
         <div v-if="detailGallery.length" class="thumb-row">
-          <img v-for="url in detailGallery" :key="url" :src="url" alt="" class="thumb thumb--lg" />
+          <img
+            v-for="(url, index) in detailGallery"
+            :key="url"
+            :src="url"
+            alt="商品图片"
+            class="thumb thumb--lg thumb--clickable"
+            @click="openLightbox(detailGallery, index)"
+          />
         </div>
         <dl class="detail-grid" style="margin-top: 16px">
           <div>
@@ -816,9 +847,12 @@ onMounted(() => {
             </tbody>
           </table>
         </div>
-        <p v-else class="empty-state">
-          该商品还没有任何规格（商品池列表里显示为占位行），因此只能做整品下架 / 恢复。
-        </p>
+        <EmptyState
+          v-else
+          compact
+          title="该商品还没有任何规格"
+          description="商品池列表里显示为占位行，因此只能做整品下架 / 恢复。"
+        />
 
         <h3 class="section-title">
           图文详情
@@ -841,11 +875,12 @@ onMounted(() => {
             </template>
             <div v-if="section.images?.length" class="thumb-row">
               <img
-                v-for="url in section.images"
+                v-for="(url, index) in section.images"
                 :key="url"
                 :src="url"
-                alt=""
-                class="thumb thumb--lg"
+                alt="图文详情图片"
+                class="thumb thumb--lg thumb--clickable"
+                @click="openLightbox(section.images, index)"
               />
             </div>
           </section>
@@ -907,7 +942,13 @@ onMounted(() => {
             >
               <span class="pool-spec-options__name">{{ option.name }}</span>
               <span v-for="value in option.values" :key="value.value" class="pool-spec-chip">
-                <img v-if="value.image_url" :src="value.image_url" alt="" />
+                <img
+                  v-if="value.image_url"
+                  :src="value.image_url"
+                  alt="规格图"
+                  class="thumb--clickable"
+                  @click="openLightbox([value.image_url])"
+                />
                 {{ value.value }}
               </span>
             </div>
@@ -929,7 +970,7 @@ onMounted(() => {
             </tr>
           </tbody>
         </table>
-        <p v-else class="empty-state">暂无规格参数。</p>
+        <EmptyState v-else compact title="暂无规格参数。" />
       </template>
 
       <!-- 整品操作保留在这里（语义不变），与列表行内的「下架此规格」分开摆放。 -->
@@ -1174,10 +1215,22 @@ onMounted(() => {
     </AppModal>
 
     <AppToast />
+
+    <!-- A2-10 / X2-02：商品图统一查看器（列表缩略图、画廊、图文、规格图）。 -->
+    <ImageLightbox
+      v-if="box.open"
+      :images="box.images"
+      :start-index="box.index"
+      @close="box.open = false"
+    />
   </section>
 </template>
 
 <style scoped>
+.thumb--clickable {
+  cursor: zoom-in;
+}
+
 /* 编辑弹窗固定两列：父品类与子品类必须并排相邻，才看得出层级关系。 */
 .editor-grid {
   grid-template-columns: repeat(2, minmax(0, 1fr));

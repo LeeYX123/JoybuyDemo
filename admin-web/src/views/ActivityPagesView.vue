@@ -11,9 +11,14 @@ import { computed, onMounted, reactive, ref } from 'vue'
 
 import AppModal from '@/components/AppModal.vue'
 import AppPicker from '@/components/AppPicker.vue'
+import EmptyState from '@/components/EmptyState.vue'
+import ImageLightbox from '@/components/ImageLightbox.vue'
 import ImageUploader from '@/components/ImageUploader.vue'
 import { adminWrite } from '@/composables/useAdminApi'
 import { apiRequest } from '@/lib/api'
+
+// A2-17：Hero / 分区图同样走后台 cms 上传（禁止第三方外链），格式与大小同一套校验。
+const CMS_IMAGE_HINT = 'JPG / PNG / WebP，单张 ≤ 10MB；Hero 与分区图均为横幅，建议上传宽幅横图'
 
 const TABS = [
   { key: 'ACTIVE', label: '活动页（/active/<id>）' },
@@ -293,6 +298,16 @@ function openPickerFor(section) {
   openPicker(section)
 }
 
+// A2-10 / X2-02：Hero 与分区图点击放大。
+const box = reactive({ open: false, images: [], index: 0 })
+function openLightbox(images, index = 0) {
+  const list = (Array.isArray(images) ? images : [images])
+    .map((url) => String(url || '').trim())
+    .filter(Boolean)
+  if (!list.length) return
+  Object.assign(box, { open: true, images: list, index })
+}
+
 onMounted(load)
 </script>
 
@@ -347,7 +362,13 @@ onMounted(load)
               :class="{ 'row--off': !row.enabled }"
             >
               <td>
-                <img v-if="row.hero_image" :src="row.hero_image" alt="" class="campaign-thumb" />
+                <img
+                  v-if="row.hero_image"
+                  :src="row.hero_image"
+                  alt="Hero 图"
+                  class="campaign-thumb thumb--clickable"
+                  @click="openLightbox([row.hero_image])"
+                />
                 <span v-else class="campaign-thumb campaign-thumb--empty">无图</span>
               </td>
               <td>
@@ -373,8 +394,13 @@ onMounted(load)
             </tr>
           </tbody>
         </table>
-        <p v-else class="empty-state">还没有{{ kindLabel }}。新建成后商城即可访问对应 URL。</p>
-      </div>
+        <EmptyState
+          v-else
+          :variant="state.error ? 'error' : 'empty'"
+          :title="state.error ? '' : `还没有${kindLabel}。`"
+          description="新建后商城即可访问对应 URL。"
+          @action="load"
+        />      </div>
     </div>
 
     <!-- 页面基础信息 -->
@@ -414,7 +440,13 @@ onMounted(load)
         </label>
         <div class="field">
           <span class="field__label">Hero 大图</span>
-          <ImageUploader v-model="pageForm.hero_image" purpose="cms" label="Hero 图" />
+          <ImageUploader
+            v-model="pageForm.hero_image"
+            purpose="cms"
+            :max-size-mb="10"
+            label="Hero 图"
+            :hint="CMS_IMAGE_HINT"
+          />
         </div>
         <label class="field field--inline">
           <input v-model="pageForm.enabled" type="checkbox" />
@@ -442,7 +474,7 @@ onMounted(load)
             新增商品楼层
           </button>
         </div>
-        <div v-if="!detail.sections.length" class="empty-state">还没有分区。</div>
+        <EmptyState v-if="!detail.sections.length" title="还没有分区。" />
         <div
           v-for="(section, index) in detail.sections"
           :key="section.public_id"
@@ -455,7 +487,13 @@ onMounted(load)
             <span v-if="section.title" class="cell-sub">{{ section.title }}</span>
             <span class="cell-sub">商品 {{ (section.products || []).length }}</span>
           </div>
-          <img v-if="section.image_url" :src="section.image_url" alt="" class="section-row__img" />
+          <img
+            v-if="section.image_url"
+            :src="section.image_url"
+            alt="分区图片"
+            class="section-row__img thumb--clickable"
+            @click="openLightbox([section.image_url])"
+          />
           <div class="section-row__actions">
             <button type="button" class="btn btn--sm" @click="openEditSection(section)">
               编辑
@@ -534,7 +572,13 @@ onMounted(load)
           <span class="field__label">
             {{ sectionForm.kind === 'BANNER' ? '图片（必填）' : '楼层头图（选填）' }}
           </span>
-          <ImageUploader v-model="sectionForm.image_url" purpose="cms" label="分区图" />
+          <ImageUploader
+            v-model="sectionForm.image_url"
+            purpose="cms"
+            :max-size-mb="10"
+            label="分区图"
+            :hint="CMS_IMAGE_HINT"
+          />
         </div>
         <label v-if="sectionForm.kind === 'BANNER'" class="field">
           <span class="field__label">点击跳转（选填）</span>
@@ -570,6 +614,14 @@ onMounted(load)
         >
       </div>
     </AppModal>
+
+    <!-- A2-10 / X2-02：Hero 与分区图点击放大。 -->
+    <ImageLightbox
+      v-if="box.open"
+      :images="box.images"
+      :start-index="box.index"
+      @close="box.open = false"
+    />
   </div>
 </template>
 
@@ -605,5 +657,9 @@ onMounted(load)
   margin-top: 8px;
   display: flex;
   gap: 8px;
+}
+
+.thumb--clickable {
+  cursor: zoom-in;
 }
 </style>

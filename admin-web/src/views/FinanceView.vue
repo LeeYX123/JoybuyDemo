@@ -5,6 +5,7 @@ import AppDrawer from '@/components/AppDrawer.vue'
 import AppModal from '@/components/AppModal.vue'
 import AppPager from '@/components/AppPager.vue'
 import AppPicker from '@/components/AppPicker.vue'
+import EmptyState from '@/components/EmptyState.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import { adminWrite } from '@/composables/useAdminApi'
 import { refreshWithdrawalBadge } from '@/composables/useWithdrawalBadge'
@@ -47,7 +48,9 @@ const LEDGER_KINDS = [
 
 const state = reactive({
   tab: 'withdrawals',
-  wdState: 'PENDING',
+  // A2-05：进入提现审核页默认【全部状态】，且不记忆上次选择（刷新后仍回全部）。
+  // 待审核数量不靠默认筛选保证——统计卡与侧边徽标一直在。
+  wdState: '',
   ledgerKind: '',
   // 资金流水页的商家筛选（商家 public_id，服务端按 ID / 名称模糊匹配）。
   ledgerMerchant: '',
@@ -156,6 +159,113 @@ const ACTION_TITLES = {
 
 // 详情抽屉（列表/详情都能看到失败或打回原因）。
 const detail = ref(null)
+
+// A2-06：提现审核详情展示三个状态时间节点。
+// 正式契约（be-ops 已实现）：payload 直接给 `nodes[{code,label,time,state,note}]`
+// （state: done|failed|pending）以及 `review_status`/`transfer_status`/`applied_at`/
+// `reviewed_at`/`review_reason`。旧字段（created_at/approved_at/state/reason）只做兜底。
+const withdrawalNodes = computed(() => {
+  const row = detail.value
+  if (!row) return []
+  if (Array.isArray(row.nodes) && row.nodes.length) {
+    return row.nodes.map((node, index) => {
+      const failed = node.state === 'failed'
+      // 后端第 3 节点文案固定为「转账成功（已到账）」，失败时前端改显示「转账失败」。
+      const label = failed && String(node.label || '').includes('转账成功') ? '转账失败' : node.label
+      return {
+        code: node.code || `node_${index}`,
+        label: label || '—',
+        time: node.time ?? null,
+        tone: failed ? 'error' : node.state === 'done' ? 'ok' : 'pending',
+        note: node.note || '',
+      }
+    })
+  }
+  // —— 旧 payload 兜底：按 state 推导（PASSED/APPROVED 视为审核通过） ——
+  const reviewStatus =
+    row.review_status ||
+    (row.state === 'REJECTED' ? 'REJECTED' : row.state === 'PENDING' ? 'PENDING' : 'PASSED')
+  const transferStatus =
+    row.transfer_status ||
+    { PAID: 'PASSED', FAILED: 'FAILED', TRANSFERRING: 'IN_PROGRESS' }[row.state] ||
+    'PENDING'
+  const applied = row.applied_at ?? row.created_at ?? null
+  const reviewed = row.reviewed_at ?? row.approved_at ?? null
+  const reason = row.review_reason || row.reason || ''
+  const nodes = [{ code: 'APPLIED', label: '商家申请', time: applied, tone: 'done', note: '' }]
+
+  if (reviewStatus === 'REJECTED') {
+    nodes.push({
+      code: 'REJECTED',
+      label: '已打回',
+      time: reviewed,
+      tone: 'error',
+      note: reason ? `原因：${reason}` : '',
+    })
+    return nodes
+  }
+  nodes.push({
+    code: 'APPROVED',
+    label: '审核通过',
+    time: reviewed,
+    tone: reviewed ? 'ok' : 'pending',
+    note: '',
+  })
+  if (transferStatus === 'PASSED') {
+    nodes.push({
+      code: 'PAID',
+      label: '转账成功（已到账）',
+      time: row.paid_at ?? null,
+      tone: 'ok',
+      note: '',
+    })
+  } else if (transferStatus === 'FAILED') {
+    nodes.push({
+      code: 'PAID',
+      label: '转账失败',
+      time: row.paid_at ?? null,
+      tone: 'error',
+      note: reason ? `原因：${reason}` : '',
+    })
+  } else {
+    nodes.push({
+      code: 'PAID',
+      label: '转账成功（已到账）',
+      time: null,
+      tone: 'pending',
+      note: '',
+    })
+  }
+  return nodes
+})
+
+// X2-03：列表空态分三态（无数据 / 筛选无结果 / 加载失败），加载中不显示空态。
+const withdrawalEmptyVariant = computed(() => {
+  if (state.error) return 'error'
+  if (state.wdState || state.q.trim()) return 'filtered'
+  return 'empty'
+})
+const ledgerEmptyVariant = computed(() => {
+  if (state.error) return 'error'
+  if (state.ledgerKind || state.q.trim() || state.ledgerMerchant) return 'filtered'
+  return 'empty'
+})
+
+// X2-01：资金流水只展示子订单号；父订单号不对外展示。
+// 字段口径（与商家端统一，be-finance 确认）：merchant_order_no（别名 merchant_order_id），
+// 充值/调整/提现等无子单的流水为 null —— 此时整块不渲染，绝不回落到父订单号 order_id。
+const ledgerChildOrderNo = computed(() => {
+  const row = ledgerDetail.value
+  if (!row) return ''
+  return (
+    row.merchant_order_no || row.merchant_order_id || row.child_order_no || row.order_no || ''
+  )
+})
+
+// 提现单号：与商家端统一用 withdrawal_no（WD+YYYYMMDD+6 位）；无该字段时回退申请 ID。
+function withdrawalNo(row) {
+  return row?.withdrawal_no || row?.id || '—'
+}
 
 function openDetail(row) {
   detail.value = row
@@ -518,7 +628,7 @@ onMounted(() => {
           </thead>
           <tbody>
             <tr v-for="row in state.items" :key="row.id">
-              <td>{{ row.id }}</td>
+              <td class="mono">{{ withdrawalNo(row) }}</td>
               <td>{{ row.merchant.name }}</td>
               <td>
                 <span v-if="row.method === 'BANK'">
@@ -588,11 +698,17 @@ onMounted(() => {
                 </div>
               </td>
             </tr>
-            <tr v-if="!state.loading && state.items.length === 0">
-              <td colspan="8" class="data-table__empty">当前筛选条件下没有提现申请。</td>
-            </tr>
             <tr v-if="state.loading">
               <td colspan="8" class="data-table__empty">加载中…</td>
+            </tr>
+            <tr v-else-if="!state.items.length">
+              <td colspan="8">
+                <EmptyState
+                  :variant="withdrawalEmptyVariant"
+                  :title="withdrawalEmptyVariant === 'error' ? state.error : '暂无提现申请'"
+                  @action="withdrawalEmptyVariant === 'error' ? load() : resetFilters()"
+                />
+              </td>
             </tr>
           </tbody>
         </table>
@@ -640,11 +756,17 @@ onMounted(() => {
                 </div>
               </td>
             </tr>
-            <tr v-if="!state.loading && state.items.length === 0">
-              <td colspan="9" class="data-table__empty">暂无资金流水。</td>
-            </tr>
             <tr v-if="state.loading">
               <td colspan="9" class="data-table__empty">加载中…</td>
+            </tr>
+            <tr v-else-if="!state.items.length">
+              <td colspan="9">
+                <EmptyState
+                  :variant="ledgerEmptyVariant"
+                  :title="ledgerEmptyVariant === 'error' ? state.error : '暂无资金流水'"
+                  @action="ledgerEmptyVariant === 'error' ? load() : resetFilters()"
+                />
+              </td>
             </tr>
           </tbody>
         </table>
@@ -712,7 +834,7 @@ onMounted(() => {
       <dl class="detail-grid">
         <div>
           <dt>申请号</dt>
-          <dd class="mono">{{ detail.id }}</dd>
+          <dd class="mono">{{ withdrawalNo(detail) }}</dd>
         </div>
         <div>
           <dt>商家</dt>
@@ -748,11 +870,26 @@ onMounted(() => {
           <dt>转账凭证 / 流水号</dt>
           <dd class="mono">{{ detail.reference }}</dd>
         </div>
-        <div>
-          <dt>申请时间</dt>
-          <dd>{{ formatTime(detail.created_at) }}</dd>
-        </div>
       </dl>
+
+      <!-- A2-06：三个状态时间节点，缺失显示「—」；打回的单不展示第 3 个节点。 -->
+      <h3 class="section-title">状态时间节点</h3>
+      <ul class="node-list">
+        <li v-for="node in withdrawalNodes" :key="node.code" class="node-item">
+          <div class="node-item__main">
+            <span class="node-item__label">{{ node.label }}</span>
+            <span class="mono" :class="{ 'node-time--missing': !node.time }">
+              {{ formatTime(node.time) }}
+            </span>
+            <span
+              v-if="node.tone === 'error' && !node.label.includes('打回')"
+              class="tag tag--danger"
+              >失败</span
+            >
+            <span v-if="node.note" class="cell-sub state-reason">{{ node.note }}</span>
+          </div>
+        </li>
+      </ul>
       <template v-if="detail.reason">
         <h3 class="section-title">
           {{ detail.state === 'FAILED' ? '转账失败原因' : '打回原因' }}
@@ -795,9 +932,9 @@ onMounted(() => {
             {{ formatUsd(ledgerDetail.balance_after) }}
           </dd>
         </div>
-        <div v-if="ledgerDetail.order_id">
+        <div v-if="ledgerChildOrderNo">
           <dt>关联订单</dt>
-          <dd class="mono">{{ ledgerDetail.order_id }}</dd>
+          <dd class="mono">{{ ledgerChildOrderNo }}</dd>
         </div>
         <div>
           <dt>备注</dt>
@@ -1017,5 +1154,10 @@ onMounted(() => {
   padding: 6px 10px;
   border: 1px solid #d7e0ec;
   border-radius: 3px;
+}
+
+/* A2-06：缺失的节点时间仍要占位（不隐藏、不显示 1970），弱化显示。 */
+.node-time--missing {
+  color: #a9b6c8;
 }
 </style>

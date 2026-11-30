@@ -1,13 +1,15 @@
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 
 import AppDrawer from '@/components/AppDrawer.vue'
 import AppModal from '@/components/AppModal.vue'
 import AppPager from '@/components/AppPager.vue'
 import AppPicker from '@/components/AppPicker.vue'
+import EmptyState from '@/components/EmptyState.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import { adminWrite } from '@/composables/useAdminApi'
 import { apiRequest } from '@/lib/api'
+import { formatUsd } from '@/lib/money'
 
 const state = reactive({
   q: '',
@@ -103,6 +105,13 @@ function resetFilters() {
   load(true)
 }
 
+// X2-03：无数据 / 筛选无结果 / 加载失败三态分开；加载中不显示空态。
+const emptyVariant = computed(() => {
+  if (state.error) return 'error'
+  if (state.q.trim()) return 'filtered'
+  return 'empty'
+})
+
 onMounted(load)
 </script>
 
@@ -123,7 +132,7 @@ onMounted(load)
           v-model="state.q"
           :fetcher="fetchDepositMerchantOptions"
           placeholder="选择商家（名称 / 编号搜索）"
-          :option-meta="(option) => `保证金 ¥ ${option.balance}`"
+          :option-meta="(option) => `保证金 ${formatUsd(option.balance)}`"
           @change="load(true)"
         />
         <button type="button" class="btn" @click="load(true)">查询</button>
@@ -154,9 +163,9 @@ onMounted(load)
                 <!-- 2026-11-27 全站编号改造：商家编号 JYM+10 位整号展示。 -->
                 <span class="cell-sub">{{ row.id }}</span>
               </td>
-              <td class="num">¥ {{ row.required_amount ?? '—' }}</td>
-              <td class="num">¥ {{ row.balance }}</td>
-              <td class="num">{{ row.pending_amount ? `¥ ${row.pending_amount}` : '已缴足' }}</td>
+              <td class="num">{{ formatUsd(row.required_amount) }}</td>
+              <td class="num">{{ formatUsd(row.balance) }}</td>
+              <td class="num">{{ row.pending_amount ? formatUsd(row.pending_amount) : '已缴足' }}</td>
               <td>{{ row.initial_paid ? '是' : '否' }}</td>
               <td><StatusTag :value="row.status" /></td>
               <td>
@@ -175,11 +184,17 @@ onMounted(load)
                 </div>
               </td>
             </tr>
-            <tr v-if="!state.loading && state.items.length === 0">
-              <td colspan="7" class="data-table__empty">没有启用保证金的商家。</td>
-            </tr>
             <tr v-if="state.loading">
               <td colspan="7" class="data-table__empty">加载中…</td>
+            </tr>
+            <tr v-else-if="!state.items.length">
+              <td colspan="7">
+                <EmptyState
+                  :variant="emptyVariant"
+                  :title="emptyVariant === 'error' ? state.error : '没有启用保证金的商家'"
+                  @action="emptyVariant === 'error' ? load() : resetFilters()"
+                />
+              </td>
             </tr>
           </tbody>
         </table>
@@ -203,8 +218,8 @@ onMounted(load)
     >
       <p v-if="actionError" class="notice notice--error">{{ actionError }}</p>
       <p>
-        {{ actionTarget.name }} · 当前保证金 ¥ {{ actionTarget.balance }}，应缴 ¥
-        {{ actionTarget.required_amount }}
+        {{ actionTarget.name }} · 当前保证金 {{ formatUsd(actionTarget.balance) }}，应缴
+        {{ formatUsd(actionTarget.required_amount) }}
       </p>
       <div v-if="actionKind === 'recharge'" class="field">
         <label for="deposit-amount">本次充值金额</label>
@@ -245,13 +260,13 @@ onMounted(load)
               class="num"
               :style="{ color: Number(entry.amount) < 0 ? 'var(--red)' : 'var(--green)' }"
             >
-              ¥ {{ entry.amount }}
+              {{ formatUsd(entry.amount) }}
             </td>
-            <td class="num">¥ {{ entry.balance_after }}</td>
+            <td class="num">{{ formatUsd(entry.balance_after) }}</td>
           </tr>
         </tbody>
       </table>
-      <p v-else class="empty-state">暂无保证金记录。</p>
+      <EmptyState v-else variant="empty" title="暂无保证金记录" compact />
     </AppDrawer>
   </section>
 </template>
