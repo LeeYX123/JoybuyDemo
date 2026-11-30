@@ -10064,3 +10064,5 @@ M04 徽标是否含驳回重申；S06/S07「今日」时区；C09 清空前是�
 **下一步 / 部署**：本轮**未部署**。产线补数据等用户统一部署时另行确认：先整库备份 →
 `report_gap.py`（留基线）→ `backfill_self_offers.py --apply` → `report_gap.py` 复核 gap=0 →
 按需 `rollback_self_offers.py --apply`。既有 755 条自营报价与零售价的差异需用户先拍板是否改价。
+
+**commit**：`2f5a83e`（已 push `origin/main`；本条 hash 由紧随的 HANDOFF 小提交补记，代码与本小节同在 2f5a83e）。
