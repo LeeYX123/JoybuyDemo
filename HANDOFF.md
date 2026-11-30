@@ -2,6 +2,55 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+## 0dt. 生产分类全空紧急修复：`LocalCategory.name_ja/ko/de/fr/nl` 残缺提交（2026-11-30，✅ 已修复并产线验证）
+
+> **现象**：用户报「产线的分类怎么打开全没了」。产线 `https://www.joyfumi.com/api/v1/categories` 返回 **500**，购物端分类导航/`/c/*` 全空。**如实结论：没有对产线做自测；这是本项目的残缺提交，不是部署失败。**
+>
+> **根因**
+> - 产线 HEAD 当时 = `fd060e1`（含 `4c15ee6` 文档04 购物端 13 项）。`4c15ee6` 连带把 `backend/catalog/search_views.py` 里按语言返回 `name_ja/ko/de/fr/nl` 的代码提交了，但 `backend/catalog/models.py` 的对应字段与迁移 `catalog/0023_localcategory_name_ja`、`0024_localcategory_name_de_fr_nl_ko` **当时是未提交/未跟踪状态，没进 git**。
+> - dev 库早已手动加列/跑过迁移，所以本地一切正常；产线是干净迁移链，模型没有这些字段 →
+>   `AttributeError: 'LocalCategory' object has no attribute 'name_ja'`（`search_views.py:66`，journalctl 栈已核实）。
+>
+> **修复（两个 commit，已推送）**
+> - `08a0dba`「修复生产分类 500：补提交 LocalCategory name_ja/ko/de/fr/nl 字段与迁移 0023/0024」= 3 文件 / +53 行（`models.py` 8 行 + 两个 AddField 迁移）；提交前 `git restore --staged .`，`git show --stat` 复核零误带并行文件。
+> - `62e1511`「补 catalog 迁移合并节点 0026」= `0026_merge_20261130_0024_0025.py`（同时依赖 0024 与 0025，operations 为空，无 DDL）。
+>   **为什么需要**：产线已应用 `0025_spu_admin_list_indexes`，而入库版 0025 依赖 `0022`；新 0024 链（0022→0023→0024）是另一叶 → `migrate` 报 `Conflicting migrations detected; multiple leaf nodes (0024…, 0025…)`。标准解法 = 加合并节点 0026。**没有改 0025 依赖、没有 `--fake`、没有手写 SQL。**
+>
+> **产线部署（droplet `joybuy-do`）**
+> - HEAD：`fd060e1` → `08a0dba` → **`62e1511`**（当前）。`git pull --ff-only` 两次。
+> - `showmigrations catalog`（migrate 前）：0022 `[X]`、0023 `[ ]`、0024 `[ ]`、0025 `[X]`。
+> - `manage.py migrate catalog`：`Applying catalog.0023… OK / catalog.0024… OK / catalog.0026_merge… OK`；之后全部 `[X]`。全库无其它 app 待应用迁移，只跑 catalog。
+> - `systemctl restart joybuy-api` → `active`。**未**重建 storefront、未动 nginx（本次无前端变更）。
+>
+> **产线验证（主代理独立复核 + 子代理服务器侧，均真实执行）**
+> - `https://www.joyfumi.com/api/v1/categories` → **200**，43,377 B；payload 含 `name_ja/ko/de/fr/nl` 全字段；**roots 11 / children 145**。
+> - **145 vs 193/204 不是缺失**：产线 LocalCategory 共 205 行 = **156 ACTIVE + 49 HIDDEN**（1 个隐藏一级 + 48 个隐藏二级），接口按设计只返回 ACTIVE，156 完全吻合；dev 的 204 含隐藏节点。
+> - `/c/home-living` → **200**，194,793 B，SSR 含 `<h1>Home &amp; Living</h1>` 与子类链接 `/c/bath`、`/c/bedding-textiles`、`/c/furniture`、`/c/kitchen-essentials` 等；首页 `/` 200，含 9 个 `/minihome/UK-Mini-HP-*` 频道入口。
+> - locale 头 `ja-JP` / `de-DE` / `ko-KR` 请求分类接口均 200；`journalctl -u joybuy-api --since "3 min ago"` 真实用户流量中 `/api/v1/categories` 全 200（113–261 ms），无 traceback。
+> - 裸域 `https://joyfumi.com/...` 301 → `https://www.joyfumi.com/...`（既有规范域跳转，非故障）。
+>
+> **踩坑（绝对不要再踩）**
+> - **动 `LocalCategory` 这类带语言列的模型，提交前必须 `git ls-files` 确认新迁移已入库 + `makemigrations --check` 干净**；只提交引用方（serializer）不提交字段/迁移，dev 绿、产线必炸。
+> - 生产是干净迁移链；**本地库手改过列不等于迁移已入库**。凡涉及新字段上线，先 `git show HEAD:<migration>` 核对，再部署。
+> - **工作区仍有一份未提交的 `backend/catalog/migrations/0025_spu_admin_list_indexes.py` 改动（dependencies 指向 0024，是并行 i18n 会话的旧版）——不要提交它**。入库版（HEAD）依赖 0022，配合 0026 合并节点才是产线已核实的正确形态；提交旧版会改变「已应用迁移」的依赖，制造新的历史不一致风险。
+> - 迁移双叶冲突的正确处理是**新增 merge 迁移**，不要改已应用迁移的 dependencies，也不要 `--fake`。
+
+## 0ds. 产线部署 `fd060e1`：商家端平台活动中心 hero/活动卡改设计稿图片版（2026-11-30，纯前端）
+
+> - **产线 HEAD = `fd060e1`**（`066b630 → fd060e1`；改动：`merchant-web/src/folio/{api.js,base-2.js,joyplay-mobile.css,merchant-mobile.js}` + 4 张 webp `merchant-web/public/images/merchant/activity/{hero,card-1111,card-global,card-winter}.webp` + HANDOFF）。**零迁移**（`migrate --plan` = 无计划操作）；**只重建 merchant-web**（exit 0）；未重启 joybuy-api（无后端改动）；admin-web/storefront 未重建；nginx 零改动。
+> - **部署前置清理**：服务器 `backend/var/self_operated_backfill_20261130/` 下受版本控制的产物被上一轮 apply 覆盖阻塞 pull → 已先归档到 `/srv/backups/selfop_artifacts_20261130/`，再 `git checkout` 还原入库版本后 pull。
+> - **产物核对**：`merchant-web/dist/images/merchant/activity/` 含 `hero.webp / card-1111.webp / card-global.webp / card-winter.webp`；四个 URL 均 `200 image/webp`（`https://merchant.joyfumi.com/images/merchant/activity/*.webp`）。
+> - **⚠ 路径偏差（如实记录）**：任务书写「`/campaigns`（平台活动中心，route 8）」，产线实际路由是 **`/activities`**（`boot-desktop.js` routeFromPath/canonicalPath：route 8 → `/activities`；访问 `/campaigns` 会被归一化跳回 `/dashboard`）。验证按 `/activities` 执行。
+> - **产线验证（5/5 PASS，截图 `var/campaigns_deploy_20261130/shots/`）**：
+>   1. 桌面 1440 `/activities`：hero 为图片版 —— `.activity-hero-photo` 内 `img src=/images/merchant/activity/hero.webp`（natural **1440×480**，渲染盒 1160×190），文案逐字「好商品，值得被世界看见」「精选活动资源 · 持续提升曝光 · 助力全球经营」，**无 MERCHANT GROWTH / GROW GLOBAL**，图片 HEAD 200。
+>   2. 活动卡：`.activityart-photo` 图片 **150×100**（非文字标签），当前两场活动分别用 `card-global.webp` / `card-1111.webp`（不同活动不同图）。
+>   3. 手机 390 `/mobile.html?p=/activities`：hero **保留**（`activity-hero activity-hero-photo`，img 313×104，与容器底边对齐），卡图 **110×76**，无横向溢出，hero 文案存在。
+>   4. 其它 9 页（`/dashboard /store /catalog /orders /wallet /deposit /after-sales /messages /notifications`）内容均正常渲染，桌面+手机 console error 0。
+>   5. 全站 200：www / `/api/v1/health` / merchant / m 站 / admin（混淆路径）全部 200。
+> - **验证手法**：临时 mint CHiQ staff 会话（`joybuy_staff_session`，sid 502），**用后已删除**（`deploy-verify-campaigns` 残留 0）；未写业务数据。
+> - **坑**：①活动中心真实路径是 `/activities`，不是 `/campaigns`；②手机端 folio 页面渲染较慢（需等 `img[src*="merchant/activity"]` 出现，约 6-8s），固定短等待会误判「hero 不存在」；③`.activity-hero-photo` / `.activityart-photo` 在手机端仍存在（class 未被移除），只是图片尺寸由移动 CSS 覆盖。
+
+
 ## 0ds. 商家端【平台活动中心】hero/活动卡改为设计稿图片版（2026-11-30，✅ 代码 + 针对性验证，**未部署**）
 
 > **任务**：`商家端及平台管理端文档/海外电商商家端.html` 最终版把活动中心 hero 与卡图从文字版改成图片版；
