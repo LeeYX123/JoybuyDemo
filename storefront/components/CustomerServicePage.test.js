@@ -101,38 +101,28 @@ describe('CustomerServicePage', () => {
     ])
   })
 
-  it('renders the real browse chips in real order; only the counterpart category is a link', () => {
+  it('keeps only the Returns & Refunds chip in the browse list (both pages)', () => {
     const pay = mountPage('payment-and-invoice')
     expect(pay.find('.cs-page__browse-title').text()).toBe('Browse by categories')
-    const chips = pay.findAll('.cs-page__chip')
-    expect(chips.map((chip) => chip.text())).toEqual([
-      'My Orders',
-      'Delivery & Tracking',
-      'Returns & Refunds',
-      'Pickup Service',
-      'Installation & Recycling',
-      'Promotions & Deals',
-      'Account Settings',
-    ])
-    expect(pay.findAll('a.cs-page__chip')).toHaveLength(1)
+    const payChips = pay.findAll('.cs-page__chip')
+    expect(payChips.map((chip) => chip.text())).toEqual(['Returns & Refunds'])
     expect(pay.find('a.cs-page__chip').attributes('href')).toBe('/pages/returns-and-refunds')
 
     const returns = mountPage('returns-and-refunds')
-    expect(returns.findAll('a.cs-page__chip')).toHaveLength(1)
-    expect(returns.find('a.cs-page__chip').attributes('href')).toBe('/pages/payment-and-invoice')
-    expect(returns.findAll('.cs-page__chip')[2].text()).toBe('Pickup Service')
+    const retChips = returns.findAll('.cs-page__chip')
+    expect(retChips.map((chip) => chip.text())).toEqual(['Returns & Refunds'])
+    expect(returns.find('a.cs-page__chip').attributes('href')).toBe('/pages/returns-and-refunds')
   })
 
-  it('renders the 24/7 right rail with search field and online chat button', () => {
-    const wrapper = mountPage('payment-and-invoice')
-    expect(wrapper.find('.cs-page__service-title').text()).toBe('24/7 Customer Service')
-    const input = wrapper.find('.cs-page__search-input')
-    expect(input.attributes('placeholder')).toBe('FAQs｜Search for help')
-    expect(input.attributes('aria-label')).toBe('Search for help')
-    const chat = wrapper.find('.cs-page__chat')
-    expect(chat.text()).toBe('Online chat')
-    expect(chat.find('svg').exists()).toBe(true)
-    expect(wrapper.find('.cs-page__search-btn svg').exists()).toBe(true)
+  it('hides the 24/7 right rail on both customer-service pages (文档 04 C11)', () => {
+    for (const slug of ['payment-and-invoice', 'returns-and-refunds']) {
+      const wrapper = mountPage(slug)
+      expect(wrapper.find('.cs-page__aside').exists()).toBe(false)
+      expect(wrapper.find('.cs-page__service-title').exists()).toBe(false)
+      expect(wrapper.find('.cs-page__search-input').exists()).toBe(false)
+      expect(wrapper.find('.cs-page__chat').exists()).toBe(false)
+      expect(wrapper.find('.cs-page__header').classes()).toContain('cs-page__header--solo')
+    }
   })
 
   it('shows the replaced contact email (16.5 rule: Joybuyfumi@gmail.com)', () => {
@@ -152,12 +142,9 @@ describe('CustomerServicePage', () => {
       expect(wrapper.find('.cs-page__title').text()).toBe('下单支付')
       expect(wrapper.find('.cs-page__article-text').text()).toBe('支付方式')
       expect(wrapper.find('.cs-page__browse-title').text()).toBe('类目查询')
-      expect(wrapper.findAll('.cs-page__chip')[2].text()).toBe('退货与退款')
-      expect(wrapper.find('.cs-page__service-title').text()).toBe('24/7客服')
-      expect(wrapper.find('.cs-page__search-input').attributes('placeholder')).toBe(
-        'FAQs｜查询帮助',
-      )
-      expect(wrapper.find('.cs-page__chat').text()).toBe('在线咨询')
+      expect(wrapper.findAll('.cs-page__chip')[0].text()).toBe('退货与退款')
+      expect(wrapper.find('.cs-page__aside').exists()).toBe(false)
+      expect(wrapper.find('.cs-page__service-title').exists()).toBe(false)
       expect(wrapper.find('.cs-page__contact-label').text()).toBe('服务 & 联系：')
 
       const returns = mountPage('returns-and-refunds')

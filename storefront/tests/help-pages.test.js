@@ -289,24 +289,16 @@ describe('helpPages data', () => {
     }
   })
 
-  it('carries the real browse-by-categories chips in real order', () => {
+  it('keeps only Returns & Refunds in the category browse list (both customer-service pages)', () => {
+    // 文档 04 C11/C12（2026-11-30 用户口径修正：两条都落到「退货与退款」页，
+    // 支付和发票页同款处理）：两页「类目查询」都只保留【退货与退款】。
     for (const slug of CS_SLUGS) {
       const cs = helpPageBySlug[slug].customerService
-      expect(cs.categories.map((c) => c.en)).toEqual(REAL_CS[slug].categories)
-      expect(cs.categories).toHaveLength(7)
-    }
-    // 互链 chip：支付页里的退货分类 / 退货页里的支付分类（本地互链）。
-    const payCs = helpPageBySlug['payment-and-invoice'].customerService
-    const retCs = helpPageBySlug['returns-and-refunds'].customerService
-    expect(payCs.categories.find((c) => c.slug === 'returns-and-refunds')?.en).toBe(
-      'Returns & Refunds',
-    )
-    expect(retCs.categories.find((c) => c.slug === 'payment-and-invoice')?.en).toBe(
-      'Checkout & Payments',
-    )
-    // 其余 chips 无本地目标（不产生假链接）。
-    for (const cs of [payCs, retCs]) {
+      expect(cs.categories.map((c) => c.en)).toEqual(['Returns & Refunds'])
+      expect(cs.categories[0].slug).toBe('returns-and-refunds')
       expect(cs.categories.filter((c) => c.slug)).toHaveLength(1)
+      // C11：两页都隐藏右侧 24/7 客服整块（标题 + 搜索 + 在线沟通）。
+      expect(helpPageBySlug[slug].hideServiceAside).toBe(true)
     }
   })
 
