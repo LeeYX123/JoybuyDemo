@@ -480,6 +480,14 @@ onMounted(() => {
               {{ item.label }}
             </option>
           </select>
+          <!-- 迭代04 S08：充值单号（RC…）/ 备注 / 关联订单号搜索，复用服务端 q 参数。 -->
+          <input
+            v-model="state.q"
+            type="search"
+            placeholder="按充值单号搜索"
+            title="支持充值单号（RC…）/ 备注 / 关联订单号"
+            @keyup.enter="load(true)"
+          />
         </template>
         <button type="button" class="btn" @click="load(true)">查询</button>
         <button type="button" class="btn" @click="resetFilters">重置</button>
@@ -607,7 +615,11 @@ onMounted(() => {
           </thead>
           <tbody>
             <tr v-for="row in state.items" :key="row.id">
-              <td>{{ row.id }}</td>
+              <!-- 迭代04 S08：充值流水显示充值单号（RC…），其余类型回退流水 ID。 -->
+              <td>
+                <span class="mono">{{ row.serial || row.id }}</span>
+                <span v-if="row.serial" class="cell-sub mono">流水 ID：{{ row.id }}</span>
+              </td>
               <td>{{ row.merchant.name }}</td>
               <td><StatusTag :value="row.kind" /></td>
               <td
@@ -754,7 +766,12 @@ onMounted(() => {
       <dl class="detail-grid">
         <div>
           <dt>业务单号</dt>
-          <dd class="mono">{{ ledgerDetail.id }}</dd>
+          <dd>
+            <span class="mono">{{ ledgerDetail.serial || ledgerDetail.id }}</span>
+            <span v-if="ledgerDetail.serial" class="cell-sub mono">
+              流水 ID：{{ ledgerDetail.id }}
+            </span>
+          </dd>
         </div>
         <div>
           <dt>商家</dt>

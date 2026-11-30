@@ -1148,6 +1148,9 @@ function populateGlobals() {
   // 2026-11-27 全站编号改造：静态稿里不属于本模块作用域的编号展示（base-1 店铺状态
   // 页、base-2 账号弹窗）从 dataset 读数据槽，避免再写死演示用 MER 号。
   document.documentElement.dataset.merchantId = merchant.id || ''
+  // 文档04 M06：封店判定要看真实状态（SUSPENDED），不能只看 can_operate——
+  // 保证金未缴也是 can_operate=False，提示语不同（见 merchantSuspended）。
+  document.documentElement.dataset.merchantStatus = merchant.status || ''
   shopProfile = { name: merchant.name || '商家店铺', avatar: merchant.avatar || '' } // eslint-disable-line no-undef
   walletSecurity = wallet.wallet_password_configured ? { remote: true } : null // eslint-disable-line no-undef
   passwordGuard = { // eslint-disable-line no-undef
@@ -1512,6 +1515,8 @@ function overrideActions() {
   // 4) 上架 → POST /merchant/listings（确认弹层沿用原码结构）
   const prevListProduct = listProduct // eslint-disable-line no-undef
   listProduct = function (i) { // eslint-disable-line no-undef
+    // 文档04 M06：封店只拦新增上架（含商品池 publish），提示语按文档统一。
+    if (merchantSuspended()) { toast('店铺已封店，请联系平台'); return } // eslint-disable-line no-undef
     if (listed.includes(i)) { toast('该商品已上架'); return } // eslint-disable-line no-undef
     if (!products[i]) return // eslint-disable-line no-undef
     prevListProduct(i)
@@ -1527,6 +1532,7 @@ function overrideActions() {
     else toast('该商品已在您的店铺在售') // eslint-disable-line no-undef
   }
   confirmListing = async function (i) { // eslint-disable-line no-undef
+    if (merchantSuspended()) { closeModal(); toast('店铺已封店，请联系平台'); return } // eslint-disable-line no-undef
     if (pendingListing !== i) return // eslint-disable-line no-undef
     pendingListing = null // eslint-disable-line no-undef
     const productId = state.productIds[i]
@@ -1645,6 +1651,8 @@ function overrideActions() {
 
   // 上架：确认后一次上架该商品全部在售规格（后端按 SKU 幂等，已上架的跳过）。
   window.listProductFromShop = function (productId) {
+    // 商品池整品/全部规格上架（批量上架）：封店时同样拒绝，提示语按文档。
+    if (merchantSuspended()) { toast('店铺已封店，请联系平台'); return } // eslint-disable-line no-undef
     const item = shopItemByProductId(productId)
     if (!item) { toast('商品数据缺失，无法上架'); return } // eslint-disable-line no-undef
     modal( // eslint-disable-line no-undef
@@ -1654,6 +1662,7 @@ function overrideActions() {
     )
   }
   window.confirmShopListing = async function (productId) {
+    if (merchantSuspended()) { closeModal(); toast('店铺已封店，请联系平台'); return } // eslint-disable-line no-undef
     try {
       const payload = await merchantWrite('/merchant/listings', { product_id: productId })
       closeModal() // eslint-disable-line no-undef

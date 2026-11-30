@@ -2,6 +2,35 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+## 0dv. 文档04 全量审计（38 项）+ M06/S08 缺口修复（2026-11-30 晚，✅ 已提交，**未部署**）
+
+> **背景**：用户质问「需求上好多功能还没实现，有自测吗」。两个子代理对 HEAD `f36eaa0` 逐条审计 M01–M11、S01–S14、C01–C13（共 38 项），只看代码/测试/产线证据，不信 RTM 状态列。
+>
+> **审计结论：0 项「完全未实现」**（38 项都有代码落点）；但有 1 项**与需求相反**、1 项**验收只做一半**：
+> 1. **M06（与需求相反）**：文档要求「封店后可继续发货，不能上架」，后端 `ship_merchant_order` 放行，但商家端前端把发货也拦死（`merchant-web/src/folio/base-2.js` 旧 `if(sealed){toast('店铺已封店')…}`、`base-1.js` 按钮 `disabled`、`base-3.js` `ship` 排除 `sealed`、`opsScenario!=='接单中'` 拦截）。
+> 2. **S08（半成品）**：`serial` 后端已返回、商家端已显示、管理端可搜；**管理端流水 UI 从不渲染 `serial`**（业务单号列显示流水 UUID），文档「两端显示同一单号」只做到「可搜」。
+>
+> **本次修复（已提交）**
+> - **M06（merchant-web 6 文件）**：新增 `merchantSuspended()`（读 `dataset.merchantStatus === 'SUSPENDED'`，来自 `merchant_payload.status`；无值时回退 `sealed`）；发货链路删除所有 `sealed`/`opsScenario` 店铺状态拦截（`base-1/2/3`，含手机端复用的 detailPage/confirmShip）；发货日期记录不再排除封店；`admissionCanFulfill` 只要求入驻通过；**上架/批量上架/商品池 publish 全部保留拦截**并统一提示「店铺已封店，请联系平台」（`base-3.js` 4/6/179/181/241/243-244 + `api.js` 1519/1535/1655/1665），后端 `listing_services.py:56-62` 仍抛 `MERCHANT_SUSPENDED`；店铺状态页文案改为「已封店，暂停上架商品；已上架商品与订单发货不受影响」。
+> - **S08（`admin-web/src/views/FinanceView.vue`）**：列表「业务单号」列与详情抽屉改为 `serial || id`，有 serial 时次行保留「流水 ID：<uuid>」；流水 tab 补 `q` 搜索输入（服务端 `serial/note/order` icontains 早已支持，此前 UI 不可达）。
+>
+> **验证（针对性）**
+> - `merchant-web: npm run build` → **exit 0**（134ms）；`admin-web: npm run build` → **exit 0**（481ms）；`node --check` base-1/2/3/api/locale-en 5 文件 OK；eslint 仅既有 cross-file `no-undef` 噪音，无新增类型。
+> - S08 浏览器只读实登（1440，超管账号）：流水第 1 页 3 条 RC 行显示 `RC20261129001/…28001/…05002` + 次行流水 ID，非充值 17 行仍显示 UUID；详情抽屉 `业务单号 RC20261129001`；输入 `RC20261129001` 回车命中 1 条；console error 0（截图/脚本 `var/s08_admin_serial_20261130/`）。
+> - M06 **未做点击验证**：dev 仅 3 家封店商家，唯一有 membership 的 `admin@joybuy.test` 密码未知，按「不造数、不伪造会话」纪律只做了静态 + 构建 + dev 代码下发（`base-3.js` 6 处新文案命中、`merchantSuspended` 已下发）。**下次有封店商家会话时必须补验：发货成功、上架被拦。**
+>
+> **其它审计发现（未修，待用户定优先级）**
+> - **C06**：后端空 `q` 返回空列表正确，但前端空输入直接跳 `/merchants` 全量目录（`AppHeader.vue` `searchMerchants`）。
+> - **C13**：功能验收通过（12 例单测），但「与 S11 共用同一归一化/排序函数」未做到——`catalog/search_normalize.py` 与 `merchant_ops/search_utils.py` 是两份实现。
+> - **S12**：不是「四处读同一字段」，而是商家侧 `merchant_category` 派生 + 商城侧 `local_category` 两套，靠重算+巡检保持一致。
+> - **C04**：购物端无红底 J 是用户 2026-11-30 明确指令，非漏做。
+> - **S13**：部署回归判 FAIL，但文档允许操作列固定宽度，按文档应为 PASS，回归脚本判据过严。
+> - **M06 剩余**：商品池 publish 对封店商家是过滤/跳过，单商家时报 `PRODUCT_OFFER_MISSING` 而非封店文案；**M02** 超额商品整单 400（文档要求行内提示不拦整单）；**M11** 模型默认 `is_whitelisted=True`，`views_switch_mall.py:54` 自动建买家未显式 False（旁路）。
+> - **测试现状**：M 组有 71 例后端单测；商家端 `merchant-web` **零自动化测试**；C 组有 search relevance 12 例等，但 C 组从未进入产线回归清单。
+> - **已修附带**：C09 客服测试 HEAD 未同步（仍断言旧会话列表 + Black Friday）→ `827acd3` 补提交，`tests/supportChatLauncher.test.js` 8/8 通过。
+>
+> **未部署**：`fdf33be`（退货页 C11/C12）、`827acd3`（测试）、本次 M06/S08 均未上产线；产线仍是 `62e1511` + storefront 14:27 构建。
+
 ## 0du. 文档04 C11/C12 取证 + 口径修正到「退货与退款」页（2026-11-30，✅ 已提交 `fdf33be`，**未部署**）
 
 > **背景**：用户反馈 C11/C12「没做」，但 curl SSR 已显示干净。本任务用 Playwright 取真值（只读，无代码/无提交/无部署）。

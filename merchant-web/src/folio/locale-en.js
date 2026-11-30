@@ -258,7 +258,7 @@ export const PHRASES = {
   确认发货: 'Confirm shipment',
   该订单已发货: 'Order already shipped',
   '该订单已发货，请勿重复提交': 'Order already shipped. Do not submit again.',  已完成发货: 'Shipped',
-  '店铺已封店，请联系客服': 'Shop is suspended. Contact support.',  钱包余额不足: 'Insufficient balance',
+  '店铺已封店，请联系客服': 'Shop is suspended. Contact support.',  '店铺已封店，请联系平台': 'Shop is suspended. Contact the platform.',  钱包余额不足: 'Insufficient balance',
   '请联系客服充值，平台确认入账后继续发货。':
     'Contact support to top up. Shipping resumes after the top-up is confirmed.',
   确认扣款并发货: 'Deduct and ship',

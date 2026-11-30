@@ -1,9 +1,9 @@
 // Wallet security, store identity and dedicated platform support.
 let pendingListing=null;
 // productThumb(p) 定义在 base-2（店铺管理/上架中心先于 base-3 渲染，不能放这里）。
-listProduct=function(i){if(listed.includes(i)){toast('该商品已上架');return}let p=products[i];if(!p)return;pendingListing=i;document.getElementById('overlay').innerHTML=`<div class="modalback" onclick="if(event.target===this)cancelListing()"><div class="modal" role="dialog" aria-modal="true" aria-label="确认上架商品"><h2>确认上架商品</h2><div class="review-product"><div class="review-product-art">${productThumb(p)}</div><div><h3>${esc(p[0])}</h3><p class="small">${esc(p[1])}</p></div></div><div class="info"><div><label>成本价</label><b>${money(p[3])}</b></div><div><label>零售价</label><b class="red">${money(p[2])}</b></div></div><div class="rule">确认将该商品上架至您的店铺？上架后可在「店铺管理」中查看。</div><div class="actions">${action('取消','cancelListing()')}${action('确认上架',`confirmListing(${i})`,true)}</div></div></div>`};
+listProduct=function(i){if(merchantSuspended()){toast('店铺已封店，请联系平台');return}if(listed.includes(i)){toast('该商品已上架');return}let p=products[i];if(!p)return;pendingListing=i;document.getElementById('overlay').innerHTML=`<div class="modalback" onclick="if(event.target===this)cancelListing()"><div class="modal" role="dialog" aria-modal="true" aria-label="确认上架商品"><h2>确认上架商品</h2><div class="review-product"><div class="review-product-art">${productThumb(p)}</div><div><h3>${esc(p[0])}</h3><p class="small">${esc(p[1])}</p></div></div><div class="info"><div><label>成本价</label><b>${money(p[3])}</b></div><div><label>零售价</label><b class="red">${money(p[2])}</b></div></div><div class="rule">确认将该商品上架至您的店铺？上架后可在「店铺管理」中查看。</div><div class="actions">${action('取消','cancelListing()')}${action('确认上架',`confirmListing(${i})`,true)}</div></div></div>`};
 function cancelListing(){pendingListing=null;closeModal()}
-function confirmListing(i){if(pendingListing!==i)return;pendingListing=null;if(!listed.includes(i)){listed.push(i);persistV2()}closeModal();render();toast('商品已上架至您的店铺')}
+function confirmListing(i){if(merchantSuspended()){toast('店铺已封店，请联系平台');return}if(pendingListing!==i)return;pendingListing=null;if(!listed.includes(i)){listed.push(i);persistV2()}closeModal();render();toast('商品已上架至您的店铺')}
 let walletSecurity=JSON.parse(localStorage.getItem('walletSecurityV1')||'null');
 let shopProfile=JSON.parse(localStorage.getItem('shopProfileV1')||'null')||{name:'林先生的全球好物店',avatar:''};
 // 商家编号数据槽：真实值由 api.js 用后端 merchant.id（JYM+10 位）回填；
@@ -132,7 +132,8 @@ dashboard=function(){return beforeFollowerDashboard().replace(/<div class="card 
 walletV2=function(){return beforeProfitWallet().replace(/<div class="card stat"><label>今日发货扣款<\/label>[\s\S]*?<\/div>/,stat('今日新增收益',money(todayProfit())))};
 pages[0]=dashboard;pages[5]=walletV2;
 const beforeDatedShip=ship;
-ship=function(i){let o=orders[i];if(unshipped(o)&&!sent.includes(o[0])&&!sealed){shipmentDates[o[0]]=businessDay();localStorage.setItem('shipmentDatesV1',JSON.stringify(shipmentDates))}beforeDatedShip(i)};
+// 文档04 M06：封店商家照常发货，发货日期必须照常记录（不再排除 sealed）。
+ship=function(i){let o=orders[i];if(unshipped(o)&&!sent.includes(o[0])){shipmentDates[o[0]]=businessDay();localStorage.setItem('shipmentDatesV1',JSON.stringify(shipmentDates))}beforeDatedShip(i)};
 function isPlatformAdmin(){return typeof location!=='undefined'&&location.hash==='#platform-admin'}
 function renderFollowerAdmin(){if(!isPlatformAdmin())return;let f=normalizeFollowers(),panel=document.getElementById('platformAdminPanel');if(!panel){panel=document.createElement('div');panel.id='platformAdminPanel';document.body.appendChild(panel)}document.body.classList.add('platform-admin-mode');panel.innerHTML=`<div class="admin-top"><b>寰球优选 · 平台运营设置</b><a href="#">返回商家后台</a></div><main class="admin-content"><div class="heading"><h1>关注数量管理</h1><span class="tag gray">本地演示</span></div><section class="card"><h2>${esc(shopProfile.name)}</h2><p class="small">店铺 ID：${immutableShopId}</p><div class="stats" style="grid-template-columns:1fr 1fr;margin-top:24px">${stat('总关注',f.total.toLocaleString())}${stat('当日新增展示','+'+f.delta.toLocaleString())}</div><form onsubmit="event.preventDefault();addFollowers()" id="followerAdminForm"><label class="field-label" for="followerIncrement">新增关注数量</label><input id="followerIncrement" type="number" min="1" step="1" placeholder="输入新增数量" required${inputGuard()}><p id="followerAdminError" class="red small" role="alert"></p><div style="margin-top:20px"><button class="primary" type="submit">确认新增</button></div></form></section></main>`}
 function addFollowers(){let n=Number(document.getElementById('followerIncrement').value),f=normalizeFollowers();if(!Number.isSafeInteger(n)||n<=0||!Number.isSafeInteger(f.total+n)){document.getElementById('followerAdminError').textContent='请输入有效的正整数';return}followerState={total:f.total+n,delta:f.delta+n,day:businessDay()};localStorage.setItem('followerStateV1',JSON.stringify(followerState));render();toast('关注数量已更新')}
@@ -171,12 +172,13 @@ orderPage=function(){let rows=orders.slice();return head('订单管理','')+`<se
 function exportOrders(){downloadCsv('订单查询记录',['订单号','商品','数量','下单时间','金额','成本','状态'],selectedOrders().map(o=>[o[0],products[o[1]][0],qty(o),'2026-10-31 '+o[2],totalPrice(o),totalCost(o),orderGroup(o)]))}
 function auditShipping(order,result,amount,detail){shippingAudit.unshift({time:opsNow(),order,result,amount,detail});opsSave('shippingAuditV2',shippingAudit)}
 const opsConfirmShip=confirmShip,opsShip=ship;
-confirmShip=function(){let o=orders[selected];if(opsScenario!=='接单中'){auditShipping(o[0],'店铺受限',0,opsScenario+'，未提交');toast('当前店铺状态暂不支持发货，请联系客服');return}opsConfirmShip()};
-ship=function(i){let o=orders[i];if(opsScenario!=='接单中'){toast('店铺受限，发货未提交');return}if(!unshipped(o)||sent.includes(o[0])){toast('该订单已发货，请勿重复提交');return}if(balance<totalCost(o)){auditShipping(o[0],'余额不足',0,'确认前余额变化，未扣款');toast('钱包余额不足，请充值后重试');return}let before=balance;opsShip(i);if(sent.includes(o[0])){auditShipping(o[0],'发货成功',balance-before,'流水 SH'+o[0]+' · 物流 LG'+o[0]);render()}};
+// 文档04 M06：封店不影响发货，发货链路上不再按 opsScenario（店铺状态）拦截；只保留余额等业务校验。
+confirmShip=function(){opsConfirmShip()};
+ship=function(i){let o=orders[i];if(!unshipped(o)||sent.includes(o[0])){toast('该订单已发货，请勿重复提交');return}if(balance<totalCost(o)){auditShipping(o[0],'余额不足',0,'确认前余额变化，未扣款');toast('钱包余额不足，请充值后重试');return}let before=balance;opsShip(i);if(sent.includes(o[0])){auditShipping(o[0],'发货成功',balance-before,'流水 SH'+o[0]+' · 物流 LG'+o[0]);render()}};
 const opsListProduct=listProduct;
-listProduct=function(i){if(opsScenario!=='接单中'){toast('当前店铺状态暂不支持上架');return}opsListProduct(i)};
+listProduct=function(i){if(opsScenario!=='接单中'){toast('店铺已封店，请联系平台');return}opsListProduct(i)};
 const opsConfirmListing=confirmListing;
-confirmListing=function(i){if(opsScenario!=='接单中'){toast('店铺状态已变更，暂不支持上架');return}opsConfirmListing(i)};
+confirmListing=function(i){if(opsScenario!=='接单中'){toast('店铺已封店，请联系平台');return}opsConfirmListing(i)};
 function setOpsScenario(s){opsScenario=s;sealed=s!=='接单中';render()}
 const beforeStoreOps=catalogue;
 catalogue=function(own){return beforeStoreOps(own)};
@@ -232,11 +234,14 @@ render();
 let admissionPolicy=null;
 function importAdmissionPolicy(){if(typeof location==='undefined'||!location.hash.startsWith('#admission='))return false;try{let p=JSON.parse(decodeURIComponent(location.hash.slice(11)));if(!p||!/^(?:MER\d+|JYM[A-Z0-9]{10})$/i.test(p.id)||typeof p.approved!=='boolean'||typeof p.depositEnabled!=='boolean'||!Number.isFinite(p.required)||p.required<0||!Number.isFinite(p.balance)||!Number.isFinite(p.wallet)||p.wallet<0||typeof p.name!=='string')return false;if(p.status==='解封审核中')p.status='已封店';admissionPolicy=p;immutableShopId=p.id;shopProfile={name:p.name,avatar:''};balance=p.wallet;enabled=p.approved&&p.depositEnabled;opsScenario=['待缴保证金'].includes(p.status)?'接单中':p.status;sealed=['已封店','解封审核中'].includes(p.status);return true}catch(e){return false}}
 function admissionOpen(){return !admissionPolicy||(admissionPolicy.approved&&admissionPolicy.status==='接单中'&&(!admissionPolicy.depositEnabled||(admissionPolicy.initialDepositPaid?true:admissionPolicy.balance>=admissionPolicy.required)))}
-function admissionCanFulfill(){return !admissionPolicy||(admissionPolicy.approved&&!['已封店','解封审核中'].includes(admissionPolicy.status))}
+// 文档04 M06：封店（已封店/解封审核中）可继续发货，因此发货只要求入驻通过。
+function admissionCanFulfill(){return !admissionPolicy||admissionPolicy.approved}
 function admissionBlock(){modal('店铺尚未满足经营条件',`<div class="info"><div><label>店铺状态</label>${esc(admissionPolicy?.status||opsScenario)}</div><div><label>待缴保证金</label>${money(admissionPolicy?.depositEnabled?Math.max(0,admissionPolicy.required-admissionPolicy.balance):0)}</div></div>`,action('联系客服','support()',true))}
+// 封店状态下的上架拦截用文档口径提示「店铺已封店，请联系平台」；其它未满足条件仍走原弹框。
+function admissionListingBlock(){if(merchantSuspended()){toast('店铺已封店，请联系平台');return}admissionBlock()}
 const admissionList=listProduct,admissionConfirmListing=confirmListing,admissionShip=ship,admissionConfirmShip=confirmShip,admissionGo=go,admissionRender=render;
-listProduct=function(i){if(!admissionOpen()){admissionBlock();return}admissionList(i)};
-confirmListing=function(i){if(!admissionOpen()){admissionBlock();return}admissionConfirmListing(i)};
+listProduct=function(i){if(!admissionOpen()){admissionListingBlock();return}admissionList(i)};
+confirmListing=function(i){if(!admissionOpen()){admissionListingBlock();return}admissionConfirmListing(i)};
 ship=function(i){if(!admissionCanFulfill()){admissionBlock();return}admissionShip(i)};
 confirmShip=function(){if(!admissionCanFulfill()){admissionBlock();return}admissionConfirmShip()};
 go=function(i){if(admissionPolicy&&i===6&&(!admissionPolicy.approved||!admissionPolicy.depositEnabled)){toast('该店铺未启用保证金');return}admissionGo(i)};
@@ -353,7 +358,7 @@ detailPage=function(){
   const identity=`<section class="card web-order-item"><h2>订单与商品信息</h2><div class="detail-product"><div>${art(p[4])}</div><section><h3>${esc(p[0])}</h3><p class="small">${esc(p[1])} · 标准款</p><p class="small">商品数量 × ${qty(o)}</p></section></div><dl><div><dt>订单编号</dt><dd>${esc(o[0])}</dd></div><div><dt>下单时间</dt><dd>${esc(date)}</dd></div><div><dt>支付方式</dt><dd>${esc(merchantOrderPaymentLabel(o))}</dd></div><div><dt>收货人</dt><dd>${esc(o.orderMeta?.recipient||'未提供')}</dd></div><div><dt>收件地区</dt><dd>${esc(o.orderMeta?.region||'未提供')}</dd></div><div><dt>商品成本价</dt><dd>${money(unitCost)}</dd></div></dl></section>`;
   const amounts=`<section class="card web-order-amounts"><h2>订单金额</h2><dl><div><dt>订单金额</dt><dd>${money(totalPrice(o))}</dd></div><div><dt>发货成本（合计）</dt><dd>${money(totalCost(o))}</dd></div><div class="net"><dt>${confirmed?'订单收益':'预计订单收益'}</dt><dd>${money(totalPrice(o)-totalCost(o))}</dd></div></dl></section>`;
   return head('订单详情','',action('返回订单列表','go(3)'))
-    +`<section class="card web-order-summary"><div><span class="small">订单状态</span><p>${tag(status(o))}</p></div><div><span class="small">订单金额</span><strong>${money(totalPrice(o))}</strong></div>${can?action('发货','confirmShip()',true,sealed):''}</section>`
+    +`<section class="card web-order-summary"><div><span class="small">订单状态</span><p>${tag(status(o))}</p></div><div><span class="small">订单金额</span><strong>${money(totalPrice(o))}</strong></div>${can?action('发货','confirmShip()',true):''}</section>`
     +`<div class="web-order-layout"><div class="web-order-main">${identity}${merchantProgressCard(o)}</div>${amounts}</div>`
 };pages[4]=detailPage;
 const renderBeforeConfirmedOrders=render;render=function(){syncConfirmedOrders();renderBeforeConfirmedOrders()};if(typeof window.addEventListener==='function')window.addEventListener('storage',e=>{if(e.key==='merchantOrderSyncV2')render()});syncConfirmedOrders();render();
