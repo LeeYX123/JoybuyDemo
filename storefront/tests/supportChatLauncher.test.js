@@ -99,8 +99,9 @@ async function openPanel(wrapper) {
   await flushPromises()
 }
 
-async function openConversation(wrapper) {
-  await wrapper.get('[data-testid="support-chat-list-item"]').trigger('click')
+// 文档 04 C09：点【客服】直接进入对话，没有会话列表首屏；openPanel 之后
+// 已经在对话视图里，这里只等异步渲染落定（不能重复点 launcher，会关掉面板）。
+async function openConversation() {
   await flushPromises()
 }
 
@@ -123,18 +124,19 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-describe('SupportChatLauncher 会话列表', () => {
-  it('opens on the conversation list with the service card, time and unread badge', async () => {
+describe('SupportChatLauncher 直达对话', () => {
+  it('opens straight into the conversation without the list screen', async () => {
     installFetch({ messages: [] })
     wrapper = mountLauncher()
     await openPanel(wrapper)
 
     expect(wrapper.find('[data-testid="support-chat-panel"]').exists()).toBe(true)
-    const item = wrapper.get('[data-testid="support-chat-list-item"]')
-    expect(item.text()).toContain('Customer Service')
-    expect(item.text()).toContain('7*24 online support.')
-    expect(item.find('.support-chat__item-time').text()).not.toBe('')
-    expect(item.find('.support-chat__unread').text()).toBe('2')
+    // C09：会话列表相关节点全部移除。
+    expect(wrapper.find('[data-testid="support-chat-list-item"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="support-chat-list"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="support-chat-back"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="support-chat-conversation"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="support-chat-welcome"]').exists()).toBe(true)
 
     // 头部：清除 / 客服标题 / 关闭。
     expect(wrapper.get('[data-testid="support-chat-clear"]').exists()).toBe(true)
@@ -142,7 +144,7 @@ describe('SupportChatLauncher 会话列表', () => {
     expect(wrapper.get('[data-testid="support-chat-close"]').exists()).toBe(true)
   })
 
-  it('shows the conversation first screen after tapping the card', async () => {
+  it('shows the conversation first screen right after opening', async () => {
     installFetch({ messages: [] })
     wrapper = mountLauncher()
     await openPanel(wrapper)
@@ -150,7 +152,9 @@ describe('SupportChatLauncher 会话列表', () => {
 
     const welcome = wrapper.get('[data-testid="support-chat-welcome"]')
     expect(welcome.find('.support-chat__welcome-avatar').exists()).toBe(true)
-    expect(welcome.text()).toContain('Black Friday has started')
+    // C10：默认语去掉黑五前缀。
+    expect(welcome.text()).toContain('Welcome to Joybuy')
+    expect(welcome.text()).not.toContain('Black Friday')
 
     const faqs = wrapper.findAll('[data-testid="support-chat-faq"]')
     expect(faqs).toHaveLength(3)
@@ -225,10 +229,10 @@ describe('SupportChatLauncher 清除', () => {
     // 清空后重新回到首屏（欢迎语 + FAQ）。
     expect(wrapper.findAll('[data-testid="support-chat-faq"]')).toHaveLength(3)
 
-    // 返回列表再进入 → 后端历史重新拉回来（Q4：不删库）。
-    await wrapper.get('[data-testid="support-chat-back"]').trigger('click')
+    // 关闭后重新打开 → 后端历史重新拉回来（Q4：不删库）。
+    await wrapper.get('[data-testid="support-chat-close"]').trigger('click')
     await flushPromises()
-    await openConversation(wrapper)
+    await openPanel(wrapper)
     expect(bubbleTexts(wrapper)).toEqual(['Welcome to Joybuy support'])
   })
 
@@ -300,7 +304,7 @@ describe('SupportChatLauncher 发送订单', () => {
 })
 
 describe('SupportChatLauncher 轮询', () => {
-  it('polls every 5s in the conversation and stops when going back to the list', async () => {
+  it('polls every 5s in the conversation and stops when the panel closes', async () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
     const state = installFetch({
       messages: [
@@ -324,11 +328,11 @@ describe('SupportChatLauncher 轮询', () => {
     // 有已确认消息时轮询带增量游标 after。
     expect(state.gets.at(-1)).toContain('after=')
 
-    await wrapper.get('[data-testid="support-chat-back"]').trigger('click')
+    await wrapper.get('[data-testid="support-chat-close"]').trigger('click')
     await flushPromises()
-    const afterBack = state.gets.length
+    const afterClose = state.gets.length
     await vi.advanceTimersByTimeAsync(10000)
     await flushPromises()
-    expect(state.gets.length).toBe(afterBack)
+    expect(state.gets.length).toBe(afterClose)
   })
 })
