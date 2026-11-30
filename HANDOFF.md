@@ -10753,6 +10753,29 @@ print('TOKEN='+t)"
    弹窗核验脚本：`verify_modal.mjs`（先 ORM 造 1 条提现，验完删）。
 2. 改词表后**必须跑 `check_patterns.mjs`**，否则报告会把 `第1周`、`近 累计 笔` 这类变量片段当缺译。
 
+**2026-12-01 03:20（用户 5 条实机反馈；2 条是引擎缺陷）**
+
+| # | 根因 | 改动 | 复验证据 |
+|---|------|------|----------|
+| 1 占位符中文 | 词表缺 `请输入当前钱包密码` | 补词条 | 动态插入同 placeholder → `Enter your current PIN` |
+| 2 切页闪中文 | **`i18n.js` 30ms 防抖**，首帧已画中文 | 去掉 setTimeout，MutationObserver 内同步 localize；顺带删 `timer` 死代码 | 点击后立即采样，无 UI 中文 |
+| 3 活动弹窗「限时活动」 | 实际文本 `限时活动 · 日期区间` | 新增正则 `^限时活动 · (.+)$` | `Limited-time · 2026.11.21 — …` |
+| 4 详情标题「商品详情」 | 实际文本 `商品详情 · <商品名>` | 新增正则 `^商品详情 · (.+)$`、`^活动精选 · (.+)$` | `Product details · …` |
+| 5 **英文态切品类无效** | `<option>` 无 value 属性，翻译文本把 value 也改了 → 过滤拿英文比中文，恒失败 | 引擎改文本前 `setAttribute('value', 中文原文)` | 商品数 **8 → 2**（修复前 8 → 8） |
+
+**教训（重要）**
+1. 组合文案一律走正则，单词条命中不了（已 6 条）。
+2. **翻译表单控件的文本会改 value**：`<option>` 必须钉 value，后续 `<button value>` 同理。
+3. "闪一下"是翻译时机问题，任何异步/防抖都会露中文，必须同步。
+4. 验证脚本：`probe_issues.mjs`（品类/详情/活动/钱包）、`check_flash.mjs`（闪烁）、`check_placeholder.mjs`（属性）。
+
+**2026-12-01 03:35（第五轮：3 条组合文案）**
+- 补词：`确认发货后，您可以在此查看物流进度。` → `Once the order is shipped, you can track its progress here.`
+- 新增正则：`^(.+?)[，,]\s*原因[:：]\s*(.+)$`（转账失败，原因：…）、`^打回原因[:：]`、`^原因[:：]`、`^常驻活动 · (.+)$`
+- 实机复验：活动弹窗 `Ongoing campaign · Always active` ✅；转账失败 `Transfer failed. Reason: …` ✅（原因文本是数据，保留）
+- ⚠️ **第 1 条未复现**：该句全仓只在 `base-3.js`，当前测试商家（Merchant 800）订单详情的 DOM 里既无中文也无英文 → 线上 `api.js` 版详情不渲染这句。
+  已补词条并单测通过；若用户仍见，先怀疑浏览器缓存旧 bundle 或特定订单状态，要订单号再查。
+
 ## 迭代需求文档05 全量落地（2026-12-01，✅ 52/52 实现，未部署）
 
 **任务**：用户要求按《功能需求迭代文档05.md》开发，并指定「用子 agent 开发，主会话只做验证与汇总」。
@@ -10826,3 +10849,61 @@ print('TOKEN='+t)"
 8. 工作区里 `storefront/content/help/*` 等文件带有**上一轮未提交改动**，本次一并提交（C2-04 正好改的就是这些文件）。
 
 **下一步**：未部署。部署顺序建议：整库备份 → 迁移（media → merchants → merchant_ops → notifications）→ 三端构建发布 → 生产 smoke（游客客服发图、发货余额不足提示、节点时间倒挂拒绝、提现合并行、子单号展示）。
+
+## 缺陷修复批：用户实测 8 条（2026-12-01 04:0x，✅ 8/8 修复，未部署）
+
+**来源**：用户在文档05 交付后实测反馈商家端 7 条 + 购物端 1 条。分三路并行修，主会话做根因复核与集成验证。
+
+### 逐条根因与修法
+
+**商家端**
+
+1. **资金明细状态列下方多一行「提现申请 8D772880 占用余额」**
+   - 根因：`api.js::entryRowsOf()` 把 `e.note` 当失败原因渲染；note 是后端 `services.py:177` 写的内部备注，`8D772880` 是提现单 UUID 前 8 位。
+   - 修法：状态列只显示状态；仅「打回/拒绝/失败」显示原因，取值 `reason → review_reason → 按 withdrawal_no 回查提现单`，**不读 note**。后端 `views_merchant_wallet._ledger_payload` 同步新增 `reason` 字段（提现行取 `MerchantWithdrawal.reason`，非提现行空串），测试 `test_wallet_ledger_reason` 4 例。
+2. **展开明细无颜色、退回行无原因**
+   - 修法：明细行改 4 列 grid（类型/金额/时间/原因）；扣款 `.red`、退回 `.green`；退回行时间右侧显示原因；≤780px 原因独占整行。
+3. **订单详情商品信息丢失（P0）**
+   - 根因：`orderDetailHtml()` 只读列表行 `meta.items`；切筛选后 `loadOrdersPage()` 重建 `orders`，`orderMeta` 变空，而 `state.orderDetails[id]` 里其实有完整明细，渲染时没用。
+   - 修法：渲染改 `detail` 的 `orderItemsOf(detail)` 优先、`meta.items` 兜底；`rebuildProducts()` 对已缓存详情重新 `applyOrderDetail` 回填（顺带修好收货人/地址一起消失）。
+4. **售后中心三 tab 无空态**
+   - 修法：新增 `afterSalesPageDoc05()` 接管 `pages[7]`，三 tab 各自空态文案 + 筛选空态（带【清除筛选】）+ 失败态（【重新加载】），保留【处理售后】原动作。
+5. **商家发「图+文」，Crisp 只收到文字**
+   - 根因：`crisp_mirror.build_message_payload()` 恒 `type:"text"`，图片完全没进 payload。
+   - 修法：一条消息拆成 1 条 text + N 条 `type:"file"`（Crisp 官方字段 `content{name,url,type}`，来源 docs.crisp.chat Rest API "Send A Message In Conversation"）；图片 fingerprint=`<id>:img:<i>`，复用 `CrispMirrorLog` 幂等；公网 URL 不可得时降级为「[图片] <地址>」文本 + warning，不静默丢。
+6. **Crisp 回复后商家端无未读红标**
+   - 根因：①`_store_merchant_chat_reply` 只加 `buyer_unread`；②平台会话只在详情 GET 里拉 Crisp，而详情 GET 紧接着把 `merchant_last_read_at` 置 now → 永远算已读。
+   - 修法：回复同时 `merchant_unread+1`；会话列表 GET 先 `pull_conversation`（5s 节流/2s 预算/失败静默）；`merchant_last_read_at` 为空时以会话创建时间兜底，避免历史全算未读。
+7. **Crisp 回复带图，商家看不到**
+   - 根因：`crisp_inbound._message_body()` 只取文本（file 消息 content 是对象，会被 `str()` 成 repr），`if not body: continue` 把纯图消息整条丢弃。
+   - 修法：识别 `type ∈ {text,file,animation}`，`content` 为对象时取 `url`，纯图也入库；三端模型（`SupportMessage.images` / `MerchantChatMessage.image_urls` / `SupportChatMessage.image_urls`）都落库，读接口回 `images`/`image_urls`；Crisp CDN 外链直接存。
+
+**购物端**
+
+8. **商家商品切规格后加购变成【Joybuy自营】**
+   - 根因：该商品 `variant_family` 有 3 个成员，用户点的是**族轴跨 SPU**；两个兄弟 SPU **没有该商家报价**，旧 `siblingTarget` 直接丢 offer 且不留商家上下文 → 目标页被后端锁自营；`resolveActiveOffer` 还可能静默用 `sku.offer` 兜底。
+   - 修法：新增 `?merchant=<JYM…>` 商家上下文（后端 `detail_views` 支持，`offer` 优先、`merchant` 次之、都没有才保持原行为），`siblingTarget` / `selectVariant` / `goToFamilyMember` / 店铺页卡片链接全部带上；`resolveContextOffer` 有上下文只认该商家**绝不回落**；该商家无此规格 → 页面「{商家} 暂无此规格」+【查看自营报价】（显式点击才回落）、加购/直购 disabled + 归属守卫；后端返回 `merchant_unavailable` / `merchant_unavailable_skus` / `requested_merchant_public_id`。
+
+### 验证（主会话实跑）
+
+- 后端：`manage.py check` 0 issues、`migrate` 无待应用；`test_crisp_images_unread`(30) + `test_product_detail_api`(24) + `test_wallet_ledger_reason`(4) + `test_doc05_finance_suspend`(28) → **63 例 OK（分批跑）**；ruff 0 新增告警。
+- 接口实测：`?merchant=JYM2XG3RN5AO0` 对原 SPU 三 SKU 均解析到 merchant-3；对兄弟 SPU 三 SKU `merchant_unavailable=true` + `requested_merchant_public_id` 正确；游客客服仍 200/201。
+- 加购归属端到端：`POST /cart/items {offer_public_id:f64a0cfe}` → `GET /cart` `merchant_name=电子星星`（对照自营 offer → Joybuy）；测试条目已删净。
+- 页面：兄弟 SPU 带 `?merchant=` 的 SSR 出现 `data-testid="pdp-merchant-unavailable"`、提示「电子星星 does not offer the selected option.」、加购/直购 disabled；原商品页仍 $169.00 正常。
+- 商家端：Playwright 桌面 1440 + 手机 390 共 **37 条断言 PASS**，console/pageerror 0；`vite build` exit 0；eslint 0 error（493 条既有 warning）。
+
+### 坑 / 注意
+
+1. **匿名访客点【加入购物车】会先被购买白名单门禁拦住**（不发 POST）。复现「加购归属错」必须用已登录/已加白的买家账号；用 API 直接 POST 加购可绕开 UI 门禁做归属验证。
+2. **Crisp 图片真实投递只能在生产验证**：dev 的 `/media/...` 是 localhost，Crisp 服务器抓不到 → 只能验证降级分支。生产若媒体走 S3/CDN 域名，需设 `CRISP_MEDIA_PUBLIC_BASE_URL`（默认 `https://www.joyfumi.com`）。
+3. 商家未读红标**最坏滞后 5–10s**（列表 GET 顺带拉 Crisp，5s 节流），不是推送。
+4. 页面有**两个都叫 Colour 的轴**（族轴 + 规格轴），用户说的“切规格”实为族轴跨 SPU——排查类似问题时先看 `variant_family.members` 与目标 SPU 的 offers。
+
+### commit
+
+- `520d2c7` 详情接口 `?merchant=`
+- `af26be5` Crisp 图文双向 + 未读红标
+- `9ef6919` 资金流水 `reason`
+- `d0f4093` 购物端商家上下文
+- `6b1d721` 商家端 5 项 UI/交互
+（本条 HANDOFF 与上述提交同批；`locale-en.js` / `i18n.js` 含并行会话「文档06 词条」内容一并提交。）
