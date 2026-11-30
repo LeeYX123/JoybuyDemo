@@ -2,6 +2,87 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+## 0dy. 文档05 用例生成 Phase 4 批次 1：商家端 S2-01~S2-18 + 三端统一 X2-01~X2-06（2026-12-01，**只产出用例 JSON，零源码变更**）
+
+- **任务**：按 `test_strategy.md` 标准档，为本批 25 个需求（S2 全 18 条 + A2-07 索引条 + X2 全 6 条）生成结构化用例 JSON 片段，**只写一个文件**，不写 Markdown/Excel、不改源码、不写 `cases/data/cases.json`（由主代理合并）。
+- **输入（均已完整读完，非只读开头）**：`var/tc-doc05/source/requirements.md`（1615 行，分两次 Read 读完 1–1098 / 1099–1615）、`var/tc-doc05/analysis/test_analysis.md`（701 行）、`var/tc-doc05/analysis/test_strategy.md`、skill 的 `templates/case_schema.json` 与 `scripts/validate_cases.py`。
+- **产出**：`var/tc-doc05/cases/data/part_seller.json`（UTF-8 无 BOM，合法 JSON，metadata.total_count=102 与实际数组长度一致）。`var/` 被 `.gitignore` 忽略，**不入库**。
+- **条数与配额**（逐条对齐，两处 +1 在 ±1 容许内，其余精确）
+  | 需求 | 条数 | 前缀 | 需求 | 条数 | 前缀 |
+  |---|---|---|---|---|---|
+  | S2-01 | 9 | SHIP | S2-11 | 2 | DEPO |
+  | S2-02 | **5**（配额 4，+1 补「后端独立拒绝」api 用例） | SHIP | S2-12 | 8 | CHAT |
+  | S2-03 | 4 | ORDD | S2-13 | 4 | VIEW |
+  | S2-04 | 3 | ORDD | S2-14 | 2 | UI |
+  | S2-05 | 8 | WAL | S2-15 | 3 | UI |
+  | S2-06 | 6 | WAL | S2-16 | 4 | CAMP |
+  | S2-07 | 2 | WAL | S2-17 | 4 | PROF |
+  | S2-08 | 2 | DASH | S2-18 | 6 | PROF |
+  | S2-09 | 3 | NOTI | A2-07 | 1 | PROF |
+  | S2-10 | 2 | NOTI | X2-01~06 | 6/3/2/3/**6**（配额 5，+1 拆出「存储配置陷阱」）/4 | OID/IVIEW/EMPTY/UPC/STOR/UCHAT |
+  合计 **102**（配额表逐行相加实为 100，原任务描述写「≈104」；本批按表格逐条对齐后为 102）。
+- **前缀分布**：SHIP 14、ORDD 7、WAL 16、DASH 2、NOTI 5、DEPO 2、CHAT 8、VIEW 4、UI 5、CAMP 4、PROF 11、OID 6、IVIEW 3、EMPTY 2、UPC 3、STOR 6、UCHAT 4。**优先级** P0 9 / P1 56 / P2 37。**类型** functional 90 / api 12。
+- **接口层用例（type=api）12 条**：SHIP-005（校验顺序 状态>封店>余额）、SHIP-007（幂等键 `ship:<子单号>`）、SHIP-008（失败零副作用四项快照）、SHIP-011（封店后端独立拒绝）、WAL-004（合并后分页计数）、WAL-005（库中两条流水保留）、WAL-014（收益口径）、PROF-011（后端拒绝改店铺 ID）、OID-002（父单号搜索）、STOR-001/002/003（上限/`purpose=cms`/sha256 去重）。
+- **验证（按验证纪律仅做针对性验证：本批无代码改动，无构建、无单测可跑）**
+  - `python "C:/Users/lyx/.zcode/skills/test-case-generator/scripts/validate_cases.py" -i ".../cases/data/part_seller.json"` → **✅ 数据格式校验通过**（项目：Joybuy 功能需求迭代文档05；用例数：102）。
+  - 自写脚本统计（`python -I` 内联，不落盘）：BOM=False；meta.total_count 102 == 实际 102；各前缀条数见上；ID 全唯一且**每个前缀序号从 001 连续无缺口**；`steps` 全部落在 3–8 且无 `<br>`/换行/「1.」数字前缀；`test_data` 全部值为字符串；标题最长 26 字（≤100）。
+  - 生成过程中实跑过的两次校验均通过（首次 102 条通过后，仅把 DEPO-001 改为覆盖中英两态，再跑仍通过）。
+- **硬断言覆盖自查（逐条对过任务红线）**：S2-01 四者零变化/余额 0/余额==成本（标待确认）/校验顺序两级/连点幂等；S2-02 封店文案逐字、封店仍可下单、在途 3 单、解封立即恢复；S2-05 合并 0.00 + 展开 2 笔 + 成功 −100 + 分页合并计数；S2-06 200→500；S2-07/11 整句消失（中英两态）+ 布局无空洞 + 补缴入口保留；S2-08 不渲染 `+0`；S2-09 四事件零通知 + 提现记录状态原因；S2-10/12/13 无商品 ID、点击/拖拽/粘贴三通道、10MB、9 张、失败重试、滚轮 0.5x–5x、双击复位、Esc/←→、关闭回原滚动位置；S2-14/15 色系成套 + 空态四态分明 + 看板除外；S2-16 写记录/倒序分页/历史回填；S2-17 只头像+名称、点击无下拉、超长省略、切换回商城独立按钮、退出登录可达（Q-08）；S2-18 栏位在筛选工具栏之前、弹窗不跳页、ID 只读+后端拒绝、9MB/11MB「图片不能超过 10MB」、空名/31 字就地提示、toast「店铺资料已更新」+三处同步；X2-01 三端只显子单号/父单搜索/2 商家各见自己/6 展示位；X2-02 组件一致+缩放边界；X2-03 四态；X2-04 同一接口/文案一致/存 Spaces；X2-05 9/11MB、`purpose=cms`、sha256、缩略图、桶/区域陷阱、证件照（Q-03）；X2-06 4 条（逐框清单核对、购物端商家会话、商家端买家咨询、11MB+游客限流），其余框由 C2-06/S2-12/A2-08 批次覆盖，已在 `remark` 交叉引用。
+- **该文件里标了待确认的 Q（写用例时未臆造文案）**：Q-03（证件照 403 vs 公开可读，STOR-006 按拍板 8 断言）、Q-06（空态插画）、Q-07（GIF）、Q-08（退出登录落点）、Q-09（冷却 24h 不作用于发货）、Q-13（游客限流阈值）、Q-19（批量发货是否存在）、Q-20（超长地址阈值）、Q-23（X2-06 是 6 还是 7 个框）、Q-34（打回 vs 转账失败节点）、Q-35（X2-01 抽样点）；另有 3 处需求自身未定义的边界（余额==成本、状态不可发货话术、小计异常高亮样式）按「待确认：…」记录，未编造提示词。
+- **产线验证标记**：PROF-009（三处同步刷新）、UPC-003（图片落 Spaces）、STOR-005（桶/区域配置）、STOR-006（证件照匿名可读）标注「产线验证」。
+- **下一步（给主代理）**
+  1. 本批只覆盖商家端 + 三端统一；管理端其余 16 条（A2-01~06、08~17）与购物端 11 条（C2-01~11）由其他批次产出，合并时用 `id` 唯一性 + 前缀连续再校验一次。
+  2. 合并进 `cases/data/cases.json` 后统一跑 `validate_cases.py`，再走 `render_cases.py` 出 Markdown/Excel；**不要**手工改 `part_seller.json` 的 `id` 序号，否则前缀连续性会断。
+  3. 本批 12 条 api 用例若要真正执行，需先确认后端落点（`merchant_ops/services.py`、`views_merchant_wallet.py`、`media/uploads.py`）；Q-26（商家端是否有可测落点）仍未关闭。
+- **踩坑提醒（本批新增）**
+  - 任务的配额表逐行相加 = 100，而正文写「合计 ≈104」，两者不一致；以表格为准并如实记录（不要为了让总数变成 104 去凑条数）。
+  - `mode`/工具链注意：`Read` 对 1.6MB 的 `HANDOFF.md` 会直接失败（超 256KB），只能用脚本读首尾或指定 offset，别整文件读。
+  - 终端输出含 `†` 等字符在 Git Bash 默认 GBK 下会 `UnicodeEncodeError`，跑统计脚本时用 `python -I` + `io.TextIOWrapper(..., encoding='utf-8')` 包一层 stdout。
+  - schema 的 `id` 正则是 `^TC-[A-Z]+-\d{3}$`，`TC-SHIP-001` 合法；但**序号必须三位**，`TC-SHIP-1` 会被拒。
+
+## 0dx. 文档05 需求解析 + 测试分析（2026-12-01，**零源码变更**，产物在 gitignore 的 `var/`）
+
+- **任务**：把《功能需求迭代文档 05》（v1.15，2026-12-01，916 行）解析成结构化需求清单 + 测试分析，只落盘两个文件，**不写用例、不改源码**。
+- **输入**：`var/tc-doc05/source/original.md`（已分 5 批 Read 读完 1–916 行，非只读开头）。
+- **产出（2 个文件，UTF-8）**
+  1. `var/tc-doc05/source/requirements.md`（1614 行）：文档元信息 + 全局约束 `G-01…G-29` + 风险项 `G-RK-01…12` + **52 条需求**逐条（S2-01~18 / A2-01~17 / C2-01~11 / X2-01~06，每条含 标记/端/优先级/规则要点/验收条件或要点/边界值常量/关联依赖/所属文件）+ 跨条目状态与数据模型（订单 7 节点、钱包两段式、封店冷却、会话两类、13 行 kind 映射、上传上限）+ `Q-01…Q-35` 待澄清清单 + 遗留 1–17 → Q 映射表。
+  2. `var/tc-doc05/analysis/test_analysis.md`（701 行）：**48 个功能点** F-001…F-065（商家端 18 / 管理端 13 / 购物端 11 / 三端 6）+ 52/52 覆盖核对表 + 按功能点的正/反/边/异常场景 + 3 个专项（节点时间暂存拦截、24h 会话边界、跨端单号）+ 21 行等价类边界表 + 4 个状态机（订单/提现/封店冷却/节点暂存）+ 50 条测试数据需求 + 三档规模（134/216/335）+ 接口层与产线验证清单。
+- **验证（按验证纪律仅做针对性验证：纯文档产物，无代码、无构建、无测试可跑）**
+  - `grep -cE "^#### (S2|A2|C2|X2)-[0-9]{2}" requirements.md` → **52**（编号 S2-01…X2-06 连续无缺）。
+  - `grep -c "^- \*\*标记\*\*" / "^- \*\*端\*\*" / "边界值/常量" / "关联与依赖" / "所属文件"` → 均 **52**；`规则要点` 52（C2-11 原用「范围与规则」标签，已改为「规则要点（含范围矩阵）」）。
+  - `grep -cE "^\| \*\*Q-[0-9]{2}\*\*" requirements.md` → **35**；正文引用的 Q 编号与定义集合完全一致（无悬空引用）。
+  - `grep -cE "^\| F-[0-9]{3} \|" test_analysis.md` → **48** 功能点；覆盖核对表内 52 个唯一需求 ID（S2-17 出现 2 次属有意，A2-07 格内注明「规则归 S2-17」）；覆盖表引用的 F 编号全部有定义。
+  - 表格行数核对：X2-05 5.1 = **13** 行、4.5 kind 映射 = **13** 行、5.3 待修 = **8** 行、X2-06 6.1 = **7** 行、S2-18 A 表 = 4 行 / B 表 = 5 行（原文如此）。
+  - 逐字话术抽查全部命中：封店发货文案、余额不足文案、未保存确认、店铺资料已更新、节点时间倒挂提示、封店提现文案、游客->Joyb客服、仅已发货可更新进度、已到达最后一个节点、进度已变更、图片不能超过 10MB、仅已完成可修改下单时间、登录密码已设置等。
+  - `file` 确认两文件为 **UTF-8**；`git check-ignore -v` 确认二者落在 `.gitignore:51 var/*` 内（**不入库**）。
+- **本次新发现、会影响后续用例预期的文档问题（已进 Q，不是臆测）**
+  1. **Q-03 证件照鉴权自相矛盾**：拍板 8 / 5.3-3 / 5.4 写「公开前缀、匿名可读、不做鉴权」，但 X2-05 验收 GWT 第 3 条要求「未登录访问证件照 URL → 403」。按任一写法写用例必与另一处冲突。
+  2. **Q-17 24h 会话清理边界未定义**：C2-11 只写「>24 小时」，23h59m / 24h00m / 24h01m 无口径；这是最容易被判 FAIL 的边界。
+  3. **Q-23 X2-06 输入框数量歧义**：标题「共 6 个」、6.1 表 **7 行**、6.3 与 GWT 写「6+1 处」。
+  4. **Q-01 / Q-02 文档自身统计不符**：第二章标题写「拍板 4 项」而表有 10 行；附录 10.1 标记统计（9/23/10/2/1 = 45+6 = 51）与逐条标题实计（缺陷 8 / 改造 31 / 新增 11 / 重复 2 = 52）不符，且 45+6 也不等于 52。
+  5. **Q-05 C2-05 未列要删的模块名**、**Q-08 商家端退出登录落点未定**（遗留 3 与遗留 15 同题）、**Q-24 买家侧负余额是否平台垫付**、**Q-31 批量发货原子性** —— 这四处不关闭就写不出可判定用例。
+  6. **Q-26 范围边界冲突**：`AGENTS.md` 声明未实现商家端，但 S2 18 条描述的是商家端页面行为；测试前需先确认商家端可测落点（`merchant-web` 存在且可构建）。
+- **下一步（给要做用例的会话）**
+  1. 先按 `requirements.md` 第五章关闭 Q 中「阻塞级」4 条：Q-03、Q-17、Q-05、Q-08（其余 31 条可带着推定值开工，但产物里必须标注推定来源）。
+  2. 用例按 `test_analysis.md` 6.5 的风险倒排顺序排：资金/封店闭环（S2-01/S2-02/A2-01/A2-02）→ 节点时间四件套（A2-12/15/16/14）→ 上传存储链（X2-05/06）→ 会话（C2-11/C2-03）→ 跨端单号（X2-01/A2-03）。
+  3. 规模按三档取值：轻量 134 / 标准 216 / 深度 335；加权档 15 条已列名，不要再按「每条 5 个」一把过。
+  4. **C2-02 必须产线验证**（原文要求，本地通过不算）；X2-05 的存储/配置类断言也只有产线能验（RK2-11/RK2-12）。
+- **踩坑提醒**
+  - 不要用 `curl` 数 class 名判断页面结构（历史坑，见 0du）；本条任务不涉及页面，仅作提醒。
+  - `var/` 全目录被 `.gitignore` 忽略，产物**不会**进版本库；需要交付时另行复制，别以为提交了。
+  - 不要把 Q 的推定值当成需求写死：例如「余额 = 成本时放行」「24h00m 整仍保留」都是推定，文件里已标 `†` / 「推定」。
+
+## 0dw. 安装 ZCode skill `test-case-generator`（2026-12-01，本机工具，**无仓库代码变更**）
+
+- **做什么**：把 `E:\code\codebuddy_dir\test_case_dir\.codebuddy\skills\test-case-generator` 装成本机 ZCode 用户级 skill（需求文档 → 结构化测试用例集，含 Phase 0–8 工作流 + 3 个强制 Checkpoint）。
+- **安装位置**：`C:\Users\lyx\.zcode\skills\test-case-generator\`（用户级，不入 git、不影响 Joybuy 仓库）。源目录里的 `scripts/__pycache__` 未复制。
+- **安装后修的两处原包缺陷**（只改安装副本）：
+  1. `scripts/validate_cases.py` 默认 schema 路径写成 `templates/case-schema.json`（连字符），实际文件是 `templates/case_schema.json`（下划线）→ 一运行就 FileNotFoundError；已改为按脚本位置解析 `SKILL_ROOT/templates/case_schema.json`。
+  2. `SKILL.md`「相关资源」表里 `references/test_case_ypes.md` 拼写错误 → 改为 `test_case_types.md`。
+- **验证（针对性，本机工具）**：`python --version` = 3.14.6、`openpyxl 3.1.5`、`jsonschema` 可用；`python scripts/validate_cases.py -i cases/data/cases.json` → ✅ 数据格式校验通过（示例 3 条）；`python scripts/render_cases.py -i cases/data/cases.json -f all` → Excel/Markdown/JSON/JIRA CSV 四种全部生成成功（产物写在 `cases/exports/`，测完已删除）；`parse_requirements.py` / `generate_testcases.py` / `traceability_matrix.py` 的 `--help` 均正常。
+- **口径提醒**：该 skill 的渲染输出目录由输入路径决定（`<input>/../exports`），所以调用时应把工作区建在目标项目目录下，别在 skill 自身目录里跑。
+- **下一步（如要用）**：把 PRD/需求文档放进去后按 `/test-case-generator` 触发（或直接说「帮我生成测试用例」），Phase 3/5/8 会停下来等确认。
+
 ## 0dv. 文档04 全量审计（38 项）+ M06/S08 缺口修复（2026-11-30 晚，✅ 已提交，**未部署**）
 
 > **背景**：用户质问「需求上好多功能还没实现，有自测吗」。两个子代理对 HEAD `f36eaa0` 逐条审计 M01–M11、S01–S14、C01–C13（共 38 项），只看代码/测试/产线证据，不信 RTM 状态列。
@@ -10306,3 +10387,233 @@ M04 徽标是否含驳回重申；S06/S07「今日」时区；C09 清空前是�
 按需 `rollback_self_offers.py --apply`。既有 755 条自营报价与零售价的差异需用户先拍板是否改价。
 
 **commit**：`2f5a83e`（已 push `origin/main`；本条 hash 由紧随的 HANDOFF 小提交补记，代码与本小节同在 2f5a83e）。
+
+## 迭代需求文档05 出稿（2026-11-30 23:40，✅ 文档完成，未写代码）
+
+**任务**：用户 2026-11-30 给出第二批需求（商家端 9 类 / 管理端 8 类 / 购物端 10 项 + 三端统一），
+要求生成**新迭代文档**，并显式指出「哪些是重复需求」「哪些推翻了昨晚（文档04）定好的规则」。
+产出 `功能需求迭代文档05.md`（根目录），**只出需求不改代码**。
+
+**已完成**
+1. 文档05 v1.0：47 条目（S2-01~16 / A2-01~17 / C2-01~10 / X2-01~04）
+   + 7 条推翻清单（第一章 1.1）+ 2 条完全重复 + 4 条部分重叠（1.2）
+   + 4 项拍板（封店下单接受卡单 / 提现流水 UI 合并 / 24h 冷却全面屏蔽+重置 / 资金类通知全关）
+   + 缺陷定位表（第七章）+ 依赖与并行边界 + 风险 RK2-01~06。
+2. 代码核对发现（写文档前查的，别再重查）：
+   - **S2-01 发货后状态不变**：`merchant_ops/services.py::ship_merchant_order` 里 `status=SHIPPED` 与
+     `_ensure_shipping_cost()`（写 −成本流水，走 `record_wallet_entry` 余额校验）**同事务**；
+     余额不足 → 记账抛错 → 整笔回滚 → 前端仍显示待发货。且该函数 docstring 仍写
+     「发货不扣钱包、不写任何资金流水」，与下方两段式代码**自相矛盾**（别人改到一半的痕迹）。
+     修法：走已有 `allow_negative=True` 路径，状态推进不受记账失败阻断，顺手更正 docstring。
+   - **C2-01 修改密码入口消失**：组件 `storefront/components/account/ChangePasswordModal.vue` 与
+     `AppHeader.vue` 的菜单行都在，入口条件是 `auth_provider === 'EMAIL'` → Google/Facebook 账号整项隐藏。
+     **不是没做，是条件藏起来了**，别再重建组件。
+   - **S2-06 店铺总收益**：`views_merchant_wallet.py` 注释与实现是「已发货订单累计毛利（零售−成本）」，
+     含在途订单 → 与用户「只算已完成」不符。
+   - **S2-05 提现两条流水**：申请写 `WITHDRAWAL −金额`、失败退回写 `ADJUSTMENT +金额`（同 withdrawal），
+     拍板为「记账不动、UI 按单号合并一行」。
+   - **X2-01 单号**：订单列表同时返回 `id`（子单号）与 `order_id`（父单号），前端多处展示父单号；
+     统一为展示子单号、父单号仅内部关联，搜索仍支持两种号。
+
+**与文档04 的冲突（必须按 05 执行，04 相应条款作废）**
+- 04 M06-2「封店后可继续发货」→ 05 S2-02「封店不能发货」。
+- 04 S07-4「总收益含已发货」→ 05 S2-06「只算已完成」。
+- 04 M03-6「失败/打回发通知」→ 05 S2-09「资金类通知全关」。
+- 04 S06 验收「无新增显示 +0」→ 05 S2-08「不显示」。
+- 04 M06-1「保存封店天数即触发」→ 05 A2-01 叠加 24h 冷却，冷却期内不触发。
+
+**下一步**：按 05 第八章分派；先做 X2-02（图片查看器）与 X2-01（子订单号契约），其余模块都依赖它们。
+
+**坑（本轮新增）**
+1. 文档04 的 M06-2 与本轮要求相反，实现时**不要**照 04 的「封店可发货」写。
+2. 提现流水的合并只在展示层做，**不要**把两条流水合成一条入库（审计与对账依赖两条）。
+3. `ship_merchant_order` 的 docstring 是错的，读代码时以函数体为准。
+
+**2026-11-30 23:40 追加拍板（文档05 升 v1.1）**：S2-01 改为「**余额不足禁止发货**」——
+发货前校验 `余额 ≥ 本单成本合计`，不足则拒绝并提示「余额不足，无法发货」，**不得**再走 `allow_negative`
+把余额扣成负数（撤销文档 05 v1.0 里"允许负余额照常发货"的方案）。校验顺序：订单状态 → 封店 → 余额。
+连带记录：①RK2-07「余额不足→不能发货→订单超时→自动封店→更不能发货」闭环，需在封店前给余额不足预警；
+②买家确认收货/一键完成仍走 `allow_negative`（不拦买家），会出现商家负余额，需商家端标欠款。
+
+**2026-11-30 23:50 追加（文档05 升 v1.2）**：图片上限统一 **10MB**（拍板 6）+ 新增 **X2-05 图片上传与存储统一规划**。
+核对结论（改动前必读）：
+- 后台图片**已经是一套统一管线**：`/api/v1/{admin,merchant,account/merchant-application}/media` →
+  `media.uploads.store_upload()` → `media.storage.store_bytes()` → `MediaAsset`（sha256 去重）→
+  落 `<MEDIA_ROOT>/<kind>/original/<aa>/<bb>/<sha>.<ext>`（本地 `var/media`）或 S3（`MEDIA_S3_*`）；
+  对外 URL 一律 `/media/...`，生产 Nginx 直服，S3 模式由 `/media/` 反代回源（`media/views.py` 重定向到 `s3_public_url`）。
+- 上限分三档写在 `media/uploads.py`：`PRODUCT 10MB / REVIEW 1MB / CMS 2MB / MERCHANT 2MB`，
+  `chat` 与售后凭证共用 REVIEW（1MB）→ 本轮全部统一 10MB（保留 `MAX_PIXELS=4000万` 防解压炸弹）。
+- **确有 3 个缺陷**：①`ActivityPagesView` 传 `purpose=cms`，但 `PURPOSES` **没有 cms 键** → 活动页 Hero/分区图上传直接报"用途不正确"；
+  ②`shop_application`（开店证件照）落 `merchants/` 且 `/media/` 匿名可读 → PII 合规风险（RK2-09）；
+  ③`chat` 借 `reviews/` 桶，语义错位（建议新增 `CHAT` kind）。
+- 商品池添加商品图 `purpose=product`（已 10MB）；轮播/活动卡/频道卡 `banner|channel_banner|channel_page_card`（CMS）；
+  商家端头像 `avatar`；好评图 `review`；爬虫图走内部 `store_bytes`（PRODUCT/VIDEO）。
+
+**2026-11-30 23:52 追加（文档05 升 v1.3，拍板 7）**：图片**统一存 DO Spaces，不存服务器磁盘**。
+- 现网已是 Spaces：桶 `joybuy-media` @ FRA1，前缀 `media/`，Nginx 反代 `/media/` + 7 天缓存，
+  对外 `www.joyfumi.com/media/<相对路径>`（见 `README.md`、`docs/BACKUP_AND_ROLLBACK.md`、`docs/21-activity-pages-deploy.md`）。
+- **配置默认值与现网不一致（坑）**：`settings.py` 的 `MEDIA_S3_BUCKET` 默认 `joybuy-media-fra`（现网是 `joybuy-media`）、
+  `MEDIA_S3_REGION` 默认 `eu-central-1`（Spaces 是 `fra1`）→ 新环境漏配 env 会写错桶或签名失败，必须显式配齐。
+- **开发环境** `MEDIA_BACKEND=local`（落 `var/media`）与生产不同源 → 本地传的图生产看不到，联调易误判"图丢了"（RK2-11）。
+- **敏感图**（开店证件照/营业执照）不得走公开前缀；`s3_public_url()` 不支持预签名，需新增 `s3_presigned_url()` 做鉴权下载（RK2-09 + 5.4）。
+- 迁移用现成脚本 `var/do_migration_20261124/{upload_media.sh,verify_media.sh}`，`MediaAsset.relative_path` 不变、无需数据迁移；
+  回滚需全量 `aws s3 sync` 回拉，Spaces 桶未开版本控制（人工覆盖即丢失）。
+
+**2026-11-30 23:56 追加（文档05 升 v1.4，拍板 8）**：
+1. **不做图片权限分级**：证件照/营业执照/聊天图与商品图同等对待，统一存 Spaces 公开前缀；
+   **撤销** RK2-09 原定的"私有桶 + 预签名鉴权下载"（`s3_presigned_url()` 不用做了）。
+   唯一保留的约束：证件照 URL 不出现在列表/公开页，只在审核页展示。PII 暴露面由业务接受（RK2-09 已降级备查）。
+2. **新增 C2-11（补充 04 C09）**：聊天消息以**最后一条消息时间**为基准，>24h 无新消息 → **仅前端清空展示**，
+   回到欢迎语；**后端不删**，客服工作台仍可看全部历史（含图片）。清空后再发消息属**同一会话的新一段**，不新建会话；
+   判定用服务端时间，避免本地改表误清。客服侧不受 24h 限制。
+
+**2026-11-30 23:58 修正（文档05 升 v1.5）**：24h 清理**只作用于「买家 ↔ 平台客服」**。
+购物端有两条独立会话线，不要混：
+- 买家↔平台客服 = `storefront/components/CustomerServicePage.vue`（右下角客服）→ 24h 无新消息前端清空，后端留、客服可查。
+- 买家↔商家 = `storefront/pages/account/messages.vue` + `MerchantChatPanel.vue` → **永不自动清理**（涉及售后举证）；
+  只允许消费者主动点【清除】（该页当前**没有**这个按钮，需新增），语义是"仅清本人视图"的软隐藏，
+  不删消息、不影响商家端会话与售后取证。
+
+**2026-12-01 00:05 微调（文档05 升 v1.6）**：A2-01 的 **24h 解封冷却期不对外展示**——
+商家端与管理端都不显示"冷却中/剩余 X 小时"，冷却静默生效；管理员排查"为何超期没自动封店"时
+用解封审计记录（`unsuspended_at`）判断，不新增 UI。
+
+**2026-12-01 00:10（文档05 升 v1.7）**：A2-07 描述的是**商家端**顶栏账号区，不是管理端，已改归 **S2-17**。
+- 源码：`merchant-web/src/folio/merchant-desktop.js`（`data-folio-action="logout"`、`.web-storefront-switch`、账号区弹窗）。
+- 规则：右上角只静态展示**商家头像 + 商家名称**，去掉 `⌄` 与下拉、去掉"商家账号"信息浮层。
+- **别连坐删能力**：原下拉里还有【编辑店铺资料】【退出登录】【切换回商城】三个入口，
+  必须重新安置（切换回商城建议留顶栏独立按钮，C2-07 依赖它；退出登录落点待定，见遗留 15）。
+- 管理端顶栏本来就没有账号下拉（`AdminLayout.vue` 是"邮箱 + 头像 + 独立【退出登录】按钮"），无需改动。
+
+**2026-12-01 00:14（文档05 升 v1.8，新增 S2-18）**：店铺管理页的【店铺信息】栏按设计稿对齐。
+- 设计稿位置：`商家端及平台管理端文档/海外电商商家端.html` 的 `shop-profile-bar`（被注入在商品筛选工具栏之前）+ `editShopProfile()` 弹窗。
+- 现有实现：`merchant-web/src/folio/base-3.js:17-19` **已经做了**这一栏与弹窗（结构与设计稿基本一致），
+  **真正的差异**是头像校验写死 `f.size>2*1024*1024` 与提示"最大2MB" → 按拍板 6 改为 **10MB**；
+  另需核对三处联动（本页栏位 / 顶栏 S2-17 / 左上角 S04）改名后是否同步。
+- 【编辑店铺资料】的落点就此确定（原 S2-17 待定项）：**店铺管理页的【店铺信息】栏**，不再另找位置。
+- 栏位位置已由用户确认（文档05 v1.9）：注入在**商品筛选工具栏之前 = 页面顶部**，不是商品列表下方。
+
+**2026-12-01 00:17（文档05 升 v1.10，新增 X2-06）**：用户重申"**所有聊天框**都要支持发图"，已全量盘点并补齐遗漏：
+- 6 个聊天输入框：购物端 ①平台客服 `CustomerServicePage.vue` ②买家↔商家 `account/messages.vue`+`MerchantChatPanel.vue`；
+  商家端 ③平台客服会话 ④买家咨询会话（base-3.js）；
+  管理端 ⑤客服工作台会话回复 `SupportView.vue:561` ⑥工单详情回复 `SupportView.vue:456`；另平台通知好评回复 `NotificationsView.vue`。
+  **此前只写了客服会话**，买家↔商家会话、商家端买家会话、管理端两处工作台都没覆盖。
+- **后端缺口（不改做不成）**：①`views_media.ADMIN_PURPOSE_PERMISSIONS` **没有 chat**，管理端发图需注册用途+权限码；
+  ②买家侧没有通用上传通道（只有 `account/merchant-application/media`），需新增买家聊天上传端点并支持游客（C2-03）；
+  ③游客发图要限流防刷。
+- 聊天图落桶仍待按 X2-05 5.3-4 新增 `CHAT` kind。
+
+**2026-12-01 00:22（文档05 升 v1.11）**：A2-12 节点时间可编辑补**时序硬约束**——
+任一节点时间不得早于前一节点（A=20:00，则 B 不能 19:00）；**允许相等**（同分钟连续节点正常）；
+前端选择器 + 后端接口双校验，报错要指到具体节点；**不做自动顺延**；下单时间（A2-16）是最早节点，
+改它不能晚于第二节点；与 04 M09 资金流水节点共用同一套校验（RK2-05）。
+
+**2026-12-01 00:31（文档05 升 v1.12）**：**A2-14【更新订单进度】改为"单步正向推进"**。
+- 去掉物流凭证输入；**仅【已发货】可操作**（未发货禁用+提示）；已发货后当前节点默认=【待出库】。
+- 下拉**只显示当前节点的下一个节点**（不得列全部）；只能一次推进一格，**禁止跳节点、禁止回退**。
+- 节点链（`merchant_ops/services.py`）：待出库→已出库→已揽收→运输中→到达网点→派送中→已签收。
+- 推进时写节点时间且守 A2-12 时序；到【已签收】为终点（下拉空、按钮禁用），**不直接置已完成**（走既有确认收货链路）。
+- 并发/重复提交只生效一次。
+- ⚠️ 同时发现 **A2-15 与 A2-12 冲突**：时间改成就地即时保存后，底部【保存节点时间→保存】按钮没有保存对象，
+  已在 A2-15 标注并要求拍板（删按钮 或 改"暂存+统一提交"），**不要实现成死按钮**；见遗留 16。
+
+**2026-12-01 00:39（文档05 升 v1.13，拍板 9 —— 冲突已解决）**：A2-12/A2-15 采用 **暂存 + 统一提交**。
+- 节点时间（含下单时间）改完**只暂存**（更新显示 + 未保存标记，不调接口/不写库/不写审计），点底部【保存】一次性**原子提交**。
+- 有暂存时，点【关闭】/【刷新】/点遮罩/`Esc`/**切换订单或 SPA 路由**前都弹「当前有修改未保存，是否要保存？」；
+  浏览器关标签页用 `beforeunload` 兜底。三选项：保存（提交后继续）/ 不保存（丢弃后继续）/ 取消（留下）。
+- **没有任何修改时关闭绝不弹提示**（这是最容易被实现成"每次都弹"的点）。
+- 提交失败要**保留暂存态**并定位到非法节点，不能清空用户刚改的内容。
+- 审计只在**提交时**写；暂存不产生审计。遗留 16 已关闭。
+
+**2026-12-01 00:57（文档05 升 v1.14）**
+1. **C2-01 推翻 04 C03**（拍板 10）：第三方（Google/Facebook）账号不再隐藏密码入口——未设过密码显示
+   【设置登录密码】（**不要旧密码**，只新密码+确认），设置成功后变【修改密码】。判定必须用后端 `has_password`，
+   不能只看 `auth_provider`（当前 `AppHeader.vue` 就是只看 auth_provider 才导致"看不到入口"）。
+   已同步在 `功能需求迭代文档04.md` C03 顶部加作废注记，避免只读 04 的 agent 照旧实现。
+2. **C2-02 环境差异**：本地已直接跳 `/auth/login`，**产线仍走 `/account` 再重定向** → 属未部署/产线代码不一致，
+   验收必须在产线做，不能以"本地已好"过。
+3. **C2-04 政策页链接治理**：`/help/our-return-policy` 礼品卡段的【条款与条件】点了没目标
+   （现实现把真站无本地页的链接替换成站根 `https://www.joyfumi.com`，等于点回首页）。
+   规则改为：**没有本地页的政策链接一律渲染纯文本**（不可点/无下划线/不可聚焦），并全量巡检
+   `/help/*`（支付 5 篇 + 退货 11 篇）+ 清单页 + 页脚政策链接，产出"页面/文案/目标/判定"清单表。
+
+**2026-12-01 01:00（文档05 升 v1.15）**
+1. **C2-01 定稿：不做邮箱验证**。第三方账号允许直接设密码，接受"被抢先设密"的风险；
+   补救路径 = **用户联系客服人工改密**。⚠️ 依赖：客服侧需有"重置用户密码"能力，
+   若管理端没有，本项要补一个**仅超管可用 + 留审计**的最小重置入口，否则补救路径是空的。
+2. **C2-04 巡检范围扩大**：不只 `/help/*`，**`/pages/*` 下所有静态说明页**（如 `/pages/payment-and-invoice`）与页脚政策链接
+   一并查；**`mailto:` 邮箱链接除外**，保持可点。交付的清单表必须体现"扫了哪些页"，不能只列改过的几条。
+
+## 迭代需求文档05 全量落地（2026-12-01，✅ 52/52 实现，未部署）
+
+**任务**：用户要求按《功能需求迭代文档05.md》开发，并指定「用子 agent 开发，主会话只做验证与汇总」。
+本次由 8 个并行子 agent 实现（文件边界互不重叠），主会话负责：定义跨端契约、裁决归属冲突、重启后端做接口级联调、跑构建/测试、汇总交接。
+
+### 分工与文件边界（可复用）
+
+| 包 | 覆盖条目 | 主战场 |
+|---|---|---|
+| be-finance | S2-01/02/03/04/05/06、A2-01/02/14(服务层) | `merchant_ops/services.py`、`views_merchant_orders.py`、`views_merchant_wallet.py`、`merchants/**` |
+| be-media | X2-04/05、X2-06(后端)、C2-01(服务端) | `media/**`、`accounts_buyers/**`、`views_media.py` |
+| be-ops | A2-03~06/08~16、S2-09/16、X2-01(后端)、C2-03(后端) | `views_orders.py`、`views_finance.py`、`views_auto_orders.py`、`views_notifications.py`、`views_support*.py`、`orders/**` |
+| fe-storefront | C2-01~03/06/08~11、X2-01/02 | `AppHeader.vue`、`SupportChatLauncher.vue`、`MerchantChatPanel.vue`、`composables/**`、`utils/**` |
+| fe-merchant | S2-01~18、C2-07、X2-01/02/03 | `merchant-web/src/folio/**`（含手机壳） |
+| fe-admin-a | A2-03~06/10~16 | `MerchantOrdersView/FinanceView/AutoOrdersView` + `lib/nodeTimes.js` |
+| fe-admin-b | A2-01/02/08/09/17、X2-06(管理端)、C2-01(重置密码入口) | 商家/通知/活动/客服/售后/买家等 12 个 view |
+| fe-help | C2-04/05 | `content/help/**`、`pages/help|pages/**`、页脚 |
+
+公共脚手架由主会话先建，避免两个管理端 agent 重复造组件：`admin-web/src/components/ImageLightbox.vue`（0.5–5x 滚轮/双击复位/拖拽/Esc/多图/恢复滚动）、`EmptyState.vue`（empty/filtered/error 三态）。
+
+### 跨端契约（本次定稿，前端已按此接线）
+
+- **图片上限统一 10MB**（`media/uploads.py: IMAGE_MAX_BYTES`），像素上限 4000 万单独文案；`cms` 用途修好（原先活动页图必报「用途不正确」）；聊天图落 `chats/`（新 `MediaAsset.Kind.CHAT`）。
+- **买家/游客聊天上传**：`POST /api/v1/account/chat/media`，multipart `file`（多图重复传），`purpose=chat|guest_chat`，游客带 `X-Guest-Id`；返回 `201 {url, urls[], media[]}`；游客限流 20 张/50MB 每小时 + 同 IP 60 张/小时，超限 `429 CHAT_UPLOAD_LIMITED`。
+- **管理端/商家端**：`POST /api/v1/admin/media`、`/api/v1/merchant/media` 新增 `purpose=chat`（权限 `support.manage`）与 `cms`（`activities.manage`），响应带顶层 `url`（保留 `media`）。
+- **订单节点时间**：`PATCH /api/v1/admin/merchant-orders/{子单号}`，主路径 `{created_at?, nodes:[{code,occurred_at}]}`（只传改动节点），兼容旧 `node_times:[8 项]`；**原子提交**，失败整批不落库；错误 `error.details={detail,field,node_code,node_index,node_label}`；时序允许相等、禁止倒挂、不自动顺延；下单时间**仅已完成可改**；每条实际变更一条审计，暂存不写库。
+- **更新进度**：`POST .../actions` `action=advance`（`advance_progress` 别名），`{node_index, current_progress?}`；只允许 +1，仅【已发货】；响应 `progress` / `next`（null=到达【已签收】终点）；重复/并发 `409 ORDER_PROGRESS_CHANGED`。
+- **提现审核**：列表默认全部状态（`state=ALL`）+ `counts.pending`；行内 `nodes[3]`（申请/审核/到账，缺失 null）；新增 `review_status`(PENDING|PASSED|REJECTED) 与 `transfer_status`(…|FAILED)，**转账失败 = review PASSED + transfer FAILED**。
+- **资金明细（商家端）**：同一提现单号 −/+ 合并成一行（`merged:true`、`amount` 净额、`amount_note`、`details[]`），`total` **按合并后行数**；普通行带 `merchant_order_no`（子单号）。
+- **聊天消息多图**：`image_urls: []`（≤9，仅 `/media/` 或 http(s)），单图仍回 `image_url`；模型 `MerchantChatMessage.image_urls`、`SupportChatMessage.image_urls`、`SupportMessage.images`。
+- **买家/游客客服**：`/api/v1/account/support-chat/{thread,messages}` 支持 `X-Guest-Id`（**免 CSRF**）、同游客续用同一线程、绝不与买家合并、客服端标题「游客->Joyb客服」、响应必须带 `server_time`（购物端 24h 清理只认服务端时间）。
+- **子订单号**：三端展示一律子单号（`sub_order_no` / `merchant_order_no` / `merchant_orders[].id`），父单号仅内部；搜索仍支持父/子两种单号。
+- **C2-01 密码**：`GET /auth/buyer/session` 返回 `has_password`（顶层 + `account.has_password`）；`POST /api/v1/auth/buyer/set-password`（别名 `/account/set-password`，**无旧密码**）；改密保留旧密码；强度规则共用 `password_policy.validate_new_password()`；管理端重置走既有 `POST /admin/buyers/accounts/{id}/reset-password`，**收紧为仅超管** + 审计 `BUYER_RESET_PASSWORD`。
+
+### 验证（主会话实跑，非 agent 自述）
+
+- 后端：`manage.py check` 0 issues；`makemigrations --check` 无变化；`showmigrations` 0 待应用。
+  `test_doc05_admin_ops` + `test_doc05_ops_extra` + `test_doc05_finance_suspend` + `test_chat_media` + `test_set_password` → **114 tests OK**；`media.tests.test_media_upload_rules` + `test_chat_media` 另跑 **31 OK**。
+- 前端：storefront 全量组件套件 **65 文件 / 432 测试全绿**；admin `src/lib` **27 passed**；`vite build`（admin base=/admin18vm6u4b83sf/、merchant `--outDir .verify-final`）均 exit 0；三端改动文件 eslint 0 error（`base-1~4.js` 的 1100+ 条为设计稿副本既有噪声，用未改动的 base-1/base-4 对照确认）。
+- 接口实测（重启后单实例）：游客上传 201 落 `/media/chats/...`；11.5MB→413「图片不能超过 10MB」；单条 10 张→400「单条消息最多 9 张图片。」；游客建线程 200（`is_guest:true` + `server_time`）；纯图消息 201（`image_urls` 回显）；换游客读消息 404。
+- 页面实测（SSR）：语言下拉仅 `en-GB`/`zh-CN`；`/merchants?q=` 显示「Enter a shop name or shop ID」不列全量；`/help/returns-and-refunds` 无「类目查询」；`/help/our-return-policy` 礼品卡「Terms & Conditions」为 `<span>`（不可点）。
+- 证据与脚本：`var/iter05_verify/`（session/上传响应、页面快照、两张测试图）；巡检清单 `docs/23-policy-link-audit.md`（28 条路由逐页表）。
+
+### 迁移（4 新，全部已 apply 到 dev）
+
+1. `media/0005_chat_kind`（Kind 加 CHAT）
+2. `merchants/0013_a2_01_merchant_unsuspended_at`（解封冷却时间）
+3. `merchant_ops/0013_s2_16_participation_left_at`、`0014_merchant_chat_image_urls`、`0015_chat_message_images_guest_support`（SupportMessage.images / SupportChatMessage.image_urls / SupportChatThread.buyer 可空 + guest_id）
+4. `notifications/0004_a2_08_merchantnotificationreply_images`
+（另有 `catalog/0026` merge 节点是上轮遗留，本次一并 apply。）
+回填脚本：`backend/var/participation_backfill_20261201/backfill_participations.py`（默认 dry-run，`--apply` 写库；dev 扫描 4 条审计、需补 0）。
+
+### 坑（本轮新增，勿踩）
+
+1. **8000 端口会多实例双绑**：Windows `SO_REUSEADDR` 允许改动前启动的旧 runserver 与新进程同时监听，请求随机落到旧代码 → 表现为「改完没生效 / 游客客服仍 401」。改后端后必须 `netstat -ano | grep :8000` 确认只有一个 PID；本环境还有个 supervisor 会补起一个 `0.0.0.0:8000`，判断代码是否生效要用新字段探活（如游客建线程返回 `is_guest`）。
+2. **沙箱 safe-delete 会拦住 vite 清空 `outDir`/`dist`**（`Error during a trash operation`），不是代码错误；验证构建请用全新目录 `--outDir .verify-final`，已在 `.gitignore` 忽略 `.build-*/`、`.verify-*/`。这些目录**删不掉**，需要人工清理。
+3. **Redis 里的游客上传计数会污染本地**：测试把 `chat_upload:ip:127.0.0.1:files` 累加到 999，本地游客上传一律 429；排查时 `cache.delete` 该键即可。
+4. 后端 dev 是 `--noreload`，改代码必须手动重启；`/api/v1/health` 200 不代表跑的是新代码。
+5. 后端测试用 `DJANGO_DATABASE_ENGINE=sqlite`：MySQL `test_joybuy` 会被并行 agent 反复 DROP/CREATE，报 `(1049, "Unknown database 'test_joybuy'")`。
+6. `merchant-web` 的 `npm run build` 在沙箱内会因清空 `dist/images` 失败，用 `npx vite build --outDir <新目录>` 验证。
+
+### 遗留 / 待拍板
+
+1. **A2-17 活动图推荐尺寸**：文档写 64×64，实现按商家端实际渲染改成 **150×100（3:2）** 提示；若要严格 64×64 只改一行常量。
+2. **S2-17 退出登录落点**：改为顶栏独立按钮（与【切换回商城】同组）；**S2-18 左上角店铺名**承载在品牌区副标题（品牌名「Joybuy商家端」不变），如需直接替换品牌名另行确认。
+3. **「关联商品数」口径**：按「该商家在售 ACTIVE offer + ACTIVE SPU 去重」实时统计（活动本身不挂商品明细）。
+4. **游客上传限流**：20 张/50MB 每小时 + 同 IP 60 张/小时，NAT 共享出口可能偏紧，上线后需观察。
+5. **改密强度规则**：C2-01 统一为「8–64 位且字母+数字」，存量纯数字密码用户主动改密时会被要求改强（与设密一致，属预期）。
+6. **提现 FAILED 第三节点 label**：后端 `finance_nodes` 仍返回「转账成功（已到账）」+`state=failed`，前端按 state 改写为「转账失败」；建议后端把 label 直接改为「转账失败」。
+7. **既有红（与本次无关，未修）**：admin `LoginView.test.js`/`router/auth.test.js` 3 例；`orders` 的 `AdminRefundApiTests` 401（旧 cookie 名 `joybuy_staff_session`）；`test_crisp_inbound/mirror` 4 例同因；`media` 的 `S3AclTests` 因 `.env` 有 `MEDIA_S3_ACL=public-read`；`test_merchant_modules` 2 例结算旧口径。
+8. 工作区里 `storefront/content/help/*` 等文件带有**上一轮未提交改动**，本次一并提交（C2-04 正好改的就是这些文件）。
+
+**下一步**：未部署。部署顺序建议：整库备份 → 迁移（media → merchants → merchant_ops → notifications）→ 三端构建发布 → 生产 smoke（游客客服发图、发货余额不足提示、节点时间倒挂拒绝、提现合并行、子单号展示）。

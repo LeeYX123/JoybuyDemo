@@ -36,6 +36,10 @@ node_modules/
 dist/
 coverage/
 *.tsbuildinfo
+# 临时构建产物目录（验证用 --outDir，沙箱环境可能删不掉，别提交）
+.build-*/
+.verify-*/
+_tmp_*.cjs
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
