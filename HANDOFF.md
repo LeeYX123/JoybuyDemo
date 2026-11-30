@@ -2,6 +2,132 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+## 0ds. 商家端【平台活动中心】hero/活动卡改为设计稿图片版（2026-11-30，✅ 代码 + 针对性验证，**未部署**）
+
+> **任务**：`商家端及平台管理端文档/海外电商商家端.html` 最终版把活动中心 hero 与卡图从文字版改成图片版；
+> 本任务让商家端实现与设计稿一致，并外置 base64 图片（禁止 base64 进代码）。**只动商家端活动中心 + 手机壳对应片段**。
+>
+> **已完成**
+> - **图片外置**（`merchant-web/public/images/merchant/activity/`，设计稿 `const activityPhotography` 解码）：
+>   `hero.webp` 1440×480（14,362 B）、`card-global.webp` 420×280、`card-1111.webp` 420×280、`card-winter.webp` 420×280；
+>   SHA256 见 `var/merchant_activity_hero_20261130/README.md`。仓库代码 **0 处 base64**。
+> - `src/folio/base-2.js`：新增 `activityHeroPhoto` / `activityCardPhotos` 常量；`activityV2` hero 改
+>   `activity-hero activity-hero-photo` + `<img src=hero width=1440 height=480 decoding=async alt="">`，删除
+>   `MERCHANT GROWTH` / `GROW GLOBAL ↗`；活动卡改 `activityart activityart-photo` + `<img width=150 height=100>`，
+>   有后端 `image` 用真实图，无图按活动原始序号 `i%3` 循环 3 张设计稿卡图。
+> - `src/folio/api.js`（活动映射）：`item.image = a.image || ''`，`[0..4]` 下标语义未动。
+> - `src/folio/merchant-mobile.js`（`improveActivities`）：不再删除 `.activity-hero`，也不再删除 `.activityart`
+>   （设计稿手机版保留 hero 与 110×76 卡图）。
+> - `src/folio/joyplay-mobile.css`：新增手机版同名照片规则（原样复用 `index.html:42-50` 的 9 条声明；**未改 index.html**）。
+>
+> **验证（按验证纪律仅做针对性验证；dev，真实商家会话）**
+> - 会话：dev 买家 `123456789@joybuy.com` 口令已被并行会话改动（登录转注册），因此用 Django shell
+>   `create_staff_session(chiq@joybuy.test)` mint `joybuy_staff_session`（path `/api/v1/`）验证；未改业务数据。
+> - `node var/merchant_activity_hero_20261130/verify.mjs` → **34/34 PASS**（原始数据 `verification.json`）：
+>   - 桌面 1440：hero 图片版、文案逐字一致、无旧文案、img 1440×480 加载成功、文案右 549 < 图左 853；
+>     2 张活动卡均 150×100 `object-fit:cover` 图片、无文字占位；无横向溢出。
+>   - 手机 390：hero 保留且大图在底部（img.bottom 325 / hero.bottom 326）；图片顶部 45% 透明遮罩，
+>     正文底 232 < 不透明起点 269（无遮挡）；卡图 110×76；`scrollWidth=390` 不溢出。
+>   - 真实图优先：dev 活动 image 全为空，Playwright route 注入第 1 条 image → 第 1 张用真实图、第 2 张回退；
+>     清空 image → `card-global`/`card-1111` 按序循环且不同；`items=[]` 空态正常；console error 0、≥400 资源 0。
+> - `node var/merchant_activity_hero_20261130/regression.mjs` → **9/9 页 clean**（dashboard/store/catalog/orders/wallet/
+>   deposit/after-sales/messages/notifications 正确 h1、无 activity hero 残留、console 0）。
+> - `merchant-web: npm run build` → **exit 0**；`dist/images/merchant/activity/*.webp` 与 `dist/src/folio/base-2.js` 新代码均在产物。
+> - `eslint base-2.js api.js merchant-mobile.js`：merchant-mobile 0；base-2/api 仅既有 `no-undef`（classic 全局噪音），改动行未新增类别。
+> - 截图/脚本/README：`var/merchant_activity_hero_20261130/`。
+>
+> **踩坑 / 约束**
+> - 设计稿 HTML 解码观感是 GBK 乱码，但 `activityPhotography` 行是 ASCII，按行截取即可。
+> - 手机页不加载 `index.html` 样式块；照片规则必须放手机常开的 `joyplay-mobile.css`
+>   （`merchant-mobile.css` 在 folio 手机壳里被 disabled）。
+> - 手机 hero 文案与图片矩形有 9px 重叠是设计稿本意（图片顶部 45% 透明 mask），不是遮挡；别按裸矩形判失败。
+> - 商家端自动化不要再依赖 `123456789@joybuy.com`（口令已失效），mint STAFF 会话更稳。
+>
+> **下一步**：如需上线，重建 merchant-web 即可（纯前端 + 静态图，无迁移）；`git revert` 即回滚。未部署。
+
+
+## 0dr. 产线部署 `066b630`（自营直售口径）+ 产线补齐自营报价 + 价格差异清单（2026-11-30）
+
+> - **产线 HEAD = `066b630`**（`cbcabaf → 066b630`：`2f5a83e` 自营直售口径 A/B/C + `066b630` HANDOFF）。**零迁移**（`migrate --plan` = No planned migration operations，无 catalog 0023/0024/0025）；`restart joybuy-api` + **重建 storefront**（`pnpm build` exit 0）并 `restart joybuy-storefront`；admin-web / merchant-web 未重建；nginx 零改动。双服务 active、health/www/merchant/admin 全 200。
+> - **备份**：`/srv/backups/joybuy_pre_selfop_20261130.sql.gz`（230,821,066 B，gzip -t 通过）
+>   **SHA256 `3433eba2b417379f6573c331782d962308a5108d42f64eb531a40f753025ba3c`**（06:25 生成；apply 于 06:28 开始，其间只有服务重启与前端构建，无数据写入，故复用同一次备份）。
+> - **产线缺口（`report_gap.py` DRY_RUN）**：`active_spu_total=22585`、`covered_spu_total=7369`、**缺口 11001 SPU / 20740 SKU**（dev 为 10536/20796）；按市场币种 `GB/GBP 20672`、`GB/EUR 68`；`gap_sku_with_existing_self_offer=1`（该 SKU 已有非 ACTIVE 自营报价）。
+> - **补齐（`backfill_self_offers.py --apply --activate-existing-nonactive`）**：`created_offers=20740`、失败 0；**复核 `report_gap.py` 再次运行 = 0 SPU / 0 SKU**（`covered_spu_total` 18370）。
+>   *注：apply 的 stdout 在最后阶段因 SSH 连接被服务端断开而丢失，但产物时间戳与数据均证明已完整跑完（`backup_before.json` 06:28、`created_offers.json` 06:30、gap 复核 06:31 = 0）。*
+>   *抽 5 条新建 Offer 核对：**5/5 通过** —— `merchant=1`、`current_price == list_price == spu.retail_price`、`cost_price == spu.cost_price`（为 NULL 则留 NULL）、`status=ACTIVE`、`removed_by_platform=False`、`source_availability=IN_STOCK`、`local_inventory=999`。*
+> - **搜索文档刷新**：11001 个受影响 SPU 的 `product_search_document` 全部存在且 `min_price/max_price` 与当前 ACTIVE Offer 极值**逐条一致（0 条 stale）** → 刷新已完成。较「仅商家报价」历史口径，**max_price 变化 189 个 SPU、min_price 变化 0 个**（自营零售价高于原有商家最高价的 189 个商品，卡片价格区间随之变化）；无「仅剩自营」的 SPU。
+> - **端到端验证（10/10 PASS，截图 `var/selfop_e2e_20261130/`）**：
+>   1. **搜索链路**：搜索 `table` → 首个 PDP 可购 Offer 商家 = **Joybuy自营**（价格 355.51 = 零售价）→ 加购 201，购物车行价 355.51（归属自营）→ `/checkout` 走到**支付方式区（8 个卡品牌、无错误）未下单**；未产生订单（产线订单数 47 不变），购物车行已清理（该买家购物车 0 行）。
+>   2. **店铺页链路**：CHiQ 店铺页（27 张卡、**无自营徽标**）→ 点商品进 PDP → 默认可购商家 = **CHiQ**、报价 299.00 = 页面价 `$299.00`。
+>   3. **卡片价**：首页前 3 张卡 `$69.99 / $279.00 / $59.98` 与 DB `spu.retail_price` **69.99 / 279.00 / 59.98 完全一致**。
+>   4. **徽标**：首页 6/6 卡带 `product-card__self-operated`；搜索页 24 张带徽标；店铺页 0 张。
+>   5. 回归：`/`、`/search`、`/c/electronics`、PDP、`/cart`、`/checkout`、m 站、`/api/v1/health` 全 200；console/pageerror = 0。
+> - **价格不一致清单（只出清单、未改任何价格）**：`/srv/joybuy/backend/var/selfop_price_mismatch_20261130/selfop_price_mismatch.csv`（+ `summary.json`）
+>   * 既有自营 Offer（排除本次新建）**13020 条**，其中 `current_price ≠ spu.retail_price` **767 条**（ACTIVE 755 + 非 ACTIVE 12）；含 `spu_public_id/标题/SKU/规格/报价/零售价/差额/差额%/是否>50%/疑似坏零售价` 列。
+>   * **最异常 5 条（按差额% 降序）**：`67843024 Nutmeg` 报价 7.70 / 零售 0.56（+1275%）；`b496cfa0` 与 `d6f3f731`（CaiLab PLA 线材，多规格）报价 23.90 / 零售 2.99（+699.33%）各多条。
+>   * 未按 >50% 自动修正；疑似坏零售价（零售价 > 报价 10 倍或 ≤0）已在 CSV `suspicious_retail` 列标注。
+> - **回滚**：
+>   * 数据：`cd /srv/joybuy/backend && ../venv/bin/python -I var/self_operated_backfill_20261130/rollback_self_offers.py --apply`（唯一依据 `created_offers.json`，只删本次新建的 20740 条）；或整库恢复 `/srv/backups/joybuy_pre_selfop_20261130.sql.gz`。
+>   * 代码：`git revert 2f5a83e` + 重建 storefront + `restart joybuy-storefront`。
+> - **遗留**：①767 条既有自营报价与零售价不一致（清单已出，等用户/运营决定是否修，本轮按指示未动）；②`--activate-existing-nonactive` 复活了 1 个既有非 ACTIVE 自营 Offer；③搜索文档精确「变化条数」只能以逻辑口径给出（max 变 189 / min 变 0），脚本内前后对比 stdout 因 SSH 断连丢失。
+
+
+## 0dr. 每日媒体 sync（2026-11-30 计划任务）跑通 + `upload_media.sh` 改 `--size-only`（只改运维脚本，无仓库代码变更）
+
+**任务**：计划任务「每日媒体 sync」——把本地 `var/media/` 新增文件增量上传到 DO Spaces `joybuy-media`。
+
+### 首轮问题（已定性为脚本比较策略，非网络）
+
+- 按原脚本（`aws s3 sync` 默认 **size + mtime** 比较）从 01:02 跑到 01:35（33 分钟）只上传 **8 个文件**。
+- 实测排除网络：手动 `aws s3 cp` 1MB → **1.2 MiB/s（3s）**，匿名 GET 公开对象 200。
+- 实测确认根因：`products/derived/card/**` 派生卡片图会被页面渲染**惰性重写 mtime**（内容与尺寸不变，样本 `2cb660bb…webp` 本地 932B / 远端 932B），默认 mtime 比较把它们当成「变了」→ **一张张串行重传**（进程只有 1 条 ESTABLISHED、CPU 持续爬升 = 本地遍历 + 单线程回传）。
+- 佐证无需大量补传：本地文件数 **1,326,873** vs 11-28 快照 `var/do_migration_20261124/local_media_count.json` **1,326,872** → 只多 1 个（爬虫已暂停）。
+
+### 改动（仅 `var/do_migration_20261124/upload_media.sh`，该目录 gitignore，不入库）
+
+给 `aws s3 sync` 增加 **`--size-only`**（并写明理由注释）：媒体文件名都是内容哈希（sha256 / uuid），**同尺寸即同内容**，可安全跳过 mtime 抖动。断点续传、`--acl public-read`、`--no-progress`、无 `--delete` 全部不变。
+
+### 验证（按验证纪律仅做针对性验证）
+
+| 项 | 方式 | 结果 |
+|---|---|---|
+| 重跑 | `bash var/do_migration_20261124/upload_media.sh`（01:35 → 02:50，后台） | **exit 0**，`sync exit code: 0` |
+| 上传数 | `wc -l var/do_migration_20261124/sync.log` | **1 个文件**：`media/reviews/original/44/bd/44bd8fe7…png`（1599B；日志是 `tee` 覆盖写，行数=本次上传数） |
+| 对象可用性 | 匿名 GET `https://fra1.digitaloceanspaces.com/joybuy-media/<key>` | **200 / 1599 B / 1.34s**，与本地字节数一致 |
+| 失败重试 | — | 未触发（首轮即 exit 0） |
+| 清理 | 测速用的 `s3://joybuy-media/tmp_speedtest.bin` | 已 `s3 rm` 删除，本地临时文件已删 |
+
+**耗时认知（重要）**：改 `--size-only` 后全程 **0 行输出跑了 75 分钟**才结束——瓶颈是**本地遍历 stat 130 万个文件**（Windows + 杀软，IO other 60–450 KB/s，CPU ~430s），**不是上传带宽**。每日 sync 常态即「约 1–1.5 小时本地遍历 + 少量上传」，别误判为卡死。
+
+**未做**：`verify_media.sh` 全量对账未跑（全量清点同为小时级，且本轮仅 1 个文件，已用匿名 GET 单独验收）。
+
+## 0dq. 文档04 第十一章（商家端 S01–S14）+ 第十二章（管理端 M01–M11）产线部署与回归（2026-11-30，用户授权自主执行）
+
+> - **产线 HEAD = `cbcabaf`**（`fb794e6 → cbcabaf`，共 13 个提交：`ab78900` 管理端 A 组、`581efd7` B 组、`55822f9` C/D 组、`dab29f5`/`4f3af1f` 商家端 E/G 与展示层、`4c15ee6` 购物端 C01–C13、`2d24dd2` favicon、`cbcabaf` 头部去 J 方块，另含 HANDOFF 与文档提交）。`/srv/joybuy` pull 前干净。
+> - **备份**：`/srv/backups/joybuy_predeploy_20261130.sql.gz`（230,530,227 B，gzip -t 通过）
+>   **SHA256 `766ce2b490f2a13d5acdcbdd37407ffde530d65b5026fe8bc248a6066bc12c54`**（整库，覆盖文档要求的 6 张表）。
+> - **门禁结果**：①`migrate --plan` 比文档多 1 条 `merchant_ops.0012_support_chat_session_started`（AddField nullable `session_started_at` @supportchatthread，来自购物端 C 组 `4c15ee6`）——**已向用户确认后连同其余 4 条一并应用**；**无 catalog 0023/0024/0025**。②S07 在途订单缺口巡检 SQL = **0 条**（无需业务决策）。③S08 已获用户确认「补」。
+> - **迁移（串行一次跑完，总耗时 6.0s）**：`merchant_ops.0010_finance_nodes` → `merchant_ops.0011_merchantwalletentry_serial` → `merchant_ops.0012_support_chat_session_started` → `orders.0010_doc04_auto_order_recipient_items` → `orders.0011_backfill_auto_order_task_items`，全部 OK；迁移后 `--plan` 为空。
+>   *回填核对*：`merchant_finance_node` = **44**（文档 dev 为 45）、`auto_order_task_item` = **5**、`auto_order_task` = **5**（文档 dev 为 4 任务→4 明细，产线数据量不同，属环境差异）。
+> - **S07 两段式流水迁移**：dry-run **命中 0 条**（产线无「单条利润」期需拆分流水）→ `--apply` 同样 0 条；脚本余额一致性断言未触发（无变更）。回滚点：`wallet_two_stage_migrate --rollback <备份json>`（本次无产物）。
+> - **S08 历史充值补号（用户确认补）**：dry-run **4 条** → `--apply` **补号 4 条、失败 0**：
+>   `#32 merchant=11 ¥20,000 → RC20261105001`、`#37 merchant=5 ¥20,000 → RC20261105002`、`#142 merchant=1029 ¥100,000 → RC20261127001`、`#145 merchant=1028 ¥100,000 → RC20261128001`（口径 `RC+YYYYMMDD+3位当日序号` ✓）。
+>   *复核*：`SELECT COUNT(*) … kind='RECHARGE' AND (serial IS NULL OR serial='')` = **0**；商家端钱包资金明细与管理端资金流水显示同一 RC 单号，且管理端 `q=RC20261105001` 精确命中 1 条（M08 顺带验证）。
+>   *回滚*：`UPDATE merchant_wallet_entry SET serial = NULL WHERE kind='RECHARGE';`
+> - **前端重建**：`admin-web`（`MSYS_NO_PATHCONV=1 npx vite build --base=/admin18vm6u4b83sf/`，exit 0，`dist/assets/index-jtL9R9uI.js`）、`merchant-web`（`npm run build` exit 0，`dist/assets/i18n-CVCpzGCD.js`）、`storefront`（favicon `2d24dd2` + 头部 `cbcabaf` 有改动 → `pnpm build` exit 0 + `systemctl restart joybuy-storefront`）。`joybuy-api` 已 `restart`，双服务 active、无 traceback。
+> - **上线前数据准备（只读清单）**：
+>   1. **折扣待补商家 = 952 家**（`discount_rate` 或 `activity_discount_rate` 为 NULL/≤0）——前 10：`1 Joybuy自营`、`6 HFHOME`、`7 Ochama 查看店铺`、`8 SONGMICS 查看店铺`、`9 HOMCOM 查看店铺`、`10 Denny shop uk`、`11 CHiQ`、`12 Samsung`、`13 Blackview`、`14 三星 查看店铺`。**⚠ M05 生效后这些商家新增上架会被拦，需运营尽快补录**（存量在售不受影响）。
+>   2. `state='FAILED'` 提现 = **0 条**（无需人工核对历史误记）。
+>   3. `merchant_finance_node` = 44 ≥ 提现+充值流水条数 8 ✓。
+>   4. 未分类基线：`spu.local_category_id IS NULL` = **287**（其中 ACTIVE 273；按 M10 的「一行一规格」口径 = **366** SKU 行，商品池【未分类】筛选 total = 366，与 SQL 一致）。
+> - **回归矩阵（文档 11.4 / 12.4 与本批重点项；13 PASS / 1 FAIL / 1 SKIP，脚本 `var/doc04_deploy/regression.cjs`）**：
+>   * **PASS**：S01 商家端切英文→购物端同步英文（cookie `joybuy-locale=en-GB @ .joyfumi.com`，双端英文 ✓）；S02 免保证金商家（HOMCOM）导航无【保证金管理】且 `/deposit` 直链兜底回 `/dashboard`；S03/S04 左下无页脚、品牌名「Joybuy商家端」、`<link rel=icon>` 指向 `/favicon.svg`；S05 看板三卡无「近一月」且标「近一周」；S06 总关注显示当日新增；S10 翻页到第 2 页后切品类回第 1 页；S11 `iPhone18 / iPhone 18 / iPhone-18 / IPHONE 18` 四种写法结果完全一致（均 155 条，首屏同一商品）；M03 管理端提现【转账中】筛选下 3 行均出现【转账成功】【转账失败】且无【审核】；M03b 商家端（merchant 1028）钱包→提现申请筛选显示【转账中】；M05 折扣校验 留空/0/120 分别 400 `DISCOUNT_REQUIRED`/`DISCOUNT_NOT_POSITIVE`/`DISCOUNT_OUT_OF_RANGE`；M08 资金流水 商家筛选 14 条、+类型 RECHARGE 1 条、RC 单号检索 1 条、全量 34 条；M10 商品池【未分类】= 366（= SKU 行口径 SQL）；三端 favicon `/favicon.svg`（含 admin 混淆路径）均 200 `image/svg+xml`；购物端头部品牌区仅 logo 图（无红底 J 方块）；全站（www/health/search/cart/checkout/account/m/admin/merchant）全 200、console error 0。
+>   * **FAIL — S13**：订单管理表格 **1440 下 138×7 + 148（差 10）**、**1280 下 115×7 + 148（差 33）**；无横向滚动 ✓，但末列（操作）不随视口等比收缩 → 与文档「列宽等分」不完全一致（疑似最后一列有固定/min-width）。属样式细节，不影响功能。
+>   * **SKIP — M04**：产线无 PENDING 入驻申请（0 条），按纪律不造数，故「徽标 2→1→消失」未实测；侧栏「商家管理」当前无徽标（与 0 条一致）。
+> - **遗留**：①S13 末列宽度不严格等分（待样式微调）；②M04 徽标实时性未在产线实测（无待审数据）；③M05 折扣必填上线即生效，**952 家商家需补录**（最高优先级运营事项）；④M03 历史误记 FAILED 已确认为 0 条；⑤M09 时间编辑、M01/M02 一键下单创建、M06 封店、M11 注册白名单 等需造业务数据的项未实测（按纪律不造数，dev 侧由各组自测覆盖）；⑥`merchant_ops.0012` 属购物端 C 组顺延迁移，已在本次一并应用。
+> - **回滚点**：整库 `/srv/backups/joybuy_predeploy_20261130.sql.gz`（SHA256 见上）；S08 `UPDATE … serial=NULL`；迁移 `migrate orders 0009` / `migrate merchant_ops 0009`（会丢相应数据，先备份）；代码 `git revert` + 重建 admin/merchant-web。
+
+
 ## 0d3b. 购物端头部品牌区去掉红底白字【J】方块，只保留 Joybuy logo 图（2026-11-30，✅ 代码 + 针对性验证完成，**未部署**）
 
 **任务**：用户要求「购物端左上角去掉红底白字 J 方块，只保留 Joybuy 的 logo 图」。**只动购物端**，

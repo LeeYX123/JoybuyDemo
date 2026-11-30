@@ -285,6 +285,16 @@ html[data-merchant] { overflow-wrap: anywhere; scroll-padding-top: calc(96px + e
 [data-merchant] .activity .content p { margin: 4px 0; line-height: 1.5; }
 [data-merchant] .activity .content h2 { margin: 6px 0 3px; }
 [data-merchant] .activity-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; border-top: 1px solid var(--line); padding-top: 8px; }
+/* 平台活动中心：设计稿最终版（图片版）的 hero 与活动卡配图。规则与桌面 index.html 同名声明一致，
+   手机版按设计稿 680 断点把大图移到底部、卡片图收为 110×76。 */
+.activity-hero.activity-hero-photo { position: relative; isolation: isolate; min-height: 190px; overflow: hidden; box-sizing: border-box; background: #faeded; }
+.activity-hero-photo > div { position: relative; z-index: 1; max-width: 100%; }
+.activity-hero-photo h2 { color: #982338; }
+.activity-hero-photo p { color: #73434a; line-height: 1.5; }
+.activity-hero-photo > img { position: absolute; z-index: 0; right: 0; top: auto; bottom: 0; width: min(86%, 430px); height: auto; transform: none; mask-image: linear-gradient(to bottom, transparent, #000 45%); pointer-events: none; }
+.activity-hero.activity-hero-photo { padding: 20px 18px 90px; }
+.activityart.activityart-photo { overflow: hidden; background: #f1e6df; width: 110px; height: 76px; }
+.activityart-photo img { display: block; width: 100%; height: 100%; object-fit: cover; }
 
 [data-merchant] button { min-height: var(--target); font-size: var(--text-label); }
 [data-merchant] button:focus-visible, [data-merchant] input:focus-visible, [data-merchant] select:focus-visible { outline: var(--focus-ring); }

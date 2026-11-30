@@ -664,10 +664,8 @@
   }
 
   function improveActivities() {
-    app.querySelector('.activity-hero')?.remove();
     const activities = [...app.querySelectorAll('article.activity')];
     for (const card of activities) {
-      card.querySelector('.activityart')?.remove();
       const body = card.querySelector('.content');
       const actions = document.createElement('div');
       actions.className = 'activity-actions';

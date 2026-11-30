@@ -1231,6 +1231,8 @@ function populateGlobals() {
       String(a.title || '活动').replace(/^\[\s*demo\s*\]\s*/i, '').slice(0, 4) || '活动',
     ]
     item.__id = a.id
+    // 活动真实配图（后端 image_url）；为空时 activityV2 回退到设计稿外置卡图。
+    item.image = typeof a.image === 'string' ? a.image : ''
     return item
   }))
   activityCategory = '全部' // eslint-disable-line no-undef
