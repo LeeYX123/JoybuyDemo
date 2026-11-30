@@ -61,16 +61,34 @@ def _parse_offer_id(value: str):
     return _parse_uuid(value)
 
 
-def _resolve_sku_offer(sku, market, preferred_offer_id):
-    """按 market 回退链取 SKU 的 offer；带 ``offer`` 参数时优先该商家的 offer。
+def _parse_merchant_public_id(value: str):
+    """``?merchant=`` 是商家 ``public_id``（``JYM…`` 字符串，不是 UUID）。
+
+    空值/超长（超出 ``Merchant.public_id`` 的 32 字符）按未提供处理，避免脏
+    参数把页面锁到一个永不存在的商家。
+    """
+
+    text = str(value or "").strip()
+    if not text or len(text) > 32:
+        return None
+    return text
+
+
+def _resolve_sku_offer(sku, market, preferred_offer_id, preferred_merchant_public_id=None):
+    """按 market 回退链取 SKU 的 offer；带 ``offer`` / ``merchant`` 参数时锁该商家。
 
     同一 SKU 可被多个商家上架（需求 20.1）：默认 ``.first()`` 会随机落到别的
     商家，从商家店铺页进来时必须选中链接里那个 offer。
 
+    ``?merchant=<public_id>``（2026-12-01）：商家上下文没有具体 offer id 时
+    （族内切到兄弟 SPU、分享链接只带商家），按该商家在本 SKU 的 ACTIVE offer
+    解析；确实没有则返回下一段默认（调用方另外标 ``merchant_unavailable``）。
+    这样后端不会因为缺少 ``?offer=`` 就把商家上下文静默换成自营。
+
     2026-11-30 业务口径（全平台商品平台自营直售）：**没有商家上下文**
-    （URL 不带 ``?offer=``）时锁自营（``merchant_id=1``）的 offer，保证
-    「PDP 显示自营 → 加购/直购 offer 是自营 → 订单归自营」。没有自营报价时
-    回退旧口径（市场链上第一条），调用方会标 ``self_operated_unavailable``。
+    （URL 不带 ``?offer=`` / ``?merchant=``）时锁自营（``merchant_id=1``）的
+    offer，保证「PDP 显示自营 → 加购/直购 offer 是自营 → 订单归自营」。没有
+    自营报价时回退旧口径（市场链上第一条），调用方会标 ``self_operated_unavailable``。
     """
 
     markets = offer_market_chain(market)
@@ -86,6 +104,10 @@ def _resolve_sku_offer(sku, market, preferred_offer_id):
     if preferred_offer_id is not None:
         for offer in offers:
             if offer.public_id == preferred_offer_id:
+                return offer, offer.market
+    if preferred_merchant_public_id is not None:
+        for offer in offers:
+            if offer.merchant.public_id == preferred_merchant_public_id:
                 return offer, offer.market
     for merchant_id in (SELF_OPERATED_MERCHANT_ID, None):
         by_market = {}
@@ -568,6 +590,10 @@ def product_detail(request, public_id):
         record_view(spu, buyer_account)
     content = resolve_product_content(spu, market, locale)
     preferred_offer_id = _parse_offer_id(request.GET.get("offer"))
+    # 2026-12-01：``?merchant=<public_id>`` 商家上下文（无具体 offer id 时用）。
+    # 带该参数时按该商家在目标 SKU 的 ACTIVE offer 解析；没有则 SKU 标
+    # ``merchant_unavailable``，前端据此提示而不是静默展示自营。
+    requested_merchant_public_id = _parse_merchant_public_id(request.GET.get("merchant"))
     # 批次 DA：``?sku=`` 选中的变体档案（合并后的商品切规格用）。无参数/无档案时
     # 返回 null；顶层字段保持不变，兼容既有购物端与缓存。
     requested_sku_id = _parse_uuid(request.GET.get("sku"))
@@ -584,14 +610,24 @@ def product_detail(request, public_id):
     # 2026-11-30：没有自营报价的 SKU 显式标记（补齐脚本跑完后应为空；防御
     # 用，避免静默把买家带到商家 offer 却按「自营」展示）。
     self_operated_unavailable_skus = []
+    merchant_unavailable_skus = []
     for sku in sku_list:
-        offer, price_source_market = _resolve_sku_offer(sku, market, preferred_offer_id)
+        offer, price_source_market = _resolve_sku_offer(
+            sku, market, preferred_offer_id, requested_merchant_public_id
+        )
         has_self_operated = any(
             candidate.merchant_id == SELF_OPERATED_MERCHANT_ID
             for candidate in offers_by_sku.get(sku.pk, [])
         )
         if not has_self_operated:
             self_operated_unavailable_skus.append(str(sku.public_id))
+        # 商家上下文（?merchant=）下该规格是否有这个商家的在售 offer。
+        merchant_unavailable = requested_merchant_public_id is not None and not any(
+            candidate.merchant.public_id == requested_merchant_public_id
+            for candidate in offers_by_sku.get(sku.pk, [])
+        )
+        if merchant_unavailable:
+            merchant_unavailable_skus.append(str(sku.public_id))
         display_specification, specification_translated = localized_specification(sku, locale)
         sku_entry = {
             "public_id": str(sku.public_id),
@@ -601,6 +637,9 @@ def product_detail(request, public_id):
             "specification_translated": specification_translated,
             # 防御标记：该规格没有平台自营报价，默认 offer 回退成旧口径（商家 offer）。
             "self_operated_unavailable": not has_self_operated,
+            # 2026-12-01：商家上下文（?merchant=）下该商家不卖这个规格。前端据此
+            # 提示「该商家暂无此规格」并禁用加购，不静默回落自营。
+            "merchant_unavailable": merchant_unavailable,
             "offer": (
                 _offer_payload(
                     offer,
@@ -735,6 +774,13 @@ def product_detail(request, public_id):
             "skus": skus,
             # 空列表 = 全部规格都有自营报价（正常态）；非空是防御标记。
             "self_operated_unavailable_skus": self_operated_unavailable_skus,
+            # 2026-12-01：?merchant= 商家上下文回显 + 该商家无货的规格（前端提示用）。
+            "requested_merchant_public_id": (
+                str(requested_merchant_public_id)
+                if requested_merchant_public_id is not None
+                else None
+            ),
+            "merchant_unavailable_skus": merchant_unavailable_skus,
             "variant_archive": _variant_archive_payload(spu, requested_sku_id, locale),
             # 批次 DB：族内兄弟商品（未合并族跳转 + 规格×商家两级选择）。
             # 合并族（1 SPU 多 SKU）为 null，仍走上面的 ?sku= 档案。

@@ -451,6 +451,62 @@ class ProductDetailApiTests(TestCase):
         self.assertEqual(entry["offer"]["public_id"], str(other_offer.public_id))
         self.assertEqual(data["self_operated_unavailable_skus"], [str(sku.public_id)])
 
+    # --- 2026-12-01：?merchant= 商家上下文（族内切到兄弟商品时没有具体 offer id）---
+
+    def test_merchant_param_resolves_that_merchants_offer(self):
+        """``?merchant=`` 时必须给该商家在目标 SKU 的 ACTIVE offer，不是自营。"""
+
+        sku, own_offer = self.make_sku("sku-black", "19.99")
+        other, other_offer = self._other_merchant_offer(sku, price="9.99")
+
+        data = self._detail(merchant=other.public_id).json()
+        entry = data["skus"][0]
+
+        self.assertEqual(entry["offer"]["public_id"], str(other_offer.public_id))
+        self.assertEqual(entry["offer"]["merchant"]["public_id"], other.public_id)
+        self.assertNotEqual(entry["offer"]["public_id"], str(own_offer.public_id))
+        self.assertFalse(entry["merchant_unavailable"])
+        self.assertEqual(data["requested_merchant_public_id"], other.public_id)
+        self.assertEqual(data["merchant_unavailable_skus"], [])
+
+    def test_merchant_param_flags_sku_without_that_merchants_offer(self):
+        """该商家不卖这个规格 → ``merchant_unavailable`` 标记，默认 offer 不动。"""
+
+        sku, _own_offer = self.make_sku("sku-black", "19.99")
+        other, _other_offer = self._other_merchant_offer(sku, price="9.99")
+        grey_sku, grey_offer = self.make_sku("sku-grey", "19.99", colour="Grey")
+
+        data = self._detail(merchant=other.public_id).json()
+        entry = next(row for row in data["skus"] if row["public_id"] == str(grey_sku.public_id))
+
+        self.assertTrue(entry["merchant_unavailable"])
+        # 默认 offer 仍是自营（前端据 merchant_unavailable 提示并禁用加购，不用它下单）
+        self.assertEqual(entry["offer"]["public_id"], str(grey_offer.public_id))
+        self.assertEqual(data["merchant_unavailable_skus"], [str(grey_sku.public_id)])
+        self.assertEqual(data["requested_merchant_public_id"], other.public_id)
+
+    def test_dirty_merchant_param_is_ignored(self):
+        """脏 ``?merchant=`` 按未提供处理（不能 500，也不能改变默认口径）。"""
+
+        _, own_offer = self.make_sku("sku-black", "19.99")
+
+        for bad_value in ("", "   ", "X" * 60):
+            data = self._detail(merchant=bad_value).json()
+            self.assertIsNone(data["requested_merchant_public_id"])
+            self.assertFalse(data["skus"][0]["merchant_unavailable"])
+            self.assertEqual(data["skus"][0]["offer"]["public_id"], str(own_offer.public_id))
+
+    def test_unknown_merchant_param_marks_every_sku_unavailable(self):
+        """合法但不存在/已下线的商家 id → 全部规格标记无货（默认 offer 不变）。"""
+
+        _, own_offer = self.make_sku("sku-black", "19.99")
+
+        data = self._detail(merchant="JYMNOTEXIST0").json()
+
+        self.assertTrue(data["skus"][0]["merchant_unavailable"])
+        self.assertEqual(data["skus"][0]["offer"]["public_id"], str(own_offer.public_id))
+        self.assertEqual(data["merchant_unavailable_skus"], [data["skus"][0]["public_id"]])
+
 
 class DetailTranslationOverlayTests(TransactionTestCase):
     """detail payload 译文覆盖（``spu_detail_translation`` 只读接入，2026-11-17）。
