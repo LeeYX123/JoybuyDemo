@@ -541,7 +541,7 @@ UNSUSPEND_COOLDOWN_HOURS = 24
 
 
 def in_unsuspend_cooldown(merchant: Merchant, *, now=None) -> bool:
-    """商家是否处在「解封后 24h 冷却」窗口内（内部判定，不对外暴露）。
+    """商家是否处在「解封后 24h 冷却」窗口内。
 
     手动封店会把 ``unsuspended_at`` 清空，因此「手动封店后再解封」会自然
     重新计 24h；冷却只作用于**自动封店判定**，不影响发货/提现权限。
@@ -553,6 +553,32 @@ def in_unsuspend_cooldown(merchant: Merchant, *, now=None) -> bool:
         return False
     now = now or timezone.now()
     return now - merchant.unsuspended_at < timedelta(hours=UNSUSPEND_COOLDOWN_HOURS)
+
+
+def unsuspend_cooldown(merchant: Merchant, *, now=None) -> dict:
+    """管理端商家详情用的冷却三字段（只读，2026-12-01）。
+
+    与 :func:`in_unsuspend_cooldown` / 自动封店任务用**同一个常量**
+    ``UNSUSPEND_COOLDOWN_HOURS``，不另造口径：
+
+    - ``unsuspended_at``：最近一次解封时刻（未解封过为 None）；
+    - ``cooldown_until``：``unsuspended_at + 24h``（未解封过为 None）；
+    - ``in_cooldown``：当前是否仍在窗口内。
+
+    只给详情接口用，列表接口不展示冷却（此前已拍板）。
+    """
+
+    from datetime import timedelta
+
+    now = now or timezone.now()
+    unsuspended_at = merchant.unsuspended_at
+    if unsuspended_at is None:
+        return {"unsuspended_at": None, "cooldown_until": None, "in_cooldown": False}
+    return {
+        "unsuspended_at": unsuspended_at,
+        "cooldown_until": unsuspended_at + timedelta(hours=UNSUSPEND_COOLDOWN_HOURS),
+        "in_cooldown": in_unsuspend_cooldown(merchant, now=now),
+    }
 
 
 def suspend_merchant_if_overdue(

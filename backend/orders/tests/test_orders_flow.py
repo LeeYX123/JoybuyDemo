@@ -266,10 +266,11 @@ class OrderPlacementTests(CheckoutOrderTestBase):
 
         from orders.models import MerchantOrder
 
-        # progress=0（仅到「待出库」）仍属待发货。
+        # 2026-12-01 口径变更（P0 修复）：status 优先 —— 已点发货（SHIPPED）即【已发货】，
+        # 哪怕还停在 progress=0「待出库」。旧口径按 progress>=1 判定会显示【待发货】。
         order.merchant_orders.update(progress=0, status=MerchantOrder.Status.SHIPPED)
         listing = self.client.get(reverse("orders")).json()["orders"][0]
-        self.assertEqual(listing["state"], "TO_SHIP")
+        self.assertEqual(listing["state"], "SHIPPED")
 
         order.merchant_orders.update(
             progress=2, status=MerchantOrder.Status.SHIPPED
@@ -283,6 +284,17 @@ class OrderPlacementTests(CheckoutOrderTestBase):
         listing = self.client.get(reverse("orders")).json()["orders"][0]
         self.assertEqual(listing["state"], "COMPLETED")
 
+        # 未发货（PENDING）一律仍是待发货：只有 SHIPPED / COMPLETED 或 progress>=7
+        # 才升级（status 优先，不看脏掉的 progress）。
+        order.merchant_orders.update(
+            progress=0, status=MerchantOrder.Status.PENDING
+        )
+        listing = self.client.get(reverse("orders")).json()["orders"][0]
+        self.assertEqual(listing["state"], "TO_SHIP")
+
+        order.merchant_orders.update(
+            progress=7, status=MerchantOrder.Status.COMPLETED
+        )
         # 详情接口与列表同口径。
         detail = self.client.get(
             reverse("order-detail", kwargs={"public_id": order.public_id})
@@ -290,7 +302,11 @@ class OrderPlacementTests(CheckoutOrderTestBase):
         self.assertEqual(detail["state"], "COMPLETED")
 
     def test_buyer_order_state_collapses_multi_merchant_suborders(self):
-        """多商家子单：全部 >=7 才已完成；否则任一 >=1 即已发货；否则待发货。"""
+        """多商家子单：全部完成才算已完成；任一已发货即已发货；否则待发货。
+
+        2026-12-01 口径（P0 修复）：``status=SHIPPED`` 即已发货，不再要求
+        ``progress>=1``——商家点过【发货】但还停在【待出库】也是已发货。
+        """
 
         from merchants.models import Merchant
         from orders.models import MerchantOrder
@@ -315,11 +331,18 @@ class OrderPlacementTests(CheckoutOrderTestBase):
         )
 
         listing = self.client.get(reverse("orders")).json()["orders"][0]
-        self.assertEqual(listing["state"], "TO_SHIP", "两个子单都未出库 -> 待发货")
+        self.assertEqual(listing["state"], "SHIPPED", "任一子单已发货即已发货")
 
         MerchantOrder.objects.filter(pk=second.pk).update(progress=3)
         listing = self.client.get(reverse("orders")).json()["orders"][0]
-        self.assertEqual(listing["state"], "SHIPPED", "任一子单 >=1 -> 已发货")
+        self.assertEqual(listing["state"], "SHIPPED", "仍在物流链路 -> 已发货")
+
+        # 两个子单都回到待发货 → 父单待发货。
+        MerchantOrder.objects.filter(pk=second.pk).update(
+            status=MerchantOrder.Status.PENDING, progress=-1
+        )
+        listing = self.client.get(reverse("orders")).json()["orders"][0]
+        self.assertEqual(listing["state"], "TO_SHIP", "都没有发货 -> 待发货")
 
         order.merchant_orders.update(
             progress=7, status=MerchantOrder.Status.COMPLETED

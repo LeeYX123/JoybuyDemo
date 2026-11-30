@@ -22,6 +22,7 @@ from accounts_staff.permissions import StaffRbacPermission
 from audit.services import record_audit
 from merchant_ops.api_utils import OpsAPIView, csv_response, iso, money_str, paginate
 from merchant_ops.services import MerchantOpsError, advance_progress, complete_all_nodes
+from orders import states
 from orders.commerce_payloads import payment_payloads, refund_payloads, shipment_payloads
 from orders.models import MerchantOrder, Order
 
@@ -46,19 +47,48 @@ def _exclude_canceled_parent(queryset):
 
 
 def _three_state(order: MerchantOrder) -> str:
-    """对外三态（待发货 / 已发货 / 已完成），与买家端 ``_order_state`` 同口径。
+    """对外三态（待发货 / 已发货 / 已完成）：唯一口径在 ``orders.states``。
 
-    progress<1 待发货、1–6 已发货、>=7 或子单 status=COMPLETED 已完成。
+    2026-12-01 修复：改为 **status 优先**（``SHIPPED`` 即已发货，哪怕 progress 还是
+    0「待出库」）。历史实现只看 ``progress >= 1``，导致商家已点发货、列表仍显示
+    【待发货】。买家端 / 商家端 / 管理端三处必须同源，禁止各自再算一套。
     """
 
-    if order.status == MerchantOrder.Status.COMPLETED or order.progress >= 7:
-        return "COMPLETED"
-    if order.progress >= 1:
-        return "SHIPPED"
-    return "TO_SHIP"
+    return states.state_of(order)
+
+
+def _client_tz():
+    """请求头 ``X-Client-Timezone`` 解析出的时区对象；缺失/非法返回 None。"""
+
+    from zoneinfo import ZoneInfo
+
+    from common.client_timezone import get_client_timezone
+
+    tz_name = get_client_timezone()
+    if not tz_name:
+        return None
+    try:
+        return ZoneInfo(tz_name)
+    except Exception:
+        return None
 
 
 def _parse_datetime(raw, *, field="时间"):
+    """解析前端日期时间选择器的值（2026-12-01 时区修复）。
+
+    前端 ``datetime-local`` 回传的是**浏览器本地墙上时间**，不带 offset；后端
+    之前按站点时区（``settings.TIME_ZONE``，Europe/London）补 tz，浏览器 +08:00
+    时整体偏移 8 小时，正常的过去时间被判成「晚于当前系统时间」。
+
+    规则（两边都兼容）：
+
+    1. 带 offset / ``Z`` 的 ISO 直接采信，不做任何换算；
+    2. naive 值按请求头 ``X-Client-Timezone``（浏览器时区）解释；
+    3. 头缺失或非法时回退站点时区 ``settings.TIME_ZONE``。
+
+    返回值一律是 aware datetime，后续所有比较都在 aware 上做。
+    """
+
     if raw in (None, ""):
         return None
     value = parse_datetime(str(raw).replace(" ", "T"))
@@ -69,7 +99,11 @@ def _parse_datetime(raw, *, field="时间"):
             status_code=400,
         )
     if timezone.is_naive(value):
-        value = timezone.make_aware(value)
+        client_tz = _client_tz()
+        if client_tz is not None:
+            value = value.replace(tzinfo=client_tz)
+        else:
+            value = timezone.make_aware(value)
     return value
 
 
@@ -93,10 +127,17 @@ def _node_error(code: str, message: str, *, field: str, node_index=None, node_la
 
 
 def _fmt_time(value) -> str:
-    """报错文案里的时间：「2026-11-30 20:00」（与前端展示惯例一致）。"""
+    """报错文案里的时间：「2026-11-30 20:00」。
+
+    2026-12-01：与前端展示同口径，按请求头 ``X-Client-Timezone`` 转换（缺失时
+    回退站点时区），否则报错里的时间会和页面上看到的时间差 8 小时。
+    """
 
     if value is None:
         return ""
+    client_tz = _client_tz()
+    if client_tz is not None:
+        return timezone.localtime(value, client_tz).strftime("%Y-%m-%d %H:%M")
     return timezone.localtime(value).strftime("%Y-%m-%d %H:%M")
 
 
@@ -163,7 +204,10 @@ def _node_time_fields(order: MerchantOrder, *, nodes=None) -> dict:
         "rule": {
             "allow_equal": True,
             "auto_shift": False,
-            "message_template": "节点时间不能早于上一节点（{上一节点名} {时间}）",
+            # 2026-12-01 文案原文（前端提示模板与后端错误同一句）。
+            "message_template": "当前节点时间不能早于上一阶段节点的时间（{上一阶段节点名} {时间}）",
+            # 发货时间是节点链的第一环：待出库不得早于发货时间。
+            "chain_head": "发货时间" if order.shipped_at is not None else "下单时间",
         },
     }
 
@@ -199,7 +243,9 @@ def _progress_update(order: MerchantOrder) -> dict:
 
 
 def _payload(order: MerchantOrder, *, detail=False) -> dict:
-    items = list(order.items.select_related("offer")[:20]) if detail else []
+    items = (
+        list(order.items.select_related("offer", "offer__sku")[:20]) if detail else []
+    )
     payload = {
         # X2-01：对外展示一律用**子订单号**。``id`` / ``public_id`` / ``sub_order_no``
         # 三者同值（历史字段名保留，前端取哪个都不会拿到父单号）；
@@ -247,9 +293,25 @@ def _payload(order: MerchantOrder, *, detail=False) -> dict:
             for node in payload["node_time_fields"]["nodes"]
         ]
         payload["progress_update"] = _progress_update(order)
+        # 2026-12-01：商品行补「商品 ID + 规格 + 主图」（管理端要【复制商品ID】、
+        # 要对得上商品卡）。主图按 SPU 一次批量取（``_primary_images`` 整页只多
+        # 1–2 条 SQL），禁止逐行查库——与商家端详情完全同一套口径。
+        from merchant_ops.views_catalog import _primary_images, _sku_spec_label
+
+        images = _primary_images(
+            [item.offer.sku.spu_id for item in items], prefer_variant=True
+        )
         payload["items"] = [
             {
                 "title": item.title,
+                # 商品 ID：前端【复制商品ID】用；规格：同商品多规格时区分行。
+                "spu_public_id": item.spu_public_id,
+                "specification": _sku_spec_label(
+                    getattr(getattr(item.offer, "sku", None), "specification", None)
+                ),
+                "image_url": images.get(
+                    getattr(getattr(item.offer, "sku", None), "spu_id", None), ""
+                ),
                 "quantity": item.quantity,
                 "unit_price": money_str(item.unit_price),
                 "unit_cost": money_str(item.unit_cost) if item.unit_cost is not None else None,
@@ -262,6 +324,16 @@ def _payload(order: MerchantOrder, *, detail=False) -> dict:
             "id": str(order.order.account.public_id),
             "name": order.order.account.email or order.order.account.phone_e164 or "买家",
         }
+        # 2026-12-01：收货地址整串（管理端详情要展示「收货地址」）。
+        # 复用商家端同一套 ``_shipping_snapshot``（固定键集合、缺值填空串、
+        # 地址整串自带逗号拼接），管理端不另写一份；``recipient_region`` 保持不动。
+        from merchant_ops.views_merchant_orders import _shipping_snapshot
+
+        shipping = _shipping_snapshot(order.order)
+        payload["shipping_address"] = shipping["address"]
+        payload["recipient_address"] = shipping["address_text"]
+        payload["recipient_name"] = shipping["recipient_name"]
+        payload["recipient_phone"] = shipping["recipient_phone"]
         # 阶段 2：支付/退款挂在父订单，物流挂当前商家子单。
         payload["payments"] = payment_payloads(
             order.order.payments.all().order_by("created_at", "pk"), iso_fn=iso
@@ -284,23 +356,10 @@ def _filtered_orders(request):
     )
     status = (request.query_params.get("status") or "").strip().upper()
     if status and status != "ALL" and status in STATUS_TABS:
-        # 2026-11-28 三态口径（待发货 / 已发货 / 已完成）与买家端
-        # ``orders/order_views.py::_order_state`` 一致：progress<1 待发货、
-        # 1–6 已发货、>=7 或子单 status=COMPLETED 已完成。这里按节点阈值过滤，
-        # 不能直接 ``filter(status=...)``——已点「发货」但仍在「待出库」
-        # （progress=0, status=SHIPPED）的订单对外仍属待发货。
-        if status == "PENDING":
-            queryset = queryset.filter(progress__lt=1).exclude(
-                status=MerchantOrder.Status.COMPLETED
-            )
-        elif status == "SHIPPED":
-            queryset = queryset.filter(progress__gte=1, progress__lt=7).exclude(
-                status=MerchantOrder.Status.COMPLETED
-            )
-        elif status == "COMPLETED":
-            queryset = queryset.filter(
-                Q(status=MerchantOrder.Status.COMPLETED) | Q(progress__gte=7)
-            )
+        # 2026-12-01 三态口径统一到 ``orders.states``（status 优先）：商家点过
+        # 【发货】的子单（status=SHIPPED、progress=0 待出库）归【已发货】，
+        # 不能再按 progress>=1 判成【待发货】。列表与 tab 计数同源。
+        queryset = states.filter_state(queryset, status)
     query = (request.query_params.get("q") or "").strip()
     if query:
         condition = (
@@ -443,11 +502,21 @@ def _parse_node_changes(payload, nodes) -> dict:
 
 
 def _submit_time_changes(request, order: MerchantOrder, payload: dict) -> list:
-    """A2-12/A2-15/A2-16 批量提交：先整体校验，再在一个事务里落库 + 逐条写审计。"""
+    """A2-12/A2-15/A2-16 批量提交：先整体校验，再在一个事务里落库 + 逐条写审计。
+
+    2026-12-01（P0 修复）三处口径变化：
+
+    1. 时间解析按 ``X-Client-Timezone``（浏览器时区）解释 naive 输入，见
+       :func:`_parse_datetime`；
+    2. 「发货时间」进入节点链第一环 → 「待出库」不得早于发货时间；
+    3. **校验顺序**：先比「与上一阶段节点」的先后，再比「晚于当前系统时间」，
+       否则把节点往早里改会收到一句「不能晚于当前系统时间」，指错方向。
+    """
 
     nodes = _node_values(order)
     labels = MerchantOrder.NODE_LABELS
     created_at = order.created_at
+    created_changed = False
     now = timezone.now()
     changes: list = []
 
@@ -474,9 +543,64 @@ def _submit_time_changes(request, order: MerchantOrder, payload: dict) -> list:
                     "after": new_created_at,
                 }
             )
+            created_changed = True
         created_at = new_created_at
 
     node_changes = _parse_node_changes(payload, nodes)
+
+    new_nodes = list(nodes)
+    for index, value in node_changes.items():
+        new_nodes[index] = value
+
+    # ---- 1) 时序硬约束（先比先后，再比未来）----
+    #
+    # 节点链第一环：**发货时间**（已发货的子单）。历史上链首只有「下单时间」，
+    # 「待出库」早于「发货时间」也能存进去，正是本期缺陷的入口。
+    # 未发货（``shipped_at`` 为空）或数据异常（发货时间早于下单时间）时退回「下单时间」。
+    previous_time, previous_label, previous_index = created_at, "下单时间", None
+    if order.shipped_at is not None and order.shipped_at >= created_at:
+        previous_time, previous_label = order.shipped_at, "发货时间"
+
+    for index in range(NODE_COUNT):
+        value = new_nodes[index]
+        if value is None:
+            continue
+        if value < previous_time:
+            # 冲突责任方：本节点被改、上一阶段节点被改、或「下单时间」被改晚。
+            blamed = (
+                index in node_changes
+                or previous_index in node_changes
+                or (previous_label == "下单时间" and created_changed)
+            )
+            if not blamed:
+                # 历史脏数据（链首「发货时间」与待出库、或旧单两节点本身就倒挂）：
+                # 本次没有触碰冲突的任何一侧 → 放行，不阻断其它节点提交
+                # （否则旧单永远改不动）。新写入的数据一律受这里的硬约束。
+                previous_time, previous_label, previous_index = value, labels[index], index
+                continue
+            if previous_label == "下单时间" and created_changed:
+                # 冲突来自"下单时间被改晚"：指向被它压住的那个节点。
+                raise _node_error(
+                    "CREATED_AFTER_NODE",
+                    f"下单时间不能晚于下一节点（{labels[index]} {_fmt_time(previous_time)}）",
+                    field="created_at",
+                    node_index=index,
+                    node_label=labels[index],
+                )
+            # 文案原文（2026-12-01 拍板）：当前节点时间不能早于上一阶段节点的时间。
+            raise _node_error(
+                "NODE_OUT_OF_ORDER",
+                f"当前节点时间不能早于上一阶段节点的时间"
+                f"（{previous_label} {_fmt_time(previous_time)}）",
+                field=f"node_times[{index}]",
+                node_index=index,
+                node_label=labels[index],
+            )
+        previous_time, previous_label, previous_index = value, labels[index], index
+
+    # ---- 2) 只有「不早于上一阶段」的节点才需要判未来时间 ----
+    # 顺序很重要：先报「早于上一阶段」，再报「晚于当前系统时间」，否则用户把节点
+    # 往早里改会收到一句「不能晚于当前系统时间」，完全指错方向。
     for index, value in node_changes.items():
         if value > now:
             raise _node_error(
@@ -496,35 +620,6 @@ def _submit_time_changes(request, order: MerchantOrder, payload: dict) -> list:
                     "after": value,
                 }
             )
-
-    new_nodes = list(nodes)
-    for index, value in node_changes.items():
-        new_nodes[index] = value
-
-    # 时序硬约束：后一个不得早于前一个（允许相等），不做自动顺延。
-    previous_time, previous_label = created_at, "下单时间"
-    for index in range(NODE_COUNT):
-        value = new_nodes[index]
-        if value is None:
-            continue
-        if value < previous_time:
-            if previous_label == "下单时间":
-                # 冲突来自"下单时间被改晚"：指向被它压住的那个节点。
-                raise _node_error(
-                    "CREATED_AFTER_NODE",
-                    f"下单时间不能晚于下一节点（{labels[index]} {_fmt_time(previous_time)}）",
-                    field="created_at",
-                    node_index=index,
-                    node_label=labels[index],
-                )
-            raise _node_error(
-                "NODE_OUT_OF_ORDER",
-                f"节点时间不能早于上一节点（{previous_label} {_fmt_time(previous_time)}）",
-                field=f"node_times[{index}]",
-                node_index=index,
-                node_label=labels[index],
-            )
-        previous_time, previous_label = value, labels[index]
 
     if not changes:
         return []
@@ -657,7 +752,7 @@ def _advance_one_step(request, order: MerchantOrder, payload: dict) -> MerchantO
         if previous is not None and previous > now:
             raise _node_error(
                 "NODE_OUT_OF_ORDER",
-                f"节点时间不能早于上一节点（{labels[current]} {_fmt_time(previous)}）",
+                f"当前节点时间不能早于上一阶段节点的时间（{labels[current]} {_fmt_time(previous)}）",
                 field=f"node_times[{node_index}]",
                 node_index=node_index,
                 node_label=labels[node_index],

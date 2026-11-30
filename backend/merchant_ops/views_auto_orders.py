@@ -439,6 +439,9 @@ class AdminAutoOrderOptionsView(OpsAPIView):
             offers_by_spu.setdefault(offer.sku.spu_id, []).append(offer)
 
         items = []
+        # 商品卡图片：媒体库 gallery 首图批量取（一次查询覆盖整页），
+        # 兜底 spu.image_urls[0]，再兜底空串。
+        gallery_images = _first_gallery_images(page_spu_ids)
         for spu in rows:
             spu_offers = offers_by_spu.get(spu.pk, [])
             first = spu_offers[0] if spu_offers else None
@@ -446,7 +449,7 @@ class AdminAutoOrderOptionsView(OpsAPIView):
                 {
                     "id": str(spu.public_id),
                     "title": _spu_title(spu),
-                    "image": (spu.image_urls or [""])[0],
+                    "image": _spu_image(spu, gallery_images),
                     "price": money_str(first.current_price) if first else None,
                     "currency": first.currency.code if first else "",
                     "offers": [
@@ -468,3 +471,54 @@ def _spu_title(spu) -> str:
         if translation.title:
             return translation.title
     return f"SPU {str(spu.public_id)[:8]}"
+
+
+def _first_gallery_images(spu_ids) -> dict[int, str]:
+    """SPU pk → 首张本地画廊图 URL（整页一次查询，不逐 SPU 查库）。
+
+    真实库里 ``Spu.image_urls`` 基本是空的（17,894 个 ACTIVE SPU 只有 4 个有值），
+    图实际存在媒体库 ``MediaUsage(role="gallery")`` 里。这里与商城详情 / 买家订单 /
+    频道楼层用的是同一套取图口径（``MediaUsage`` 按 ``sort_order, pk`` 取首张，
+    URL 一律走 ``media.storage.media_url``，不另拼路径），只是把 ``__in`` 批量
+    放到一页的所有 SPU 上一次查完。
+    """
+
+    if not spu_ids:
+        return {}
+
+    from django.contrib.contenttypes.models import ContentType
+
+    from catalog.models import Spu as SpuModel
+    from media.models import MediaUsage
+    from media.storage import media_url
+
+    spu_type = ContentType.objects.get_for_model(SpuModel)
+    usages = (
+        MediaUsage.objects.filter(
+            content_type=spu_type,
+            object_id__in=set(spu_ids),
+            role="gallery",
+        )
+        .select_related("asset")
+        .order_by("object_id", "sort_order", "pk")
+    )
+    images: dict[int, str] = {}
+    for usage in usages:
+        images.setdefault(usage.object_id, media_url(usage.asset.relative_path))
+    return images
+
+
+def _spu_image(spu, gallery_images: dict[int, str]) -> str:
+    """商品卡图片兜底链：媒体库 gallery 首图 → ``spu.image_urls[0]`` → 空串。
+
+    两者都没有时回空串，由前端显示「无图」（不塞占位图，避免把占位图当成真图存进
+    一键下单快照）。
+    """
+
+    image = gallery_images.get(spu.pk)
+    if image:
+        return image
+    urls = spu.image_urls if isinstance(spu.image_urls, list) else []
+    if urls and urls[0]:
+        return str(urls[0])
+    return ""

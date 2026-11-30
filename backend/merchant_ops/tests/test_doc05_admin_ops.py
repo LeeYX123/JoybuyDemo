@@ -83,8 +83,9 @@ class NodeTimeEditTests(Ops05TestBase):
         self.assertEqual(response.status_code, 400, response.content)
         error = response.json()["error"]
         self.assertEqual(error["code"], "NODE_OUT_OF_ORDER")
-        # 文案必须指出冲突的是哪个节点（原文模板：节点时间不能早于上一节点（{节点名} {时间}））。
-        self.assertIn("节点时间不能早于上一节点（待出库", error["message"])
+        # 文案必须指出冲突的是哪个节点（2026-12-01 原文模板：
+        # 当前节点时间不能早于上一阶段节点的时间（{上一阶段节点名} {时间}））。
+        self.assertIn("当前节点时间不能早于上一阶段节点的时间（待出库", error["message"])
         self.assertEqual(error["details"]["node_index"], 1)
         order.refresh_from_db()
         self.assertNotEqual(order.node_times[1], (now - timedelta(hours=5)).isoformat())

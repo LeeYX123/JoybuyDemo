@@ -168,13 +168,17 @@ def record_wallet_entry(
 
 
 def reserve_withdrawal(merchant: Merchant, *, withdrawal: MerchantWithdrawal, actor=None):
-    """提现申请占用可用余额（记一笔负向流水，代表资金已从可用余额划出）。"""
+    """提现申请占用可用余额（记一笔负向流水，代表资金已从可用余额划出）。
+
+    2026-12-01：``note`` 改为用户能看懂的白话，**不含任何单号 / ID**
+    （历史流水仍是旧文案，前端做兜底清洗；新写入一律用新文案）。
+    """
 
     return record_wallet_entry(
         merchant_id=merchant.pk,
         kind=MerchantWalletEntry.Kind.WITHDRAWAL,
         amount=-money(withdrawal.amount),
-        note=f"提现申请 {withdrawal.public_id.hex[:8].upper()} 占用余额",
+        note="提现申请，暂时冻结该金额",
         withdrawal=withdrawal,
         idempotency_key=f"withdrawal-reserve:{withdrawal.public_id}",
         actor=actor,
@@ -183,7 +187,11 @@ def reserve_withdrawal(merchant: Merchant, *, withdrawal: MerchantWithdrawal, ac
 
 
 def return_withdrawal(withdrawal: MerchantWithdrawal, *, actor=None, reason: str = ""):
-    """打回 / 转账失败退回一次；已退回过的直接返回。"""
+    """打回 / 转账失败退回一次；已退回过的直接返回。
+
+    2026-12-01：``note`` 只留白话（不含单号，也不再拼接原因）——打回 / 失败原因
+    由提现单自己的 ``reason`` 字段对外展示，``note`` 不再兼任「原因」。
+    """
 
     if withdrawal.returned:
         return None
@@ -195,7 +203,7 @@ def return_withdrawal(withdrawal: MerchantWithdrawal, *, actor=None, reason: str
             merchant_id=locked.merchant_id,
             kind=MerchantWalletEntry.Kind.WITHDRAWAL,
             amount=money(locked.amount),
-            note=f"提现退回 {locked.public_id.hex[:8].upper()}{('：' + reason) if reason else ''}",
+            note="提现未成功，金额已退回可用余额",
             withdrawal=locked,
             idempotency_key=f"withdrawal-return:{locked.public_id}",
             actor=actor,
@@ -502,7 +510,7 @@ def _ensure_shipping_cost(
             merchant_id=merchant_order.merchant_id,
             kind=MerchantWalletEntry.Kind.ORDER_SHIPPING,
             amount=amount,
-            note=f"订单发货成本 {merchant_order.public_id}",
+            note="订单发货，扣减商品成本",
             order=merchant_order,
             idempotency_key=key,
             actor=actor,
@@ -524,7 +532,7 @@ def _ensure_shipping_cost(
         balance_before=merchant.wallet_balance,
         balance_after=after,
         order=merchant_order,
-        note=f"订单发货成本 {merchant_order.public_id}",
+        note="订单发货，扣减商品成本",
         idempotency_key=key,
         occurred_at=occurred_at,
         created_by=actor,
@@ -732,10 +740,11 @@ def _settle_locked(merchant_order: MerchantOrder, *, actor=None) -> MerchantOrde
         merchant_order, actor=actor, allow_negative=True, merchant=merchant
     )
     amount = money(merchant_order.items_total)
-    note = f"订单回款 {merchant_order.public_id}"
+    # 2026-12-01：回款说明白话化，不含单号（单号在前端「关联订单」列单独展示）。
+    note = "订单完成，货款到账"
     if shipping_entry is None and money(merchant_order.cost_total) > 0:
-        # 余额不足导致发货成本未扣：在回款说明里留痕，对账时一眼能看出异常单。
-        note += "（未扣发货成本：钱包余额不足）"
+        # 余额不足导致发货成本未扣：留一句人话说明，对账时一眼能看出异常单。
+        note += "（钱包余额不足，发货成本未扣减）"
     if amount > 0:
         record_wallet_entry(
             merchant_id=merchant_order.merchant_id,

@@ -28,6 +28,7 @@ from merchants.services import (
     review_admission,
     set_merchant_suspension,
     suspend_merchant_if_overdue,
+    unsuspend_cooldown,
     update_merchant_profile,
 )
 from orders.models import MerchantOrder, Order
@@ -273,6 +274,12 @@ class AdminMerchantDetailView(OpsAPIView):
             }
             for log in credit_logs
         ]
+        # 2026-12-01：解封冷却三字段（**只在详情返回**，列表不展示）。
+        # 口径与自动封店任务共用 merchants.services.UNSUSPEND_COOLDOWN_HOURS（24h）。
+        cooldown = unsuspend_cooldown(merchant)
+        payload["unsuspended_at"] = iso(cooldown["unsuspended_at"])
+        payload["cooldown_until"] = iso(cooldown["cooldown_until"])
+        payload["in_cooldown"] = cooldown["in_cooldown"]
         return Response({"merchant": payload})
 
     def patch(self, request, public_id):

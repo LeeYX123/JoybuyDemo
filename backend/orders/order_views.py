@@ -4,7 +4,13 @@ from uuid import UUID
 from django.db.models import Q
 from django.http import JsonResponse
 
-from cart.services import get_or_create_cart, resolve_cart_context, serialize_cart
+from cart.services import (
+    CartError,
+    get_or_create_cart,
+    parse_cart_item_ids,
+    resolve_cart_context,
+    serialize_cart,
+)
 from orders.models import Order
 from orders.order_services import OrderError, attempt_payment, cancel_order, place_order
 
@@ -30,7 +36,8 @@ def _local_iso(value) -> str | None:
 
 
 def _error(request, exc_or_code, message=None, status=400):
-    if isinstance(exc_or_code, OrderError):
+    # 领域异常（OrderError / cart.services.CartError）都带 code+message。
+    if hasattr(exc_or_code, "code") and hasattr(exc_or_code, "message"):
         code, message = exc_or_code.code, exc_or_code.message
     else:
         code, message = exc_or_code, message
@@ -99,38 +106,17 @@ def _order_gallery_images(spu_public_ids):
 
 
 def _order_state(order) -> str:
-    """买家端三态口径（2026-11-28 统一）：待发货 / 已发货 / 已完成。
+    """买家端三态口径（待发货 / 已发货 / 已完成）：唯一实现在 ``orders.states``。
 
-    按 ``MerchantOrder.progress`` 的物流节点阈值判定（8 节点：
-    0 待出库、1 已出库、2 已揽收、3 运输中、4 到达网点、5 派送中、
-    6 已签收、7 用户确认收货）：
-
-    - ``TO_SHIP``  待发货：已付款且 progress < 1（未发货 / 仅到「待出库」）；
-    - ``SHIPPED``  已发货：progress 在 1–6（已出库 → 已签收）；
-    - ``COMPLETED`` 已完成：progress >= 7（用户确认收货）或子单 status=COMPLETED。
-
-    多商家子单：所有子单都完成才算 COMPLETED；否则任一子单 >=1 即 SHIPPED；
-    否则 TO_SHIP。取消单 / 未付款单不参与三态，原样返回 ``CANCELED`` /
-    ``PENDING_PAYMENT``（买家订单页只在【全部】tab 里展示它们）。
-
-    管理端 / 商家端的同一口径分别见
-    ``admin-web/src/views/MerchantOrdersView.vue`` 与
-    ``merchant-web/src/folio/base-3.js``，改阈值时三处必须一起改。
+    2026-12-01 修复（P0）：改为 **status 优先** —— 商家点过【发货】的子单
+    （``status=SHIPPED``，``progress=0`` 停在【待出库】）必须算【已发货】，
+    历史上只看 ``progress >= 1`` 会继续显示【待发货】。
+    管理端 / 商家端调用同一个函数，改阈值只改 ``orders/states.py`` 一处。
     """
 
-    if order.status == Order.Status.CANCELED:
-        return "CANCELED"
-    if order.status == Order.Status.PENDING_PAYMENT:
-        return "PENDING_PAYMENT"
-    suborders = list(order.merchant_orders.all())
-    if suborders:
-        if all(
-            suborder.status == "COMPLETED" or suborder.progress >= 7 for suborder in suborders
-        ):
-            return "COMPLETED"
-        if any(suborder.progress >= 1 for suborder in suborders):
-            return "SHIPPED"
-    return "TO_SHIP"
+    from orders import states
+
+    return states.order_state(order)
 
 
 def _order_items_payload(order, images):
@@ -159,9 +145,12 @@ def order_list_create(request):
             return _error(request, "BAD_REQUEST", "Invalid JSON.")
         # 立即购买（2026-11-28）：body 带 offer_public_id 时走独立直购上下文——
         # 不读购物车、不写 cart 行；不带时保持原购物车快照路径。
+        # 购物车路径支持 cart_item_ids（2026-12-01）：只下单勾选的条目，未勾选
+        # 的留在购物车；不传/空数组 = 整车（旧行为不变）。
         offer_public_id = str(body.get("offer_public_id") or "").strip()
         try:
             if offer_public_id:
+                cart_item_ids = None
                 order = place_order(
                     account=account,
                     cart_snapshot=None,
@@ -171,15 +160,17 @@ def order_list_create(request):
                     quantity=body.get("quantity", 1),
                 )
             else:
+                cart_item_ids = parse_cart_item_ids(body.get("cart_item_ids"))
                 context = resolve_cart_context(request)
                 cart = get_or_create_cart(context)
                 order = place_order(
                     account=account,
-                    cart_snapshot=serialize_cart(cart),
+                    cart_snapshot=serialize_cart(cart, item_public_ids=cart_item_ids),
                     address_snapshot=body.get("address") or {},
                     payment_method=str(body.get("payment_method") or ""),
+                    cart_item_ids=cart_item_ids,
                 )
-        except OrderError as exc:
+        except (OrderError, CartError) as exc:
             status = 404 if exc.code == "ADDRESS_UNSUPPORTED" else 400
             return _error(request, exc, message=None, status=status)
         return JsonResponse(

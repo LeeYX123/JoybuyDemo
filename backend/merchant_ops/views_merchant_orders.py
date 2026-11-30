@@ -12,7 +12,7 @@
 
 from decimal import Decimal
 
-from django.db.models import Q
+from django.db.models import Prefetch, Q
 from django.utils import timezone
 from rest_framework.response import Response
 
@@ -24,8 +24,9 @@ from merchant_ops.merchant_context import MerchantAPIView
 from merchant_ops.services import MerchantOpsError, ship_merchant_order
 from merchant_ops.views_catalog import _primary_images, _sku_spec_label
 from merchants.models import Merchant
+from orders import states
 from orders.commerce_payloads import payment_payloads, refund_payloads, shipment_payloads
-from orders.models import MerchantOrder, Order
+from orders.models import MerchantOrder, Order, OrderItem
 
 STATUS_TABS = (
     MerchantOrder.Status.PENDING,
@@ -43,6 +44,20 @@ ADDRESS_KEYS = (
     "county",
     "postcode",
     "country_code",
+)
+
+
+# 列表行商品明细上限：与详情单页上限一致（20 行 × 20 单），避免列表响应被
+# 多商品订单撑爆；超出部分只体现在 ``items_count`` / ``items_quantity_total`` 里。
+LIST_ITEM_LIMIT = 20
+
+
+# 列表行的商品明细预取：一次 prefetch 取完整页订单行（含 offer/sku/spu，
+# 与详情分支同一跳表），禁止逐单查库。
+_ORDER_ITEMS_PREFETCH = Prefetch(
+    "items",
+    queryset=OrderItem.objects.select_related("offer__sku__spu").order_by("pk"),
+    to_attr="prefetched_items",
 )
 
 
@@ -64,6 +79,19 @@ def _item_title_lookup(items, locale):
     return title_map_by_public_id(
         [getattr(item, "spu_public_id", "") for item in items], locale
     )
+
+
+def _order_items(order: MerchantOrder) -> list:
+    """订单行列表：优先用列表页的预取缓存，未预取时退回一次查询。
+
+    返回**全部**行（明细截断在 :func:`_order_payload` 里做），这样
+    ``items_quantity_total`` 才是整单口径而不是首 20 行口径。
+    """
+
+    cached = getattr(order, "prefetched_items", None)
+    if cached is not None:
+        return cached
+    return list(order.items.select_related("offer__sku__spu").order_by("pk"))
 
 
 def _shipping_snapshot(order: Order) -> dict:
@@ -99,6 +127,7 @@ def _order_payload(
     locale: str | None = None,
     title_map: dict | None = None,
     first_item=None,
+    items=None,
 ) -> dict:
     def item_title(item) -> str:
         if item is None:
@@ -117,6 +146,9 @@ def _order_payload(
         "order_id": str(order.order.public_id),
         "currency": order.currency,
         "status": order.status,
+        # 对外三态（待发货 / 已发货 / 已完成）：唯一口径在 ``orders.states``。
+        # 2026-12-01 修复后商家端直接读这个字段，不再自己按 progress 算一套。
+        "state": states.state_of(order),
         "progress": order.progress,
         "node_times": list(order.node_times or []),
         "node_labels": list(MerchantOrder.NODE_LABELS),
@@ -184,7 +216,29 @@ def _order_payload(
             order.shipments.all().order_by("created_at", "pk"), iso_fn=iso
         )
     else:
-        first = first_item if first_item is not None else order.items.first()
+        # 2026-12-01：列表行也要带商品明细（前端要显示「共 N 件」并能展开多商品），
+        # 但保持轻量：只给 title / quantity / spu_public_id，不给图片和单价。
+        # 行数据来自 ``_ORDER_ITEMS_PREFETCH`` 的预取缓存，不在循环里查库。
+        if items is None:
+            items = _order_items(order)
+        # 明细只下发前 20 行（响应体积可控），但 ``items_count`` / 数量合计
+        # 一律按**全部**订单行统计，否则前端「共 N 件」会跟着截断变小。
+        rows = items[:LIST_ITEM_LIMIT]
+        payload["items"] = [
+            {
+                "title": item_title(row),
+                "quantity": row.quantity,
+                "spu_public_id": row.spu_public_id,
+            }
+            for row in rows
+        ]
+        payload["items_count"] = len(items)
+        quantity_total = sum(row.quantity for row in items)
+        payload["items_quantity_total"] = quantity_total
+        # 商家端前端先读 ``total_quantity``、再回落 ``items_quantity_total``：
+        # 两个别名都下发，任一命名都能读到同一口径（商品数量之和，不是行数）。
+        payload["total_quantity"] = quantity_total
+        first = first_item if first_item is not None else (rows[0] if rows else None)
         payload["title"] = item_title(first)
         payload["quantity"] = first.quantity if first else 0
     return payload
@@ -196,7 +250,9 @@ def _filtered_queryset(request):
     )
     status = (request.query_params.get("status") or "").strip().upper()
     if status and status != "ALL" and status in STATUS_TABS:
-        queryset = queryset.filter(status=status)
+        # 2026-12-01：tab 过滤与三态展示同源（``orders.states.filter_state``），
+        # 商家点过【发货】但还停在【待出库】的子单归【已发货】。
+        queryset = states.filter_state(queryset, status)
     query = (request.query_params.get("q") or "").strip()
     if query:
         condition = Q(items__title__icontains=query) | Q(tracking_reference__icontains=query)
@@ -238,21 +294,35 @@ class MerchantOrdersView(MerchantAPIView):
     permission_any = ("merchant.orders.manage",)
 
     def get(self, request):
-        rows, meta = paginate(_filtered_queryset(request), request)
+        rows, meta = paginate(
+            _filtered_queryset(request).prefetch_related(_ORDER_ITEMS_PREFETCH), request
+        )
         scoped = _visible_orders(MerchantOrder.objects.filter(merchant=request.merchant))
-        counts = {key: scoped.filter(status=key).count() for key in STATUS_TABS}
+        # tab 计数与列表同源（``orders.states``），不再 ``filter(status=...)``：
+        # 否则「已发货」tab 有单、角标却是 0（status=SHIPPED 但 progress=0 的历史缺陷）。
+        counts = {key: states.filter_state(scoped, key).count() for key in STATUS_TABS}
         counts["ALL"] = scoped.count()
-        # 商品名按请求语言本地化：先批量取每行首个订单行，再一次性查译文映射，
-        # 避免在循环里逐单查 SpuTranslation（列表性能纪律）。
-        first_items = [(order, order.items.first()) for order in rows]
+        # 商品名按请求语言本地化：整页所有订单行（每单最多 20 行，也就是实际
+        # 下发的行）一次性查译文映射，避免在循环里逐单查 SpuTranslation。
+        row_items = [(order, _order_items(order)) for order in rows]
         title_map = _item_title_lookup(
-            [item for _, item in first_items if item is not None], request_locale(request)
+            [
+                item
+                for _, order_items in row_items
+                for item in order_items[:LIST_ITEM_LIMIT]
+            ],
+            request_locale(request),
         )
         return Response(
             {
                 "items": [
-                    _order_payload(order, title_map=title_map, first_item=item)
-                    for order, item in first_items
+                    _order_payload(
+                        order,
+                        title_map=title_map,
+                        items=items,
+                        first_item=items[0] if items else None,
+                    )
+                    for order, items in row_items
                 ],
                 "counts": counts,
                 **meta,

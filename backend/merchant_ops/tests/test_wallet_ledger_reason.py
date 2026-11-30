@@ -81,8 +81,9 @@ class WalletLedgerReasonTests(MerchantModuleTestBase):
         row = self._withdrawal_row(withdrawal)
 
         self.assertEqual(row["reason"], "")
-        # 占用余额的备注仍是 note，不会被当成原因。
-        self.assertIn("占用余额", row["note"])
+        # note 仍是流水备注（2026-12-01 起为白话文案「提现申请，暂时冻结该金额」），
+        # 但绝不会被当成「原因」回落到 reason。
+        self.assertIn("提现申请", row["note"])
 
     def test_recharge_and_adjustment_rows_have_empty_reason(self):
         recharge = record_wallet_entry(

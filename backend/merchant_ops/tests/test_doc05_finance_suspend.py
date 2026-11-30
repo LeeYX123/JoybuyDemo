@@ -10,6 +10,7 @@
 """
 
 import json
+from datetime import datetime, timedelta
 from decimal import Decimal
 
 from django.utils import timezone
@@ -471,11 +472,29 @@ class CooldownAdminApiTests(CommerceTestBase):
         self.merchant.refresh_from_db()
         self.assertEqual(self.merchant.onboarding_status, Merchant.OnboardingStatus.SUSPENDED)
 
-    def test_patch_payload_does_not_expose_cooldown(self):
-        Merchant.objects.filter(pk=self.merchant.pk).update(unsuspended_at=timezone.now())
+    def test_patch_payload_exposes_readonly_cooldown_fields(self):
+        """2026-12-01 起口径变更：**详情**返回冷却三字段（只读），列表仍不展示。"""
+
+        unsuspended = timezone.now().replace(microsecond=0)
+        Merchant.objects.filter(pk=self.merchant.pk).update(unsuspended_at=unsuspended)
         response = self.client.get(f"/api/v1/admin/merchants/{self.merchant.public_id}")
-        body = json.loads(response.content)
-        self.assertNotIn("unsuspended_at", json.dumps(body))
+        merchant = json.loads(response.content)["merchant"]
+        self.assertTrue(merchant["in_cooldown"])
+        self.assertEqual(
+            datetime.fromisoformat(merchant["unsuspended_at"]),
+            unsuspended.astimezone(timezone.get_current_timezone()),
+        )
+        self.assertEqual(
+            datetime.fromisoformat(merchant["cooldown_until"]),
+            (unsuspended + timedelta(hours=24)).astimezone(timezone.get_current_timezone()),
+        )
+
+        listed = self.client.get("/api/v1/admin/merchants")
+        self.assertEqual(listed.status_code, 200, listed.content)
+        for row in json.loads(listed.content)["items"]:
+            self.assertNotIn("unsuspended_at", row)
+            self.assertNotIn("cooldown_until", row)
+            self.assertNotIn("in_cooldown", row)
 
 
 class BuyerLedgerChildOrderNoTests(CommerceTestBase):
