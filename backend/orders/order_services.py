@@ -35,6 +35,7 @@ def place_order(
     offer_public_id: str = "",
     quantity: int = 1,
     allow_free_address: bool = False,
+    cart_item_ids: list[str] | None = None,
 ) -> Order:
     """Create a PAID order from a validated cart snapshot and split it into
     per-merchant fulfilment sub-orders.
@@ -51,12 +52,17 @@ def place_order(
     事务内仍对该 offer 做 select_for_update 库存复核。不带时行为与从前
     完全一致（购物车快照路径）。
 
-    Raises OrderError (CART_INVALID / INSUFFICIENT_STOCK / NOT_WHITELISTED /
-    PAYMENT_DISABLED / PAYMENT_METHOD_INVALID) without touching any state when
-    validation fails.
+    结算勾选（2026-12-01）：``cart_item_ids`` 非空表示只下单购物车里的这些
+    条目——快照必须与之一致（否则 ``CART_ITEM_INVALID``），下单成功后**只移除
+    已下单的条目**，未勾选的留在购物车（购物车保持 OPEN）。不传则维持旧口径
+    （整车下单、整张 OPEN 购物车置 CHECKED_OUT）。
+
+    Raises OrderError (CART_INVALID / CART_ITEM_INVALID / INSUFFICIENT_STOCK /
+    NOT_WHITELISTED / PAYMENT_DISABLED / PAYMENT_METHOD_INVALID) without
+    touching any state when validation fails.
     """
 
-    from cart.models import MAX_QTY_PER_ITEM, Cart
+    from cart.models import MAX_QTY_PER_ITEM, Cart, CartItem
     from checkout.models import Address
 
     # 白名单后端打通（文档拍板 7）：后端标识驱动，未拿到标识按不可购买处理。
@@ -99,6 +105,15 @@ def place_order(
 
     if cart_snapshot.get("needs_attention") or not cart_snapshot.get("items"):
         raise OrderError("CART_INVALID", "Your cart needs attention before checkout.")
+
+    # 勾选子集必须与快照一致：视图层已按 cart_item_ids 取快照，这里再核一次，
+    # 防止调用方传了 id 却给了整车快照（否则会把未勾选的商品一起建单）。
+    if not direct_mode and cart_item_ids:
+        snapshot_item_ids = {
+            str(entry.get("public_id") or "") for entry in cart_snapshot["items"]
+        }
+        if any(str(item_id) not in snapshot_item_ids for item_id in cart_item_ids):
+            raise OrderError("CART_ITEM_INVALID", "购物车条目不存在或已失效。")
 
     # 收货地址：带 public_id 时按买家地址簿记录解析（购物端/购物车链路）；
     # 迭代04 M01：一键下单传的是**自由字典快照**（无 public_id），只有调用方
@@ -239,15 +254,29 @@ def place_order(
                 )
         # The buyer's OPEN cart becomes CHECKED_OUT; a fresh one opens lazily.
         # 立即购买（直购）不涉及购物车：不标记 CHECKED_OUT，购物车原样保留。
+        # 勾选结算（2026-12-01）：只删除已下单的条目，未勾选的原样留在 OPEN
+        # 购物车里（下一个 open cart 复用同一张，不需要重建）。
         if not direct_mode:
-            from django.db.models import Q
+            if cart_item_ids:
+                ordered_item_ids = [
+                    str(entry.get("public_id") or "")
+                    for entry in cart_snapshot["items"]
+                    if entry.get("public_id")
+                ]
+                CartItem.objects.filter(
+                    cart__account=account,
+                    cart__status=Cart.Status.OPEN,
+                    public_id__in=ordered_item_ids,
+                ).delete()
+            else:
+                from django.db.models import Q
 
-            Cart.objects.filter(
-                Q(account=account) | Q(anonymous_token=""),
-                status=Cart.Status.OPEN,
-            ).filter(
-                items__offer__public_id__in=[spec[1].public_id for spec in item_specs]
-            ).update(status=Cart.Status.CHECKED_OUT)
+                Cart.objects.filter(
+                    Q(account=account) | Q(anonymous_token=""),
+                    status=Cart.Status.OPEN,
+                ).filter(
+                    items__offer__public_id__in=[spec[1].public_id for spec in item_specs]
+                ).update(status=Cart.Status.CHECKED_OUT)
         return order
 
 

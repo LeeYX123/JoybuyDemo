@@ -13,7 +13,13 @@ from django.db import transaction
 from django.http import JsonResponse
 
 from cart.models import MAX_QTY_PER_ITEM
-from cart.services import get_or_create_cart, resolve_cart_context, serialize_cart
+from cart.services import (
+    CartError,
+    get_or_create_cart,
+    parse_cart_item_ids,
+    resolve_cart_context,
+    serialize_cart,
+)
 from checkout.models import Address, is_supported_postcode
 from offers.market_services import resolve_market_context
 from offers.models import Offer
@@ -284,7 +290,12 @@ def address_list(request):
 
 
 def checkout_quote(request):
-    """POST {address_public_id} -> server-computed items/shipping/total."""
+    """POST {address_public_id, cart_item_ids?} -> server-computed items/shipping/total.
+
+    ``cart_item_ids``（可选，购物车条目 public_id 数组）：只结算勾选的条目；
+    不传或传空数组 = 整车（旧行为）。金额/运费/``excluded_count`` 全部只按
+    该子集口径计算，服务端仍是唯一金额口径。
+    """
 
     if request.method != "POST":
         return _error(request, "METHOD_NOT_ALLOWED", "Unsupported method.", 405)
@@ -315,6 +326,12 @@ def checkout_quote(request):
     market_context = resolve_market_context(request)
     market = market_context.market if market_context else None
     locale = market_context.locale if market_context else None
+    # 结算勾选（2026-12-01）：body.cart_item_ids 指定只结算购物车里勾选的条目；
+    # 不传/空数组维持整车口径（旧调用与既有测试不变）。
+    try:
+        cart_item_ids = parse_cart_item_ids(body.get("cart_item_ids"))
+    except CartError as exc:
+        return _error(request, exc.code, exc.message)
     offer_public_id = str(body.get("offer_public_id") or "").strip()
     if offer_public_id:
         quantity = _parse_direct_quantity(body.get("quantity"))
@@ -331,7 +348,13 @@ def checkout_quote(request):
     else:
         context = resolve_cart_context(request)
         cart = get_or_create_cart(context)
-        snapshot = serialize_cart(cart, market=market, locale=locale)
+        try:
+            snapshot = serialize_cart(
+                cart, market=market, locale=locale, item_public_ids=cart_item_ids
+            )
+        except CartError as exc:
+            # 勾选的条目不属于本车（或已失效）：整单报错，不静默丢条目。
+            return _error(request, exc.code, exc.message)
     if snapshot["needs_attention"] or not snapshot["items"]:
         return _error(
             request,
@@ -353,5 +376,7 @@ def checkout_quote(request):
             "shipping_method": shipping_method,
             "total": str(total),
             "address": address.as_snapshot(),
+            # 未勾选、仍留在购物车的条目数（前端可据此提示「另有 N 件未结算」）。
+            "excluded_count": snapshot.get("excluded_count", 0),
         }
     )

@@ -1,4 +1,5 @@
 import logging
+import uuid
 from dataclasses import dataclass
 
 from django.db import transaction
@@ -30,6 +31,10 @@ class CartError(Exception):
 class CartItemInvalid(CartError):
     def __init__(self, code="CART_ITEM_INVALID", message="The cart item is not available."):
         super().__init__(code, message)
+
+
+# 结算勾选口径（2026-12-01）：请求传入的 cart item 不属于当前购物车时统一文案。
+CART_ITEM_INVALID_MESSAGE = "购物车条目不存在或已失效。"
 
 
 @dataclass
@@ -270,21 +275,61 @@ def resolve_item_title(spu, market, locale) -> str:
     return resolve_product_content(spu, market, locale).title
 
 
-def serialize_cart(cart: Cart, *, market=None, locale=None) -> dict:
+def parse_cart_item_ids(value) -> list[str] | None:
+    """归一化请求体里的 ``cart_item_ids``（结算只处理勾选项，2026-12-01）。
+
+    ``None`` / 空字符串 / 空数组都表示「整个购物车」（旧调用与既有契约不变）；
+    非列表类型抛 ``BAD_REQUEST``。条目本身的合法性（是否属于当前购物车）
+    留给 :func:`serialize_cart` 校验，那里能拿到购物车上下文。
+    """
+
+    if value is None or value == "":
+        return None
+    if isinstance(value, (str, bytes, dict)) or not isinstance(value, (list, tuple)):
+        raise CartError("BAD_REQUEST", "cart_item_ids must be a list of cart item ids.")
+    ids = []
+    for raw in value:
+        if isinstance(raw, (dict, list, tuple)) or raw is None:
+            raise CartItemInvalid(message=CART_ITEM_INVALID_MESSAGE)
+        text = str(raw).strip()
+        if not text:
+            raise CartItemInvalid(message=CART_ITEM_INVALID_MESSAGE)
+        ids.append(text)
+    # 去重保序：同一 id 重复出现只算一条，不放大金额。
+    ids = list(dict.fromkeys(ids))
+    return ids or None
+
+
+def serialize_cart(
+    cart: Cart, *, market=None, locale=None, item_public_ids: list[str] | None = None
+) -> dict:
     """Live re-validation: prices come from the current offer, invalid rows
     are flagged instead of silently dropped so the buyer can act on them.
 
     ``market``/``locale`` 是请求上下文（购物车 API / checkout_quote 传入），
     用于行标题的本地化；不传时保持旧的「第一条译文」快照口径。
+
+    ``item_public_ids``（2026-12-01 结算勾选）：``None`` 取整车（旧行为，
+    逐字节不变）；给列表则只序列化这些条目——金额/运费/优惠、``needs_attention``
+    全部只按子集算。任何一个 id 不属于本车（或格式非法）都抛
+    ``CART_ITEM_INVALID``，**绝不静默丢弃**（否则用户以为买了 N 件实际只买 M 件）。
+    返回值新增 ``excluded_count``：未纳入本次快照、仍留在购物车的条目数。
     """
 
-    items = []
-    subtotal = None
-    changed = False
-    currency_code = ""
     rows = cart.items.select_related(
         "offer", "offer__currency", "offer__sku__spu", "offer__merchant"
     )
+    wanted_ids: list[str] | None = None
+    excluded_count = 0
+    if item_public_ids:
+        wanted_ids = []
+        for raw in item_public_ids:
+            try:
+                wanted_ids.append(str(uuid.UUID(str(raw).strip())))
+            except (TypeError, ValueError, AttributeError):
+                raise CartItemInvalid(message=CART_ITEM_INVALID_MESSAGE) from None
+        wanted_ids = list(dict.fromkeys(wanted_ids))
+        rows = rows.filter(public_id__in=wanted_ids)
     if market is not None and locale is not None:
         # 固定 +2 条查询（与行数无关）：resolve_product_content 只读
         # spu.market_contents / spu.translations，过滤到请求 locale 就够。
@@ -299,6 +344,17 @@ def serialize_cart(cart: Cart, *, market=None, locale=None) -> dict:
             ),
             Prefetch("offer__sku__spu__translations", queryset=SpuTranslation.objects.all()),
         )
+    rows = list(rows)
+    if wanted_ids is not None:
+        found_ids = {str(item.public_id) for item in rows}
+        if any(item_id not in found_ids for item_id in wanted_ids):
+            # 部分无效也整单报错：不能替用户决定少买几件。
+            raise CartItemInvalid(message=CART_ITEM_INVALID_MESSAGE)
+        excluded_count = cart.items.count() - len(rows)
+    items = []
+    subtotal = None
+    changed = False
+    currency_code = ""
     for item in rows:
         offer = item.offer
         entry = {
@@ -334,6 +390,8 @@ def serialize_cart(cart: Cart, *, market=None, locale=None) -> dict:
         "subtotal": str(subtotal) if subtotal is not None else None,
         "currency": currency_code,
         "needs_attention": changed,
+        # 未勾选、仍留在购物车的条目数（整车口径恒为 0）。
+        "excluded_count": excluded_count,
     }
 
 
