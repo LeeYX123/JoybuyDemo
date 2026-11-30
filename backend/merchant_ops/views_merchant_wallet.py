@@ -1,15 +1,21 @@
 """商家端 M05 钱包管理 / M06 保证金管理。
 
-钱包沿用 ``merchant_wallet_entry`` 统一资金明细（充值、提现、订单利润回款、
-推荐返佣、余额调整都在同一张表；``ORDER_SHIPPING`` 只存在于「发货扣成本」
-旧口径的历史流水），保证金余额存在 ``merchant.deposit_balance``，流水在
-``merchant_deposit_entry``。
+钱包沿用 ``merchant_wallet_entry`` 统一资金明细（充值、提现、订单成本扣款、
+订单回款、推荐返佣、余额调整都在同一张表）。
 
-2026-11-29 口径：**钱包余额 = 商家已赚取的利润，可申请提现**。发货不扣钱包、
-不校验余额；订单结算时按「售价合计 − 成本合计」入账利润。
+记账口径（05 S2-01 拍板 5 起，两段式）：发货即扣成本（``ORDER_SHIPPING``，−成本），
+订单完成按零售价回款（``ORDER_SETTLEMENT``，+零售价），净额 = 订单收益。
+
+本文件的两个展示层规则：
+- 05 S2-05：同一提现单的「申请 −金额」与「退回 +金额」两条流水**只在这里合并成一行**
+  （库里仍是两条，审计/对账依赖它们），分页按合并后的行计数；
+- 05 S2-06：店铺总收益只算【已完成】订单（零售合计 − 成本合计），在途不计；
+  余额 ≠ 累计收益，页面不得做「余额即累计收益」的暗示。
 
 提现不能自己加余额（充值必须联系客服），商家只能提现、改密码、看明细。
 """
+
+from decimal import Decimal
 
 from django.db.models import Q, Sum
 from django.utils import timezone
@@ -60,22 +66,183 @@ def _order_snapshot(entry: MerchantWalletEntry) -> dict | None:
     }
 
 
+def _withdrawal_serial(withdrawal: MerchantWithdrawal) -> str:
+    """可读提现申请单号：``WD + 申请日期 + 6 位序号``。
+
+    资金明细的合并行、提现申请记录、导出必须显示同一个号，所以只保留这一处口径。
+    """
+
+    return f"WD{withdrawal.created_at:%Y%m%d}{withdrawal.pk:06d}"
+
+
 def _ledger_payload(entry: MerchantWalletEntry) -> dict:
+    # X2-01：三端只展示**子订单号**（= MerchantOrder.public_id），父单号仍保留在
+    # order_id 里供后台追溯；资金流水一行的 order 外键本来就指向商家子单。
+    child_order_no = str(entry.order.public_id) if entry.order_id else None
     return {
         "id": str(entry.public_id),
         "kind": entry.kind,
+        "kind_label": entry.get_kind_display(),
         "state": entry.state,
+        # 展示层状态别名（前端统一读 status）；非提现行也给 state_label，
+        # 让「状态」列在提现行/普通行上用同一套回退链（状态中文 → 原始枚举）。
+        "status": entry.state,
+        "state_label": entry.get_state_display(),
         "currency": entry.currency,
         "amount": money_str(entry.amount),
         "balance_before": money_str(entry.balance_before),
         "balance_after": money_str(entry.balance_after),
         "order_id": str(entry.order.public_id) if entry.order_id else None,
+        "merchant_order_no": child_order_no,
+        "merchant_order_id": child_order_no,
+        "withdrawal_no": None,
         "withdrawal_id": str(entry.withdrawal.public_id) if entry.withdrawal_id else None,
         # S08：充值单号（RC…），与管理端资金流水同一个号；其它类型为空串。
         "serial": entry.serial or "",
         "note": entry.note,
         "occurred_at": iso(entry.occurred_at),
         "order_snapshot": _order_snapshot(entry),
+        # 05 S2-05：非合并行也要有这几个键，前端不必做缺键判断。
+        "merged": False,
+        "amount_note": "",
+        "details": [],
+    }
+
+
+def _ledger_detail(entry: MerchantWalletEntry, *, label: str) -> dict:
+    return {
+        "id": str(entry.public_id),
+        "type": label,
+        "kind": entry.kind,
+        "amount": money_str(entry.amount),
+        "occurred_at": iso(entry.occurred_at),
+        "note": entry.note,
+    }
+
+
+def _merged_row_payload(entries: list) -> dict:
+    """把同一提现单的 −/+ 两条流水合成一行（05 S2-05 拍板 2）。
+
+    展示规则：时间取**申请时间**、交易类型「提现申请」、单号 = 提现单号、
+    金额变动 = 两条净额（正常为 0.00，并标注「原 −100.00 已退回」）、
+    状态取提现单状态（已打回 / 转账失败 / 已到账…）；
+    ``details`` 给出两条子明细（原始 −金额、退回 +金额），前端可展开。
+    库里的两条流水一行都不动。
+    """
+
+    ordered = sorted(entries, key=lambda item: (item.occurred_at, item.pk))
+    apply_entry = next((item for item in ordered if item.amount < 0), None)
+    return_entry = next((item for item in ordered if item.amount > 0), None)
+    base = apply_entry or ordered[0]
+    withdrawal = next((item.withdrawal for item in ordered if item.withdrawal_id), None)
+    merged = len(ordered) > 1
+    net = sum((item.amount for item in ordered), Decimal("0"))
+    details = [
+        _ledger_detail(
+            item,
+            label="提现申请" if item.amount < 0 else "提现退回",
+        )
+        for item in ordered
+    ]
+    amount_note = ""
+    if apply_entry is not None and return_entry is not None:
+        amount_note = f"原 −{money_str(abs(apply_entry.amount))} 已退回"
+    state = withdrawal.state if withdrawal is not None else base.state
+    withdrawal_no = _withdrawal_serial(withdrawal) if withdrawal is not None else ""
+    return {
+        "id": str(base.public_id),
+        "kind": MerchantWalletEntry.Kind.WITHDRAWAL,
+        "kind_label": "提现申请",
+        "state": state,
+        # 展示层状态别名：前端读 status 映射「已打回/转账失败/转账成功」。
+        "status": state,
+        "state_label": withdrawal.get_state_display() if withdrawal is not None else "",
+        "entry_state": base.state,
+        "currency": base.currency,
+        # 未退回的提现（审核中/转账中/已到账）仍是一行、金额为负；
+        # 打回/转账失败合并后净额 0.00，并附「原 −X 已退回」。
+        "amount": money_str(net),
+        "amount_note": amount_note,
+        "balance_before": money_str(base.balance_before),
+        "balance_after": money_str(base.balance_after),
+        "order_id": None,
+        # 提现行不挂订单子单号（一单可多次提现，互不对应）。
+        "merchant_order_no": None,
+        "merchant_order_id": None,
+        "withdrawal_no": withdrawal_no,
+        "withdrawal_id": str(withdrawal.public_id) if withdrawal is not None else None,
+        "serial": withdrawal_no,
+        "note": base.note,
+        "occurred_at": iso(base.occurred_at),
+        "order_snapshot": None,
+        "merged": merged,
+        "details": details,
+    }
+
+
+def _ledger_rows(queryset) -> list:
+    """资金明细展示行：同一提现单的 −/+ 合并成一行，其余原样一行。
+
+    返回的行已按「行时间」倒序（合并行用申请时间），因此分页只需按行切片，
+    同一单号不会被拆到两页。
+    """
+
+    entries = list(queryset.select_related("order", "withdrawal"))
+    buckets: dict = {}
+    order_keys = []
+    for entry in entries:  # queryset 已按 -occurred_at, -pk 排序
+        key = entry.withdrawal_id
+        if entry.kind == MerchantWalletEntry.Kind.WITHDRAWAL and key:
+            bucket = buckets.get(key)
+            if bucket is None:
+                bucket = []
+                buckets[key] = bucket
+                order_keys.append(("withdrawal", key, bucket))
+            bucket.append(entry)
+        else:
+            order_keys.append(("entry", entry.pk, entry))
+
+    rows = []
+    for kind, key, value in order_keys:
+        if kind == "withdrawal":
+            payload = _merged_row_payload(value)
+            # 合并行按**申请时间**排（退回流水可能更晚，但那一行代表整笔提现）。
+            sort_time = min(item.occurred_at for item in value)
+            tie = min(item.pk for item in value)
+        else:
+            payload = _ledger_payload(value)
+            sort_time = value.occurred_at
+            tie = value.pk
+        rows.append((sort_time, tie, payload))
+
+    rows.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [payload for _time, _tie, payload in rows]
+
+
+def _paginate_rows(rows: list, request, *, default_size=20, max_size=100) -> tuple[list, dict]:
+    """按**展示行**分页（05 S2-05：分页必须按合并后的行计数）。
+
+    与 ``merchant_ops.api_utils.paginate`` 的 meta 结构保持一致，只是数据源
+    由 queryset 换成已合并的列表。
+    """
+
+    try:
+        page = max(1, int(request.query_params.get("page", 1)))
+    except (TypeError, ValueError):
+        page = 1
+    try:
+        size = int(request.query_params.get("page_size", default_size))
+    except (TypeError, ValueError):
+        size = default_size
+    size = max(1, min(size, max_size))
+
+    total = len(rows)
+    start = (page - 1) * size
+    return rows[start : start + size], {
+        "page": page,
+        "page_size": size,
+        "total": total,
+        "has_next": start + size < total,
     }
 
 
@@ -83,7 +250,7 @@ def _withdrawal_payload(withdrawal: MerchantWithdrawal) -> dict:
     return {
         "id": str(withdrawal.public_id),
         # 可读申请单号（设计稿「申请单号 / 时间」列展示 WD+日期+序号，避免 36 位 UUID 撑破表格）。
-        "serial": f"WD{withdrawal.created_at:%Y%m%d}{withdrawal.pk:06d}",
+        "serial": _withdrawal_serial(withdrawal),
         "method": withdrawal.method,
         "currency": withdrawal.currency,
         "amount": money_str(withdrawal.amount),
@@ -174,18 +341,21 @@ class MerchantWalletView(MerchantAPIView):
 
     def get(self, request):
         merchant = request.merchant
-        entries, meta = paginate(_ledger_queryset(request), request)
+        ledger = _ledger_queryset(request)
+        # 05 S2-05：明细行（提现 −/+ 合并）按合并后的行分页。
+        rows, meta = _paginate_rows(_ledger_rows(ledger), request)
         withdrawals = MerchantWithdrawal.objects.filter(merchant=merchant).order_by("-created_at")[
             :5
         ]
-        totals = _ledger_queryset(request).aggregate(
+        totals = ledger.aggregate(
             income=Sum("amount", filter=Q(amount__gt=0)),
             expense=Sum("amount", filter=Q(amount__lt=0)),
         )
-        # 设计稿钱包指标卡（S07 两段式口径）：
-        #   今日回款   = 当日 ORDER_SETTLEMENT 合计（= 当日回款订单的零售价合计）
-        #   今日新增收益 = 今日回款 − 当日回款订单的成本合计
-        #   店铺总收益 = 已发货订单累计毛利（零售合计 − 成本合计）
+        # 设计稿钱包指标卡（05 S2-06 口径，修正 04 S07「已发货也算」）：
+        #   今日回款   = 当日完成订单的回款合计（当日 ORDER_SETTLEMENT 合计）
+        #   今日新增收益 = 今日回款 − 当日完成订单的成本合计
+        #   店铺总收益 = **只算【已完成】订单**的（零售合计 − 成本合计），在途不计
+        # 注意：两段式下发货已扣成本但收益不进总收益，因此钱包余额 ≠ 累计收益。
         today = timezone.localdate()
         today_settlements = list(
             MerchantWalletEntry.objects.filter(
@@ -199,11 +369,11 @@ class MerchantWalletView(MerchantAPIView):
             (row.order.cost_total or 0 for row in today_settlements if row.order_id), 0
         )
         profit_today = settlement_today - settled_cost_today
-        shipped_orders = MerchantOrder.objects.filter(
-            merchant=merchant, shipped_at__isnull=False
+        completed_orders = MerchantOrder.objects.filter(
+            merchant=merchant, status=MerchantOrder.Status.COMPLETED
         ).only("items_total", "cost_total")
         profit_total = sum(
-            (order.items_total or 0) - (order.cost_total or 0) for order in shipped_orders
+            (order.items_total or 0) - (order.cost_total or 0) for order in completed_orders
         )
         return Response(
             {
@@ -218,10 +388,12 @@ class MerchantWalletView(MerchantAPIView):
                     "expense": money_str(abs(totals["expense"] or 0)),
                 },
                 "settlement_today": money_str(settlement_today),
-                # 今日新增收益 = 今日回款 − 当日回款订单成本（两段式口径）。
+                # 今日新增收益 = 今日回款 − 当日完成订单成本（两段式口径）。
                 "profit_today": money_str(profit_today),
+                # 店铺总收益（只算已完成）。键名沿用旧契约，另给 completed_profit_total 别名。
                 "shipping_profit_total": money_str(profit_total),
-                "entries": [_ledger_payload(entry) for entry in entries],
+                "completed_profit_total": money_str(profit_total),
+                "entries": rows,
                 "withdrawals": [_withdrawal_payload(item) for item in withdrawals],
                 **meta,
             }
@@ -232,14 +404,15 @@ class MerchantWalletEntriesView(MerchantAPIView):
     permission_any = ("merchant.wallet.manage",)
 
     def get(self, request):
-        rows, meta = paginate(_ledger_queryset(request), request)
-        return Response({"items": [_ledger_payload(entry) for entry in rows], **meta})
+        rows, meta = _paginate_rows(_ledger_rows(_ledger_queryset(request)), request)
+        return Response({"items": rows, **meta})
 
 
 class MerchantWalletExportView(MerchantAPIView):
     permission_any = ("merchant.wallet.manage",)
 
     def get(self, request):
+        # 导出保留**逐条流水**（05 S2-05：合并只发生在展示层，审计/对账要两条都在）。
         entries = list(_ledger_queryset(request)[:5000])
         rows = [
             [

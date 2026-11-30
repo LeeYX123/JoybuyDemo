@@ -173,7 +173,9 @@ class PaymentFlowTests(OrderFlowTestBase):
         self.assertEqual(buyer_detail["refunds"], [])
 
         # 推进到已签收 → 物流记录转 DELIVERED。
-        advance_progress(merchant_order, node_index=6)
+        # 05 A2-14：服务层只允许单步推进，这里逐节点推到「已签收」（下标 6）。
+        for node_index in range(1, 7):
+            advance_progress(merchant_order, node_index=node_index)
         shipment.refresh_from_db()
         self.assertEqual(shipment.status, Shipment.Status.DELIVERED)
         self.assertIsNotNone(shipment.delivered_at)

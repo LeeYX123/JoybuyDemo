@@ -398,6 +398,12 @@ class MerchantActivity(models.Model):
 
 
 class MerchantActivityParticipation(models.Model):
+    """商家参与某活动的记录（迭代05 S2-16：活动参与记录的唯一数据源）。
+
+    参与（报名/加入）成功即写入一行；活动结束后**记录保留**，只按活动状态
+    推导「已结束」；``left_at`` 非空表示商家主动退出（状态「已退出」）。
+    """
+
     activity = models.ForeignKey(
         MerchantActivity,
         on_delete=models.CASCADE,
@@ -409,6 +415,8 @@ class MerchantActivityParticipation(models.Model):
         related_name="activity_participations",
     )
     joined_at = models.DateTimeField(auto_now_add=True)
+    # 迭代05 S2-16：商家主动退出活动的时间（空 = 仍在参与）。
+    left_at = models.DateTimeField(null=True, blank=True)
     exposure_added = models.PositiveIntegerField(default=0)
 
     class Meta:
@@ -614,6 +622,9 @@ class SupportMessage(models.Model):
     sender = models.CharField(max_length=16, choices=Sender.choices)
     author_label = models.CharField(max_length=120, blank=True, default="")
     text = models.TextField()
+    # 迭代05 X2-06 6.4（2026-12-01）：商家来信会话也支持一条消息多图（≤9 张）。
+    # 顺序即展示顺序；文字可为空（纯图片消息）。``text`` 保留不变。
+    images = models.JSONField(default=list, blank=True)
     # 批次 AA：``source`` 区分本地产生（local）与 Crisp 回传（crisp）；
     # ``crisp_fingerprint`` 是 Crisp 消息的 number 指纹，用于入站去重（线程内唯一）。
     crisp_fingerprint = models.BigIntegerField(null=True, blank=True, db_index=True)
@@ -715,6 +726,10 @@ class MerchantChatMessage(models.Model):
     # 需求 2（2026-11-29）：图片消息。``body`` 可为空串（纯图片），但文字与图片
     # 至少有一个（接口层校验）。只存站内 /media/ 或 http(s) URL，不接受 data:。
     image_url = models.CharField(max_length=500, blank=True, default="")
+    # 迭代文档05 X2-06 6.4（2026-12-01）：一条消息可带多图（单条 ≤9 张）。
+    # ``image_url`` 保留为「首图」，供老前端与 Crisp 镜像继续读取；
+    # 新代码读写 ``image_urls``（顺序即展示顺序）。
+    image_urls = models.JSONField(default=list, blank=True)
     # 批次 AA：入站（Crisp 回传）来源与指纹；``bm:`` 线程目前只出站，字段留着备用。
     crisp_fingerprint = models.BigIntegerField(null=True, blank=True, db_index=True)
     source = models.CharField(max_length=8, default="local")
@@ -736,11 +751,15 @@ class MerchantChatMessage(models.Model):
 
 
 class SupportChatThread(models.Model):
-    """买家 ↔ 平台客服统一会话（需求 21 / 批次 X）。
+    """买家/游客 ↔ 平台客服统一会话（需求 21 / 批次 X / 迭代05 C2-03）。
 
     **所有登录买家**都有一条（不需要白名单）：全站右下角【客服】入口即这条线程。
     与 ``MerchantChatThread``（买家 ↔ 商家）和 ``SupportConversation``（商家 ↔ 平台
     客服）完全独立；``buyer`` 唯一，一买家永远只有一条线程。
+
+    迭代05 C2-03：**未登录游客**也能发起客服会话，用请求头 ``X-Guest-Id`` 标识，
+    同一 guest_id 复用同一条线程（刷新可续），且**绝不合并到任何买家账号**——
+    未登录时 ``buyer`` 为空、只写 ``guest_id``；登录后也不会把游客线程认领给买家。
     """
 
     class Status(models.TextChoices):
@@ -752,7 +771,12 @@ class SupportChatThread(models.Model):
         "accounts_buyers.BuyerAccount",
         on_delete=models.CASCADE,
         related_name="support_chat_thread",
+        null=True,
+        blank=True,
     )
+    # C2-03：游客标识（浏览器本地生成，随请求头 X-Guest-Id 传上来）。
+    # 买家会话恒为空串；两者互斥，不合并。
+    guest_id = models.CharField(max_length=64, blank=True, default="", db_index=True)
     status = models.CharField(max_length=16, choices=Status.choices, default=Status.OPEN)
     buyer_unread = models.PositiveIntegerField(default=0)
     support_unread = models.PositiveIntegerField(default=0)
@@ -773,6 +797,14 @@ class SupportChatThread(models.Model):
     class Meta:
         db_table = "support_chat_thread"
         ordering = ["-last_message_at", "-pk"]
+        constraints = [
+            # C2-03：同一游客只有一条线程（买家线程的 guest_id 为空串，不参与约束）。
+            models.UniqueConstraint(
+                fields=["guest_id"],
+                condition=~Q(guest_id=""),
+                name="support_chat_thread_guest_unique",
+            )
+        ]
         indexes = [models.Index(fields=["last_message_at"], name="schat_thread_last_idx")]
 
 
@@ -795,6 +827,8 @@ class SupportChatMessage(models.Model):
     )
     sender_kind = models.CharField(max_length=8, choices=SenderKind.choices)
     body = models.CharField(max_length=2000)
+    # 迭代05 X2-06 6.4：买家/游客 ↔ 平台客服同样支持多图（≤9 张，顺序即展示顺序）。
+    image_urls = models.JSONField(default=list, blank=True)
     # 批次 AA：Crisp 回传消息的来源与指纹（``(thread, crisp_fingerprint)`` 唯一去重）。
     crisp_fingerprint = models.BigIntegerField(null=True, blank=True, db_index=True)
     source = models.CharField(max_length=8, default="local")

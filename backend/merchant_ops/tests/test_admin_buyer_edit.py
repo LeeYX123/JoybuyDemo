@@ -33,17 +33,23 @@ LOGIN_URL = "/api/v1/auth/buyer/login"
 class BuyerEditBase(TestCase):
     def setUp(self):
         cache.clear()
-        self.staff = self._make_staff("buyer-edit-full@joybuy.test", STAFF_PERMS)
+        # 迭代文档05 C2-01：重置买家密码收紧为「仅超管」，所以基础账号要有
+        # is_platform_admin 角色；普通客服账号由 _make_staff(is_admin=False) 造。
+        self.staff = self._make_staff("buyer-edit-full@joybuy.test", STAFF_PERMS, is_admin=True)
         self._login(self.staff)
 
         self.buyer = BuyerAccount(email="edit-buyer@joybuy.test", status="ACTIVE")
         self.buyer.set_password("OldPassw0rd!")
         self.buyer.save()
 
-    def _make_staff(self, email, codes):
+    def _make_staff(self, email, codes, *, is_admin=False):
         role, _ = PlatformRole.objects.update_or_create(
             code=f"role-{email.split('@')[0]}",
-            defaults={"name": f"Role {email}", "is_system": False},
+            defaults={
+                "name": f"Role {email}",
+                "is_system": False,
+                "is_platform_admin": is_admin,
+            },
         )
         permissions = []
         for code in codes:
@@ -65,7 +71,8 @@ class BuyerEditBase(TestCase):
         token, _session = create_staff_session(
             staff=staff, ip_address="127.0.0.1", user_agent="test", totp_verified=True
         )
-        self.client.cookies["joybuy_staff_session"] = token
+        # 2026-11-29 起管理端只认 ADMIN cookie（joybuy_staff_session 是商家端域）。
+        self.client.cookies["joybuy_admin_session"] = token
 
     def edit_url(self, buyer=None):
         buyer = buyer or self.buyer
@@ -160,7 +167,7 @@ class BuyerEditTests(BuyerEditBase):
         token, _session = create_staff_session(
             staff=limited, ip_address="127.0.0.1", user_agent="test", totp_verified=True
         )
-        limited_client.cookies["joybuy_staff_session"] = token
+        limited_client.cookies["joybuy_admin_session"] = token
 
         response = limited_client.post(
             self.edit_url(),
@@ -197,6 +204,20 @@ class BuyerEditTests(BuyerEditBase):
 
 
 class BuyerResetPasswordTests(BuyerEditBase):
+    def test_non_super_admin_with_buyers_manage_is_rejected(self):
+        """C2-01：普通运营即使有 buyers.manage 也不能重置买家密码。"""
+
+        operator = self._make_staff("buyer-edit-operator@joybuy.test", ("buyers.manage",))
+        self._login(operator)
+        response = self.post_json(self.reset_url(), {"generate": True})
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.json()["error"]["code"], "SUPER_ADMIN_REQUIRED")
+        self.assertFalse(
+            AuditLog.objects.filter(action="BUYER_RESET_PASSWORD").exists(),
+        )
+        self.buyer.refresh_from_db()
+        self.assertTrue(self.buyer.check_password("OldPassw0rd!"))
+
     def test_reset_password_invalidates_old_password_and_sessions(self):
         token, session = create_buyer_session(
             account=self.buyer, ip_address="127.0.0.1", user_agent="test"

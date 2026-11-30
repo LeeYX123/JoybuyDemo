@@ -145,7 +145,10 @@ class MerchantNotificationReply(models.Model):
     )
     role = models.CharField(max_length=16, choices=Role.choices)
     author_label = models.CharField(max_length=120, blank=True, default="")
-    content = models.CharField(max_length=1000)
+    content = models.CharField(max_length=1000, blank=True, default="")
+    # 迭代05 A2-08：回复支持带图（图片 URL 数组，最多 9 张）。
+    # 图片只存 URL，不把 Base64 塞进 content（见 X2-06 6.4-1）。
+    images = models.JSONField(default=list, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

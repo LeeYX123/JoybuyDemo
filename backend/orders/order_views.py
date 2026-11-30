@@ -1,6 +1,7 @@
 import json
 from uuid import UUID
 
+from django.db.models import Q
 from django.http import JsonResponse
 
 from cart.services import get_or_create_cart, resolve_cart_context, serialize_cart
@@ -195,10 +196,16 @@ def order_list_create(request):
 
     # GET: buyer's orders, newest first (up to 50). The storefront renders the
     # Joybuy card layout (thumbnails, state tabs, totals) from this payload.
+    # X2-01：``q`` 支持按**父订单号或子订单号**搜索（大小写不敏感，部分号也能命中）。
+    order_queryset = Order.objects.filter(account=account)
+    keyword = str(request.GET.get("q") or request.GET.get("keyword") or "").strip()
+    if keyword:
+        order_queryset = order_queryset.filter(
+            Q(public_id__icontains=keyword)
+            | Q(merchant_orders__public_id__icontains=keyword)
+        ).distinct()
     orders = list(
-        Order.objects.filter(account=account)
-        .prefetch_related("items", "merchant_orders")
-        .order_by("-created_at")[:50]
+        order_queryset.prefetch_related("items", "merchant_orders").order_by("-created_at")[:50]
     )
     images = _order_gallery_images(
         item.spu_public_id for order in orders for item in order.items.all()
@@ -218,7 +225,16 @@ def order_list_create(request):
                     "item_count": order.items.count(),
                     "items": _order_items_payload(order, images),
                     "merchant_orders": [
-                        {"status": suborder.status, "progress": suborder.progress}
+                        # X2-01：``id`` 是**子订单号**（MerchantOrder.public_id），
+                        # 购物端展示子单号用；父订单号只在上层 ``public_id``。
+                        {
+                            "id": str(suborder.public_id),
+                            "public_id": str(suborder.public_id),
+                            "sub_order_no": str(suborder.public_id),
+                            "status": suborder.status,
+                            "progress": suborder.progress,
+                            "items_total": str(suborder.items_total),
+                        }
                         for suborder in order.merchant_orders.all()
                     ],
                 }
@@ -256,15 +272,12 @@ def order_detail(request, public_id):
             "payment_method": order.payment_method,
             "created_at": _local_iso(order.created_at),
             "paid_at": _local_iso(order.paid_at),
-            "items": [
-                {
-                    "title": item.title,
-                    "quantity": item.quantity,
-                    "unit_price": str(item.unit_price),
-                    "currency": item.currency,
-                }
-                for item in order.items.all()
-            ],
+            # 2026-11-29 订单详情复刻：商品行补主图（与列表同一取图口径），
+            # 桌面/手机详情都按 `image_path` 渲染缩略图，缺图回退占位。
+            "items": _order_items_payload(
+                order,
+                _order_gallery_images(item.spu_public_id for item in order.items.all()),
+            ),
             "shipping_address": order.shipping_address,
             "payment_expires_at": _local_iso(order.payment_expires_at),
             "canceled_at": _local_iso(order.canceled_at),
@@ -285,6 +298,8 @@ def order_detail(request, public_id):
             "merchant_orders": [
                 {
                     "id": str(sub.public_id),
+                    "public_id": str(sub.public_id),
+                    "sub_order_no": str(sub.public_id),
                     "status": sub.status,
                     "progress": sub.progress,
                     "items_total": str(sub.items_total),

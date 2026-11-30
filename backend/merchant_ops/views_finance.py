@@ -24,6 +24,7 @@ from merchant_ops.finance_nodes import (
     provision_entry_nodes,
     serialize_node,
     sync_bound_fields,
+    withdrawal_status_nodes,
 )
 from merchant_ops.models import (
     MerchantDepositEntry,
@@ -39,7 +40,6 @@ from merchant_ops.services import (
     return_withdrawal,
 )
 from merchants.models import Merchant
-from notifications.models import MerchantNotification
 
 # 提现原因（打回/转账失败）长度口径：迭代04 M03「必填 1–100 字」。
 WITHDRAWAL_REASON_MAX = 100
@@ -82,18 +82,10 @@ def _provision_withdrawal_nodes(withdrawal: MerchantWithdrawal, *, operator=None
         provision_entry_nodes(entry, operator=operator)
 
 
-def _notify_withdrawal_merchant(
-    withdrawal: MerchantWithdrawal, *, title: str, content: str, actor=None
-) -> None:
-    """提现打回/转账失败给商家发站内信（复用商家端通知中心通道）。"""
-
-    MerchantNotification.objects.create(
-        merchant=withdrawal.merchant,
-        kind=MerchantNotification.Kind.NORMAL,
-        title=title[:200],
-        content=content,
-        created_by=actor,
-    )
+# S2-09（迭代05，拍板 4）：资金类通知**全部关闭**——提现审核通过 / 打回 / 转账成功 /
+# 转账失败一律不发站内信（旧 04 M03 的「打回、失败必发通知」作废）。
+# 因此这里不再有 ``_notify_withdrawal_merchant``：状态变化只落节点表与审计，
+# 商家在【资金明细】里自行查看结果与原因，通知中心保持干净。
 
 
 TRANSITIONS = {
@@ -103,9 +95,50 @@ TRANSITIONS = {
 }
 
 
+def _withdrawal_review_fields(withdrawal: MerchantWithdrawal) -> dict:
+    """A2-06：审核 / 转账两段状态（前端靠 review_status 区分「被拒」与「转账失败」）。
+
+    - ``review_status``：PENDING 待审核 / PASSED 审核通过 / REJECTED 已打回；
+    - ``transfer_status``：PENDING 未发起 / IN_PROGRESS 转账中 / PASSED 已到账 /
+      FAILED 转账失败。**转账失败时 review_status 恒为 PASSED**（审核是过的）。
+    """
+
+    state = withdrawal.state
+    if state == MerchantWithdrawal.State.REJECTED:
+        review_status = "REJECTED"
+        reviewed_at = withdrawal.updated_at
+    elif withdrawal.approved_at is not None:
+        review_status = "PASSED"
+        reviewed_at = withdrawal.approved_at
+    else:
+        review_status = "PENDING"
+        reviewed_at = None
+    transfer_status = {
+        MerchantWithdrawal.State.TRANSFERRING: "IN_PROGRESS",
+        MerchantWithdrawal.State.PAID: "PASSED",
+        MerchantWithdrawal.State.FAILED: "FAILED",
+    }.get(state, "PENDING")
+    return {
+        "applied_at": iso(withdrawal.created_at),
+        "reviewed_at": iso(reviewed_at),
+        # ``paid_at`` 在下面 payload 里已有一份（同名），这里不重复。
+        "review_status": review_status,
+        "transfer_status": transfer_status,
+        "review_reason": withdrawal.reason
+        if state in {MerchantWithdrawal.State.REJECTED, MerchantWithdrawal.State.FAILED}
+        else "",
+    }
+
+
 def _withdrawal_payload(withdrawal: MerchantWithdrawal) -> dict:
     return {
         "id": str(withdrawal.public_id),
+        # A2-06：提现审核详情三节点（商家申请 / 审核通过或失败 / 转账成功已到账），
+        # 缺失节点 time 为 null（前端显示「—」），打回的单不返回第 3 个节点。
+        "nodes": withdrawal_status_nodes(withdrawal),
+        # A2-06：新旧两套时间字段并存（applied_at/reviewed_at/paid_at + 下面既有的
+        # created_at/approved_at/paid_at），前端按需取，语义见 ``_withdrawal_review_fields``。
+        **_withdrawal_review_fields(withdrawal),
         "merchant": {
             "id": str(withdrawal.merchant.public_id),
             "name": withdrawal.merchant.display_name,
@@ -155,6 +188,10 @@ def _ledger_payload(entry: MerchantWalletEntry) -> dict:
         "balance_before": money_str(entry.balance_before),
         "balance_after": money_str(entry.balance_after),
         "order_id": str(entry.order.public_id) if entry.order_id else None,
+        # X2-01：``MerchantWalletEntry.order`` 指向的就是**商家子单**（MerchantOrder），
+        # 对外展示用子单号；字段名与商家端 ``_ledger_payload`` 保持一致。
+        "merchant_order_no": str(entry.order.public_id) if entry.order_id else None,
+        "merchant_order_id": str(entry.order.public_id) if entry.order_id else None,
         # S08：充值单号（RC…）；非充值流水为空串。
         "serial": entry.serial or "",
         "note": entry.note,
@@ -221,8 +258,10 @@ class AdminWithdrawalsView(OpsAPIView):
 
     def get(self, request):
         queryset = MerchantWithdrawal.objects.select_related("merchant")
+        # A2-05：默认【全部状态】（不是「待审核」）；只在前端显式传具体状态时过滤，
+        # 传 ALL / 空值 / 非法值一律回到全部。待审核待办数走 /withdrawals/counts。
         state = (request.query_params.get("state") or "").strip().upper()
-        if state and state != "ALL":
+        if state and state != "ALL" and state in MerchantWithdrawal.State.values:
             queryset = queryset.filter(state=state)
         query = (request.query_params.get("q") or "").strip()
         if query:
@@ -234,7 +273,18 @@ class AdminWithdrawalsView(OpsAPIView):
                 | Q(bank_account__icontains=query)
             )
         rows, meta = paginate(queryset.order_by("-created_at", "-pk"), request)
-        return Response({"items": [_withdrawal_payload(row) for row in rows], **meta})
+        # 列表页同时返回待审核待办数：默认全量后，前端仍能显示待办徽标（A2-05）。
+        pending = MerchantWithdrawal.objects.filter(
+            state=MerchantWithdrawal.State.PENDING
+        ).count()
+        return Response(
+            {
+                "items": [_withdrawal_payload(row) for row in rows],
+                "state": state or "ALL",
+                "counts": {"pending": pending},
+                **meta,
+            }
+        )
 
 
 class AdminWithdrawalActionsView(OpsAPIView):
@@ -323,20 +373,8 @@ class AdminWithdrawalActionsView(OpsAPIView):
         withdrawal.refresh_from_db()
         # 状态时间节点：审核/转账/到账/打回/失败事件即时入节点表（M09）。
         _provision_withdrawal_nodes(withdrawal, operator=request.staff_account)
-        if action in {"reject", "mark_failed"}:
-            # 迭代04 M03：打回与转账失败给商家发站内通知（复用通知中心通道）。
-            _notify_withdrawal_merchant(
-                withdrawal,
-                title="提现申请已打回" if action == "reject" else "提现转账失败",
-                content=(
-                    f"提现申请 {withdrawal.public_id.hex[:8].upper()}，"
-                    f"金额 $ {money_str(withdrawal.amount)}，"
-                    + ("已被平台打回。" if action == "reject" else "转账失败。")
-                    + f"原因：{withdrawal.reason}。"
-                    + "冻结金额已退回钱包余额。"
-                ),
-                actor=request.staff_account,
-            )
+        # S2-09：不再写资金类站内信（打回/转账失败的**原因**只在提现单 reason、
+        # 节点 note 与商家端资金明细里体现）。
         record_audit(
             request=request,
             actor=request.staff_account,

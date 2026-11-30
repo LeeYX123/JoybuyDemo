@@ -22,6 +22,7 @@ from merchant_ops.models import (
     AfterSale,
     MerchantActivity,
     MerchantWalletEntry,
+    MerchantWithdrawal,
     ReferralCommission,
     ReferralProgram,
     SupportConversation,
@@ -615,8 +616,9 @@ class MerchantOrderTests(MerchantModuleTestBase):
         self.assertEqual(ids, [str(own.public_id)])
         self.assertEqual(response.json()["counts"]["ALL"], 1)
 
-    def test_ship_does_not_deduct_wallet_and_moves_progress(self):
-        """2026-11-29 口径：发货不扣钱包、不校验余额、不写资金流水。"""
+    def test_ship_deducts_cost_and_moves_progress(self):
+        """05 S2-01：余额充足时发货成功——状态变已发货、余额减成本、写 −成本 一条。"""
+        self.top_up("100.00")
         order = self.make_order(cost_total="20.00")
         response = self.post(
             f"/api/v1/merchant/orders/{order.public_id}/ship", {"reference": "JB1"}
@@ -627,26 +629,97 @@ class MerchantOrderTests(MerchantModuleTestBase):
         self.assertEqual(order.status, MerchantOrder.Status.SHIPPED)
         self.assertEqual(order.progress, 0)
         self.assertEqual(order.tracking_reference, "JB1")
-        self.assertEqual(self.shop.wallet_balance, Decimal("0.00"))
-        self.assertFalse(
-            MerchantWalletEntry.objects.filter(order=order).exists(),
-            "发货不应产生任何钱包流水",
-        )
+        self.assertEqual(self.shop.wallet_balance, Decimal("80.00"))
+        entry = MerchantWalletEntry.objects.get(order=order)
+        self.assertEqual(entry.kind, MerchantWalletEntry.Kind.ORDER_SHIPPING)
+        self.assertEqual(entry.amount, Decimal("-20.00"))
 
-    def test_ship_without_balance_is_allowed(self):
-        """0 余额商家也能发货（钱包只代表利润，不用于垫付成本）。"""
+    def test_ship_without_balance_is_rejected(self):
+        """05 S2-01：余额 < 本单成本时拒绝发货——状态、余额、流水都不变，且提示原文。"""
         self.assertEqual(self.shop.wallet_balance, Decimal("0.00"))
         order = self.make_order(cost_total="20.00")
         response = self.post(f"/api/v1/merchant/orders/{order.public_id}/ship", {})
-        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.status_code, 400, response.content)
+        error = response.json()["error"]
+        self.assertEqual(error["code"], "INSUFFICIENT_WALLET_BALANCE")
+        self.assertEqual(error["message"], "余额不足，无法发货")
         order.refresh_from_db()
-        self.assertEqual(order.status, MerchantOrder.Status.SHIPPED)
         self.shop.refresh_from_db()
+        self.assertEqual(order.status, MerchantOrder.Status.PENDING)
+        self.assertEqual(order.progress, -1)
+        self.assertIsNone(order.shipped_at)
         self.assertEqual(self.shop.wallet_balance, Decimal("0.00"))
         self.assertFalse(MerchantWalletEntry.objects.filter(order=order).exists())
 
-    def test_settlement_credits_profit_only_once(self):
-        """结算只入账利润（售价 − 成本），note 写「订单利润」，重复结算不重复入账。"""
+    def test_ship_twice_only_writes_one_cost_entry(self):
+        """幂等键 ``ship:<子单号>``：连点两次只产生一条成本流水。"""
+        self.top_up("100.00")
+        order = self.make_order(cost_total="20.00")
+        url = f"/api/v1/merchant/orders/{order.public_id}/ship"
+        first = self.post(url, {})
+        self.assertEqual(first.status_code, 200, first.content)
+        second = self.post(url, {})
+        self.assertEqual(second.status_code, 400, second.content)
+        self.assertEqual(second.json()["error"]["code"], "ORDER_ALREADY_SHIPPED")
+        self.shop.refresh_from_db()
+        self.assertEqual(self.shop.wallet_balance, Decimal("80.00"))
+        self.assertEqual(
+            MerchantWalletEntry.objects.filter(
+                order=order, kind=MerchantWalletEntry.Kind.ORDER_SHIPPING
+            ).count(),
+            1,
+        )
+
+    def test_suspended_merchant_cannot_ship(self):
+        """05 S2-02：封店后禁止发货（后端强校验），且封店提示优先于余额提示。"""
+        self.top_up("100.00")
+        Merchant.objects.filter(pk=self.shop.pk).update(
+            onboarding_status=Merchant.OnboardingStatus.SUSPENDED,
+            suspended_at=timezone.now(),
+        )
+        order = self.make_order(cost_total="20.00")
+        response = self.post(f"/api/v1/merchant/orders/{order.public_id}/ship", {})
+        self.assertEqual(response.status_code, 400, response.content)
+        error = response.json()["error"]
+        self.assertEqual(error["code"], "MERCHANT_SUSPENDED")
+        self.assertEqual(
+            error["message"], "您当前店铺状态是已封店，无法发货，如需发货请联系客服。"
+        )
+        order.refresh_from_db()
+        self.assertEqual(order.status, MerchantOrder.Status.PENDING)
+        self.assertFalse(MerchantWalletEntry.objects.filter(order=order).exists())
+
+    def test_suspended_merchant_cannot_request_withdrawal(self):
+        """A2-02：封店后申请提现被拒（提示原文），不生成申请单、不动余额。"""
+        self.top_up("500.00")
+        self.post(
+            "/api/v1/merchant/wallet/password",
+            {"new_password": "123456", "confirm_password": "123456"},
+        )
+        Merchant.objects.filter(pk=self.shop.pk).update(
+            onboarding_status=Merchant.OnboardingStatus.SUSPENDED,
+            suspended_at=timezone.now(),
+        )
+        response = self.post(
+            "/api/v1/merchant/wallet/withdrawals",
+            {
+                "method": "BANK",
+                "amount": "100.00",
+                "wallet_password": "123456",
+                "bank": {"name": "中国银行", "account": "6222020200011112222", "holder": "张三"},
+            },
+        )
+        self.assertEqual(response.status_code, 400, response.content)
+        error = response.json()["error"]
+        self.assertEqual(error["code"], "MERCHANT_SUSPENDED")
+        self.assertEqual(error["message"], "您当前店铺状态是已封店，无法提现！")
+        self.assertFalse(MerchantWithdrawal.objects.filter(merchant=self.shop).exists())
+        self.shop.refresh_from_db()
+        self.assertEqual(self.shop.wallet_balance, Decimal("500.00"))
+
+    def test_settlement_credits_full_price_only_once(self):
+        """两段式：发货扣成本 −20、完成按零售价回款 +40，只入账一次（净额 = 利润 20）。"""
+        self.top_up("100.00")
         order = self.make_order(items_total="40.00", cost_total="20.00")
         ship_merchant_order(order)
         complete_all_nodes(order)
@@ -654,19 +727,25 @@ class MerchantOrderTests(MerchantModuleTestBase):
         self.shop.refresh_from_db()
         self.assertEqual(order.status, MerchantOrder.Status.COMPLETED)
         self.assertTrue(order.settled)
-        self.assertEqual(self.shop.wallet_balance, Decimal("20.00"))
+        # 100 − 20（发货成本）+ 40（回款）= 120，净额 = 利润 20
+        self.assertEqual(self.shop.wallet_balance, Decimal("120.00"))
         entries = MerchantWalletEntry.objects.filter(
             order=order, kind=MerchantWalletEntry.Kind.ORDER_SETTLEMENT
         )
         self.assertEqual(entries.count(), 1)
         entry = entries.first()
-        self.assertEqual(entry.amount, Decimal("20.00"))
-        self.assertIn("利润", entry.note)
+        self.assertEqual(entry.amount, Decimal("40.00"))
+        self.assertEqual(
+            MerchantWalletEntry.objects.filter(
+                order=order, kind=MerchantWalletEntry.Kind.ORDER_SHIPPING
+            ).count(),
+            1,
+        )
 
         # 再结算一次：进度已到 7 / settled 已置位，不重复入账。
         complete_all_nodes(order)
         self.shop.refresh_from_db()
-        self.assertEqual(self.shop.wallet_balance, Decimal("20.00"))
+        self.assertEqual(self.shop.wallet_balance, Decimal("120.00"))
         self.assertEqual(entries.count(), 1)
 
     def test_settlement_zero_profit_writes_zero_entry(self):

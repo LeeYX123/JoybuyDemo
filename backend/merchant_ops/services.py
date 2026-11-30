@@ -399,11 +399,19 @@ def build_progress_schedule(shipped_at) -> list:
 
 
 def ship_merchant_order(merchant_order: MerchantOrder, *, actor=None, reference: str = ""):
-    """确认发货：直接进入物流流程（已发货 → 进度「待出库」）。
+    """确认发货（两段式第一段）：先扣成本（写 −成本 流水），再推进到「已发货」。
 
-    2026-11-29 口径：钱包余额代表商家已赚取的利润，不是发货资金池。
-    发货不扣钱包、不校验余额，也不写任何资金流水；成本只在回款结算时
-    用于计算本单利润（见 ``_settle_locked``）。
+    05 S2-01/S2-02 口径（P0，取代 2026-11-29「发货不扣钱包」）：
+    发货**扣成本**——校验通过后用幂等键 ``ship:<子单号>`` 写一条负向流水，
+    订单完成时再按零售价回款（``_settle_locked``），两者净额 = 订单利润。
+
+    前置校验顺序（多条件同时不满足时的提示优先级，05 S2-01 第 7 条）：
+    ① 订单状态不可发货（已发货 / 已完成）→ ② 商家已封店（S2-02）→
+    ③ 钱包余额 < 本单成本合计（S2-01）。任一不满足都**不发货、不写流水、
+    状态不变**，异常向上冒泡到接口层（视图把它翻成带 business_code 的业务错误）。
+
+    校验通过后「扣成本 + 推进状态 + 生成物流记录」在同一事务里；任一步失败整笔
+    回滚，不会出现「状态变了但没扣钱」这种半截状态。
     """
 
     with transaction.atomic():
@@ -412,10 +420,33 @@ def ship_merchant_order(merchant_order: MerchantOrder, *, actor=None, reference:
             .select_related("merchant")
             .get(pk=merchant_order.pk)
         )
+        # ① 订单状态：只有待处理可发货（已发货 / 已完成都不行）。
+        if locked.status == MerchantOrder.Status.COMPLETED:
+            raise MerchantOpsError("ORDER_ALREADY_COMPLETED", "该订单已完成，不能发货。")
         if locked.status != MerchantOrder.Status.PENDING:
             raise MerchantOpsError("ORDER_ALREADY_SHIPPED", "该订单已发货，不能重复发货。")
 
+        # ② 商家封店（05 S2-02，推翻 04 M06-2）：后端强校验，不靠前端隐藏按钮。
+        merchant = _lock_merchant(locked.merchant_id)
+        if merchant.onboarding_status == Merchant.OnboardingStatus.SUSPENDED:
+            raise MerchantOpsError(
+                "MERCHANT_SUSPENDED",
+                "您当前店铺状态是已封店，无法发货，如需发货请联系客服。",
+            )
+
+        # ③ 余额必须 ≥ 本单成本合计（不足则拒绝，不允许负余额发货）。
+        cost = money(locked.cost_total)
+        if cost > 0 and money(merchant.wallet_balance) < cost:
+            raise MerchantOpsError(
+                "INSUFFICIENT_WALLET_BALANCE",
+                "余额不足，无法发货",
+            )
+
         now = timezone.now()
+        # 第一段：先扣成本（负向流水，幂等键 ``ship:<子单号>``，连点两次只一条）。
+        _ensure_shipping_cost(locked, actor=actor, at=now, merchant=merchant)
+
+        # 再推进状态与物流进度：已发货 → 进度「待出库」。
         times = _ensure_node_times(locked)
         if not times[0]:
             times[0] = now.isoformat()
@@ -437,9 +468,6 @@ def ship_merchant_order(merchant_order: MerchantOrder, *, actor=None, reference:
                 "updated_at",
             ]
         )
-        # S07（2026-11-29）两段式第一段：发货即扣成本（负流水），完成时再按零售价回款。
-        # 幂等键 = ``ship:<子单号>``——重复发货回调不会重复扣款。
-        _ensure_shipping_cost(locked, actor=actor, at=now)
         # 阶段 2：发货动作顺手记一条物流记录（tracking_no 取商家填的运单号）。
         from orders.payment_services import record_shipment_for_merchant_order
 
@@ -450,10 +478,11 @@ def ship_merchant_order(merchant_order: MerchantOrder, *, actor=None, reference:
 def _ensure_shipping_cost(
     merchant_order: MerchantOrder, *, actor=None, at=None, allow_negative=False, merchant=None
 ):
-    """两段式：确保「发货扣成本」这条流水已存在（幂等）。
+    """两段式第一段：确保「发货扣成本」这条流水已存在（幂等）。
 
-    正常路径由 :func:`ship_merchant_order` 写入，走 ``record_wallet_entry`` 的
-    余额校验（余额不足直接报错，对应设计稿【钱包余额不足】拦截）。
+    商家点【发货】的正常路径由 :func:`ship_merchant_order` 调用，且调用前已做
+    「余额 ≥ 本单成本」前置校验（05 S2-01）；这里仍走 ``record_wallet_entry``
+    的余额校验兜底，异常会整笔回滚发货事务。
     「一键完成 / 买家确认收货」等跳过发货的动作在结算前也会调用一次，此时
     ``allow_negative=True``：**不做余额校验**，直接记账（余额可为负，等于商家
     欠平台成本），保证账目算术恒为「−成本 +零售价」，也不会因为商家余额为 0
@@ -508,16 +537,38 @@ def _ensure_shipping_cost(
 def advance_progress(
     merchant_order: MerchantOrder, *, node_index: int, actor=None, reference: str = ""
 ):
-    """推进到指定节点。不能回退、不能跳级重复同一节点。"""
+    """管理端手动推进物流节点：**只允许单步正向推进**（05 A2-14）。
+
+    规则（前后端都要拦，这里是唯一的服务端实现）：
+    - 订单状态必须是【已发货】（待发货 → 入口本就不可用；已完成/已取消不可操作）；
+    - 新节点必须 = 当前节点 + 1：既不能跳节点（``node_index > progress + 1``），
+      也不能回退或重复（``node_index <= progress``）；
+    - 行锁保证并发/连点只生效一次：后到者拿到的是已推进的进度，返回
+      ``ORDER_PROGRESS_CHANGED``（409）「订单进度已变更，请刷新后重试」——
+      与视图层 ``_advance_one_step`` 用同一个码，同一语义不留两个错误码；
+    - 推进自动写该节点时间（沿用既有 ``node_times`` 口径，不改时序校验逻辑）。
+    """
 
     with transaction.atomic():
         locked = MerchantOrder.objects.select_for_update().get(pk=merchant_order.pk)
         if locked.status == MerchantOrder.Status.PENDING:
-            raise MerchantOpsError("ORDER_NOT_SHIPPED", "订单尚未发货，不能推进物流节点。")
-        if node_index <= locked.progress:
-            raise MerchantOpsError("NODE_NOT_FORWARD", "只能推进到更靠后的节点。")
+            raise MerchantOpsError("ORDER_NOT_SHIPPED", "仅已发货订单可更新进度")
+        if locked.status == MerchantOrder.Status.COMPLETED:
+            raise MerchantOpsError("ORDER_ALREADY_COMPLETED", "已完成订单不可再更新进度。")
         if node_index < 0 or node_index > 7:
             raise MerchantOpsError("NODE_INVALID", "节点索引必须在 0 到 7 之间。")
+        if node_index <= locked.progress:
+            # 已推进到的节点不可能再退回；同一目标重复提交（含并发后到者）
+            # 一律按「进度已变更」处理，让前端刷新后重新取下一个节点。
+            if node_index == locked.progress:
+                raise MerchantOpsError(
+                    "ORDER_PROGRESS_CHANGED",
+                    "订单进度已变更，请刷新后重试",
+                    status_code=409,
+                )
+            raise MerchantOpsError("NODE_NOT_FORWARD", "已推进的节点不能回退。")
+        if node_index > locked.progress + 1:
+            raise MerchantOpsError("NODE_SKIP", "一次只能推进一个节点，不能跳节点。")
 
         times = _ensure_node_times(locked)
         now = timezone.now()
@@ -991,11 +1042,22 @@ def request_withdrawal(
     chain: dict | None = None,
     actor=None,
 ) -> MerchantWithdrawal:
-    """创建提现申请：校验密码 → 占用可用余额 → 待审核。"""
+    """创建提现申请：校验店铺状态 → 校验密码 → 占用可用余额 → 待审核。
+
+    05 A2-02：商家处于封店状态时拒绝申请（后端强校验，不能只靠前端禁用按钮）；
+    封店前已提交的提现不受影响（其审核 / 转账 / 打回流程照常走完）。
+    """
 
     # 先按原始输入判断小数位：money() 会先把金额量化到 4 位，
     # 之后再看 exponent 永远是 -4，会把所有合法金额都判成精度超限。
     from decimal import Decimal, InvalidOperation
+
+    if merchant.onboarding_status == Merchant.OnboardingStatus.SUSPENDED:
+        # 放在钱包密码校验之前：避免商家先被密码错误计数牵连。
+        raise MerchantOpsError(
+            "MERCHANT_SUSPENDED",
+            "您当前店铺状态是已封店，无法提现！",
+        )
 
     try:
         parsed = Decimal(str(amount).strip())

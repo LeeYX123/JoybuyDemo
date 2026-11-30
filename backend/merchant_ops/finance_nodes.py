@@ -278,3 +278,80 @@ def parse_client_datetime(raw, *, field="时间"):
         else:
             value = timezone.make_aware(value)
     return value
+
+
+# --------------------------------------------------------------------------
+# 迭代05 A2-06：提现审核详情的三个状态时间（复用 04 M09 的节点口径）
+# --------------------------------------------------------------------------
+#
+# 与资金流水抽屉（``build_node_specs``）同源同措辞，但对象是**提现单**：
+#   1. 商家申请   → ``withdrawal.created_at``（商家端提交申请的时间）；
+#   2. 审核通过 / 审核失败 → 管理端审核动作时间（打回显示失败态 + 原因）；
+#   3. 转账成功（已到账）  → 到账动作时间；打回的单**不返回**该节点。
+# 缺失的节点保留槽位、``time`` 为 ``None``（前端显示「—」，不得出现 1970）。
+
+WITHDRAWAL_STATUS_STEPS = (
+    ("APPLIED", "商家申请"),
+    ("APPROVED", "审核通过"),
+    ("PAID", "转账成功（已到账）"),
+)
+
+
+def _step(code: str, label: str, occurred_at, *, state: str = "pending", note=None) -> dict:
+    return {
+        "code": code,
+        "label": label,
+        "time": _iso(occurred_at),
+        "state": state,
+        "note": note,
+    }
+
+
+def withdrawal_status_nodes(withdrawal: MerchantWithdrawal) -> list[dict]:
+    """提现审核详情三节点（A2-06）。
+
+    ``state`` 取值：``done``（已完成）/``failed``（失败或打回）/``pending``（未发生）。
+    """
+
+    nodes = [
+        _step("APPLIED", "商家申请", withdrawal.created_at, state="done"),
+    ]
+    if withdrawal.state == MerchantWithdrawal.State.REJECTED:
+        # 打回：第 2 个节点显示「已打回 + 原因」，不展示第 3 个节点。
+        nodes.append(
+            _step(
+                "REJECTED",
+                "已打回",
+                withdrawal.updated_at,
+                state="failed",
+                note=withdrawal.reason or "",
+            )
+        )
+        return nodes
+
+    approved_at = withdrawal.approved_at
+    nodes.append(
+        _step(
+            "APPROVED",
+            "审核通过",
+            approved_at,
+            state="done" if approved_at else "pending",
+        )
+    )
+    if withdrawal.state == MerchantWithdrawal.State.PAID:
+        nodes.append(_step("PAID", "转账成功（已到账）", withdrawal.paid_at, state="done"))
+    elif withdrawal.state == MerchantWithdrawal.State.FAILED:
+        nodes.append(
+            _step(
+                "PAID",
+                "转账成功（已到账）",
+                withdrawal.updated_at,
+                state="failed",
+                note=withdrawal.reason or "",
+            )
+        )
+    else:
+        # 待审核 / 审核通过 / 转账中：节点缺失，槽位保留（前端显示「—」）。
+        nodes.append(_step("PAID", "转账成功（已到账）", None))
+    return nodes
+

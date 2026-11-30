@@ -19,7 +19,7 @@ from merchant_ops.models import (
     SupportConversation,
     SupportMessage,
 )
-from merchant_ops.views_merchant_chat import _validated_body
+from merchant_ops.views_merchant_chat import _validated_image_urls, _validated_message
 from merchant_ops.views_support_chat import (
     admin_thread_payload,
     mark_read,
@@ -27,6 +27,38 @@ from merchant_ops.views_support_chat import (
     touch_after_send,
 )
 from merchants.models import Merchant
+
+
+def _normalized_payload(payload) -> dict:
+    """统一两套字段名：``body``/``text``、``images``/``image_urls``/``image_url``。"""
+
+    data = dict(payload or {})
+    if not data.get("body") and data.get("text"):
+        data["body"] = data.get("text")
+    if not data.get("image_urls") and data.get("images"):
+        data["image_urls"] = data.get("images")
+    return data
+
+
+def _support_message_images(payload, error_cls) -> list[str]:
+    """商家来信会话的图片数组（X2-06 6.4）：``images`` / ``image_urls`` / ``image_url``。"""
+
+    return _validated_image_urls(_normalized_payload(payload), error_cls)
+
+
+
+def _support_message_payload(message: SupportMessage) -> dict:
+    images = list(message.images or [])
+    return {
+        "id": message.pk,
+        "sender": message.sender,
+        "author": message.author_label,
+        "text": message.text,
+        # X2-06 6.4：多图数组 + 首图单字段（兼容旧前端）。
+        "images": images,
+        "image_url": images[0] if images else "",
+        "created_at": iso(message.created_at),
+    }
 
 
 def _unread_count(conversation: SupportConversation) -> int:
@@ -157,14 +189,7 @@ class AdminSupportConversationDetailView(OpsAPIView):
         conversation.save(update_fields=["platform_last_read_at", "updated_at"])
         payload = _conversation_payload(conversation)
         payload["messages"] = [
-            {
-                "id": message.pk,
-                "sender": message.sender,
-                "author": message.author_label,
-                "text": message.text,
-                "created_at": iso(message.created_at),
-            }
-            for message in conversation.messages.all()
+            _support_message_payload(message) for message in conversation.messages.all()
         ]
         payload["order_id"] = str(conversation.order.public_id) if conversation.order_id else None
         payload["product"] = (
@@ -184,12 +209,20 @@ class AdminSupportConversationDetailView(OpsAPIView):
         action = (payload.get("action") or "reply").strip().lower()
 
         if action == "reply":
-            text = require(payload, "text", label="回复内容").strip()
+            # X2-06 6.4：一条回复可带多图（≤9 张，图片在前文字在后由前端排版）；
+            # 纯图片回复允许 text 为空。
+            images = _support_message_images(payload, StaffApiError)
+            text = str(payload.get("text") or "").strip()
+            if not text and not images:
+                raise StaffApiError(
+                    business_code="FIELD_REQUIRED", message="回复内容不能为空。", status_code=400
+                )
             message = SupportMessage.objects.create(
                 conversation=conversation,
                 sender=SupportMessage.Sender.PLATFORM,
                 author_label=request.staff_account.display_name,
                 text=text,
+                images=images,
             )
             # 批次 V：落库后镜像到 Crisp（事务提交后才发，失败不影响本接口）。
             queue_support_message_mirror(message)
@@ -199,13 +232,7 @@ class AdminSupportConversationDetailView(OpsAPIView):
             conversation.save(update_fields=["last_message_at", "state", "updated_at"])
             return Response(
                 {
-                    "message": {
-                        "id": message.pk,
-                        "sender": message.sender,
-                        "author": message.author_label,
-                        "text": message.text,
-                        "created_at": iso(message.created_at),
-                    }
+                    "message": _support_message_payload(message),
                 },
                 status=201,
             )
@@ -287,11 +314,12 @@ class AdminSupportChatMessagesView(OpsAPIView):
 
     def post(self, request, public_id):
         thread = self._get(public_id)
-        body = _validated_body(request.data, StaffApiError)
+        body, image_urls = _validated_message(_normalized_payload(request.data), StaffApiError)
         message = SupportChatMessage.objects.create(
             thread=thread,
             sender_kind=SupportChatMessage.SenderKind.SUPPORT,
             body=body,
+            image_urls=image_urls,
         )
         touch_after_send(thread, message, side="support")
         # 落库后镜像到 Crisp（事务提交后才发，失败不影响本接口）。

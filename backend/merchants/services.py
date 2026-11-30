@@ -407,6 +407,12 @@ def update_merchant_profile(
 
 
 def set_merchant_suspension(merchant: Merchant, *, suspended: bool, reason: str = "") -> Merchant:
+    """管理端手动封店 / 解封。
+
+    05 A2-01：解封时记 ``unsuspended_at``（解封后 24h 内自动封店判定全部跳过）；
+    手动封店时把 ``unsuspended_at`` 清空——冷却计时归零，下次解封重新算 24h。
+    """
+
     with transaction.atomic():
         locked = Merchant.objects.select_for_update().get(pk=merchant.pk)
         if suspended:
@@ -415,12 +421,16 @@ def set_merchant_suspension(merchant: Merchant, *, suspended: bool, reason: str 
             locked.onboarding_status = Merchant.OnboardingStatus.SUSPENDED
             locked.suspended_at = timezone.now()
             locked.suspend_reason = reason or "订单超时未发货"
+            # 手动封店 → 冷却计时清零（A2-01 第 2 条）。
+            locked.unsuspended_at = None
         else:
             if locked.onboarding_status != Merchant.OnboardingStatus.SUSPENDED:
                 raise MerchantAdminError("MERCHANT_NOT_SUSPENDED", "该商家当前不是封店状态。")
             locked.onboarding_status = Merchant.OnboardingStatus.ACTIVE
             locked.suspended_at = None
             locked.suspend_reason = ""
+            # A2-01：解封时刻落库，24h 冷却从此刻起算（不对外展示）。
+            locked.unsuspended_at = timezone.now()
             # 解封后履约计时从此刻重新起算。
             from orders.models import MerchantOrder
 
@@ -433,6 +443,7 @@ def set_merchant_suspension(merchant: Merchant, *, suspended: bool, reason: str 
                 "onboarding_status",
                 "suspended_at",
                 "suspend_reason",
+                "unsuspended_at",
                 "updated_at",
             ]
         )
@@ -525,6 +536,24 @@ def add_exposure(merchant: Merchant, *, count: int) -> Merchant:
 
 AUTO_SUSPEND_REASON = "订单未处理超过设定天数，系统自动封店"
 
+# 05 A2-01（拍板 3）：解封后的冷却窗口，窗口内不做任何自动封店。
+UNSUSPEND_COOLDOWN_HOURS = 24
+
+
+def in_unsuspend_cooldown(merchant: Merchant, *, now=None) -> bool:
+    """商家是否处在「解封后 24h 冷却」窗口内（内部判定，不对外暴露）。
+
+    手动封店会把 ``unsuspended_at`` 清空，因此「手动封店后再解封」会自然
+    重新计 24h；冷却只作用于**自动封店判定**，不影响发货/提现权限。
+    """
+
+    from datetime import timedelta
+
+    if merchant.unsuspended_at is None:
+        return False
+    now = now or timezone.now()
+    return now - merchant.unsuspended_at < timedelta(hours=UNSUSPEND_COOLDOWN_HOURS)
+
 
 def suspend_merchant_if_overdue(
     merchant: Merchant, *, now=None, reason: str = ""
@@ -538,6 +567,9 @@ def suspend_merchant_if_overdue(
     ``ban_after_days`` 为空不参与。已封店 / 其它状态直接返回 None，
     不重复计数、也不存在任何「封店→恢复」路径。
 
+    05 A2-01：解封后 ``UNSUSPEND_COOLDOWN_HOURS`` 小时内一律跳过（返回 None），
+    即冷却期内定时任务不封店、保存「封店天数」也不触发即时判定。
+
     返回被封店的商家实例；未命中返回 None。
     """
 
@@ -548,6 +580,9 @@ def suspend_merchant_if_overdue(
     now = now or timezone.now()
     days = merchant.ban_after_days
     if days is None or merchant.onboarding_status != Merchant.OnboardingStatus.ACTIVE:
+        return None
+    # 05 A2-01：解封冷却窗口内，即使有超期订单也不自动封店。
+    if in_unsuspend_cooldown(merchant, now=now):
         return None
     cutoff = now - timedelta(days=days)
     overdue = (

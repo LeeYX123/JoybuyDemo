@@ -1,5 +1,17 @@
-"""A05 订单管理：按商家履约子单维护物流节点与回款。"""
+"""A05 订单管理：按商家履约子单维护物流节点与回款。
 
+迭代05（A2-11 / A2-12 / A2-13 / A2-14 / A2-15 / A2-16 / X2-01）：
+- 订单详情不再返回【物流凭证】``tracking_reference`` 与【回款时间】``settled_at``
+  （历史数据保留，只是不再对外展示；对账/收益统计仍读库里的 ``settled_at``）；
+- 下单时间 + 各物流节点时间改为**批量原子提交**（前端"暂存 + 统一提交"），
+  时序硬约束：任一节点不得早于上一节点、**允许相等**、不做自动顺延，
+  违背时返回指向具体节点的业务错误；
+- 【更新订单进度】只允许【已发货】订单单步正向推进，到【已签收】为止，
+  不得经由本接口把订单置为已完成；
+- 子单号/父单号字段口径见 X2-01（对外展示 ``sub_order_no``，``order_id`` 仅内部关联）。
+"""
+
+from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
@@ -9,11 +21,17 @@ from accounts_staff.api_exceptions import StaffApiError
 from accounts_staff.permissions import StaffRbacPermission
 from audit.services import record_audit
 from merchant_ops.api_utils import OpsAPIView, csv_response, iso, money_str, paginate
-from merchant_ops.services import advance_progress, complete_all_nodes
+from merchant_ops.services import MerchantOpsError, advance_progress, complete_all_nodes
 from orders.commerce_payloads import payment_payloads, refund_payloads, shipment_payloads
 from orders.models import MerchantOrder, Order
 
 STATUS_TABS = {"PENDING", "SHIPPED", "COMPLETED"}
+
+# A2-14：物流节点链是「待出库(0) → 已出库 → 已揽收 → 运输中 → 到达网点 → 派送中 → 已签收(6)」，
+# 下标 7 的「用户确认收货」属于完成链路（回款/售后），不经【更新订单进度】操作。
+PROGRESS_LAST_NODE = 6
+# A2-12/A2-16：节点区展示的节点数（含「用户确认收货」，共 8 个）。
+NODE_COUNT = 8
 
 
 def _exclude_canceled_parent(queryset):
@@ -55,11 +73,142 @@ def _parse_datetime(raw, *, field="时间"):
     return value
 
 
+def _node_error(code: str, message: str, *, field: str, node_index=None, node_label=None):
+    """业务错误 + 可机读的冲突节点（``error.details`` 里带 field / node_index）。
+
+    ``common/exceptions.py`` 会把 400 的 ``detail`` 原样塞进 ``error.details``，
+    所以这里把 ``detail`` 换成 dict：前端既能直接展示 message，也能定位到具体节点。
+    """
+
+    error = StaffApiError(business_code=code, message=message, status_code=400)
+    detail = {"detail": message, "field": field}
+    if node_index is not None:
+        detail["node_index"] = node_index
+        # 前端用 ``node_code`` 高亮/滚动定位（与详情 ``nodes[].code`` 同源）。
+        detail["node_code"] = _node_code(node_index)
+    if node_label:
+        detail["node_label"] = node_label
+    error.detail = detail
+    return error
+
+
+def _fmt_time(value) -> str:
+    """报错文案里的时间：「2026-11-30 20:00」（与前端展示惯例一致）。"""
+
+    if value is None:
+        return ""
+    return timezone.localtime(value).strftime("%Y-%m-%d %H:%M")
+
+
+def _node_values(order: MerchantOrder) -> list:
+    """``node_times`` 归一化成固定 8 项的 datetime|None 列表。"""
+
+    values = []
+    for raw in list(order.node_times or [])[:NODE_COUNT]:
+        values.append(_parse_datetime(raw) if raw else None)
+    while len(values) < NODE_COUNT:
+        values.append(None)
+    return values
+
+
+def _node_code(index: int) -> str:
+    """节点机读标识（前端提交/定位用）：``node_0`` … ``node_7``。"""
+
+    return f"node_{index}"
+
+
+def _node_index_from_code(code: str) -> int | None:
+    """``node_3`` / ``NODE_3`` / ``"3"`` → 3；认不出返回 None。"""
+
+    text = str(code or "").strip().lower()
+    if text.startswith("node_"):
+        text = text[5:]
+    try:
+        return int(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def _node_time_fields(order: MerchantOrder, *, nodes=None) -> dict:
+    """节点时间编辑清单（A2-16）：返回每个节点的当前值与可编辑性。
+
+    前端据此渲染禁用态，并把 ``value`` 作为「未保存标记」的比对基准；
+    ``code`` 是前端回传时用的机读标识（``node_0``…``node_7``）。
+    """
+
+    nodes = _node_values(order) if nodes is None else nodes
+    created_editable = order.status == MerchantOrder.Status.COMPLETED
+    return {
+        "created_at": {
+            "value": iso(order.created_at),
+            "editable": created_editable,
+            "hint": "(仅已完成可改)",
+            "disabled_reason": None if created_editable else "仅已完成订单可修改下单时间",
+        },
+        "nodes": [
+            {
+                "index": index,
+                "code": _node_code(index),
+                "label": label,
+                "name": label,
+                "value": iso(nodes[index]),
+                # ``occurred_at`` 与 ``value`` 同值，兼容两种前端字段名。
+                "occurred_at": iso(nodes[index]),
+                "editable": nodes[index] is not None,
+                "disabled_reason": None if nodes[index] is not None else "节点尚未发生，不能设置时间",
+            }
+            for index, label in enumerate(MerchantOrder.NODE_LABELS[:NODE_COUNT])
+        ],
+        # 时序约束口径（前端提示与后端校验同一套）
+        "rule": {
+            "allow_equal": True,
+            "auto_shift": False,
+            "message_template": "节点时间不能早于上一节点（{上一节点名} {时间}）",
+        },
+    }
+
+
+def _progress_update(order: MerchantOrder) -> dict:
+    """【更新订单进度】面板数据（A2-14）：只给当前节点与唯一的下一个节点。"""
+
+    shipped = order.status == MerchantOrder.Status.SHIPPED
+    current_index = order.progress if order.progress >= 0 else None
+    if shipped and current_index is None:
+        # 已发货即默认停在【待出库】（progress=0），历史脏数据兜底。
+        current_index = 0
+    next_index = None
+    if shipped and current_index is not None and current_index < PROGRESS_LAST_NODE:
+        next_index = current_index + 1
+    finished = bool(shipped and current_index is not None and current_index >= PROGRESS_LAST_NODE)
+    labels = MerchantOrder.NODE_LABELS
+    return {
+        "allowed": shipped,
+        "blocked_reason": None if shipped else "仅已发货订单可更新进度",
+        "current": (
+            {"index": current_index, "label": labels[current_index]}
+            if current_index is not None
+            else None
+        ),
+        # A2-14：下拉只显示这一个节点；到【已签收】后为 null（按钮禁用）。
+        "next": (
+            {"index": next_index, "label": labels[next_index]} if next_index is not None else None
+        ),
+        "finished": finished,
+        "finished_hint": "已到达最后一个节点" if finished else None,
+    }
+
+
 def _payload(order: MerchantOrder, *, detail=False) -> dict:
     items = list(order.items.select_related("offer")[:20]) if detail else []
     payload = {
+        # X2-01：对外展示一律用**子订单号**。``id`` / ``public_id`` / ``sub_order_no``
+        # 三者同值（历史字段名保留，前端取哪个都不会拿到父单号）；
+        # ``order_id`` / ``parent_order_no`` 是父订单号，仅作内部关联，不得展示。
         "id": str(order.public_id),
+        "public_id": str(order.public_id),
+        "sub_order_no": str(order.public_id),
         "order_id": str(order.order.public_id),
+        "parent_order_no": str(order.order.public_id),
         "merchant": {
             "id": str(order.merchant.public_id),
             "name": order.merchant.display_name,
@@ -76,13 +225,28 @@ def _payload(order: MerchantOrder, *, detail=False) -> dict:
         "profit": money_str(order.items_total - order.cost_total),
         "payment_method": order.payment_method,
         "recipient_region": order.recipient_region,
-        "tracking_reference": order.tracking_reference,
+        # A2-11：【物流凭证】整项移除（历史数据不删，只是不再对外返回）。
+        # A2-13：【回款时间】展示字段移除；``settled`` 仍保留用于「盈利 / 回款后预估盈利」。
+        # 对账与收益统计读库里的 ``MerchantOrder.settled_at``，不受展示移除影响。
         "settled": order.settled,
-        "settled_at": iso(order.settled_at),
         "shipped_at": iso(order.shipped_at),
         "created_at": iso(order.created_at),
     }
     if detail:
+        payload["node_time_fields"] = _node_time_fields(order)
+        # 平铺一份节点清单（fe-admin-a 口径）：``code`` 机读、``name`` 展示、
+        # ``occurred_at`` 当前值、``editable`` 是否可改。
+        payload["nodes"] = [
+            {
+                "code": node["code"],
+                "index": node["index"],
+                "name": node["name"],
+                "occurred_at": node["occurred_at"],
+                "editable": node["editable"],
+            }
+            for node in payload["node_time_fields"]["nodes"]
+        ]
+        payload["progress_update"] = _progress_update(order)
         payload["items"] = [
             {
                 "title": item.title,
@@ -146,8 +310,11 @@ def _filtered_orders(request):
         )
         # 2026-11-27 全站编号改造：订单号是 JYO+YYYYMMDD+6 位随机字符串，
         # 直接按字符串（大小写不敏感）精确匹配，不再 uuid.UUID() 解析。
+        # X2-01：**父订单号与子订单号都要能搜到**，命中后仍按子单逐行返回。
         condition |= Q(public_id__iexact=query)
         condition |= Q(order__public_id__iexact=query)
+        # 只记得部分号时（复制粘贴截断）也能命中父/子单号。
+        condition |= Q(public_id__icontains=query) | Q(order__public_id__icontains=query)
         # 2026-11-28 可搜索下拉框：商家编号 JYM 整号/部分号也能搜。
         condition |= Q(merchant__public_id__icontains=query)
         queryset = queryset.filter(condition).distinct()
@@ -158,6 +325,353 @@ def _filtered_orders(request):
     if end:
         queryset = queryset.filter(created_at__date__lte=end[:10])
     return queryset.order_by("-created_at", "-pk")
+
+
+def _node_entry_index(entry) -> int:
+    """条目里的节点下标：``index`` 优先，其次 ``code``（``node_3``），认不出 → 400。"""
+
+    raw_index = entry.get("index")
+    if raw_index not in (None, ""):
+        try:
+            return int(raw_index)
+        except (TypeError, ValueError):
+            index = _node_index_from_code(raw_index)
+            if index is None:
+                raise StaffApiError(
+                    business_code="NODE_INDEX_INVALID",
+                    message=f"节点序号必须在 0 到 {NODE_COUNT - 1} 之间。",
+                    status_code=400,
+                ) from None
+            return index
+    index = _node_index_from_code(entry.get("code"))
+    if index is None:
+        raise StaffApiError(
+            business_code="NODE_INDEX_INVALID",
+            message=f"节点序号必须在 0 到 {NODE_COUNT - 1} 之间（code 形如 node_0）。",
+            status_code=400,
+        )
+    return index
+
+
+def _parse_node_changes(payload, nodes) -> dict:
+    """把三种请求体里的节点变更解析成 ``{下标: datetime}``（只做解析，不改库）。
+
+    支持的写法（前两种是本期新契约，第三种是旧页面）::
+
+        {"nodes":      [{"index": 2, "occurred_at": "..."}]}
+        {"node_times": [{"code": "node_2", "occurred_at": "..."}]}
+        {"node_times": [null, null, "2026-11-30T20:00", null, ...]}   # 8 项按下标
+    """
+
+    labels = MerchantOrder.NODE_LABELS
+    changes: dict = {}
+
+    def apply_object(entry) -> None:
+        index = _node_entry_index(entry)
+        if index < 0 or index >= NODE_COUNT:
+            raise StaffApiError(
+                business_code="NODE_INDEX_INVALID",
+                message=f"节点序号必须在 0 到 {NODE_COUNT - 1} 之间。",
+                status_code=400,
+            )
+        value = _parse_datetime(
+            entry.get("occurred_at", entry.get("value")), field=f"{labels[index]}时间"
+        )
+        if value is None:
+            raise StaffApiError(
+                business_code="NODE_TIME_REQUIRED",
+                message=f"{labels[index]}时间不能为空。",
+                status_code=400,
+            )
+        changes[index] = value
+
+    raw_nodes = payload.get("nodes")
+    if raw_nodes is not None:
+        if not isinstance(raw_nodes, list):
+            raise StaffApiError(
+                business_code="NODE_TIMES_INVALID",
+                message="节点时间必须用数组（nodes）提交。",
+                status_code=400,
+            )
+        for entry in raw_nodes:
+            if not isinstance(entry, dict):
+                raise StaffApiError(
+                    business_code="NODE_TIMES_INVALID",
+                    message="节点时间格式不正确。",
+                    status_code=400,
+                )
+            apply_object(entry)
+
+    legacy = payload.get("node_times")
+    if legacy is not None:
+        if not isinstance(legacy, list):
+            raise StaffApiError(
+                business_code="NODE_TIMES_INVALID",
+                message=f"节点时间必须是最多 {NODE_COUNT} 项的数组。",
+                status_code=400,
+            )
+        if legacy and isinstance(legacy[0], dict):
+            # 对象数组写法（元素带 code/index），不按位置解释。
+            for entry in legacy:
+                if not isinstance(entry, dict):
+                    raise StaffApiError(
+                        business_code="NODE_TIMES_INVALID",
+                        message="节点时间格式不正确。",
+                        status_code=400,
+                    )
+                apply_object(entry)
+        else:
+            if len(legacy) > NODE_COUNT:
+                raise StaffApiError(
+                    business_code="NODE_TIMES_INVALID",
+                    message=f"节点时间必须是最多 {NODE_COUNT} 项的数组。",
+                    status_code=400,
+                )
+            for index, raw in enumerate(legacy):
+                value = _parse_datetime(raw, field=f"第 {index + 1} 个节点时间")
+                if value is None:
+                    # 已存在的节点不能清空（只允许改时间，不允许抹掉节点）。
+                    if nodes[index] is not None and index not in changes:
+                        raise StaffApiError(
+                            business_code="NODE_TIME_REQUIRED",
+                            message=f"第 {index + 1} 个节点时间已存在，不能清空。",
+                            status_code=400,
+                        )
+                    continue
+                changes.setdefault(index, value)
+    return changes
+
+
+def _submit_time_changes(request, order: MerchantOrder, payload: dict) -> list:
+    """A2-12/A2-15/A2-16 批量提交：先整体校验，再在一个事务里落库 + 逐条写审计。"""
+
+    nodes = _node_values(order)
+    labels = MerchantOrder.NODE_LABELS
+    created_at = order.created_at
+    now = timezone.now()
+    changes: list = []
+
+    if "created_at" in payload:
+        # 只有【已完成】订单可改下单时间（A2-16）；前端置灰不能算数。
+        if order.status != MerchantOrder.Status.COMPLETED:
+            raise StaffApiError(
+                business_code="ORDER_NOT_COMPLETED",
+                message="只有已完成的订单才能修改下单时间。",
+                status_code=400,
+            )
+        new_created_at = _parse_datetime(payload.get("created_at"), field="下单时间")
+        if new_created_at is None:
+            raise StaffApiError(
+                business_code="DATETIME_REQUIRED", message="下单时间不能为空。", status_code=400
+            )
+        if new_created_at != order.created_at:
+            changes.append(
+                {
+                    "field": "created_at",
+                    "label": "下单时间",
+                    "index": None,
+                    "before": order.created_at,
+                    "after": new_created_at,
+                }
+            )
+        created_at = new_created_at
+
+    node_changes = _parse_node_changes(payload, nodes)
+    for index, value in node_changes.items():
+        if value > now:
+            raise _node_error(
+                "NODE_IN_FUTURE",
+                "节点时间不能晚于当前系统时间。",
+                field=f"node_times[{index}]",
+                node_index=index,
+                node_label=labels[index],
+            )
+        if value != nodes[index]:
+            changes.append(
+                {
+                    "field": f"node_times[{index}]",
+                    "label": labels[index],
+                    "index": index,
+                    "before": nodes[index],
+                    "after": value,
+                }
+            )
+
+    new_nodes = list(nodes)
+    for index, value in node_changes.items():
+        new_nodes[index] = value
+
+    # 时序硬约束：后一个不得早于前一个（允许相等），不做自动顺延。
+    previous_time, previous_label = created_at, "下单时间"
+    for index in range(NODE_COUNT):
+        value = new_nodes[index]
+        if value is None:
+            continue
+        if value < previous_time:
+            if previous_label == "下单时间":
+                # 冲突来自"下单时间被改晚"：指向被它压住的那个节点。
+                raise _node_error(
+                    "CREATED_AFTER_NODE",
+                    f"下单时间不能晚于下一节点（{labels[index]} {_fmt_time(previous_time)}）",
+                    field="created_at",
+                    node_index=index,
+                    node_label=labels[index],
+                )
+            raise _node_error(
+                "NODE_OUT_OF_ORDER",
+                f"节点时间不能早于上一节点（{previous_label} {_fmt_time(previous_time)}）",
+                field=f"node_times[{index}]",
+                node_index=index,
+                node_label=labels[index],
+            )
+        previous_time, previous_label = value, labels[index]
+
+    if not changes:
+        return []
+
+    with transaction.atomic():
+        locked = MerchantOrder.objects.select_for_update().get(pk=order.pk)
+        touched_created_at = any(change["field"] == "created_at" for change in changes)
+        if touched_created_at:
+            # created_at 是 auto_now_add，只能走 queryset.update 绕开。
+            MerchantOrder.objects.filter(pk=locked.pk).update(created_at=created_at)
+            locked.created_at = created_at
+        if node_changes:
+            locked.node_times = [
+                value.isoformat() if value is not None else None for value in new_nodes
+            ]
+            locked.save(update_fields=["node_times", "updated_at"])
+        # 一条变更一条审计：谁、何时、原值 → 新值。
+        for change in changes:
+            record_audit(
+                request=request,
+                actor=request.staff_account,
+                action="MERCHANT_ORDER_TIME_UPDATED",
+                target_type="merchant_order",
+                target_id=str(locked.public_id),
+                reason="",
+                before_state={
+                    "field": change["field"],
+                    "label": change["label"],
+                    "value": iso(change["before"]),
+                },
+                after_state={
+                    "field": change["field"],
+                    "label": change["label"],
+                    "value": iso(change["after"]),
+                },
+                tenant_type="merchant",
+                tenant_id=str(locked.merchant_id),
+            )
+
+    return [
+        {
+            "field": change["field"],
+            "label": change["label"],
+            "before": iso(change["before"]),
+            "after": iso(change["after"]),
+        }
+        for change in changes
+    ]
+
+
+def _advance_one_step(request, order: MerchantOrder, payload: dict) -> MerchantOrder:
+    """A2-14【更新订单进度】：只允许已发货订单、只推进到下一个节点、不置为已完成。
+
+    - 去掉物流凭证入参（``reference`` 一律忽略，不再写 ``tracking_reference``）；
+    - 待发货 / 已完成 / 已取消 → 「仅已发货订单可更新进度」；
+    - 跳节点、回退 → 一律拒绝（回退与"同一目标重复提交"要分开，后者给刷新提示）；
+    - 推进到【已签收】为止，之后 ``next`` 为 null，不通过本接口置为已完成；
+    - 并发/重复提交只生效一次：后到者得 409「订单进度已变更，请刷新后重试」。
+    """
+
+    raw_index = payload.get("node_index")
+    if raw_index in (None, ""):
+        # 兼容前端只传 ``node_code``（``node_1``）的写法。
+        raw_index = payload.get("node_code")
+    if isinstance(raw_index, str):
+        parsed = _node_index_from_code(raw_index)
+        if parsed is not None:
+            raw_index = parsed
+    try:
+        node_index = int(raw_index)
+    except (TypeError, ValueError):
+        raise StaffApiError(
+            business_code="NODE_INVALID", message="请选择要推进的节点。", status_code=400
+        ) from None
+
+    labels = MerchantOrder.NODE_LABELS
+    with transaction.atomic():
+        locked = MerchantOrder.objects.select_for_update().get(pk=order.pk)
+        if locked.status != MerchantOrder.Status.SHIPPED:
+            raise StaffApiError(
+                business_code="ORDER_NOT_SHIPPED",
+                message="仅已发货订单可更新进度",
+                status_code=400,
+            )
+        current = max(locked.progress, 0)
+        expected = payload.get("current_progress")
+        if expected not in (None, ""):
+            try:
+                expected_index = int(expected)
+            except (TypeError, ValueError):
+                expected_index = None
+            if expected_index is not None and expected_index != current:
+                raise StaffApiError(
+                    business_code="ORDER_PROGRESS_CHANGED",
+                    message="订单进度已变更，请刷新后重试",
+                    status_code=409,
+                )
+        if current >= PROGRESS_LAST_NODE:
+            raise StaffApiError(
+                business_code="ORDER_PROGRESS_FINISHED",
+                message="已到达最后一个节点",
+                status_code=400,
+            )
+        if node_index == current:
+            # 同一目标被再次提交：并发/重复点击，只生效一次。
+            raise StaffApiError(
+                business_code="ORDER_PROGRESS_CHANGED",
+                message="订单进度已变更，请刷新后重试",
+                status_code=409,
+            )
+        if node_index < current:
+            raise _node_error(
+                "NODE_NOT_FORWARD",
+                f"不能回退到已过去的节点（当前 {labels[current]}）。",
+                field="node_index",
+                node_index=current,
+                node_label=labels[current],
+            )
+        if node_index > current + 1 or node_index > PROGRESS_LAST_NODE:
+            raise _node_error(
+                "NODE_SKIP",
+                f"只能推进到下一个节点（{labels[current + 1]}），不能跳节点。",
+                field="node_index",
+                node_index=current + 1,
+                node_label=labels[current + 1],
+            )
+        # 推进即写节点时间，必须守 A2-12 的时序（不得早于上一节点，允许相等）。
+        previous = _node_values(locked)[current]
+        now = timezone.now()
+        if previous is not None and previous > now:
+            raise _node_error(
+                "NODE_OUT_OF_ORDER",
+                f"节点时间不能早于上一节点（{labels[current]} {_fmt_time(previous)}）",
+                field=f"node_times[{node_index}]",
+                node_index=node_index,
+                node_label=labels[node_index],
+            )
+        try:
+            return advance_progress(locked, node_index=node_index, actor=request.staff_account)
+        except MerchantOpsError as exc:
+            if exc.code == "NODE_NOT_FORWARD":
+                raise StaffApiError(
+                    business_code="ORDER_PROGRESS_CHANGED",
+                    message="订单进度已变更，请刷新后重试",
+                    status_code=409,
+                ) from exc
+            raise
 
 
 class AdminMerchantOrdersView(OpsAPIView):
@@ -198,112 +712,26 @@ class AdminMerchantOrderDetailView(OpsAPIView):
         return Response({"order": _payload(self._get(public_id), detail=True)})
 
     def patch(self, request, public_id):
+        """批量提交节点时间（A2-12 / A2-15 / A2-16）：一次提交、原子落库。
+
+        请求体（两种写法等价，前端用 ``nodes``；``node_times`` 为兼容旧调用保留）::
+
+            {"created_at": "2026-11-01T10:00",
+             "nodes": [{"index": 2, "occurred_at": "2026-11-30T20:00"}]}
+            {"created_at": "2026-11-01T10:00",
+             "node_times": [null, null, "2026-11-30T20:00", ...]}
+
+        - 一条不合法 → 整批不落库（先在内存里校验完再开事务）；
+        - 时序硬约束：任一节点不得早于上一节点，**允许相等**，不做自动顺延；
+        - 下单时间只有【已完成】订单可改；
+        - 每条实际变更写一条审计（谁 / 何时 / 原值 → 新值），无变更不写审计。
+        """
+
         order = self._get(public_id)
         payload = request.data or {}
-        before = {
-            "created_at": iso(order.created_at),
-            "node_times": list(order.node_times or []),
-        }
-        changed = []
-
-        if "created_at" in payload:
-            # 迭代02：只有【已完成】订单才能修改下单时间——非完成态改下单时间
-            # 会让已生成的节点时间错乱，按钮在前端置灰，后端二次校验。
-            if order.status != MerchantOrder.Status.COMPLETED:
-                raise StaffApiError(
-                    business_code="ORDER_NOT_COMPLETED",
-                    message="只有已完成的订单才能修改下单时间。",
-                    status_code=400,
-                )
-            created_at = _parse_datetime(payload.get("created_at"), field="下单时间")
-            if created_at is None:
-                raise StaffApiError(
-                    business_code="DATETIME_REQUIRED", message="下单时间不能为空。", status_code=400
-                )
-            nodes = [value for value in (order.node_times or []) if value]
-            if nodes:
-                first_node = min(parse_datetime(str(value).replace(" ", "T")) for value in nodes)
-                if first_node and created_at > first_node:
-                    raise StaffApiError(
-                        business_code="CREATED_AFTER_NODE",
-                        message="下单时间不能晚于已存在的第一个物流节点时间。",
-                        status_code=400,
-                    )
-            MerchantOrder.objects.filter(pk=order.pk).update(created_at=created_at)
-            changed.append("created_at")
-
-        if "node_times" in payload:
-            raw_nodes = payload.get("node_times") or []
-            if not isinstance(raw_nodes, list) or len(raw_nodes) > 8:
-                raise StaffApiError(
-                    business_code="NODE_TIMES_INVALID",
-                    message="节点时间必须是最多 8 项的数组。",
-                    status_code=400,
-                )
-            nodes = []
-            previous = None
-            now = timezone.now()
-            for index, raw in enumerate(raw_nodes):
-                value = _parse_datetime(raw, field=f"第 {index + 1} 个节点时间")
-                if value is None:
-                    nodes.append(None)
-                    continue
-                # 只能修改已经出现的节点时间（原来就有值且本次仍提交了值）。
-                existed = bool((order.node_times or [None] * 8)[index]) if index < len(
-                    order.node_times or []
-                ) else False
-                if existed and raw in (None, ""):
-                    raise StaffApiError(
-                        business_code="NODE_TIME_REQUIRED",
-                        message=f"第 {index + 1} 个节点时间已存在，不能清空。",
-                        status_code=400,
-                    )
-                if value < order.created_at:
-                    raise StaffApiError(
-                        business_code="NODE_BEFORE_CREATED",
-                        message="节点时间不能早于下单时间。",
-                        status_code=400,
-                    )
-                if value > now:
-                    raise StaffApiError(
-                        business_code="NODE_IN_FUTURE",
-                        message="节点时间不能晚于当前系统时间。",
-                        status_code=400,
-                    )
-                if previous and value < previous:
-                    raise StaffApiError(
-                        business_code="NODE_OUT_OF_ORDER",
-                        message="节点时间必须按顺序递增。",
-                        status_code=400,
-                    )
-                previous = value
-                nodes.append(value.isoformat())
-            while len(nodes) < 8:
-                nodes.append(None)
-            order.node_times = nodes
-            order.save(update_fields=["node_times", "updated_at"])
-            changed.append("node_times")
-
-        record_audit(
-            request=request,
-            actor=request.staff_account,
-            action="MERCHANT_ORDER_TIME_UPDATED",
-            target_type="merchant_order",
-            target_id=str(order.public_id),
-            reason="",
-            before_state=before,
-            after_state={
-                "created_at": iso(
-                    MerchantOrder.objects.filter(pk=order.pk).values_list("created_at", flat=True)[
-                        0
-                    ]
-                ),
-                "node_times": list(order.node_times or []),
-                "changed": changed,
-            },
-        )
+        updated = _submit_time_changes(request, order, payload)
         order.refresh_from_db()
-        return Response({"order": _payload(order, detail=True)})
+        return Response({"order": _payload(order, detail=True), "updated": updated})
 
 
 class AdminMerchantOrderActionsView(OpsAPIView):
@@ -325,19 +753,10 @@ class AdminMerchantOrderActionsView(OpsAPIView):
             "settled": order.settled,
         }
 
-        if action == "advance":
-            try:
-                node_index = int(payload.get("node_index"))
-            except (TypeError, ValueError):
-                raise StaffApiError(
-                    business_code="NODE_INVALID", message="请选择要推进的节点。", status_code=400
-                ) from None
-            order = advance_progress(
-                order,
-                node_index=node_index,
-                actor=request.staff_account,
-                reference=(payload.get("reference") or "").strip(),
-            )
+        # ``advance`` 是正式名（现有前端在用）；``advance_progress`` 为别名，
+        # 两种写法等价，方便新前端命名（A2-14）。
+        if action in {"advance", "advance_progress"}:
+            order = _advance_one_step(request, order, payload)
             audit_action = "MERCHANT_ORDER_NODE_ADVANCED"
         elif action == "complete_all":
             order = complete_all_nodes(order, actor=request.staff_account)
@@ -364,7 +783,18 @@ class AdminMerchantOrderActionsView(OpsAPIView):
             tenant_id=str(order.merchant_id),
         )
         order.refresh_from_db()
-        return Response({"order": _payload(order, detail=True)})
+        payload_order = _payload(order, detail=True)
+        update = payload_order["progress_update"]
+        return Response(
+            {
+                "order": payload_order,
+                # A2-14：顶层再给一份进度与下一节点，前端不必走嵌套
+                # （``next`` 为 null 表示已到最后一个节点，按钮禁用）。
+                "progress": order.progress,
+                "next": update["next"],
+                "progress_update": update,
+            }
+        )
 
 
 class AdminMerchantOrdersExportView(OpsAPIView):
@@ -379,8 +809,9 @@ class AdminMerchantOrdersExportView(OpsAPIView):
             payload = _payload(order)
             rows.append(
                 [
-                    payload["id"],
-                    payload["order_id"],
+                    payload["sub_order_no"],
+                    # 父订单号仅内部关联（X2-01）：导出保留供财务对账，不用于对外展示。
+                    payload["parent_order_no"],
                     payload["merchant"]["name"],
                     payload["status"],
                     payload["progress"],
@@ -388,14 +819,15 @@ class AdminMerchantOrdersExportView(OpsAPIView):
                     payload["cost_total"],
                     payload["profit"],
                     payload["created_at"],
-                    payload["settled_at"],
+                    # A2-13：详情页不再展示回款时间，导出仍直接读库（不改数据来源）。
+                    iso(order.settled_at),
                 ]
             )
         return csv_response(
             "merchant-orders.csv",
             [
                 "子单号",
-                "订单号",
+                "父订单号",
                 "商家",
                 "状态",
                 "进度节点",

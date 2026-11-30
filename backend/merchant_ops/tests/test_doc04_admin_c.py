@@ -414,7 +414,7 @@ class SuspensionTests(Doc04CBase):
         self.merchant.refresh_from_db()
         self.assertEqual(self.merchant.onboarding_status, Merchant.OnboardingStatus.ACTIVE)
 
-    def test_suspended_can_ship_but_cannot_add_listings(self):
+    def test_suspended_cannot_ship_but_cannot_add_listings(self):
         self.make_buyer_with_pending_order(days_ago=1)
         Merchant.objects.filter(pk=self.merchant.pk).update(
             onboarding_status=Merchant.OnboardingStatus.SUSPENDED,
@@ -425,9 +425,17 @@ class SuspensionTests(Doc04CBase):
         self.merchant.refresh_from_db()
         suborder = MerchantOrder.objects.get(merchant=self.merchant)
 
-        # 封店后可继续发货（钱包余额足够扣成本）。
-        shipped = ship_merchant_order(suborder, actor=self.staff)
-        self.assertEqual(shipped.status, MerchantOrder.Status.SHIPPED)
+        # 05 S2-02（推翻 04 M06-2）：封店后**不能**发货，余额充足也不行，提示原文照用。
+        from merchant_ops.services import MerchantOpsError
+
+        with self.assertRaises(MerchantOpsError) as raised:
+            ship_merchant_order(suborder, actor=self.staff)
+        self.assertEqual(raised.exception.code, "MERCHANT_SUSPENDED")
+        self.assertEqual(
+            raised.exception.message, "您当前店铺状态是已封店，无法发货，如需发货请联系客服。"
+        )
+        suborder.refresh_from_db()
+        self.assertEqual(suborder.status, MerchantOrder.Status.PENDING)
 
         spu = self.make_spu(price="100.00")
         from accounts_staff.api_exceptions import StaffApiError
@@ -538,8 +546,12 @@ class SuspensionTests(Doc04CBase):
         # 幂等：再跑一轮不重复计数。
         self.assertEqual(auto_suspend_overdue_merchants(), [])
 
-        # 发货完成 + 再跑一轮定时任务：仍为封店（不自动解封）。
-        ship_merchant_order(suborder, actor=self.staff)
+        # 封店后禁止发货（05 S2-02）；把订单直接置为已完成再跑一轮：仍是封店（不自动解封）。
+        from merchant_ops.services import MerchantOpsError
+
+        with self.assertRaises(MerchantOpsError) as raised:
+            ship_merchant_order(suborder, actor=self.staff)
+        self.assertEqual(raised.exception.code, "MERCHANT_SUSPENDED")
         MerchantOrder.objects.filter(pk=suborder.pk).update(status=MerchantOrder.Status.COMPLETED)
         self.assertEqual(auto_suspend_overdue_merchants(), [])
         self.merchant.refresh_from_db()

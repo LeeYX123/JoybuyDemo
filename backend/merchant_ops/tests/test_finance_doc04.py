@@ -119,9 +119,8 @@ class WithdrawalThreeStateTests(FinanceDoc04Base):
         )
         self.assertIn(reason, refund.note)
 
-        notification = MerchantNotification.objects.get(merchant=self.merchant)
-        self.assertEqual(notification.title, "提现转账失败")
-        self.assertIn(reason, notification.content)
+        # 05 S2-09：资金类通知全部关闭——转账失败**不再**写站内信。
+        self.assertFalse(MerchantNotification.objects.filter(merchant=self.merchant).exists())
 
     def test_reject_requires_reason_refunds_and_never_creates_transfer_nodes(self):
         withdrawal = self.make_withdrawal()
@@ -151,9 +150,8 @@ class WithdrawalThreeStateTests(FinanceDoc04Base):
         # 打回路径不产生审核通过/转账/到账节点。
         self.assertEqual(codes, {"APPLIED", "REJECTED"})
 
-        notification = MerchantNotification.objects.get(merchant=self.merchant)
-        self.assertEqual(notification.title, "提现申请已打回")
-        self.assertIn("资料不符", notification.content)
+        # 05 S2-09：打回同样不发站内信（原因只留提现单与节点 note）。
+        self.assertFalse(MerchantNotification.objects.filter(merchant=self.merchant).exists())
 
 
 class RechargeTests(FinanceDoc04Base):

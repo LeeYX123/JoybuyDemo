@@ -417,6 +417,50 @@ class ChatImageMessageTests(MerchantChatTestBase):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.json()["error"]["code"], "IMAGE_URL_TOO_LONG")
 
+    def test_buyer_can_send_multiple_images_in_one_message(self):
+        """X2-06 6.4：一条消息可带多图，图片以数组存/取，image_url 保留首图。"""
+
+        thread = self._create_thread()
+        urls = [f"/media/chats/original/aa/bb/{index}.png" for index in range(3)]
+        response = self._post_json(
+            messages_url(thread), {"body": "三个颜色", "image_urls": urls}
+        )
+        self.assertEqual(response.status_code, 201, response.content)
+        body = response.json()["message"]
+        self.assertEqual(body["image_urls"], urls)
+        self.assertEqual(body["image_url"], urls[0])
+
+        message = MerchantChatMessage.objects.get()
+        self.assertEqual(message.image_urls, urls)
+        self.assertEqual(message.image_url, urls[0])
+
+        # 商家端读取同样拿到数组（列表预览用 last_message_images）
+        self._login_staff()
+        detail = self._get(merchant_messages_url(thread), merchant=self.shop)
+        self.assertEqual(detail.json()["messages"][0]["image_urls"], urls)
+        listing = self._get("/api/v1/merchant/chats", merchant=self.shop)
+        self.assertEqual(listing.json()["items"][0]["last_message_images"], urls)
+
+    def test_more_than_nine_images_rejected(self):
+        thread = self._create_thread()
+        urls = [f"/media/chats/original/aa/bb/{index}.png" for index in range(10)]
+        response = self._post_json(messages_url(thread), {"image_urls": urls})
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["error"]["code"], "CHAT_IMAGE_LIMIT_EXCEEDED")
+        self.assertEqual(MerchantChatMessage.objects.count(), 0)
+
+    def test_image_urls_must_be_a_list(self):
+        thread = self._create_thread()
+        response = self._post_json(messages_url(thread), {"image_urls": self.IMAGE})
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["error"]["code"], "IMAGE_URLS_INVALID")
+
+    def test_legacy_single_image_still_returned_as_array(self):
+        thread = self._create_thread()
+        response = self._post_json(messages_url(thread), {"image_url": self.IMAGE})
+        self.assertEqual(response.status_code, 201, response.content)
+        self.assertEqual(response.json()["message"]["image_urls"], [self.IMAGE])
+
 
 class ChatProductContextTests(MerchantChatTestBase):
     """需求 3：买家当前咨询的商品上下文（覆盖式），商家端刷新即切换。"""

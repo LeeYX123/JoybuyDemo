@@ -242,6 +242,16 @@ class Command(BaseCommand):
                 shipping_address={
                     "demo": True,
                     "marker": marker,
+                    # 05 S2-03：商家端订单详情要展示完整收货地址 + 收货人姓名，
+                    # 演示单按真实快照口径补齐（老数据缺这些键时前端显示「未填写」）。
+                    "full_name": "Demo Buyer",
+                    "phone": "+447700900123",
+                    "line1": "221B Baker Street",
+                    "line2": "Flat 2",
+                    "city": "London",
+                    "county": "Greater London",
+                    "postcode": "NW1 6XE",
+                    "country_code": "GB",
                     "recipient": "Demo Buyer",
                     "region": "United Kingdom",
                 },
@@ -272,7 +282,10 @@ class Command(BaseCommand):
                 if progress > 0:
                     from merchant_ops.services import advance_progress
 
-                    merchant_order = advance_progress(merchant_order, node_index=progress)
+                    # 05 A2-14：advance_progress 只允许单步正向推进，演示数据要
+                    # 逐个节点补齐（跳过 0 号「待出库」，发货时已置位）。
+                    for target in range(merchant_order.progress + 1, progress + 1):
+                        merchant_order = advance_progress(merchant_order, node_index=target)
             orders.append(merchant_order)
         return orders
 

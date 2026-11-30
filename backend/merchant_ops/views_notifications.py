@@ -1,5 +1,7 @@
 """A11 平台通知推送：普通通知 + 指定店铺商品好评 + 多轮回复。"""
 
+from decimal import Decimal
+
 from django.db.models import Q
 from django.utils import timezone
 from rest_framework.response import Response
@@ -21,6 +23,59 @@ def _product_title(spu: Spu) -> str:
     return f"SPU {str(spu.public_id)[:8]}"
 
 
+# A2-08 / A2-09 / S2-10：好评通知的商品信息是同一套字段——
+# 商品标题、规格、数量、金额、商品图片；**不返回商品 ID**（含 SPU… 内部编号）。
+def _spu_image(spu: Spu) -> str:
+    if spu is None:
+        return ""
+    urls = [str(url).strip() for url in (spu.image_urls or []) if str(url).strip()]
+    return urls[0] if urls else ""
+
+
+def _specification(item) -> dict:
+    if item is None or item.offer_id is None:
+        return {}
+    try:
+        return item.offer.sku.specification or {}
+    except Exception:  # pragma: no cover - 商品/规格被删时历史快照兜底
+        return {}
+
+
+def _product_payload(record: MerchantNotification) -> dict | None:
+    """好评通知的商品信息：优先读关联订单明细（含规格/图片），兜底读历史快照。"""
+
+    snapshot = record.product_snapshot or {}
+    item = None
+    if record.order_id:
+        item = record.order.items.select_related("offer__sku__spu").first()
+    if item is not None:
+        spu = item.offer.sku.spu if item.offer_id and item.offer.sku_id else None
+        return {
+            "title": item.title,
+            "specification": _specification(item),
+            "quantity": item.quantity,
+            "amount": money_str(item.unit_price * item.quantity),
+            "image": _spu_image(spu),
+        }
+    if not snapshot:
+        return None
+    # 历史快照（迭代02 造的数据）只有 title/quantity/unit_price，没有规格与图片。
+    quantity = snapshot.get("quantity") or 0
+    unit_price = snapshot.get("unit_price")
+    amount = None
+    try:
+        amount = money_str(Decimal(str(unit_price)) * Decimal(str(quantity))) if unit_price else None
+    except Exception:  # pragma: no cover - 脏快照不阻塞详情
+        amount = None
+    return {
+        "title": snapshot.get("title") or "",
+        "specification": snapshot.get("specification") or {},
+        "quantity": quantity,
+        "amount": amount,
+        "image": _spu_image(record.spu) if record.spu_id else "",
+    }
+
+
 def _notification_payload(record: MerchantNotification, *, detail: bool = False) -> dict:
     payload = {
         "id": str(record.public_id),
@@ -33,12 +88,15 @@ def _notification_payload(record: MerchantNotification, *, detail: bool = False)
         "content": record.content,
         "rating": record.rating,
         "images": list(record.images or []),
-        "product": record.product_snapshot or None,
+        # A2-09：商品标题 / 规格 / 数量 / 金额 / 商品图片；不再返回商品 ID。
+        "product": _product_payload(record),
         # 好评通知的关联订单（迭代02）：商家端好评详情展示。
+        # X2-01：对外展示子订单号，父订单号仅内部关联。
         "order": (
             {
                 "id": str(record.order.public_id),
-                "order_no": str(record.order.public_id)[:8].upper(),
+                "order_no": str(record.order.public_id),
+                "order_no_display": str(record.order.public_id),
                 "amount": str(record.order.items_total),
                 "completed_at": iso(record.order.settled_at),
             }
@@ -57,6 +115,8 @@ def _notification_payload(record: MerchantNotification, *, detail: bool = False)
                 "role": reply.role,
                 "author": reply.author_label,
                 "content": reply.content,
+                # A2-08：回复图片（URL 数组），文字与图片同一条消息。
+                "images": list(reply.images or []),
                 "created_at": iso(reply.created_at),
             }
             for reply in record.replies.all()
@@ -210,6 +270,46 @@ class AdminNotificationsView(OpsAPIView):
         )
 
 
+def _validated_reply_images(raw) -> list[str]:
+    """回复图片：URL 数组（最多 9 张）。
+
+    只接受站内 ``/media/...`` 或 http(s) URL；明确拒绝 Base64（``data:``），
+    图片本体走上传接口，不进消息文本（X2-06 6.4-1）。
+    """
+
+    if raw in (None, ""):
+        return []
+    if not isinstance(raw, list):
+        raise StaffApiError(
+            business_code="IMAGES_INVALID", message="回复图片必须是 URL 数组。", status_code=400
+        )
+    if len(raw) > 9:
+        raise StaffApiError(
+            business_code="IMAGES_TOO_MANY", message="单条回复最多 9 张图片。", status_code=400
+        )
+    images = []
+    for entry in raw:
+        url = str(entry or "").strip()
+        if not url:
+            continue
+        if url.lower().startswith("data:"):
+            raise StaffApiError(
+                business_code="IMAGES_INVALID",
+                message="图片请走上传接口，不能直接提交 Base64。",
+                status_code=400,
+            )
+        if not (url.startswith("/") or url.lower().startswith(("http://", "https://"))):
+            raise StaffApiError(
+                business_code="IMAGES_INVALID", message="图片地址格式不正确。", status_code=400
+            )
+        if len(url) > 2000:
+            raise StaffApiError(
+                business_code="IMAGES_INVALID", message="图片地址过长。", status_code=400
+            )
+        images.append(url)
+    return images
+
+
 class AdminNotificationDetailView(OpsAPIView):
     permission_classes = [StaffRbacPermission]
     required_permissions = ["notifications.manage"]
@@ -217,8 +317,8 @@ class AdminNotificationDetailView(OpsAPIView):
 
     def _get(self, public_id):
         record = (
-            MerchantNotification.objects.select_related("merchant")
-            .prefetch_related("replies")
+            MerchantNotification.objects.select_related("merchant", "order", "spu")
+            .prefetch_related("replies", "order__items__offer__sku__spu")
             .filter(public_id=public_id)
             .first()
         )
@@ -242,7 +342,14 @@ class AdminNotificationReplyView(OpsAPIView):
             raise StaffApiError(
                 business_code="NOTIFICATION_NOT_FOUND", message="通知不存在。", status_code=404
             )
-        content = require(request.data or {}, "content", label="回复内容").strip()
+        payload = request.data or {}
+        content = str(payload.get("content") or "").strip()
+        # A2-08：回复支持带图（URL 数组，最多 9 张，单张 ≤10MB 由上传接口把关）。
+        images = _validated_reply_images(payload.get("images"))
+        if not content and not images:
+            raise StaffApiError(
+                business_code="FIELD_REQUIRED", message="回复内容不能为空。", status_code=400
+            )
         if len(content) > 1000:
             raise StaffApiError(
                 business_code="CONTENT_TOO_LONG", message="回复最多 1000 个字。", status_code=400
@@ -252,6 +359,7 @@ class AdminNotificationReplyView(OpsAPIView):
             role=MerchantNotificationReply.Role.PLATFORM,
             author_label=request.staff_account.display_name,
             content=content,
+            images=images,
         )
         # 平台回复后商家端重新未读（文档 M10 明确要求）。
         record.read_at = None
@@ -264,7 +372,7 @@ class AdminNotificationReplyView(OpsAPIView):
             target_id=str(record.public_id),
             reason="",
             before_state={},
-            after_state={"reply_id": reply.pk},
+            after_state={"reply_id": reply.pk, "images": len(images)},
         )
         return Response(
             {
@@ -273,6 +381,7 @@ class AdminNotificationReplyView(OpsAPIView):
                     "role": reply.role,
                     "author": reply.author_label,
                     "content": reply.content,
+                    "images": list(reply.images or []),
                     "created_at": iso(reply.created_at),
                 }
             },

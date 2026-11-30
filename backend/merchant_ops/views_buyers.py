@@ -87,7 +87,26 @@ def _parse_bool(value, *, field: str) -> bool:
     )
 
 
+def _ledger_child_order_no(entry: BuyerWalletEntry) -> str | None:
+    """买家流水 → **子订单号**（``MerchantOrder.public_id``，X2-01）。
+
+    ``BuyerWalletEntry.order`` 是父订单（一次支付可跨店拆成多个子单），所以：
+    - 父单下有且只有一个子单 → 返回它的子单号；
+    - 一个父单拆成多个子单、无法唯一定位 → 返回 ``None``（不随便挑一个，
+      也不回落父单号，前端该列显示「—」）；
+    - 无订单的流水（充值 / 余额调整）→ ``None``。
+    """
+
+    if not entry.order_id:
+        return None
+    child_order_nos = [str(order.public_id) for order in entry.order.merchant_orders.all()]
+    if len(child_order_nos) == 1:
+        return child_order_nos[0]
+    return None
+
+
 def _ledger_payload(entry: BuyerWalletEntry) -> dict:
+    child_order_no = _ledger_child_order_no(entry)
     return {
         "id": str(entry.public_id),
         "kind": entry.kind,
@@ -95,6 +114,9 @@ def _ledger_payload(entry: BuyerWalletEntry) -> dict:
         "balance_before": money_str(entry.balance_before),
         "balance_after": money_str(entry.balance_after),
         "order_id": str(entry.order.public_id) if entry.order_id else None,
+        # X2-01：只展示子订单号；父单号仍留在 order_id 供追溯。
+        "merchant_order_no": child_order_no,
+        "merchant_order_id": child_order_no,
         "operator": entry.operator_label,
         "note": entry.note,
         "occurred_at": iso(entry.occurred_at),
@@ -149,7 +171,12 @@ class AdminBuyerDetailView(OpsAPIView):
     def get(self, request, public_id):
         account = self._get(public_id)
         payload = _buyer_payload(account)
-        entries = BuyerWalletEntry.objects.filter(account=account).select_related("order")[:50]
+        entries = (
+            BuyerWalletEntry.objects.filter(account=account)
+            .select_related("order")
+            # 子单号要按父单取子单：一次 prefetch，避免每行一条 SQL。
+            .prefetch_related("order__merchant_orders")[:50]
+        )
         payload["ledger"] = [_ledger_payload(entry) for entry in entries]
         return Response({"buyer": payload})
 
@@ -481,12 +508,27 @@ def _generate_password(length: int = 16) -> str:
 
 
 class AdminBuyerResetPasswordView(OpsAPIView):
-    """重设买家密码（2026-11-27）。明文只在本次响应里出现，审计只记「已重设」。"""
+    """重设买家密码（2026-11-27；2026-12-01 收紧为仅超管可用）。
+
+    迭代文档05 C2-01 第 4 条把「客服人工重置密码」定为邮箱被冒设密码后的**唯一
+    补救路径**，属于高危操作，因此除 ``buyers.manage`` 外还要求调用者拥有
+    ``is_platform_admin`` 角色（超级管理员）；普通客服/运营即使有 buyers.manage
+    也返回 403 ``SUPER_ADMIN_REQUIRED``。
+
+    明文只在本次响应里出现（``generate=true`` 时），审计只记「谁、何时、给谁、
+    是否自动生成、失效了几个会话」，不记明文。
+    """
 
     permission_classes = [StaffRbacPermission]
     required_permissions = ["buyers.manage"]
 
     def post(self, request, public_id):
+        if not request.staff_account.roles.filter(is_platform_admin=True).exists():
+            raise StaffApiError(
+                business_code="SUPER_ADMIN_REQUIRED",
+                message="仅超级管理员可以重置买家密码。",
+                status_code=403,
+            )
         account = BuyerAccount.objects.filter(public_id=public_id).first()
         if account is None:
             raise StaffApiError(

@@ -95,6 +95,18 @@ def _task_item_rows(task: AutoOrderTask) -> list[dict]:
     return []
 
 
+def _task_sub_order_nos(task: AutoOrderTask) -> list[str]:
+    """A2-03：任务执行后生成的**商家子单号**列表（父订单号不在此列，X2-01）。
+
+    一个任务拆出多个子单（多商家/跨拆单）时全部返回，前端悬浮展示完整列表；
+    未执行 / 执行失败 / 已取消返回空数组。
+    """
+
+    if not task.executed_order_id:
+        return []
+    return [str(order.public_id) for order in task.executed_order.merchant_orders.all()]
+
+
 def _task_payload(task: AutoOrderTask) -> dict:
     label_zh, label_en = _payment_labels(task.payment_method)
     items = [_item_payload(row) for row in _task_item_rows(task)]
@@ -107,6 +119,7 @@ def _task_payload(task: AutoOrderTask) -> dict:
     )
     total_quantity = sum(item["quantity"] for item in items)
     first = items[0] if items else None
+    sub_order_nos = _task_sub_order_nos(task)
     return {
         "id": str(task.public_id),
         "buyer": {
@@ -135,6 +148,15 @@ def _task_payload(task: AutoOrderTask) -> dict:
         "trigger_at": iso(task.trigger_at),
         "status": task.status,
         "failure_reason": task.failure_reason,
+        # A2-03：列表「订单号」列只展示子订单号。``child_order_nos`` 是 fe-admin 的
+        # 正式字段名（``sub_order_nos`` 同值保留，历史前端在用）；一个任务多个子单
+        # 时全部返回，前端悬浮看全。``order_no`` 取第一个，``order_no_display``
+        # 未执行时为「—」。父订单号仅内部关联，不得展示（X2-01）。
+        "child_order_nos": sub_order_nos,
+        "sub_order_nos": sub_order_nos,
+        "order_no": sub_order_nos[0] if sub_order_nos else None,
+        "order_no_display": sub_order_nos[0] if sub_order_nos else "—",
+        # 父订单号仅内部关联，不得展示（X2-01）。
         "executed_order_id": str(task.executed_order.public_id)
         if task.executed_order_id
         else None,
@@ -164,7 +186,7 @@ class AdminAutoOrdersView(OpsAPIView):
         _run_due_lazily()
         queryset = AutoOrderTask.objects.select_related(
             "account", "merchant", "executed_order"
-        ).prefetch_related("items__offer")
+        ).prefetch_related("items__offer", "executed_order__merchant_orders")
         status = (request.query_params.get("status") or "").strip().upper()
         if status and status != "ALL" and status in AutoOrderTask.Status.values:
             queryset = queryset.filter(status=status)
@@ -177,8 +199,12 @@ class AdminAutoOrdersView(OpsAPIView):
                 | Q(account__public_id__icontains=query)
                 | Q(merchant__display_name__icontains=query)
                 | Q(merchant__public_id__icontains=query)
-            )
-        rows, meta = paginate(queryset, request)
+                # X2-01：按子单号 / 父单号都能搜到任务。
+                | Q(executed_order__public_id__icontains=query)
+                | Q(executed_order__merchant_orders__public_id__icontains=query)
+            ).distinct()
+        # A2-04：默认按创建时间倒序（最新在最前），切换筛选/翻页由同一 order_by 保持。
+        rows, meta = paginate(queryset.order_by("-created_at", "-pk"), request)
         return Response({"items": [_task_payload(row) for row in rows], **meta})
 
     def post(self, request):

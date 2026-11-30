@@ -16,6 +16,7 @@ from merchant_ops.crisp_mirror import queue_support_message_mirror
 from merchant_ops.localization import request_locale, title_map_by_public_id
 from merchant_ops.merchant_context import MerchantAPIView
 from merchant_ops.models import SupportConversation, SupportMessage
+from merchant_ops.views_merchant_chat import _validated_image_urls
 from merchant_ops.views_support import _spu_title
 from notifications.models import MerchantNotification, MerchantNotificationReply
 
@@ -57,6 +58,10 @@ def _conversation_payload(
                 "author": message.author_label
                 or dict(SupportMessage.Sender.choices).get(message.sender, ""),
                 "text": message.text,
+                # X2-06 6.4：一条消息可带多图（≤9 张），image_url 继续给首图。
+                "images": list(message.images or []),
+                "image_urls": list(message.images or []),
+                "image_url": (message.images or [""])[0],
                 "created_at": iso(message.created_at),
             }
             for message in conversation.messages.all()
@@ -142,8 +147,13 @@ class MerchantConversationReplyView(MerchantAPIView):
 
     def post(self, request, public_id):
         conversation = _resolve_conversation(request, public_id)
-        text = str((request.data or {}).get("text") or "").strip()
-        if not text:
+        payload = dict(request.data or {})
+        # X2-06 6.4：商家端一条消息可带多图；前端可能传 images / image_urls / image_url。
+        if not payload.get("image_urls") and payload.get("images"):
+            payload["image_urls"] = payload.get("images")
+        images = _validated_image_urls(payload, StaffApiError)
+        text = str(payload.get("text") or payload.get("body") or "").strip()
+        if not text and not images:
             raise StaffApiError(
                 business_code="MESSAGE_EMPTY", message="消息内容不能为空。", status_code=400
             )
@@ -156,6 +166,7 @@ class MerchantConversationReplyView(MerchantAPIView):
             sender=SupportMessage.Sender.MERCHANT,
             author_label=request.merchant.display_name,
             text=text,
+            images=images,
         )
         # 批次 V：落库后镜像到 Crisp（事务提交后才发，失败不影响本接口）。
         queue_support_message_mirror(message)
@@ -170,6 +181,9 @@ class MerchantConversationReplyView(MerchantAPIView):
                     "sender": message.sender,
                     "author": message.author_label,
                     "text": message.text,
+                    "images": list(message.images or []),
+                    "image_urls": list(message.images or []),
+                    "image_url": (message.images or [""])[0],
                     "created_at": iso(message.created_at),
                 }
             },

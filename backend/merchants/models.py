@@ -39,6 +39,10 @@ class Merchant(models.Model):
     is_system = models.BooleanField(default=False)
     activated_at = models.DateTimeField(null=True, blank=True)
     suspended_at = models.DateTimeField(null=True, blank=True)
+    # 最近一次【解封】的时刻（05 A2-01）：解封后 24h 内任何自动封店判定都跳过；
+    # 手动封店时清空（=> 下次解封重新计 24h）。冷却状态**不对外暴露**，只用于
+    # 服务层判定与排查（解封审计里也能看到同一次操作）。
+    unsuspended_at = models.DateTimeField(null=True, blank=True)
 
     # --- 商家端经营账户（文档「商家与入驻」合并进 merchant，不另建表） ---
     currency = models.CharField(max_length=3, default="CNY")

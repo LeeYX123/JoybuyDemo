@@ -22,6 +22,7 @@ from accounts_buyers.api_exceptions import BuyerApiError
 from accounts_buyers.models import BuyerAccount
 from accounts_buyers.views import BuyerCsrfAPIView
 from accounts_staff.api_exceptions import StaffApiError
+from media.uploads import MAX_CHAT_IMAGES, UploadError, validate_chat_image_urls
 from merchant_ops.api_utils import iso, money_str
 from merchant_ops.crisp_inbound import pull_merchant_chat
 from merchant_ops.crisp_mirror import merchant_chat_buyer_name, queue_merchant_chat_mirror
@@ -99,8 +100,45 @@ def _validated_image_url(raw, error_cls) -> str:
     )
 
 
-def _validated_message(payload, error_cls) -> tuple[str, str]:
-    """文字 + 图片消息：文字可为空，但两者至少有一个。"""
+def _validated_image_urls(payload, error_cls) -> list[str]:
+    """多图消息的地址清单（X2-06 6.4）：单条 ≤9 张，地址规则同上。
+
+    入口兼容三种写法：
+    * ``image_urls``：新前端（购物端 / 商家端聊天框）传数组；
+    * ``image_url``：老前端单图；
+    * 两者都有：``image_url`` 去重后并到数组里一起校验。
+    """
+
+    raw = payload.get("image_urls")
+    urls: list[str] = []
+    if isinstance(raw, (list, tuple)):
+        try:
+            urls = validate_chat_image_urls([item for item in raw if str(item or "").strip()])
+        except UploadError as exc:
+            raise error_cls(
+                business_code=exc.code, message=exc.message, status_code=exc.status_code
+            ) from exc
+    elif raw not in (None, ""):
+        raise error_cls(
+            business_code="IMAGE_URLS_INVALID",
+            message="image_urls 必须是图片地址数组。",
+            status_code=400,
+        )
+
+    legacy = _validated_image_url(payload.get("image_url"), error_cls)
+    if legacy and legacy not in urls:
+        urls.insert(0, legacy)
+    if len(urls) > MAX_CHAT_IMAGES:
+        raise error_cls(
+            business_code="CHAT_IMAGE_LIMIT_EXCEEDED",
+            message=f"单条消息最多 {MAX_CHAT_IMAGES} 张图片。",
+            status_code=400,
+        )
+    return urls
+
+
+def _validated_message(payload, error_cls) -> tuple[str, list[str]]:
+    """文字 + 多图消息：文字可为空，但两者至少有一个。"""
 
     payload = payload or {}
     body = str(payload.get("body") or "").strip()
@@ -110,14 +148,14 @@ def _validated_message(payload, error_cls) -> tuple[str, str]:
             message=f"消息不能超过 {MAX_MESSAGE_LENGTH} 字。",
             status_code=400,
         )
-    image_url = _validated_image_url(payload.get("image_url"), error_cls)
-    if not body and not image_url:
+    image_urls = _validated_image_urls(payload, error_cls)
+    if not body and not image_urls:
         raise error_cls(
             business_code="MESSAGE_EMPTY",
             message="消息内容不能为空。",
             status_code=400,
         )
-    return body, image_url
+    return body, image_urls
 
 
 def _product_context(spu_public_id, locale: str):
@@ -212,12 +250,18 @@ def _parse_after(raw, error_cls) -> datetime | None:
 
 
 def _message_payload(message: MerchantChatMessage) -> dict:
+    urls = list(message.image_urls or [])
+    if not urls and message.image_url:
+        urls = [message.image_url]
     return {
         "id": message.pk,
         "sender_kind": message.sender_kind,
         "body": message.body,
         # 需求 2：空串 = 纯文字消息；非空 = 图片消息（可能同时带文字）。
-        "image_url": message.image_url or "",
+        # X2-06 6.4：``image_url`` 仍是首图（兼容老前端/Crisp），
+        # ``image_urls`` 是完整多图数组（顺序即展示顺序）。
+        "image_url": message.image_url or (urls[0] if urls else ""),
+        "image_urls": urls,
         "created_at": iso(message.created_at),
         "read_at": iso(message.read_at),
     }
@@ -257,6 +301,8 @@ def _merchant_thread_payload(thread: MerchantChatThread, *, name: str = "") -> d
         "last_message": last.body if last else "",
         "last_message_kind": last.sender_kind if last else "",
         "last_message_image": (last.image_url if last else "") or "",
+        # X2-06 6.4：列表预览要能显示「［图片 ×3］」，这里给完整数组。
+        "last_message_images": list(last.image_urls or []) if last else [],
         "last_message_at": iso(thread.last_message_at or thread.created_at),
         # 需求 3：商品上下文随买家最近一次发消息的商品切换（覆盖式）。
         "context_product": _context_product_payload(thread, name),
@@ -393,14 +439,15 @@ class BuyerMerchantChatMessagesView(BuyerCsrfAPIView):
     def post(self, request, public_id):
         _require_chat_buyer(request)
         thread = _buyer_thread(request, public_id)
-        body, image_url = _validated_message(request.data, BuyerApiError)
+        body, image_urls = _validated_message(request.data, BuyerApiError)
         # 需求 3：发消息时也带最新商品，买家换商品后这里覆盖上下文。
         _apply_product_context(thread, (request.data or {}).get("product"), request_locale(request))
         message = MerchantChatMessage.objects.create(
             thread=thread,
             sender_kind=MerchantChatMessage.SenderKind.BUYER,
             body=body,
-            image_url=image_url,
+            image_url=image_urls[0] if image_urls else "",
+            image_urls=image_urls,
         )
         _touch_after_send(thread, message, side="buyer")
         # 批次 V2：落库后镜像到 Crisp（事务提交后才发，失败不影响本接口）。
@@ -462,12 +509,13 @@ class MerchantChatMessagesView(MerchantAPIView):
 
     def post(self, request, public_id):
         thread = _merchant_thread(request, public_id)
-        body, image_url = _validated_message(request.data, StaffApiError)
+        body, image_urls = _validated_message(request.data, StaffApiError)
         message = MerchantChatMessage.objects.create(
             thread=thread,
             sender_kind=MerchantChatMessage.SenderKind.MERCHANT,
             body=body,
-            image_url=image_url,
+            image_url=image_urls[0] if image_urls else "",
+            image_urls=image_urls,
         )
         _touch_after_send(thread, message, side="merchant")
         queue_merchant_chat_mirror(message)

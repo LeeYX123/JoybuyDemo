@@ -31,6 +31,13 @@ def _after_sale_payload(
     payload = {
         "id": str(record.public_id),
         "order_id": str(record.order.public_id),
+        # X2-01：售后展示**子订单号**（父订单号仅内部关联）。
+        "merchant_order_id": str(record.merchant_order.public_id)
+        if record.merchant_order_id
+        else None,
+        "merchant_order_no": str(record.merchant_order.public_id)
+        if record.merchant_order_id
+        else None,
         "kind": record.kind,
         "state": record.state,
         "issue": record.issue,
@@ -318,10 +325,95 @@ def _expire_due_activities() -> int:
     return expired
 
 
+# S2-16 参与记录状态（原文照用）：进行中 / 已结束 / 已退出。
+PARTICIPATION_STATUS_LABELS = {
+    "ONGOING": "进行中",
+    "ENDED": "已结束",
+    "LEFT": "已退出",
+}
+
+
+def _participation_status(participation: MerchantActivityParticipation) -> str:
+    """已退出 > 已结束 > 进行中（活动结束只改状态，记录保留）。"""
+
+    if participation.left_at is not None:
+        return "LEFT"
+    if participation.activity.state == MerchantActivity.State.ENDED:
+        return "ENDED"
+    return "ONGOING"
+
+
+def _merchant_product_count(merchant) -> int:
+    """参与记录里的「关联商品数」：该商家当前在售（ACTIVE offer + 可售 SPU）的商品数。
+
+    活动本身不挂商品明细，因此按「商家参与活动时可投放的在售商品」口径统计；
+    只算 SPU 粒度，多规格不重复计数。
+    """
+
+    from catalog.models import Spu
+    from offers.models import Offer
+
+    return (
+        Offer.objects.filter(
+            merchant=merchant,
+            status=Offer.Status.ACTIVE,
+            sku__spu__status=Spu.Status.ACTIVE,
+        )
+        .values("sku__spu_id")
+        .distinct()
+        .count()
+    )
+
+
+def _participation_payload(
+    participation: MerchantActivityParticipation, *, product_count: int
+) -> dict:
+    activity = participation.activity
+    status = _participation_status(participation)
+    return {
+        "id": participation.pk,
+        "activity_id": str(activity.public_id),
+        "activity_name": activity.title,
+        "activity_state": activity.state,
+        "joined_at": iso(participation.joined_at),
+        "left_at": iso(participation.left_at),
+        "status": status,
+        "status_label": PARTICIPATION_STATUS_LABELS[status],
+        "product_count": product_count,
+        "exposure_added": participation.exposure_added,
+    }
+
+
+def _participation_records(request):
+    """我的活动参与记录（S2-16）：按参与时间倒序 + 分页，活动结束的记录保留。"""
+
+    _expire_due_activities()
+    queryset = (
+        MerchantActivityParticipation.objects.select_related("activity")
+        .filter(merchant=request.merchant, activity__is_referral=False)
+        .order_by("-joined_at", "-pk")
+    )
+    rows, meta = paginate(queryset, request)
+    product_count = _merchant_product_count(request.merchant)
+    return Response(
+        {
+            "items": [
+                _participation_payload(row, product_count=product_count) for row in rows
+            ],
+            "summary": {"product_count": product_count},
+            **meta,
+        }
+    )
+
+
 class MerchantActivitiesView(MerchantAPIView):
     permission_any = ("merchant.activities.view",)
 
     def get(self, request):
+        # S2-16：参与记录复用本路由（`?scope=participations`），不再新开路由。
+        # 记录按参与时间倒序 + 分页，活动结束后状态自动变「已结束」但记录保留。
+        if (request.query_params.get("scope") or "").strip().lower() == "participations":
+            return _participation_records(request)
         # 惰性到期检查（生产由 run_order_sweeps 兜底）。
         _expire_due_activities()
         queryset = MerchantActivity.objects.filter(is_referral=False, state=MerchantActivity.State.ONGOING)
@@ -330,7 +422,10 @@ class MerchantActivitiesView(MerchantAPIView):
             queryset = queryset.filter(kind=kind)
         joined_ids = dict(
             MerchantActivityParticipation.objects.filter(
-                merchant=request.merchant, activity__in=queryset
+                merchant=request.merchant,
+                activity__in=queryset,
+                # S2-16：已退出的记录不算「已参与」，商家可重新参与。
+                left_at__isnull=True,
             ).values_list("activity_id", "joined_at")
         )
         rows, meta = paginate(queryset.order_by("-created_at", "-pk"), request)
@@ -363,7 +458,7 @@ class MerchantActivityDetailView(MerchantAPIView):
         ).first()
         payload = _activity_payload(
             activity,
-            joined=participation is not None,
+            joined=participation is not None and participation.left_at is None,
             joined_at=participation.joined_at if participation else None,
         )
         payload["exposure_added"] = participation.exposure_added if participation else 0
@@ -379,6 +474,44 @@ class MerchantActivityJoinView(MerchantAPIView):
             raise StaffApiError(
                 business_code="ACTIVITY_NOT_FOUND", message="活动不存在。", status_code=404
             )
+        # S2-16：同一路由支持退出（``{"action": "leave"}``），退出只记 left_at，
+        # **不删参与记录**（记录保留，状态变「已退出」）。
+        action = str((request.data or {}).get("action") or "join").strip().lower()
+        if action == "leave":
+            participation = MerchantActivityParticipation.objects.filter(
+                activity=activity, merchant=request.merchant
+            ).first()
+            if participation is None:
+                raise StaffApiError(
+                    business_code="PARTICIPATION_NOT_FOUND",
+                    message="没有这条活动参与记录。",
+                    status_code=404,
+                )
+            if participation.left_at is None:
+                participation.left_at = timezone.now()
+                participation.save(update_fields=["left_at"])
+                record_audit(
+                    request=request,
+                    actor=request.staff_account,
+                    action="MERCHANT_ACTIVITY_LEFT",
+                    target_type="merchant_activity",
+                    target_id=str(activity.public_id),
+                    reason="",
+                    before_state={"joined_at": iso(participation.joined_at)},
+                    after_state={"left_at": iso(participation.left_at)},
+                    tenant_type="MERCHANT",
+                    tenant_id=str(request.merchant.public_id),
+                )
+            return Response(
+                {
+                    "joined": False,
+                    "left_at": iso(participation.left_at),
+                    "participation": _participation_payload(
+                        participation,
+                        product_count=_merchant_product_count(request.merchant),
+                    ),
+                }
+            )
         if activity.state != MerchantActivity.State.ONGOING:
             raise StaffApiError(
                 business_code="ACTIVITY_ENDED", message="活动已结束，不能参与。", status_code=400
@@ -386,6 +519,10 @@ class MerchantActivityJoinView(MerchantAPIView):
         participation, created = MerchantActivityParticipation.objects.get_or_create(
             activity=activity, merchant=request.merchant
         )
+        if not created and participation.left_at is not None:
+            # 退出后重新参与：复用同一行（一活动一商家只有一条记录），清掉 left_at。
+            participation.left_at = None
+            participation.save(update_fields=["left_at"])
         if created:
             # 迭代02：参与活动 = 加一点曝光（与【商家关注与曝光】同源），
             # exposure_added 记在参与记录上，商家端/管理端都能看到。

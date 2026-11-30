@@ -2,8 +2,15 @@
 
 数据来自 ``orders.MerchantOrder``（按商家拆分的履约子单）：状态只有
 待处理/已发货/已完成三种，物流 8 节点是履约进度而不是第 4 种状态。
-发货与本店钱包扣成本走同一事务，回款由节点 7 触发且只入账一次。
+发货与本店钱包扣成本走同一事务（05 S2-01：先扣成本再推进状态），
+回款由节点 7 触发且只入账一次。
+
+05 S2-03 / S2-04：详情返回**逐行商品明细**（主图 URL / 标题 / 规格 / 数量 /
+单价 / 小计）与**完整收货地址 + 收货人姓名**；地址或联系人为空时返回空串/null，
+不报错（前端显示「未填写」）。
 """
+
+from decimal import Decimal
 
 from django.db.models import Q
 from django.utils import timezone
@@ -15,6 +22,8 @@ from merchant_ops.api_utils import csv_response, iso, money_str, paginate
 from merchant_ops.localization import request_locale, title_map_by_public_id
 from merchant_ops.merchant_context import MerchantAPIView
 from merchant_ops.services import MerchantOpsError, ship_merchant_order
+from merchant_ops.views_catalog import _primary_images, _sku_spec_label
+from merchants.models import Merchant
 from orders.commerce_payloads import payment_payloads, refund_payloads, shipment_payloads
 from orders.models import MerchantOrder, Order
 
@@ -22,6 +31,18 @@ STATUS_TABS = (
     MerchantOrder.Status.PENDING,
     MerchantOrder.Status.SHIPPED,
     MerchantOrder.Status.COMPLETED,
+)
+
+# 收货快照的字段顺序：line1/line2/city/county/postcode/country 拼成一行的顺序。
+ADDRESS_KEYS = (
+    "full_name",
+    "phone",
+    "line1",
+    "line2",
+    "city",
+    "county",
+    "postcode",
+    "country_code",
 )
 
 
@@ -45,6 +66,32 @@ def _item_title_lookup(items, locale):
     )
 
 
+def _shipping_snapshot(order: Order) -> dict:
+    """收货快照 → 详情用的地址块（05 S2-03）。
+
+    一键下单等历史/异常单可能整块为空：这里一律返回**固定键集合**，
+    缺的填空串，前端不需要判空也不会 500。
+    """
+
+    raw = order.shipping_address if isinstance(order.shipping_address, dict) else {}
+    snapshot = {key: str(raw.get(key) or "").strip() for key in ADDRESS_KEYS}
+    lines = [
+        snapshot["line1"],
+        snapshot["line2"],
+        snapshot["city"],
+        snapshot["county"],
+        snapshot["postcode"],
+        snapshot["country_code"],
+    ]
+    return {
+        "recipient_name": snapshot["full_name"],
+        "recipient_phone": snapshot["phone"],
+        "address": snapshot,
+        # 单行完整地址（折行交给前端 CSS，不在这里截断）。
+        "address_text": ", ".join(part for part in lines if part),
+    }
+
+
 def _order_payload(
     order: MerchantOrder,
     *,
@@ -60,6 +107,11 @@ def _order_payload(
             return title_map.get(str(getattr(item, "spu_public_id", "") or "")) or item.title
         return item.title
 
+    address = _shipping_snapshot(order.order)
+    # 05 S2-02：封店后禁止发货，can_ship 一并反映（后端仍有强校验）。
+    merchant_suspended = (
+        getattr(order.merchant, "onboarding_status", "") == Merchant.OnboardingStatus.SUSPENDED
+    )
     payload = {
         "id": str(order.public_id),
         "order_id": str(order.order.public_id),
@@ -73,20 +125,38 @@ def _order_payload(
         "profit": money_str(order.items_total - order.cost_total),
         "payment_method": order.payment_method,
         "recipient_region": order.recipient_region,
+        # 05 S2-03：收货人 = 联系人姓名（不是账号名/邮箱）；地址为完整地址。
+        "recipient_name": address["recipient_name"],
+        "recipient_phone": address["recipient_phone"],
+        "recipient_address": address["address_text"],
+        "shipping_address": address["address"],
         "tracking_reference": order.tracking_reference,
         "settled": order.settled,
         "settled_at": iso(order.settled_at),
         "shipped_at": iso(order.shipped_at),
         "created_at": iso(order.created_at),
-        "can_ship": order.status == MerchantOrder.Status.PENDING,
+        "can_ship": order.status == MerchantOrder.Status.PENDING and not merchant_suspended,
     }
     if detail:
-        items = list(order.items.select_related("offer")[:20])
+        # 05 S2-04：逐行返回全部明细（含商品主图），N 个商品就 N 行。
+        items = list(
+            order.items.select_related("offer", "offer__sku", "offer__sku__spu").order_by("pk")[:50]
+        )
         if title_map is None and locale:
             title_map = _item_title_lookup(items, locale)
+        # 主图按 SPU 批量取（一次查询），不逐行查（列表/详情性能纪律）。
+        images = _primary_images(
+            [item.offer.sku.spu_id for item in items if item.offer_id and item.offer.sku_id],
+            prefer_variant=True,
+        )
         payload["items"] = [
             {
                 "title": item_title(item),
+                "spu_public_id": item.spu_public_id,
+                "specification": _sku_spec_label(
+                    getattr(getattr(item.offer, "sku", None), "specification", None)
+                ),
+                "image_url": images.get(item.offer.sku.spu_id, "") if item.offer_id else "",
                 "quantity": item.quantity,
                 "unit_price": money_str(item.unit_price),
                 "unit_cost": money_str(item.unit_cost) if item.unit_cost is not None else None,
@@ -95,6 +165,10 @@ def _order_payload(
             }
             for item in items
         ]
+        # 明细小计之和与订单商品金额可能因历史异常不一致：两个数都给出，前端高亮异常。
+        payload["items_amount_total"] = money_str(
+            sum((item.unit_price * item.quantity for item in items), Decimal("0"))
+        )
         payload["title"] = item_title(items[0]) if items else ""
         # 阶段 2：支付/退款挂在父订单，物流挂当前商家子单。
         payload["payments"] = payment_payloads(

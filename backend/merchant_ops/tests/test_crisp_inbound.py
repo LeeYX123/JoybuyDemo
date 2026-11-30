@@ -471,7 +471,10 @@ class CrispInboundViewWiringTests(CrispInboundBase):
         token, _session = create_staff_session(
             staff=staff, ip_address="127.0.0.1", user_agent="test", totp_verified=True
         )
+        # 商家端控制台只认 staff cookie；同一批用例里少数请求打的是管理端接口，
+        # 所以两个 cookie 都种上（2026-11-29 起两端会话名不同）。
         self.client.cookies["joybuy_staff_session"] = token
+        self.client.cookies["joybuy_admin_session"] = token
 
         with self._mock_get([operator_reply(fingerprint=61, content="商家能看到这条")]) as http:
             response = self.client.get(

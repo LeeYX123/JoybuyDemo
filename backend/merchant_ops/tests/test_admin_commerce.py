@@ -1169,7 +1169,8 @@ class MerchantOrderApiTests(CommerceTestBase):
         self.assertEqual(order.status, MerchantOrder.Status.PENDING)
         self.assertEqual(self.merchant.wallet_balance, Decimal("0.00"))
 
-    def test_progress_cannot_move_backwards(self):
+    def test_progress_only_moves_one_step_forward(self):
+        """05 A2-14：单步正向推进——跳节点/回退/重复提交都被拒。"""
         record_wallet_entry(
             merchant_id=self.merchant.pk,
             kind=MerchantWalletEntry.Kind.RECHARGE,
@@ -1179,10 +1180,30 @@ class MerchantOrderApiTests(CommerceTestBase):
         order = self.make_merchant_order()
         ship_merchant_order(order, actor=self.staff)
         url = f"/api/v1/admin/merchant-orders/{order.public_id}/actions"
-        self.post_json(url, {"action": "advance", "node_index": 3})
-        response = self.post_json(url, {"action": "advance", "node_index": 2})
-        self.assertEqual(response.status_code, 400)
-        self.assertEqual(response.json()["error"]["code"], "NODE_NOT_FORWARD")
+
+        # 跳节点（0 → 3）被拒。
+        skipped = self.post_json(url, {"action": "advance", "node_index": 3})
+        self.assertEqual(skipped.status_code, 400)
+        self.assertEqual(skipped.json()["error"]["code"], "NODE_SKIP")
+        order.refresh_from_db()
+        self.assertEqual(order.progress, 0)
+
+        # 单步推进 0 → 1 成功。
+        stepped = self.post_json(url, {"action": "advance", "node_index": 1})
+        self.assertEqual(stepped.status_code, 200, stepped.content)
+        order.refresh_from_db()
+        self.assertEqual(order.progress, 1)
+
+        # 回退（1 → 0）被拒。
+        back = self.post_json(url, {"action": "advance", "node_index": 0})
+        self.assertEqual(back.status_code, 400)
+        self.assertEqual(back.json()["error"]["code"], "NODE_NOT_FORWARD")
+
+        # 同一目标重复提交（并发后到者）→ 409「订单进度已变更，请刷新后重试」。
+        stale = self.post_json(url, {"action": "advance", "node_index": 1})
+        self.assertEqual(stale.status_code, 409)
+        self.assertEqual(stale.json()["error"]["code"], "ORDER_PROGRESS_CHANGED")
+        self.assertEqual(stale.json()["error"]["message"], "订单进度已变更，请刷新后重试")
 
     def test_created_at_cannot_be_later_than_first_node(self):
         # 迭代02：只有已完成订单能改下单时间 + 节点时间不能晚于当前系统时间。

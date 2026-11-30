@@ -56,6 +56,13 @@ def _after_sale_payload(record: AfterSale, *, detail=False) -> dict:
             "name": record.merchant.display_name,
         },
         "order_id": str(record.order.public_id),
+        # X2-01：管理端同样展示子订单号（父订单号仅内部关联）。
+        "merchant_order_id": str(record.merchant_order.public_id)
+        if record.merchant_order_id
+        else None,
+        "merchant_order_no": str(record.merchant_order.public_id)
+        if record.merchant_order_id
+        else None,
         "kind": record.kind,
         "state": record.state,
         "issue": record.issue,

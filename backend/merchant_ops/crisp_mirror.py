@@ -913,9 +913,21 @@ def thread_key_for_support_chat(thread) -> str:
 
     每个买家一条独立 Crisp 会话：``bp:{buyer_public_id}``，与 ``bm:``（买家 ↔ 商家）
     和 ``merchant:``（商家 ↔ 平台）完全隔离。
+    迭代05 C2-03：游客会话用 ``bpg:{guest_id}``，绝不与任何买家线程混用。
     """
 
+    if getattr(thread, "buyer", None) is None:
+        return f"bpg:{thread.guest_id}"
     return f"bp:{thread.buyer.public_id}"
+
+
+def support_chat_peer_name(thread) -> str:
+    """客服会话里"对方"的展示名：买家昵称；游客固定「游客->Joyb客服」（C2-03 原文）。"""
+
+    buyer = getattr(thread, "buyer", None)
+    if buyer is None:
+        return "游客->Joyb客服"
+    return merchant_chat_buyer_name(buyer)
 
 
 def support_chat_meta_nickname(thread) -> str:
@@ -926,7 +938,7 @@ def support_chat_meta_nickname(thread) -> str:
     """
 
     return build_session_title(
-        merchant_chat_buyer_name(thread.buyer),
+        support_chat_peer_name(thread),
         META_TITLE_PLATFORM_NAME,
         left_role=META_TITLE_ROLE_BUYER,
         right_role=META_TITLE_ROLE_PLATFORM,
@@ -947,7 +959,7 @@ def queue_support_chat_mirror(message: SupportChatMessage) -> None:
         return
     if message.sender_kind == SupportChatMessage.SenderKind.BUYER:
         sender_kind = SENDER_USER
-        sender_name = merchant_chat_buyer_name(thread.buyer)
+        sender_name = support_chat_peer_name(thread)
     elif message.sender_kind == SupportChatMessage.SenderKind.SUPPORT:
         sender_kind = SENDER_PLATFORM
         sender_name = platform_nickname()
@@ -961,9 +973,11 @@ def queue_support_chat_mirror(message: SupportChatMessage) -> None:
         "body": message.body,
         "occurred_at": message.created_at,
         "message_id": str(message.pk),
-        # Inbox 会话标题：始终买家昵称（客服端只认这个）。
+        # Inbox 会话标题：始终买家昵称（客服端只认这个）；游客为「游客->Joyb客服」。
         "session_nickname": support_chat_meta_nickname(thread),
-        "session_email": (thread.buyer.email or "").strip(),
+        "session_email": (
+            ((thread.buyer.email or "").strip() if getattr(thread, "buyer", None) else "")
+        ),
         # 结构化元数据：bp 线程只有买家，merchant_id 留空。
         "session_data": support_chat_meta_data(thread),
         "session_segments": meta_segments(SCENARIO_BUYER_PLATFORM),
