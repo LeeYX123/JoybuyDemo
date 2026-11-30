@@ -26,8 +26,69 @@ export function merchantOffers(sku) {
 }
 
 /**
+ * offer 所属商家的标识（``public_id``）。
+ *
+ * 后端 ``_offer_merchant_payload`` 只返回 ``merchant.public_id``；为兼容历史
+ * payload / 其它入口（商家端、活动页）也识别 ``merchant_public_id`` 与
+ * ``merchant.id``——认不出商家就会「静默回落自营」，那正是订单归属事故。
+ */
+export function offerMerchantId(offer) {
+  if (!offer) return ''
+  const merchant = offer.merchant || {}
+  return String(merchant.public_id || offer.merchant_public_id || merchant.id || '')
+}
+
+/** 按 offer public_id 在候选 SKU 里找回那条 offer（用于取商家，而不是取默认 offer）。 */
+export function findOfferById(skus, offerPublicId) {
+  const target = String(offerPublicId || '')
+  if (!target || !Array.isArray(skus)) return null
+  for (const sku of skus) {
+    const matched = merchantOffers(sku).find((offer) => offer?.public_id === target)
+    if (matched) return matched
+  }
+  return null
+}
+
+/** 该 SKU 上指定商家的在售 offer（``sku.offers`` 只含 ACTIVE）；没有则 null。 */
+export function merchantOfferForSku(sku, merchantPublicId) {
+  const target = String(merchantPublicId || '')
+  if (!target) return null
+  const matched = merchantOffers(sku).find((offer) => offerMerchantId(offer) === target)
+  if (matched) return matched
+  if (offerMerchantId(sku?.offer) === target) return sku.offer
+  return null
+}
+
+/**
+ * 商品详情（或其族成员）里该商家的展示信息（display_name/slug/avatar_url）。
+ *
+ * 只在「当前 SPU 没有该商家报价」时用得上：商家上下文靠 ?merchant= 保住，
+ * 名称/头像要从族里其它成员（或本 SPU 其它规格）的 offer 里捞出来。
+ */
+export function merchantInDetail(detail, merchantPublicId) {
+  const target = String(merchantPublicId || '')
+  if (!target) return null
+  const groups = [Array.isArray(detail?.skus) ? detail.skus : []]
+  const members = Array.isArray(detail?.variant_family?.members) ? detail.variant_family.members : []
+  for (const member of members) {
+    groups.push(Array.isArray(member?.skus) ? member.skus : [])
+  }
+  for (const group of groups) {
+    for (const sku of group) {
+      for (const offer of merchantOffers(sku)) {
+        if (offerMerchantId(offer) === target) return offer.merchant || null
+      }
+    }
+  }
+  return null
+}
+
+/**
  * 当前生效的 offer：URL/用户选的 offer 命中则用它，否则用后端默认 offer。
  * 返回 null 表示该规格无任何商家在售。
+ *
+ * 注意：后端默认 offer 在「无商家上下文」时锁定自营。**有商家上下文**时必须
+ * 走下面的 ``resolveContextOffer``——这里回落到 ``sku.offer`` 会把订单变成自营。
  */
 export function resolveActiveOffer(sku, offerPublicId) {
   const offers = merchantOffers(sku)
@@ -39,35 +100,55 @@ export function resolveActiveOffer(sku, offerPublicId) {
   return sku?.offer || offers[0] || null
 }
 
-/** 切到某规格时尽量保持同一商家（跨规格保留商家上下文）。 */
-export function preferredOfferId(sku, currentOffer) {
-  const offers = merchantOffers(sku)
-  if (!offers.length) return ''
-  const merchantId = currentOffer?.merchant?.public_id
-  if (merchantId) {
-    const sameMerchant = offers.find((offer) => offer.merchant?.public_id === merchantId)
-    if (sameMerchant) return sameMerchant.public_id
+/**
+ * 带商家上下文解析「当前规格要用的 offer」。
+ *
+ * 商家上下文存在时**只认该商家的 offer**：去规格化后如果该商家不卖这个规格，
+ * 就返回 ``{offer: null, merchantUnavailable: true}``，由页面提示「该商家暂无
+ * 此规格」并禁用加购——绝不静默回落到自营（否则从商家店铺进来的订单会归自营）。
+ *
+ * ``merchantPublicId`` 为空时等价于 ``resolveActiveOffer``（历史行为不变）。
+ */
+export function resolveContextOffer(sku, offerPublicId, merchantPublicId = '') {
+  const merchantId = String(merchantPublicId || '')
+  if (!merchantId) {
+    return { offer: resolveActiveOffer(sku, offerPublicId), merchantUnavailable: false }
   }
-  return ''
+  const offer = merchantOfferForSku(sku, merchantId)
+  return { offer, merchantUnavailable: !offer }
 }
 
 /**
- * 点兄弟商品时的跳转目标：``/p/<兄弟 SPU>`` + 尽量带上同一商家的 ``?offer=``。
+ * 切到某规格时尽量保持同一商家（跨规格保留商家上下文）。
  *
- * 优先在兄弟商品的任一个 SKU 里找「当前商家」的 offer（Q10：默认选中该商家）；
- * 找不到就不带 offer（对方页面按默认商家展示）。``from=merchant`` 原样带上。
+ * ``merchantPublicId`` 可显式传入（当前页已锁定商家但 offer 为空时，例如刚
+ * 落到「该商家暂无此规格」的兄弟商品上）。
  */
-export function siblingTarget(member, currentOffer, routeQuery = {}) {
+export function preferredOfferId(sku, currentOffer, merchantPublicId = '') {
+  const merchantId = String(merchantPublicId || offerMerchantId(currentOffer) || '')
+  if (!merchantId) return ''
+  return merchantOfferForSku(sku, merchantId)?.public_id || ''
+}
+
+/**
+ * 点兄弟商品时的跳转目标：``/p/<兄弟 SPU>`` + 带上同一商家的上下文。
+ *
+ * ``?offer=``：兄弟商品该商家有在售 offer 时带上（进页面直接选中该商家）。
+ * ``?merchant=``：**始终**带上——即使兄弟 SPU 没有该商家的报价，目标页也能
+ * 提示「该商家暂无此规格」，而不是静默展示 Joybuy自营。``from=merchant`` 原样带上。
+ */
+export function siblingTarget(member, currentOffer, routeQuery = {}, merchantPublicId = '') {
   const query = {}
-  const merchantId = currentOffer?.merchant?.public_id
+  const merchantId = String(merchantPublicId || offerMerchantId(currentOffer) || '')
   if (merchantId) {
     for (const sku of member?.skus || []) {
-      const matched = (sku.offers || []).find((offer) => offer.merchant?.public_id === merchantId)
+      const matched = merchantOfferForSku(sku, merchantId)
       if (matched) {
         query.offer = matched.public_id
         break
       }
     }
+    query.merchant = merchantId
   }
   if (routeQuery?.from) query.from = routeQuery.from
   return { path: `/p/${member?.spu_public_id || ''}`, query }

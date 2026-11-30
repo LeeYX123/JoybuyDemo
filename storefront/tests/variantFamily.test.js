@@ -2,11 +2,16 @@ import { describe, expect, it } from 'vitest'
 
 import {
   familyMembers,
+  findOfferById,
   memberLabel,
+  merchantInDetail,
   merchantLabel,
+  merchantOfferForSku,
   merchantOffers,
+  offerMerchantId,
   preferredOfferId,
   resolveActiveOffer,
+  resolveContextOffer,
   siblingTarget,
 } from '../utils/variantFamily'
 
@@ -76,8 +81,8 @@ describe('variantFamily helpers', () => {
   it('builds a sibling link carrying the same seller offer and from=merchant', () => {
     const target = siblingTarget(FAMILY.variant_family.members[1], OFFER_A, { from: 'merchant' })
     expect(target.path).toBe('/p/spu-ultra')
-    // 对方只有 offer-b（不同商家）→ 不带 offer
-    expect(target.query).toEqual({ from: 'merchant' })
+    // 对方只有 offer-b（不同商家）→ 不带 offer，但必须带 ?merchant= 保住商家上下文
+    expect(target.query).toEqual({ from: 'merchant', merchant: 'merchant-a' })
 
     const sameSeller = siblingTarget(
       {
@@ -87,6 +92,59 @@ describe('variantFamily helpers', () => {
       OFFER_A,
     )
     expect(sameSeller.query.offer).toBe('offer-b')
+    expect(sameSeller.query.merchant).toBe('merchant-a')
+  })
+
+  it('accepts an explicit seller id for sibling links when the current offer is gone', () => {
+    const target = siblingTarget(FAMILY.variant_family.members[1], null, { from: 'merchant' }, 'merchant-a')
+    expect(target.query).toEqual({ from: 'merchant', merchant: 'merchant-a' })
+    // 无商家上下文时不写 merchant（直达 PDP 行为不变）
+    expect(siblingTarget(FAMILY.variant_family.members[1], null, {}).query).toEqual({})
+  })
+
+  it('reads the seller id from every payload shape', () => {
+    expect(offerMerchantId(OFFER_A)).toBe('merchant-a')
+    expect(offerMerchantId({ merchant_public_id: 'merchant-x' })).toBe('merchant-x')
+    expect(offerMerchantId({ merchant: { id: 'merchant-y' } })).toBe('merchant-y')
+    expect(offerMerchantId(null)).toBe('')
+  })
+
+  it('finds an offer by public id across skus', () => {
+    const skus = [{ offer: OFFER_A, offers: [OFFER_A] }, { offers: [OFFER_B] }]
+    expect(findOfferById(skus, 'offer-b')).toEqual(OFFER_B)
+    expect(findOfferById(skus, 'missing')).toBeNull()
+    expect(findOfferById(skus, '')).toBeNull()
+  })
+
+  it('never falls back to another seller when a seller context is set', () => {
+    // 该 SKU 只有 offer-a；商家 B 上下文 → 无 offer 且标记 unavailable
+    const onlyA = { offer: OFFER_A, offers: [OFFER_A] }
+    expect(merchantOfferForSku(onlyA, 'merchant-b')).toBeNull()
+    expect(resolveContextOffer(onlyA, 'offer-a', 'merchant-b')).toEqual({
+      offer: null,
+      merchantUnavailable: true,
+    })
+    // 商家 A 上下文 → 就算 URL 的 offer 是 B，也只给 A（不跨商家）
+    expect(resolveContextOffer(onlyA, 'offer-b', 'merchant-a').offer).toEqual(OFFER_A)
+    // 无商家上下文 → 历史行为（默认 offer）
+    expect(resolveContextOffer(onlyA, '', '')).toEqual({
+      offer: OFFER_A,
+      merchantUnavailable: false,
+    })
+  })
+
+  it('prefers the context seller when switching skus', () => {
+    const target = { offer: OFFER_A, offers: [OFFER_A, OFFER_B] }
+    // 当前 offer 为空（该商家不卖上一格）也要按上下文商家选
+    expect(preferredOfferId(target, null, 'merchant-b')).toBe('offer-b')
+  })
+
+  it('looks up seller display info across the variant family', () => {
+    expect(merchantInDetail(FAMILY, 'merchant-b')).toEqual(OFFER_B.merchant)
+    expect(merchantInDetail({ skus: [{ offers: [OFFER_A] }] }, 'merchant-a')).toEqual(
+      OFFER_A.merchant,
+    )
+    expect(merchantInDetail(FAMILY, 'merchant-none')).toBeNull()
   })
 
   it('labels members and sellers with readable fallbacks', () => {

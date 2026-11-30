@@ -34,6 +34,9 @@ const props = defineProps({
   familyMembers: { type: Array, default: () => [] },
   familyAxisName: { type: String, default: '' },
   merchants: { type: Array, default: () => [] },
+  // 2026-12-01 归属修复：商家上下文下该商家不卖当前规格时的提示 + 显式回落入口。
+  offerNotice: { type: String, default: '' },
+  offerNoticeAction: { type: String, default: '' },
 })
 
 const emit = defineEmits([
@@ -44,6 +47,7 @@ const emit = defineEmits([
   'toggle-wishlist',
   'select-merchant',
   'go-family-member',
+  'view-self-operated',
 ])
 
 const { t } = useLocale()
@@ -153,8 +157,20 @@ const addLabel = computed(() =>
         <h1 class="m-pdp__title">{{ data?.title }}</h1>
         <span v-if="offer?.promotion_label" class="m-pdp__promo">{{ offer.promotion_label }}</span>
         <p v-if="price" class="m-pdp__price">{{ price }}</p>
-        <p v-if="!offer" class="m-pdp__unavailable" role="status">
+        <p v-if="!offer && !offerNotice" class="m-pdp__unavailable" role="status">
           {{ t('product.unavailableShort') }}
+        </p>
+        <!-- 2026-12-01 归属修复：商家不卖当前规格 → 提示 +「查看自营报价」。 -->
+        <p v-if="offerNotice" class="m-pdp__notice" role="status">
+          <span>{{ offerNotice }}</span>
+          <button
+            v-if="offerNoticeAction"
+            type="button"
+            class="m-pdp__notice-action"
+            @click="emit('view-self-operated')"
+          >
+            {{ offerNoticeAction }}
+          </button>
         </p>
         <p v-if="offer?.merchant?.display_name" class="m-pdp__seller">
           <span>{{ t('pdp.sellerLabel') }}</span>
@@ -512,6 +528,31 @@ const addLabel = computed(() =>
   margin: 8px 0 0;
   color: #e1251b;
   font-size: 14px;
+  font-weight: var(--font-weight-semibold);
+}
+
+/* 2026-12-01 归属修复：商家不卖当前规格 → 提示条 + 显式「查看自营报价」。 */
+.m-pdp__notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  border: 1px solid #f3c9a2;
+  border-radius: 6px;
+  background: #fff6ec;
+  color: #8a4b12;
+  font-size: 13px;
+}
+
+.m-pdp__notice-action {
+  padding: 4px 10px;
+  border: 1px solid currentcolor;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: inherit;
+  font: inherit;
   font-weight: var(--font-weight-semibold);
 }
 

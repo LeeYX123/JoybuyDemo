@@ -13,11 +13,15 @@ import { categoryHref } from '../../utils/categoryLinks'
 import { findSkuForOffer, resolveSelectedSku } from '../../utils/offerSelection'
 import {
   familyMembers,
+  findOfferById,
   memberLabel,
+  merchantInDetail,
   merchantLabel,
+  merchantOfferForSku,
   merchantOffers,
+  offerMerchantId,
   preferredOfferId,
-  resolveActiveOffer,
+  resolveContextOffer,
   siblingTarget,
 } from '../../utils/variantFamily'
 import { resolveProductCategoryCrumbs } from '../../utils/pdpBreadcrumb'
@@ -115,6 +119,9 @@ function onBuyNow() {
     return
   }
   if (!offer.value?.public_id) return
+  // 归属守卫（2026-12-01）：商家上下文下只允许该商家的 offer 下单，绝不允许
+  // 把自营 offer 当成商家的单带走。
+  if (merchantContextId.value && offerMerchantId(offer.value) !== merchantContextId.value) return
   // 立即购买（2026-11-28 修复：此前不带商品直接跳 /checkout，空购物车被
   // quote 判 CART_INVALID）：独立直购上下文，不写购物车——带当前 offer 与
   // 数量进结账页（?offer=<offer_public_id>&qty=<n>），结账页两步都透传。
@@ -129,7 +136,17 @@ async function onAddToCart() {
     showGatePopup.value = true
     return
   }
-  if (!offer.value?.is_purchasable) return
+  if (!offer.value?.public_id) return
+  // 归属守卫（2026-12-01）：商家上下文下只允许加该商家的 offer（购物车条目的
+  // 商家归属由 offer 决定，加错的 offer 会让条目显示成 Joybuy自营）。
+  if (merchantContextId.value && offerMerchantId(offer.value) !== merchantContextId.value) {
+    addState.value = 'error'
+    setTimeout(() => {
+      addState.value = 'idle'
+    }, 2000)
+    return
+  }
+  if (!offer.value.is_purchasable) return
   addState.value = 'adding'
   const response = await addItem(offer.value.public_id, quantity.value)
   // 后端白名单兜底：即使前端判断通过，后端返回 NOT_WHITELISTED 也弹拦截弹窗。
@@ -151,18 +168,28 @@ const candidateSkus = computed(() => skus.value.filter((sku) => sku.offer))
 const requestedOfferSku = computed(() =>
   findSkuForOffer(candidateSkus.value, requestedOfferId.value),
 )
-const requestedMerchantId = computed(
-  () => requestedOfferSku.value?.offer?.merchant?.public_id || '',
+// URL 里那一条 offer 本身。**不能**用 ``requestedOfferSku.offer`` 取商家：那是
+// 后端默认 offer（无商家上下文时锁定自营），会把商家上下文认成 Joybuy自营。
+const requestedOffer = computed(() =>
+  findOfferById(candidateSkus.value, requestedOfferId.value),
 )
 
-/** 该 SKU 上是否有指定商家的在售 offer（``sku.offers`` 只含 ACTIVE）。 */
-function merchantOfferForSku(sku, merchantPublicId) {
-  const offers = Array.isArray(sku?.offers) ? sku.offers : []
-  return (
-    offers.find((offer) => offer?.merchant?.public_id === merchantPublicId) ||
-    (sku?.offer?.merchant?.public_id === merchantPublicId ? sku.offer : null)
-  )
-}
+// 商家上下文（2026-12-01 资金/归属修复）：从商家店铺页（?from=merchant）或带
+// ?merchant=<public_id> 进来时锁定该商家；缺 ?merchant= 时由 ?offer= 反推
+// （offer 自带 merchant.public_id）。锁定后**只允许该商家的 offer**：该商家不卖
+// 当前规格就提示「该商家暂无此规格」并禁用加购，绝不静默回落 Joybuy自营。
+const queryMerchantId = computed(() => String(route.query.merchant || ''))
+const merchantLocked = computed(() => fromMerchant.value || Boolean(queryMerchantId.value))
+const requestedMerchantId = computed(
+  () => queryMerchantId.value || offerMerchantId(requestedOffer.value),
+)
+// 同步副本：切商家/切规格时不依赖 router.replace 的异步 route 更新。
+const activeMerchantId = ref(requestedMerchantId.value)
+watch(requestedMerchantId, (value) => {
+  activeMerchantId.value = value
+})
+// 生效的商家上下文 id；未锁定（直达 PDP）时为空 → 完全按旧行为走默认 offer。
+const merchantContextId = computed(() => (merchantLocked.value ? activeMerchantId.value : ''))
 
 // 2026-11-29 用户口径：从商家店铺页进来（?offer=&from=merchant）时，规格轴只展示
 // **当前商家在售**的规格。此前这里只看「有没有任意商家在售」，商家只上架部分规格
@@ -170,18 +197,26 @@ function merchantOfferForSku(sku, merchantPublicId) {
 // （本店 Offer INACTIVE）不在 ``sku.offers`` 里，因此自动从规格轴消失。
 // 直达 PDP（无 from=merchant）行为不变。
 const purchasableSkus = computed(() => {
-  if (!fromMerchant.value || !requestedMerchantId.value) return candidateSkus.value
-  return candidateSkus.value.filter((sku) => merchantOfferForSku(sku, requestedMerchantId.value))
+  if (!fromMerchant.value || !merchantContextId.value) return candidateSkus.value
+  const withMerchant = candidateSkus.value.filter((sku) =>
+    merchantOfferForSku(sku, merchantContextId.value),
+  )
+  // 整个商品都没有该商家的报价（族内切到兄弟商品时常见）：不能把规格轴裁空，
+  // 否则买家连切回原商品的入口都没有。保留全部规格 + 提示「该商家暂无此规格」，
+  // 归属仍由 merchantContextId 守住（不会加自营 offer）。
+  return withMerchant.length ? withMerchant : candidateSkus.value
 })
 const selectedSku = computed(() =>
   resolveSelectedSku(purchasableSkus.value, selectedSkuId.value, requestedOfferId.value),
 )
 // 带 offer 进来但详情里没有该 offer（商家已下架/规格不匹配）→ 回落默认 + 明确提示。
+// 商家上下文下由下面的「该商家暂无此规格」提示接管（不重复两句话）。
 const offerFallbackNotice = computed(
   () =>
     Boolean(requestedOfferId.value) &&
     Boolean(data.value) &&
     !requestedOfferSku.value &&
+    !merchantUnavailable.value &&
     purchasableSkus.value.length > 0,
 )
 
@@ -206,12 +241,39 @@ watch(requestedSkuId, (value, oldValue) => {
 watch([publicId, purchasableSkus], syncSelectedSkuFromQuery, { immediate: true })
 
 // 批次 DB（Q9/Q10）：商家轴。selectedSku.offers 是该规格的全部商家 offer，
-// activeOfferId 来自 URL ?offer= 或用户点选；命中不了时回退后端默认 offer。
+// activeOfferId 来自 URL ?offer= 或用户点选。
 const activeOfferId = ref(String(route.query.offer || ''))
 watch(requestedOfferId, (value) => {
   activeOfferId.value = value
 })
-const offer = computed(() => resolveActiveOffer(selectedSku.value, activeOfferId.value))
+// 商家上下文生效时只认该商家的 offer（该商家不卖这个规格 → offer 为 null，
+// 加购/直购按钮禁用 + 页面提示）；没有商家上下文时按 URL/后端默认 offer。
+const offerResolution = computed(() =>
+  resolveContextOffer(selectedSku.value, activeOfferId.value, merchantContextId.value),
+)
+const offer = computed(() => offerResolution.value.offer)
+// 该商家不卖当前所选规格（禁止静默回落自营；用户可显式点「查看自营报价」）。
+const merchantUnavailable = computed(
+  () =>
+    Boolean(merchantContextId.value) &&
+    offerResolution.value.merchantUnavailable &&
+    Boolean(selectedSku.value),
+)
+// 商家展示信息：当前 SPU 没有该商家报价时（族内兄弟商品），从族成员的 offer 里找。
+const merchantContext = computed(() => {
+  if (!merchantContextId.value) return null
+  const fromOffer =
+    offerMerchantId(requestedOffer.value) === merchantContextId.value
+      ? requestedOffer.value.merchant
+      : null
+  return fromOffer || merchantInDetail(data.value, merchantContextId.value)
+})
+const merchantUnavailableText = computed(() => {
+  const name = String(merchantContext.value?.display_name || '').trim()
+  return name
+    ? t('pdp.merchantUnavailableNamed', { name })
+    : t('pdp.merchantUnavailable')
+})
 const skuMerchants = computed(() => merchantOffers(selectedSku.value))
 // 从商家店铺页进来（?offer=<offer>&from=merchant）时**不显示商家轴**：链接本身
 // 已经锁定该商家的 offer，再让买家切到别家会与「联系商家」上下文打架。URL 的
@@ -231,13 +293,33 @@ const familyAxisName = computed(
 function selectMerchant(offerEntry) {
   if (!offerEntry?.public_id || activeOfferId.value === offerEntry.public_id) return
   activeOfferId.value = offerEntry.public_id
-  // 写回 URL（可分享、刷新后仍是该商家）；不触发 re-fetch（key 用 offerForRequest）。
-  void router.replace({ query: { ...route.query, offer: offerEntry.public_id } })
+  // 切商家 = 换商家上下文；写回 URL（可分享、刷新后仍是该商家），不触发 re-fetch。
+  activeMerchantId.value = offerMerchantId(offerEntry) || activeMerchantId.value
+  const query = { ...route.query, offer: offerEntry.public_id }
+  if (activeMerchantId.value) query.merchant = activeMerchantId.value
+  else delete query.merchant
+  void router.replace({ query })
+}
+
+/**
+ * 用户显式选择「查看自营报价」：解除商家上下文（URL 去掉 merchant/offer/from），
+ * 回到直达 PDP 的默认（自营）口径。默认**不**自动回落，必须用户点这一下。
+ */
+function viewSelfOperated() {
+  const query = { ...route.query }
+  delete query.merchant
+  delete query.offer
+  delete query.from
+  activeMerchantId.value = ''
+  activeOfferId.value = ''
+  void router.replace({ query })
 }
 
 function goToFamilyMember(member) {
   if (!member?.spu_public_id || member.is_current) return
-  const target = siblingTarget(member, offer.value, route.query)
+  // 带上商家上下文（?merchant=）：兄弟商品没有该商家报价时，目标页会提示
+  // 「该商家暂无此规格」，而不是静默变成 Joybuy自营。
+  const target = siblingTarget(member, offer.value, route.query, merchantContextId.value)
   void navigateTo(target)
 }
 // Business rule: one original price only — no strikethrough list price.
@@ -259,7 +341,9 @@ const displayTitle = computed(() => variantTitleText(variantArchive.value, data.
 // 全局默认商家。直达 /p/<id>（无 from=merchant）一律不显示。
 const chatOpen = ref(false)
 const chatBlocked = ref(false)
-const contactMerchant = computed(() => requestedOfferSku.value?.offer?.merchant || null)
+const contactMerchant = computed(
+  () => requestedOffer.value?.merchant || merchantContext.value || null,
+)
 const canContactSeller = computed(
   () =>
     isAuthenticated.value &&
@@ -411,15 +495,19 @@ function selectVariant(axisName, optionValue) {
   // 商家），这样「保持同一商家」拿到的是错的基准，买家会静默掉到自营。
   const currentOffer = offer.value
   selectedSkuId.value = target.public_id
-  // 批次 DB：切规格时尽量停在同一个商家（该商家卖这个规格才切过去），
-  // 否则清掉 offer 回到后端默认商家。
-  const nextOfferId = preferredOfferId(target, currentOffer)
+  // 批次 DB：切规格时尽量停在同一个商家（该商家卖这个规格才切过去）。商家上下文
+  // 生效时用**上下文商家**解析（offer 可能为空），保证不会掉到自营。
+  const nextOfferId = preferredOfferId(target, currentOffer, merchantContextId.value)
   activeOfferId.value = nextOfferId
   // 批次 DA：把所选规格写进 URL（保留 offer/from 等其它参数），触发上面的
   // watcher refresh() 重取带 ?sku= 的详情；URL 因此可分享、可前进/后退。
   const query = variantQuery(route.query, target.public_id)
   if (nextOfferId) query.offer = nextOfferId
   else delete query.offer
+  // 商家上下文长期留在 URL：该规格该商家没货时，刷新/分享/前进后退后仍是
+  // 「该商家暂无此规格」，而不是悄悄变成 Joybuy自营。
+  if (merchantContextId.value) query.merchant = merchantContextId.value
+  else delete query.merchant
   void router.replace({ query })
 }
 
@@ -779,6 +867,8 @@ useHead(() => ({ title: displayTitle.value || 'Product' }))
     :family-members="familyMemberList"
     :family-axis-name="familyAxisName"
     :merchants="merchantAxisOffers"
+    :offer-notice="merchantUnavailable ? merchantUnavailableText : ''"
+    :offer-notice-action="merchantUnavailable ? t('pdp.viewSelfOperated') : ''"
     @select-variant="selectVariant"
     @change-quantity="changeQuantity"
     @add-to-cart="onAddToCart"
@@ -786,6 +876,7 @@ useHead(() => ({ title: displayTitle.value || 'Product' }))
     @toggle-wishlist="toggle(publicId)"
     @select-merchant="selectMerchant"
     @go-family-member="goToFamilyMember"
+    @view-self-operated="viewSelfOperated"
   />
   <div v-else class="detail-page-bg">
     <AppContainer>
@@ -983,9 +1074,32 @@ useHead(() => ({ title: displayTitle.value || 'Product' }))
             <p v-if="offerFallbackNotice" class="detail__offer-notice" role="status">
               {{ t('chat.offerFallback') }}
             </p>
+            <!-- 2026-12-01 归属修复：商家上下文下该商家不卖当前规格 → 明确提示并
+                 禁用加购/直购（默认不回落自营）。用户点「查看自营报价」才回落。 -->
+            <p
+              v-if="merchantUnavailable"
+              class="detail__offer-notice detail__offer-notice--locked"
+              role="status"
+              data-testid="pdp-merchant-unavailable"
+            >
+              <span>{{ merchantUnavailableText }}</span>
+              <button
+                type="button"
+                class="detail__offer-fallback"
+                data-testid="pdp-view-self-operated"
+                @click="viewSelfOperated"
+              >
+                {{ t('pdp.viewSelfOperated') }}
+              </button>
+            </p>
             <!-- 需求文档03 11.7：真站 PDP 无库存展示行（实测 var/reco_pdp_20261119/），
-                 999+/库存数据字段保留在后端响应里，仅不再渲染。 -->
-            <p v-if="!offer" class="detail__inventory detail__inventory--out" role="status">
+                 999+/库存数据字段保留在后端响应里，仅不再渲染。商家上下文下该商家
+                 不卖此规格时，由上面的提示解释原因，不再重复「Currently unavailable」 -->
+            <p
+              v-if="!offer && !merchantUnavailable"
+              class="detail__inventory detail__inventory--out"
+              role="status"
+            >
               {{ t('product.unavailableShort') }}
             </p>
 
@@ -2446,6 +2560,29 @@ useHead(() => ({ title: displayTitle.value || 'Product' }))
   background: #fff6ec;
   color: #8a4b12;
   font-size: var(--font-size-sm);
+}
+
+/* 2026-12-01 归属修复：商家不卖当前规格时，提示 + 显式的「查看自营报价」入口。 */
+.detail__offer-notice--locked {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.detail__offer-fallback {
+  padding: 4px 10px;
+  border: 1px solid currentcolor;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: var(--font-weight-semibold);
+  cursor: pointer;
+}
+
+.detail__offer-fallback:hover {
+  background: rgb(138 75 18 / 8%);
 }
 
 /* 需求 20.3：PDP 右下角【联系商家】浮动入口。
