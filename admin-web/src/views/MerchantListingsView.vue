@@ -156,14 +156,14 @@ function formatTime(value) {
 }
 
 function formatMoney(value) {
-  return value === null || value === undefined || value === '' ? '—' : `¥ ${value}`
+  return value === null || value === undefined || value === '' ? '—' : `$ ${value}`
 }
 
 // 价格 / 成本区间：单值时只显示一个价（不写「8.00 – 8.00」）。
 function formatRange(min, max) {
   if (min === null || min === undefined || min === '') return '—'
-  if (max === null || max === undefined || max === '' || max === min) return `¥ ${min}`
-  return `¥ ${min} – ¥ ${max}`
+  if (max === null || max === undefined || max === '' || max === min) return `$ ${min}`
+  return `$ ${min} – $ ${max}`
 }
 
 function productImage(row) {
@@ -233,7 +233,7 @@ onMounted(load)
           v-model="state.productQuery"
           :fetcher="fetchListingProductOptions"
           placeholder="选择商品（名称 / 商品编号搜索）"
-          :option-meta="(option) => (option.price ? `¥ ${option.price}` : '')"
+          :option-meta="(option) => (option.price ? `$ ${option.price}` : '')"
           @change="load(true)"
         />
         <button type="button" class="btn" @click="load(true)">查询</button>

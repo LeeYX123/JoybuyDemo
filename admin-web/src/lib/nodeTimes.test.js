@@ -9,6 +9,9 @@ import {
   toInputValue,
   validateNodeChain,
   validateNodeEdit,
+  isFutureNodeTime,
+  renderNodeTimeMessage,
+  NODE_FUTURE_TEXT,
 } from './nodeTimes'
 
 function chain(values) {
@@ -36,7 +39,7 @@ describe('validateNodeChain', () => {
   it('rejects a node earlier than its previous node and names both', () => {
     const result = validateNodeChain({ created: '2026-11-30T19:00', nodes: chain(['2026-11-30T20:00', '2026-11-30T19:00']) })
     expect(result.ok).toBe(false)
-    expect(result.message).toBe('节点时间不能早于上一节点（待出库 2026-11-30 20:00）')
+    expect(result.message).toBe('当前节点时间不能早于上一阶段节点的时间（待出库 2026-11-30 20:00）')
     expect(result.code).toBe('node_1')
   })
 
@@ -51,15 +54,48 @@ describe('validateNodeChain', () => {
       nodes: chain(['2026-11-30T22:00', '2026-11-30T21:00']),
     })
     expect(result.ok).toBe(false)
-    expect(result.message).toBe('节点时间不能晚于下一节点（已出库 2026-11-30 21:00）')
+    expect(result.message).toBe('当前节点时间不能早于上一阶段节点的时间（已出库 2026-11-30 21:00）')
     expect(result.code).toBe('node_0')
   })
 
   it('rejects a created_at later than the first logistics node (backend wording)', () => {
-    const result = validateNodeChain({ created: '2026-12-01T10:00', nodes: chain(['2026-11-30T20:00']) })
+    // 固定「服务器当前时间」，避免用例随运行日期变化失效。
+    const now = new Date('2027-01-01T00:00:00').getTime()
+    const result = validateNodeChain({
+      created: '2026-12-01T10:00',
+      nodes: chain(['2026-11-30T20:00']),
+      now,
+    })
     expect(result.ok).toBe(false)
-    expect(result.message).toBe('下单时间不能晚于下一节点（待出库 2026-11-30 20:00）')
+    expect(result.message).toBe('当前节点时间不能早于上一阶段节点的时间（待出库 2026-11-30 20:00）')
     expect(result.code).toBe('node_0')
+  })
+
+  it('rejects a node that is genuinely later than the system clock', () => {
+    const result = validateNodeEdit({
+      code: 'node_0',
+      created: '2026-11-30T19:00',
+      nodes: chain(['2099-01-01T00:00']),
+    })
+    expect(result.ok).toBe(false)
+    expect(result.message).toBe(NODE_FUTURE_TEXT)
+    expect(result.code).toBe('node_0')
+  })
+
+  it('keeps the same second-level tolerance so real "now" values are not rejected', () => {
+    const now = new Date('2026-12-01T10:00:00').getTime()
+    expect(isFutureNodeTime('2026-12-01T10:02', now)).toBe(false)
+    expect(isFutureNodeTime('2026-12-01T10:10', now)).toBe(true)
+  })
+
+  it('renders the backend message_template when one is provided', () => {
+    expect(
+      renderNodeTimeMessage({
+        template: '当前节点时间不能早于上一阶段节点的时间（发货时间 {时间}）',
+        name: '待出库',
+        time: '2026-11-30T20:00',
+      }),
+    ).toBe('当前节点时间不能早于上一阶段节点的时间（发货时间 2026-11-30 20:00）')
   })
 
   it('ignores empty nodes so cleared/unreached stages do not block', () => {

@@ -110,7 +110,7 @@ describe('MerchantOrdersView 节点时间暂存与拦截', () => {
     await editorInput(wrapper).setValue('2026-11-30T19:00')
     await flushPromises()
 
-    expect(wrapper.text()).toContain('节点时间不能早于上一节点（待出库 2026-11-30 20:00）')
+    expect(wrapper.text()).toContain('当前节点时间不能早于上一阶段节点的时间（待出库 2026-11-30 20:00）')
     expect(wrapper.find('.time-badge').exists()).toBe(false)
     // 非法值不暂存：选择器回退到原值，且仍然停留在编辑态等用户改。
     expect(editorInput(wrapper).element.value).toBe('2026-11-30T21:00')

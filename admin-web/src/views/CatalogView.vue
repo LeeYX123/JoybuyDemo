@@ -198,7 +198,7 @@ const diffColumns = [
             :option-label="offerLabel"
             :option-meta="
               (option) =>
-                `${option.merchant?.name || ''} · ¥ ${option.price} · 库存 ${option.inventory}`
+                `${option.merchant?.name || ''} · $ ${option.price} · 库存 ${option.inventory}`
             "
             placeholder="输入商品名称 / 商家名称或编号 / 报价编号搜索"
           />

@@ -817,7 +817,7 @@ onMounted(load)
           :fetcher="fetchComposeOrders"
           :placeholder="compose.merchantId ? '输入订单号或商品名搜索' : '请先选择店铺'"
           :option-label="(option) => `${option.order_no} · ${option.product}`"
-          :option-meta="(option) => `${option.buyer} · ¥ ${option.amount}`"
+          :option-meta="(option) => `${option.buyer} · $ ${option.amount}`"
           @change="onComposeOrderPicked"
         />
         <span class="field__hint"

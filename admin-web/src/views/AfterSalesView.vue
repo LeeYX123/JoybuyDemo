@@ -297,7 +297,7 @@ onMounted(load)
           <div v-for="refund in detail.refunds" :key="refund.public_id">
             <dt class="mono">{{ refund.public_id }}</dt>
             <dd>
-              {{ refund.status }} · ¥ {{ refund.amount }}
+              {{ refund.status }} · $ {{ refund.amount }}
               <span v-if="refund.payment_public_id" class="cell-sub">
                 支付单号 {{ refund.payment_public_id }}
               </span>

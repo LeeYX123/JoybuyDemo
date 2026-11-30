@@ -14,11 +14,16 @@ import { apiRequest } from '@/lib/api'
 // 一键下单（迭代02，整节新增）：向导式创建自动化下单任务。
 // 白名单用户 → 商家 → 商品 → 规格 → 数量 → 触发时间（按电脑/服务器时间到点执行）。
 // 向导为 C 版布局（用户选版）：左栏步骤导航（已完成可点击回跳）+ 右侧内容 + 底部已选摘要栏。
+// 状态徽标：文案 + 色调一次定义。色调语义与资金审核页（FinanceView）同一套：
+// 灰橙=待处理、蓝=进行中、绿=成功、红=失败（StatusTag 的 warn/info/ok/danger/gray）。
+// 列表与详情共用同一张表，禁止各写一套；未知状态回退 StatusTag 内置映射（不加色）。
 const TASK_STATUS_LABELS = {
-  PENDING: '待执行',
-  EXECUTED: '已下单',
-  FAILED: '下单失败',
-  CANCELED: '已取消',
+  PENDING: ['待执行', 'warn'],
+  EXECUTING: ['执行中', 'info'],
+  EXECUTED: ['已下单', 'ok'],
+  PARTIAL_SUCCESS: ['部分成功', 'warn'],
+  FAILED: ['下单失败', 'danger'],
+  CANCELED: ['已取消', 'gray'],
 }
 
 const STEP_LABELS = ['选择买家', '选择商家', '选择商品', '收件人与时间', '支付方式', '确认创建']
@@ -478,6 +483,25 @@ function merchantInitial(row) {
   return (row.name || '?').slice(0, 1)
 }
 
+// 商品卡缩略图：后端不同版本给的字段名不一致（image / image_url / images[0] /
+// offers[].image / offers[].image_url / sku.image），这里按优先级兜底取第一张；
+// 全部为空才判「无图」（不用占位图掩盖真实缺失）。
+function productImage(row) {
+  if (!row) return ''
+  const candidates = [
+    row.image,
+    row.image_url,
+    Array.isArray(row.images) ? row.images[0] : row.images,
+    row.sku?.image,
+    row.sku?.image_url,
+    row.offers?.[0]?.image,
+    row.offers?.[0]?.image_url,
+    Array.isArray(row.offers?.[0]?.images) ? row.offers[0].images[0] : row.offers?.[0]?.images,
+  ]
+  const found = candidates.find((url) => typeof url === 'string' && url.trim())
+  return found ? found.trim() : ''
+}
+
 async function submitCreate() {
   createBusy.value = true
   createError.value = ''
@@ -880,14 +904,20 @@ onMounted(load)
                 :class="{ 'is-sel': wizard.product && wizard.product.id === row.id }"
                 @click="pickProductCard(row)"
               >
-                <span class="thumb" title="点击放大图片" @click.stop="openLightbox(row.image, row.title)">
+                <span
+                  class="thumb"
+                  title="点击放大图片"
+                  @click.stop="openLightbox(productImage(row), row.title)"
+                >
                   <img
-                    v-if="row.image && !isImageBroken(row.image)"
-                    :src="row.image"
+                    v-if="productImage(row) && !isImageBroken(productImage(row))"
+                    :src="productImage(row)"
                     alt=""
-                    @error="markImageBroken(row.image)"
+                    @error="markImageBroken(productImage(row))"
                   />
-                  <span v-else class="thumb-empty">{{ row.image ? '图片加载失败' : '无图' }}</span>
+                  <span v-else class="thumb-empty">{{
+                    productImage(row) ? '图片加载失败' : '无图'
+                  }}</span>
                 </span>
                 <span class="cardbody">
                   <b>{{ row.title }}</b>

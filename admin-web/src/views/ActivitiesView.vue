@@ -517,9 +517,9 @@ onMounted(load)
                 <td>{{ row.period }}</td>
                 <td>{{ row.referrer.name }}</td>
                 <td>{{ row.referee.name }}</td>
-                <td class="num">¥ {{ row.shipped_amount }}</td>
+                <td class="num">$ {{ row.shipped_amount }}</td>
                 <td class="num">{{ row.rate }}%</td>
-                <td class="num">¥ {{ row.amount }}</td>
+                <td class="num">$ {{ row.amount }}</td>
                 <td><StatusTag :value="row.state" /></td>
                 <td>
                   {{ formatTime(row.calculated_at) }}

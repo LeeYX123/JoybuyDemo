@@ -605,7 +605,7 @@ onMounted(load)
           multiple
           :fetcher="fetchPickerProducts"
           :initial-items="pickerInitialItems"
-          :option-meta="(option) => (option.price ? `¥ ${option.price}` : '')"
+          :option-meta="(option) => (option.price ? `$ ${option.price}` : '')"
           placeholder="输入商品名称 / 商品编号搜索"
         />
         <span class="field__hint"

@@ -380,7 +380,7 @@ onMounted(load)
                   {{ row.whitelisted ? '白名单' : '普通' }}
                 </span>
               </td>
-              <td class="num">¥ {{ row.balance }}</td>
+              <td class="num">$ {{ row.balance }}</td>
               <td>
                 <span class="tag" :class="row.payment_enabled ? 'tag--ok' : 'tag--gray'">
                   {{ row.payment_permission || '—' }}
@@ -482,7 +482,7 @@ onMounted(load)
           </div>
           <div>
             <dt>余额</dt>
-            <dd>¥ {{ detail.balance }}</dd>
+            <dd>$ {{ detail.balance }}</dd>
           </div>
           <div>
             <dt>白名单</dt>
@@ -526,9 +526,9 @@ onMounted(load)
                 class="num"
                 :style="{ color: Number(entry.amount) < 0 ? 'var(--red)' : 'var(--green)' }"
               >
-                ¥ {{ entry.amount }}
+                $ {{ entry.amount }}
               </td>
-              <td class="num">¥ {{ entry.balance_after }}</td>
+              <td class="num">$ {{ entry.balance_after }}</td>
               <td class="mono">
                 <!-- X2-01：只展示子订单号，父订单号 order_id 不渲染（后端未给子单时显示「—」）。 -->
                 {{ entry.merchant_order_no || entry.merchant_order_id || '—' }}

@@ -28,13 +28,16 @@ const WITHDRAWAL_STATES = [
 ]
 
 // 提现状态标签只在资金审核页覆盖 PAID 文案，不动全局 StatusTag（返佣等仍用「已到账」）。
+// 值用 [文案, 色调] 数组：待审核=橙、审核通过/转账中=蓝、到账=绿、打回/失败=红；
+// 与一键下单页（AutoOrdersView）同一套语义色（灰橙待处理 / 蓝进行中 / 绿成功 / 红失败），
+// 列表状态列与详情状态块共用这一张表，保证同状态同色。
 const WITHDRAWAL_TAG_LABELS = {
-  PENDING: '待审核',
-  APPROVED: '审核通过',
-  TRANSFERRING: '转账中',
-  PAID: '转账成功',
-  REJECTED: '已打回',
-  FAILED: '转账失败',
+  PENDING: ['待审核', 'warn'],
+  APPROVED: ['审核通过', 'info'],
+  TRANSFERRING: ['转账中', 'info'],
+  PAID: ['转账成功', 'ok'],
+  REJECTED: ['已打回', 'danger'],
+  FAILED: ['转账失败', 'danger'],
 }
 
 const LEDGER_KINDS = [
@@ -94,6 +97,40 @@ const nodeError = ref('')
 // 2026-11-28 可搜索下拉框：充值选商家 / 资金流水筛商家共用（名称/编号均可查）。
 function fetchMerchants(q) {
   return apiRequest(`/finance/merchants?q=${encodeURIComponent(q)}`)
+}
+
+// 流水备注展示（普通人能看懂的话）：后端 note 是内部记账文案，可能带 8 位十六进制
+// 提现单号（如「提现申请 8D772880 占用余额」）或「订单发货成本 JYO…」这类裸单号。
+// 后端已把文案改白话，这里再加一层**兜底清洗**：命中内部单号/内部术语就按类型映射，
+// 绝不在界面上露出裸 ID；文案已经白话时原样展示（幂等）。
+const LEDGER_NOTE_BY_KIND = {
+  WITHDRAWAL: '提现申请，暂时冻结该金额',
+  ORDER_SHIPPING: '订单发货，扣减商品成本',
+  ORDER_SETTLEMENT: '订单完成，货款到账',
+  REFERRAL_COMMISSION: '推荐返佣已入账',
+  RECHARGE: '平台充值入账',
+  ADJUSTMENT: '平台调整余额',
+}
+const INTERNAL_ID_PATTERN = /\b[0-9A-F]{8}\b/
+
+function ledgerNoteText(row) {
+  const raw = String(row?.note || '').trim()
+  if (!raw) return '—'
+  // 提现退回（打回 / 转账失败）：优先于「提现申请」判定。
+  if (raw.startsWith('提现退回')) return '提现未成功，金额已退回可用余额'
+  if (raw.includes('占用余额')) return '提现申请，暂时冻结该金额'
+  const looksInternal =
+    INTERNAL_ID_PATTERN.test(raw) || /订单发货成本|推荐返佣\s*20\d{2}|JYO[A-Z0-9]/.test(raw)
+  if (!looksInternal) return raw
+  const mapped = LEDGER_NOTE_BY_KIND[String(row?.kind || '').toUpperCase()]
+  if (mapped) return mapped
+  // 类型未知：剥掉裸单号再展示，剥空了就给占位，绝不露出 ID。
+  const cleaned = raw
+    .replace(/\b[0-9A-F]{8}\b/g, '')
+    .replace(/JYO[A-Z0-9]{6,}/g, '')
+    .replace(/[：:]\s*$/, '')
+    .trim()
+  return cleaned || '—'
 }
 
 async function loadSummary() {
@@ -474,7 +511,12 @@ async function saveNodeTime(node) {
     // 列表时间列同步用新值（后端已回写 occurred_at）。
     await load()
   } catch (error) {
-    nodeError.value = error.message
+    // 优先展示后端 details.detail（节点冲突的具体提示），其次 ApiError.message。
+    const detail = error?.details?.detail
+    nodeError.value =
+      (typeof detail === 'string' && detail.trim() ? detail.trim() : '') ||
+      error.message ||
+      '节点时间保存失败，请重试。'
   } finally {
     nodeSaving.value = false
   }
@@ -746,7 +788,7 @@ onMounted(() => {
               </td>
               <td class="num">{{ formatUsd(row.balance_before) }}</td>
               <td class="num">{{ formatUsd(row.balance_after) }}</td>
-              <td>{{ row.note || '—' }}</td>
+              <td>{{ ledgerNoteText(row) }}</td>
               <td>{{ formatTime(row.occurred_at) }}</td>
               <td>
                 <div class="row-actions">
@@ -875,7 +917,16 @@ onMounted(() => {
       <!-- A2-06：三个状态时间节点，缺失显示「—」；打回的单不展示第 3 个节点。 -->
       <h3 class="section-title">状态时间节点</h3>
       <ul class="node-list">
-        <li v-for="node in withdrawalNodes" :key="node.code" class="node-item">
+        <li
+          v-for="node in withdrawalNodes"
+          :key="node.code"
+          class="node-item"
+          :class="{
+            'is-ok': node.tone === 'ok' || node.tone === 'done',
+            'is-error': node.tone === 'error',
+            'is-pending': node.tone === 'pending',
+          }"
+        >
           <div class="node-item__main">
             <span class="node-item__label">{{ node.label }}</span>
             <span class="mono" :class="{ 'node-time--missing': !node.time }">
@@ -938,7 +989,7 @@ onMounted(() => {
         </div>
         <div>
           <dt>备注</dt>
-          <dd>{{ ledgerDetail.note || '—' }}</dd>
+          <dd>{{ ledgerNoteText(ledgerDetail) }}</dd>
         </div>
         <div>
           <dt>发生时间</dt>
@@ -984,7 +1035,7 @@ onMounted(() => {
           </li>
         </ul>
         <p class="field__hint">
-          修改时间会写入审计日志（字段、原值、新值、操作人、IP、时间）；节点顺序不可倒挂，后一节点不能早于前一节点。
+          修改时间会写入审计日志（字段、原值、新值、操作人、IP、时间）；节点顺序不可倒挂，后一节点不能早于上一阶段节点的时间。
         </p>
       </template>
     </AppDrawer>
@@ -1159,5 +1210,33 @@ onMounted(() => {
 /* A2-06：缺失的节点时间仍要占位（不隐藏、不显示 1970），弱化显示。 */
 .node-time--missing {
   color: #a9b6c8;
+}
+
+/* 节点配色与列表状态列同一套：到账/通过=绿、失败/打回=红、未到=灰。
+   左侧色条让三个节点一眼看出走到哪一步。 */
+.node-item.is-ok {
+  border-left: 3px solid #168066;
+  background: #f7fcf9;
+}
+
+.node-item.is-error {
+  border-left: 3px solid #c63f51;
+  background: #fff7f8;
+}
+
+.node-item.is-pending {
+  border-left: 3px solid #d7e0ec;
+}
+
+.node-item.is-ok .node-item__label {
+  color: #168066;
+}
+
+.node-item.is-error .node-item__label {
+  color: #c63f51;
+}
+
+.node-item.is-pending .node-item__label {
+  color: #7b899f;
 }
 </style>

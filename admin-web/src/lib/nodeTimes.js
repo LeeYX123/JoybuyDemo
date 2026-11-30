@@ -16,6 +16,41 @@ export const ONLY_COMPLETED_HINT = '仅已完成订单可修改下单时间'
 export const ONLY_SHIPPED_HINT = '仅已发货订单可更新进度'
 export const PROGRESS_END_HINT = '已到达最后一个节点'
 
+// 2026-12-01（用户指定原话）：节点时间只允许两句提示。
+// 1) 早于上一阶段 → 主体固定这句，括号里补具体上一阶段与时间；
+// 2) 确实晚于服务器当前时间 → 只在这句成立时才提示，杜绝「改成什么时间都报」的误报。
+export const NODE_EARLIER_TEXT = '当前节点时间不能早于上一阶段节点的时间'
+export const NODE_FUTURE_TEXT = '节点时间不能晚于当前系统时间'
+// 后端 `node_time_fields.rule.message_template` 的本地兜底模板（占位符与后端同口径）。
+export const DEFAULT_RULE_TEMPLATE = `${NODE_EARLIER_TEXT}（{上一节点名} {时间}）`
+// 与服务端时间允许的误差（3 分钟）：网络延迟 + 本地时钟偏差不该触发「晚于当前系统时间」。
+export const FUTURE_TOLERANCE_MS = 3 * 60 * 1000
+
+/**
+ * 渲染「早于上一阶段」提示：优先用后端下发的模板，本地只做兜底。
+ * 模板里支持 `{上一节点名}` / `{上一阶段名}` / `{节点名}` 与 `{时间}`。
+ */
+export function renderNodeTimeMessage({ template = '', name = '', time = '' } = {}) {
+  const tpl = String(template || '').trim() || DEFAULT_RULE_TEMPLATE
+  return tpl
+    .replace(/\{上一节点名\}|\{上一阶段名\}|\{节点名\}|\{name\}/g, String(name || ''))
+    .replace(/\{时间\}|\{time\}/g, formatNodeTime(time))
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+/**
+ * 本地即时校验的「未来时间」判定：只有确实超过服务器当前时间（含 3 分钟容差）
+ * 才返回 true。后端已经按客户端时区回传墙上时间，这里按本地时区解析。
+ */
+export function isFutureNodeTime(value, now = Date.now()) {
+  const input = toInputValue(value)
+  if (!input) return false
+  const timestamp = new Date(`${input}:00`).getTime()
+  if (!Number.isFinite(timestamp)) return false
+  return timestamp > Number(now) + FUTURE_TOLERANCE_MS
+}
+
 /** 后端时间（ISO / 带空格）→ datetime-local 的 `YYYY-MM-DDTHH:mm`。 */
 export function toInputValue(value) {
   if (value === null || value === undefined) return ''
@@ -39,22 +74,24 @@ export function formatNodeTime(value) {
   return input ? input.replace('T', ' ') : '—'
 }
 
-function earlierMessage(name, time) {
-  // 文案模板来自需求 05 A2-12，必须指出具体节点。
-  return `节点时间不能早于上一节点（${name} ${formatNodeTime(time)}）`
+function earlierMessage(name, time, template = '') {
+  // 文案主体固定为「当前节点时间不能早于上一阶段节点的时间」，括号点名上一阶段。
+  return renderNodeTimeMessage({ template, name, time })
 }
 
-function laterMessage(name, time) {
-  // A2-12 只给了「早于上一节点」的模板；「A 改晚撞到 B」用对称模板，同样点名具体节点。
-  return `节点时间不能晚于下一节点（${name} ${formatNodeTime(time)}）`
+function laterMessage(name, time, template = '') {
+  // 「把前一个节点改晚了」= 后一个节点早于它的上一阶段，主体仍是同一句，
+  // 括号里点名被撞到的那个节点（旧模板「不能晚于下一节点」已废弃）。
+  return renderNodeTimeMessage({ template, name, time })
 }
 
 /**
  * 校验整条节点链（含下单时间）。
- * @param {{created?: string, nodes?: Array<{code: string, name: string, value: string}>}} input
+ * @param {{created?: string, nodes?: Array<{code: string, name: string, value: string}>,
+ *          ruleTemplate?: string, now?: number}} input
  * @returns {{ok: true} | {ok: false, code: string, message: string}}
  */
-export function validateNodeChain({ created = '', nodes = [] } = {}) {
+export function validateNodeChain({ created = '', nodes = [], ruleTemplate = '', now } = {}) {
   const createdValue = toInputValue(created)
   const filled = nodes
     .map((node, index) => ({
@@ -64,13 +101,22 @@ export function validateNodeChain({ created = '', nodes = [] } = {}) {
     }))
     .filter((node) => node.value)
 
+  // 未来时间：只有确实晚于服务器当前时间（含容差）才拦，避免误报。
+  if (createdValue && isFutureNodeTime(createdValue, now)) {
+    return { ok: false, code: 'created_at', message: NODE_FUTURE_TEXT }
+  }
+  for (const node of filled) {
+    if (isFutureNodeTime(node.value, now)) {
+      return { ok: false, code: node.code, message: NODE_FUTURE_TEXT }
+    }
+  }
+
   // 下单时间是最早节点：晚于第一个物流节点时，冲突方是那个物流节点。
-  // 文案与后端 `CREATED_AFTER_NODE` 完全一致（同一场景两条链路同一句话）。
   if (createdValue && filled.length && createdValue > filled[0].value) {
     return {
       ok: false,
       code: filled[0].code,
-      message: `下单时间不能晚于下一节点（${filled[0].name} ${formatNodeTime(filled[0].value)}）`,
+      message: earlierMessage(filled[0].name, filled[0].value, ruleTemplate),
     }
   }
 
@@ -85,38 +131,55 @@ export function validateNodeChain({ created = '', nodes = [] } = {}) {
           : null
         : filled[index - 1]
     if (previous && current.value < previous.value) {
-      return { ok: false, code: current.code, message: earlierMessage(previous.name, previous.value) }
+      return {
+        ok: false,
+        code: current.code,
+        message: earlierMessage(previous.name, previous.value, ruleTemplate),
+      }
     }
   }
   for (let index = 0; index < filled.length; index += 1) {
     const current = filled[index]
     const next = filled[index + 1]
     if (next && next.value < current.value) {
-      return { ok: false, code: current.code, message: laterMessage(next.name, next.value) }
+      return { ok: false, code: current.code, message: laterMessage(next.name, next.value, ruleTemplate) }
     }
   }
   return { ok: true }
 }
 
 /** 单点校验：只改一个节点（或下单时间）时用，返回与整链校验一致的文案。 */
-export function validateTimeEdit({ created = '', nodes = [] } = {}) {
-  return validateNodeChain({ created, nodes })
+export function validateTimeEdit({ created = '', nodes = [], ruleTemplate = '', now } = {}) {
+  return validateNodeChain({ created, nodes, ruleTemplate, now })
 }
 
 /**
  * 就地编辑单点时用：先看被改的那个节点与前后邻居的关系，
  * 保证提示指向「刚被改动的节点」，而不是整链里最先出问题的那一个。
  */
-export function validateNodeEdit({ code = '', created = '', nodes = [] } = {}) {
+export function validateNodeEdit({
+  code = '',
+  created = '',
+  nodes = [],
+  ruleTemplate = '',
+  now,
+} = {}) {
   const list = nodes.map((node, index) => ({
     code: node.code || `node_${index}`,
     name: node.name || `节点 ${index + 1}`,
     value: toInputValue(node.value),
   }))
   const index = list.findIndex((node) => node.code === code)
-  if (code === 'created_at' || index < 0) return validateNodeChain({ created, nodes })
+  if (code === 'created_at' || index < 0) {
+    return validateNodeChain({ created, nodes, ruleTemplate, now })
+  }
   const current = list[index]
-  if (!current.value) return validateNodeChain({ created, nodes })
+  if (!current.value) return validateNodeChain({ created, nodes, ruleTemplate, now })
+
+  // 只对「刚改的这个值」判未来时间，历史节点不重复判（避免误报）。
+  if (isFutureNodeTime(current.value, now)) {
+    return { ok: false, code: current.code, message: NODE_FUTURE_TEXT }
+  }
 
   let previous = null
   for (let cursor = index - 1; cursor >= 0; cursor -= 1) {
@@ -129,13 +192,17 @@ export function validateNodeEdit({ code = '', created = '', nodes = [] } = {}) {
     previous = { name: '下单时间', value: toInputValue(created) }
   }
   if (previous && current.value < previous.value) {
-    return { ok: false, code: current.code, message: earlierMessage(previous.name, previous.value) }
+    return {
+      ok: false,
+      code: current.code,
+      message: earlierMessage(previous.name, previous.value, ruleTemplate),
+    }
   }
   const next = list.slice(index + 1).find((node) => node.value)
   if (next && next.value < current.value) {
-    return { ok: false, code: current.code, message: laterMessage(next.name, next.value) }
+    return { ok: false, code: current.code, message: laterMessage(next.name, next.value, ruleTemplate) }
   }
-  return validateNodeChain({ created, nodes })
+  return validateNodeChain({ created, nodes, ruleTemplate, now })
 }
 
 /**

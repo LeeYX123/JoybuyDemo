@@ -47,11 +47,8 @@ const TABS = [
   { key: 'COMPLETED', label: '已完成' },
 ]
 
-// 三态阈值（progress = 节点下标里已到达的节点，-1 = 未发货）：
-//   progress < 1            → 待发货（含「待出库」）
-//   1 <= progress <= 6      → 已发货（已出库 → 已签收）
-//   progress >= 7 / 已完成  → 已完成（用户确认收货）
-// 后端 payload 已带 `state`；这里保留兜底推导，避免旧缓存 payload 缺字段。
+// 对外三态（待发货 / 已发货 / 已完成）由后端 payload 的 `state` 直接给出
+// （backend/merchant_ops/views_orders.py::_three_state），前端不再按 progress 本地推导。
 const STATE_LABELS = {
   TO_SHIP: ['待发货', 'warn'],
   SHIPPED: ['已发货', 'info'],
@@ -59,10 +56,81 @@ const STATE_LABELS = {
 }
 
 function threeState(row) {
+  if (!row) return ''
+  // 三态**只吃后端字段**（backend/merchant_ops/views_orders.py::_three_state，
+  // 已改为 status=SHIPPED 即「已发货」）。旧版本这里用 progress>=1 本地推导，
+  // 会把「商家已点发货但仍在待出库」的子单误判成待发货，已删除。
   if (row.state) return row.state
-  if (row.status === 'COMPLETED' || row.progress >= 7) return 'COMPLETED'
-  if (row.progress >= 1) return 'SHIPPED'
+  if (row.status === 'COMPLETED') return 'COMPLETED'
+  if (row.status === 'SHIPPED') return 'SHIPPED'
   return 'TO_SHIP'
+}
+
+// 收货地址整串（详情）：优先后端 shipping_address 结构化字段，其次历史
+// recipient_address 字符串；都没有显示「未填写」——不再用 recipient_region 冒充。
+function shippingAddressText(row) {
+  const address = row?.shipping_address
+  if (address && typeof address === 'object') {
+    const parts = [
+      address.full_name || address.name || address.recipient_name,
+      address.phone || address.phone_e164,
+      [address.line1, address.line2].filter(Boolean).join(' '),
+      [address.city, address.county || address.district, address.postcode]
+        .filter(Boolean)
+        .join(' '),
+      address.country_code || address.country,
+    ].filter((part) => typeof part === 'string' && part.trim())
+    if (parts.length) return parts.join('，')
+  } else if (typeof address === 'string' && address.trim()) {
+    return address.trim()
+  }
+  const legacy = row?.recipient_address
+  if (typeof legacy === 'string' && legacy.trim()) return legacy.trim()
+  return ''
+}
+
+// 订单商品 ID：后端优先给 spu_public_id（OrderItem.spu_public_id），
+// 兼容 product_id / sku_public_id 两种历史命名。
+function itemProductId(item) {
+  return item?.spu_public_id || item?.product_id || item?.sku_public_id || ''
+}
+
+// 复制商品 ID：navigator.clipboard 不可用（http / 旧内核）时退到隐藏 textarea
+// + execCommand('copy')，两者都失败返回 false 由调用方提示「请手动复制」。
+async function copyText(text) {
+  if (!text) return false
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    // 落到下面的降级方案
+  }
+  try {
+    const area = document.createElement('textarea')
+    area.value = text
+    area.setAttribute('readonly', '')
+    area.style.position = 'fixed'
+    area.style.opacity = '0'
+    document.body.appendChild(area)
+    area.select()
+    const ok = document.execCommand('copy')
+    document.body.removeChild(area)
+    return ok
+  } catch {
+    return false
+  }
+}
+
+async function copyProductId(item) {
+  const id = itemProductId(item)
+  if (!id) {
+    notify('该商品没有商品 ID，无法复制', 'warn')
+    return
+  }
+  const ok = await copyText(id)
+  notify(ok ? '已复制商品 ID' : '复制失败，请手动复制商品 ID', ok ? 'ok' : 'warn')
 }
 
 // 8 个节点：0 待出库 → 6 已签收 → 7 用户确认收货。
@@ -118,6 +186,9 @@ const createdEditable = ref(false)
 const createdHint = ref('(仅已完成可改)')
 const createdDisabledReason = ref(ONLY_COMPLETED_HINT)
 const progressState = ref(null)
+// 后端 `node_time_fields.rule.message_template`：节点倒挂提示的模板由后端下发，
+// 本地模板只做兜底（后端改文案后前端无需再跟改）。
+const ruleMessageTemplate = ref('')
 
 const dirty = computed(() =>
   hasStagedChanges({
@@ -254,6 +325,7 @@ function applyDetail(order) {
   createdDisabledReason.value =
     fields?.created_at?.disabled_reason || ONLY_COMPLETED_HINT
   progressState.value = order?.progress_update || null
+  ruleMessageTemplate.value = fields?.rule?.message_template || ''
   editingKey.value = ''
   editingValue.value = ''
   errorNodeCode.value = ''
@@ -349,7 +421,12 @@ function commitEdit() {
       editingValue.value = ''
       return
     }
-    const check = validateNodeEdit({ code: 'created_at', created: value, nodes: timeState.nodes })
+    const check = validateNodeEdit({
+      code: 'created_at',
+      created: value,
+      nodes: timeState.nodes,
+      ruleTemplate: ruleMessageTemplate.value,
+    })
     if (!check.ok) {
       reject(check.message, check.code)
       editingValue.value = timeState.created
@@ -373,6 +450,7 @@ function commitEdit() {
     code: key,
     created: timeState.created,
     nodes: timeState.nodes.map((item) => (item.code === key ? { ...item, value } : item)),
+    ruleTemplate: ruleMessageTemplate.value,
   })
   if (!check.ok) {
     // 暂存时就拦：非法值不写入，原值保留（A2-12 验收第 1 条）。
@@ -414,6 +492,14 @@ function matchNodeCodeFromMessage(message) {
   return hit?.code || ''
 }
 
+// 后端错误文案：优先 `details.detail`（`_node_error` 把节点冲突的完整提示放在这里），
+// 其次 ApiError.message，最后给通用兜底。
+function serverErrorMessage(error) {
+  const detail = error?.details?.detail
+  if (typeof detail === 'string' && detail.trim()) return detail.trim()
+  return error?.message || PROGRESS_CONFLICT_TEXT
+}
+
 async function submitStagedChanges() {
   if (!detail.value) return true
   const patch = buildTimePatch({
@@ -426,7 +512,11 @@ async function submitStagedChanges() {
     return true
   }
   // 提交前把整条链再校验一次（防止多处修改叠加后倒挂）。
-  const check = validateNodeChain({ created: timeState.created, nodes: timeState.nodes })
+  const check = validateNodeChain({
+    created: timeState.created,
+    nodes: timeState.nodes,
+    ruleTemplate: ruleMessageTemplate.value,
+  })
   if (!check.ok) {
     reject(check.message, check.code)
     focusNode(check.code)
@@ -466,8 +556,9 @@ async function submitStagedChanges() {
     return true
   } catch (error) {
     // 失败保留暂存态（不能丢用户改的内容），并定位到出错节点。
+    // 文案优先吃后端 `error.details.detail`（后端模板已改白话），本地只兜底。
     const code = error?.details?.node_code || matchNodeCodeFromMessage(error.message)
-    reject(error.message, code)
+    reject(serverErrorMessage(error), code)
     focusNode(code)
     return false
   } finally {
@@ -766,11 +857,10 @@ function formatPaymentMethod(value) {
               >
                 {{ formatUsd(row.profit) }}
               </td>
-              <!-- 状态列统一展示对外三态（待发货/已发货/已完成），
-                   与买家端订单页、商家端口径一致；内部子单状态放副行备查。 -->
+              <!-- 状态列只展示对外三态（待发货/已发货/已完成）与节点中文名，
+                   不露出内部子单状态的英文码。 -->
               <td>
                 <StatusTag :value="threeState(row)" :labels="STATE_LABELS" />
-                <span class="cell-sub">{{ row.status }}</span>
               </td>
               <td>
                 {{ row.progress >= 0 ? NODE_LABELS[row.progress] : '未发货' }}
@@ -850,16 +940,15 @@ function formatPaymentMethod(value) {
             <dd>{{ formatPaymentMethod(detail.payment_method) }}</dd>
           </div>
           <div>
-            <dt>收件地区</dt>
-            <dd>{{ detail.recipient_region || '—' }}</dd>
+            <dt>收货地址</dt>
+            <dd>{{ shippingAddressText(detail) || '未填写' }}</dd>
           </div>
           <div>
             <dt>状态</dt>
             <dd>
               <StatusTag :value="threeState(detail)" :labels="STATE_LABELS" />
               <span class="cell-sub">
-                {{ detail.progress >= 0 ? NODE_LABELS[detail.progress] : '未发货' }} · 子单
-                {{ detail.status }}
+                {{ detail.progress >= 0 ? NODE_LABELS[detail.progress] : '未发货' }}
               </span>
             </dd>
           </div>
@@ -905,6 +994,7 @@ function formatPaymentMethod(value) {
           </div>
         </dl>
 
+        <!-- 编号模块：只展示三类单号本身（带状态/金额的副信息一律不展示）。 -->
         <h3 class="section-title">支付 / 退款 / 物流编号</h3>
         <dl
           v-if="detail.payments?.length || detail.refunds?.length || detail.shipments?.length"
@@ -912,24 +1002,15 @@ function formatPaymentMethod(value) {
         >
           <div v-for="payment in detail.payments || []" :key="payment.public_id">
             <dt>支付单号</dt>
-            <dd class="mono">
-              {{ payment.public_id }} · {{ payment.status }} · {{ formatUsd(payment.amount) }}
-            </dd>
+            <dd class="mono">{{ payment.public_id }}</dd>
           </div>
           <div v-for="refund in detail.refunds || []" :key="refund.public_id">
             <dt>退款单号</dt>
-            <dd class="mono">
-              {{ refund.public_id }} · {{ refund.status }} · {{ formatUsd(refund.amount) }}
-            </dd>
+            <dd class="mono">{{ refund.public_id }}</dd>
           </div>
           <div v-for="shipment in detail.shipments || []" :key="shipment.public_id">
             <dt>物流单号</dt>
-            <dd class="mono">
-              {{ shipment.public_id }} · {{ shipment.status }}
-              <span v-if="shipment.tracking_no || shipment.carrier" class="cell-sub">
-                {{ shipment.carrier || '承运商待补' }} · {{ shipment.tracking_no || '—' }}
-              </span>
-            </dd>
+            <dd class="mono">{{ shipment.public_id }}</dd>
           </div>
         </dl>
         <p v-else class="field__hint">暂无支付 / 退款 / 物流记录。</p>
@@ -938,6 +1019,7 @@ function formatPaymentMethod(value) {
         <table class="data-table">
           <thead>
             <tr>
+              <th>商品 ID</th>
               <th>商品</th>
               <th>数量</th>
               <th>成交单价</th>
@@ -947,7 +1029,17 @@ function formatPaymentMethod(value) {
             </tr>
           </thead>
           <tbody>
-            <tr v-for="item in detail.items" :key="item.title">
+            <tr v-for="(item, index) in detail.items" :key="`${item.title}-${index}`">
+              <td>
+                <button
+                  type="button"
+                  class="btn btn--sm btn--ghost"
+                  :title="itemProductId(item) ? `复制商品 ID：${itemProductId(item)}` : '该商品没有商品 ID'"
+                  @click="copyProductId(item)"
+                >
+                  复制商品 ID
+                </button>
+              </td>
               <td>{{ item.title }}</td>
               <td class="num">{{ item.quantity }}</td>
               <td class="num">{{ formatUsd(item.unit_price) }}</td>
@@ -1008,7 +1100,7 @@ function formatPaymentMethod(value) {
         </ol>
         <p class="field__hint">
           点击「修改时间」就地调整；改动先暂存（带「未保存」标记），点底部【保存】一次性提交。
-          任一节点时间不得早于上一节点（允许相同）；下单时间是最早节点，仅【已完成】订单可改。
+          任一节点时间不得早于上一阶段节点的时间（允许相同）；下单时间是最早节点，仅【已完成】订单可改。
         </p>
 
         <h3 class="section-title">更新订单进度</h3>

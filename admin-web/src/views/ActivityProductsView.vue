@@ -188,7 +188,7 @@ onMounted(() => load())
             v-model="state.q"
             :fetcher="fetchActivityProductOptions"
             placeholder="选择商品（名称 / 商品编号搜索）"
-            :option-meta="(option) => (option.price ? `¥ ${option.price}` : '')"
+            :option-meta="(option) => (option.price ? `$ ${option.price}` : '')"
             @change="search"
           />
           <button type="button" class="btn" @click="search">查询</button>
@@ -232,8 +232,8 @@ onMounted(() => load())
                 </div>
               </td>
               <td>{{ categoryLabel(row.category) }}</td>
-              <td class="num">{{ row.cost ? `¥ ${row.cost}` : '—' }}</td>
-              <td class="num">{{ row.price ? `¥ ${row.price}` : '—' }}</td>
+              <td class="num">{{ row.cost ? `$ ${row.cost}` : '—' }}</td>
+              <td class="num">{{ row.price ? `$ ${row.price}` : '—' }}</td>
               <td><StatusTag :value="row.status" :labels="PRODUCT_STATUS_LABELS" /></td>
               <td>
                 <div class="row-actions">
@@ -297,11 +297,11 @@ onMounted(() => load())
           </div>
           <div>
             <dt>成本价</dt>
-            <dd>{{ detail.cost ? `¥ ${detail.cost}` : '—' }}</dd>
+            <dd>{{ detail.cost ? `$ ${detail.cost}` : '—' }}</dd>
           </div>
           <div>
             <dt>零售价</dt>
-            <dd>{{ detail.price ? `¥ ${detail.price}` : '—' }}</dd>
+            <dd>{{ detail.price ? `$ ${detail.price}` : '—' }}</dd>
           </div>
           <div>
             <dt>状态</dt>

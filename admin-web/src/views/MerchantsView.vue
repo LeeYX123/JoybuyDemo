@@ -310,6 +310,33 @@ function formatTime(value) {
   return value.replace('T', ' ').slice(0, 16)
 }
 
+// 封店冷却（只在商家详情展示，列表页不显示）：
+// 后端契约 unsuspended_at（解封时间 ISO|null）/ cooldown_until（冷却截止 ISO|null）/
+// in_cooldown（bool）。字段缺失一律容错为「—」，不报错；解封后 24h 内显示冷却中。
+const COOLDOWN_HOURS = 24
+
+const cooldownText = computed(() => {
+  const row = detail.value
+  if (!row) return '—'
+  const toTime = (value) => {
+    const ts = value ? new Date(value).getTime() : NaN
+    return Number.isFinite(ts) ? ts : NaN
+  }
+  const untilTs = toTime(row.cooldown_until)
+  const unsuspendedTs = toTime(row.unsuspended_at)
+  const fallbackUntil = Number.isFinite(unsuspendedTs)
+    ? unsuspendedTs + COOLDOWN_HOURS * 3600 * 1000
+    : NaN
+  const endTs = Number.isFinite(untilTs) ? untilTs : fallbackUntil
+  const active =
+    typeof row.in_cooldown === 'boolean'
+      ? row.in_cooldown
+      : Number.isFinite(endTs) && endTs > Date.now()
+  if (!active || !Number.isFinite(endTs) || endTs <= Date.now()) return '—'
+  const end = row.cooldown_until || new Date(endTs).toISOString()
+  return `冷却中，至 ${formatTime(end)}（期间不会自动封店）`
+})
+
 function goPage(page) {
   state.page = page
   load()
@@ -822,6 +849,10 @@ onMounted(() => {
           <div>
             <dt>待发货订单</dt>
             <dd>{{ detail.pending_order_count }} 笔 / $ {{ detail.pending_order_amount }}</dd>
+          </div>
+          <div>
+            <dt>封店冷却时间</dt>
+            <dd>{{ cooldownText }}</dd>
           </div>
           <div v-if="detail.suspend_reason">
             <dt>封店原因</dt>
