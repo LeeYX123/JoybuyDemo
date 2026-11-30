@@ -166,6 +166,14 @@ class LocalCategory(models.Model):
     # global convention); ``name`` stays the fallback when a locale is missing.
     name_en = models.CharField(max_length=160, blank=True, default="")
     name_zh = models.CharField(max_length=160, blank=True, default="")
+    # Per-language display names (2026-11-28: ja-JP/ko-KR registered; de/fr/nl
+    # were still falling back to English in the storefront). Same fallback
+    # convention as name_en/name_zh — ``name`` stays the last resort.
+    name_ja = models.CharField(max_length=160, blank=True, default="")
+    name_ko = models.CharField(max_length=160, blank=True, default="")
+    name_de = models.CharField(max_length=160, blank=True, default="")
+    name_fr = models.CharField(max_length=160, blank=True, default="")
+    name_nl = models.CharField(max_length=160, blank=True, default="")
     slug = models.SlugField(max_length=120, unique=True)
     status = models.CharField(max_length=16, choices=Status.choices, default=Status.ACTIVE)
     sort_order = models.PositiveIntegerField(default=0)
