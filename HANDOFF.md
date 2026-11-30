@@ -2,7 +2,7 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
-## 0du. 文档04 C11/C12 只读视觉取证：`/pages/payment-and-invoice` 浏览器实测（2026-11-30，✅ 取证完成，未改代码/未提交）
+## 0du. 文档04 C11/C12 取证 + 口径修正到「退货与退款」页（2026-11-30，✅ 已提交 `fdf33be`，**未部署**）
 
 > **背景**：用户反馈 C11/C12「没做」，但 curl SSR 已显示干净。本任务用 Playwright 取真值（只读，无代码/无提交/无部署）。
 >
@@ -17,7 +17,21 @@
 >
 > **产线 `https://www.joyfumi.com` 实测（1440 en）**：支付页同样 aside 0 / solo / main 1264 = header 1264 / chip 仅 Returns & Refunds；退货页 aside 1（319×164）+ 7 chips。**产线也已生效，用户「没做」不可复现。**
 >
-> **判定：C11 PASS / C12 PASS（dev 与产线一致）。**
+> **判定（旧口径，支付页）：C11 PASS / C12 PASS（dev 与产线一致）。**
+>
+> **⚠ 口径修正（同日）：C11/C12 实际要落到「退货与退款」页**（用户原话：`http://127.0.0.1:3000/pages/returns-and-refunds`；文档 C11 原文写的是 `/pages/payment-and-invoice`，按用户口径为准）。**已提交 `fdf33be`**：
+> `content/help/returns-and-refunds.js` 加 `hideServiceAside: true` + `categories` 只留 `{en:'Returns & Refunds', zh:'退货与退款', slug:'returns-and-refunds'}`，
+> 并新增 `localized`（import `returns-and-refunds.i18n.js`，5 语种 categories 同步为同一项）；`help-pages.test.js` + `CustomerServicePage.test.js` 30/30。
+> **提交范围**：`returns-and-refunds.js`、`returns-and-refunds.i18n.js`（新文件，多语内容此前未跟踪、但 import 已在工作区文件里，必须一并入库）、`help-pages.test.js`、`CustomerServicePage.test.js`。
+> **支付与发票页保持上一轮口径**（`hideServiceAside: true` + 只留退货与退款 chip，已入 HEAD），本轮未回退；若用户要求「只改退货页、支付页恢复真站原样」，需单独回退支付页。
+> **产线未部署**：产线 `www.joyfumi.com` 的退货页仍是旧构建（aside 1 + 7 chips）。要生效需在 droplet `git pull` → 重建 storefront（`pnpm build` / `node storefront/node_modules/nuxt/bin/nuxt.mjs build storefront`）→ `systemctl restart joybuy-storefront`；本次未执行，等用户确认。
+>
+> **修正后 dev 复审（`var/c11c12_20261130/verify_after_returns.mjs`，截图 `var/c11c12_20261130/after/`，数据 `measurements_after_returns.json`）→ 全 PASS**
+> - `returns_1440_zh` / `returns_1440_en` / `returns_390_zh` / `returns_1440_ja` 四组：`24/7` **0**、`.cs-page__aside` **0**、搜索框/搜索钮/在线咨询 **0**、`cs-page__header--solo` 生效。
+> - main 与 header 完全重合：1440 为 **1264**（88→1352），390 为 **358.8**（15.59→374.39）；`scrollWidth==innerWidth`，0 横溢。
+> - chips 只 **1** 个：zh「退货与退款」/ en、ja「Returns & Refunds」，href `/pages/returns-and-refunds`；console error **0**，HTTP 200。
+> - **ja-JP 复核**：chip 文案为英文 `Returns & Refunds`（i18n 条目只有 en/zh，`locale=ja` 回退 en，与支付页同口径的既有数据形状，**不是本次改动引入**）；24/7 = 0。页面框架（头部/页脚/「カテゴリ別で探す」）为日语，标题卡与文章行仍英文（同上回退）。
+> - 遗留观感：全站悬浮「客服 / サポート」按钮（fixed）在 390 下压在文章卡右侧文字上，属全局 SupportChatLauncher，不在 C11 范围。
 >
 > **坑 / 排查提示**
 > - 支付页右下角仍有一个**全局悬浮「客服/Support」按钮**（SupportChatLauncher，`position:fixed`，手机端会压在 chip 卡右下角）。它不是 `cs-page__aside`，C11 只要求移除右栏整块；若用户说「右边还有客服」，先确认是不是指这个悬浮件，别误判 C11 回退。
