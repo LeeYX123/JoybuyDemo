@@ -2172,8 +2172,8 @@ function overrideActions() {
   addAfterProof = function (i, input) { // eslint-disable-line no-undef
     const f = input.files && input.files[0]
     if (!f) return
-    if (!['image/png', 'image/jpeg', 'image/webp'].includes(f.type) || f.size > 2 * 1024 * 1024) {
-      toast('请选择2MB以内的 JPG、PNG 或 WebP 图片'); return // eslint-disable-line no-undef
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(f.type) || f.size > 10 * 1024 * 1024) {
+      toast('请选择10MB以内的 JPG、PNG 或 WebP 图片'); return // eslint-disable-line no-undef
     }
     const r = afterRows[i] // eslint-disable-line no-undef
     merchantUpload(f, 'review').then((up) => {
@@ -2238,8 +2238,8 @@ function overrideActions() {
     const f = input.files && input.files[0]
     if (!f) return
     const error = document.getElementById('shopProfileError')
-    if (!['image/png', 'image/jpeg', 'image/webp'].includes(f.type) || f.size > 2 * 1024 * 1024) {
-      error.textContent = '请选择2MB以内的 JPG、PNG 或 WebP 图片'
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(f.type) || f.size > 10 * 1024 * 1024) {
+      error.textContent = '请选择10MB以内的 JPG、PNG 或 WebP 图片'
       input.value = ''
       return
     }
