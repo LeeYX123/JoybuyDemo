@@ -58,7 +58,20 @@ export function useChatUpload() {
     }
   }
 
+  /**
+   * 取数组里的**响应式代理**对象（而不是 `addFiles` 里那个原始字面量）。
+   *
+   * 根因（2026-12-01）：对象 `attachments.value = [...attachments.value, attachment]`
+   * 入列后，Vue 的 `ref([])` 深度代理只对**读取时**返回的代理对象建依赖；后续直接改
+   * 原始 `attachment.status/progress/url` 不触发任何依赖 → 模板百分比停在 0%、
+   * `readyUrls` 永远为空、发送按钮一直 disabled。所有状态写入必须走这里拿到的代理。
+   */
+  function findAttachment(id) {
+    return attachments.value.find((item) => item.id === id)
+  }
+
   // 用 XHR 而不是 $fetch：需要 upload.progress 事件画进度条（占位 + 百分比）。
+  // 注意 `attachment` 必须是 `findAttachment()` 拿到的代理对象，进度才会渲染。
   function sendFile(attachment, token) {
     return new Promise((resolve) => {
       if (typeof XMLHttpRequest === 'undefined') {
@@ -93,22 +106,33 @@ export function useChatUpload() {
     })
   }
 
-  async function upload(attachment) {
-    attachment.status = 'uploading'
-    attachment.progress = 0
-    attachment.errorCode = ''
+  /**
+   * 上传单张图。**只接受附件 id**，状态一律写到 `findAttachment(id)`（响应式代理）上；
+   * 直接改 `addFiles` 里的原始字面量不会触发视图更新（见 `findAttachment` 注释）。
+   */
+  async function upload(id) {
+    let target = findAttachment(id)
+    if (!target) return
+    target.status = 'uploading'
+    target.progress = 0
+    target.errorCode = ''
     const token = await csrfToken()
-    const { status, body } = await sendFile(attachment, token)
+    // await 之后可能已被 removeAttachment() 移除：重新取一次代理，取不到就放弃。
+    target = findAttachment(id)
+    if (!target) return
+    const { status, body } = await sendFile(target, token)
+    target = findAttachment(id)
+    if (!target) return
     const url = body?.url || (Array.isArray(body?.urls) ? body.urls[0] : '')
     if (status >= 200 && status < 300 && url) {
-      attachment.url = url
-      attachment.progress = 100
-      attachment.status = 'done'
+      target.url = url
+      target.progress = 100
+      target.status = 'done'
       return
     }
     const code = body?.error?.code || body?.code || 'upload'
-    attachment.status = 'error'
-    attachment.errorCode = code
+    target.status = 'error'
+    target.errorCode = code
     if (code === 'CHAT_UPLOAD_LIMITED') limited.value = true
     notice.value = translateError(code)
   }
@@ -135,7 +159,8 @@ export function useChatUpload() {
         errorCode: '',
       }
       attachments.value = [...attachments.value, attachment]
-      upload(attachment)
+      // 传 id，让 upload() 自己从数组里取代理对象（改原始字面量不会触发更新）。
+      upload(attachment.id)
     })
   }
 
@@ -176,7 +201,8 @@ export function useChatUpload() {
     if (!target || target.status === 'uploading') return
     notice.value = ''
     if (target.errorCode === 'CHAT_UPLOAD_LIMITED') limited.value = false
-    upload(target)
+    // 走与首次上传完全相同的路径：upload() 内部再取一次代理对象。
+    upload(id)
   }
 
   function clear() {

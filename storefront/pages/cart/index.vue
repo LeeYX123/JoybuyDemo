@@ -2,9 +2,10 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { navigateTo, useHead } from '#imports'
 
-import { useCart } from '~/composables/useCart'
+import { useCart, buildCheckoutTarget, selectedCartItemIds } from '~/composables/useCart'
 import { useLocale } from '../../composables/useLocale'
 import { useMarketLocale } from '../../composables/useMarketLocale'
+import { useUiToast } from '../../composables/useUiToast'
 import { noAutofillSearch } from '../../utils/noAutofill'
 
 // 批次 D（功能需求迭代文档03 11.9）：购物车页 1:1 复刻 Joybuy /cart。
@@ -19,7 +20,7 @@ import { noAutofillSearch } from '../../utils/noAutofill'
 
 const { items, needsAttention, formatMoney, updateItem, removeItem } = await useCart()
 
-const { t } = useLocale()
+const { t, locale } = useLocale()
 const { apiQuery } = useMarketLocale()
 const { isMobileHost } = useMobileView()
 
@@ -228,10 +229,38 @@ onMounted(async () => {
   )
 })
 
-// 契约不变：去结算仍走现有 /checkout（结算项以购物车后端数据为准）
+// 契约（2026-12-01 缺陷修复）：去结算**只带勾选项**——勾选行的 cart item
+// public_id 用 `?items=<id,id,...>` 交给结算页，结算页再以 `cart_item_ids`
+// 回传后端（quote / 下单两步都只处理这批行）。未勾选行因此既不会出现在付款页，
+// 也不会进入订单。一件都没勾时提示并且不跳转。
+const { show: showToast } = useUiToast()
+const selectFirstMessage = computed(() =>
+  locale.value === 'zh' ? '请选择要结算的商品' : 'Please select the items you want to check out.',
+)
+
+function selectedCheckoutItemIds() {
+  return selectedCartItemIds(validItems.value, selectedIds.value)
+}
+
+function goToCheckout(itemIds) {
+  const target = buildCheckoutTarget(itemIds)
+  if (!target) {
+    showToast(selectFirstMessage.value, { type: 'warning' })
+    return
+  }
+  navigateTo(target)
+}
+
 function goCheckout() {
   if (items.value.length === 0) return
-  navigateTo('/checkout')
+  goToCheckout(selectedCheckoutItemIds())
+}
+
+// 手机版购物车（docs/20 §3）没有逐行勾选框：整页即全选，显式传全部有效行，
+// 走同一条「只结算勾选项」的契约（未勾选行永远不会踩到）。
+function goMobileCheckout() {
+  if (items.value.length === 0) return
+  goToCheckout(validItems.value.map((item) => item.public_id))
 }
 
 function metaFor(item) {
@@ -287,7 +316,7 @@ const mobileRows = computed(() =>
     :needs-attention="needsAttention"
     @step="onQuantityStep"
     @remove="onRemove"
-    @checkout="goCheckout"
+    @checkout="goMobileCheckout"
     @back="navigateTo('/')"
   />
   <div v-else class="cart-page">

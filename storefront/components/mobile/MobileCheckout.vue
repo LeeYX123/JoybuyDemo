@@ -23,6 +23,9 @@ defineProps({
   paymentMethods: { type: Array, default: () => [] },
   selectedAddress: { type: Object, default: null },
   quoteItems: { type: Array, default: () => [] },
+  // 2026-12-01 结算勾选：另有 N 件未结算的商品（后端 quote.excluded_count 文案，
+  // 由页面本地化后传入，组件保持展示层）。
+  excludedNote: { type: String, default: '' },
   subtotalText: { type: String, default: '—' },
   shippingText: { type: String, default: '—' },
   totalText: { type: String, default: '—' },
@@ -158,6 +161,7 @@ const { t } = useLocale()
             <span class="m-checkout__item-price">{{ item.line }}</span>
           </li>
         </ul>
+        <p v-if="excludedNote" class="m-checkout__note" role="status">{{ excludedNote }}</p>
       </section>
 
       <section class="m-checkout__card">
@@ -372,6 +376,14 @@ const { t } = useLocale()
   display: flex;
   align-items: center;
   gap: 10px;
+}
+
+/* 2026-12-01 结算勾选：另有 N 件未结算（灰字提示，不打断流） */
+.m-checkout__note {
+  margin: 10px 0 0;
+  color: #888b94;
+  font-size: 12px;
+  line-height: 16px;
 }
 
 .m-checkout__item-imgbox {

@@ -3,7 +3,8 @@ import { computed, ref, watch } from 'vue'
 import { navigateTo, useHead, useRoute } from '#imports'
 
 import { useBuyerAuth } from '../../composables/useBuyerAuth'
-import { useCheckout } from '../../composables/useCheckout'
+import { parseCheckoutItemIds } from '../../composables/useCart'
+import { useCheckout, excludedItemsNote, unselectedQuoteItems } from '../../composables/useCheckout'
 import { useLocale } from '../../composables/useLocale'
 import { formatDisplayPrice } from '../../utils/display'
 import { noAutofill } from '../../utils/noAutofill'
@@ -15,7 +16,7 @@ import { noAutofill } from '../../utils/noAutofill'
 // phase-3 backend; Pay now places the pending order as before.
 const { addressList, createAddress, getQuote, placeOrder } = await useCheckout()
 const { account } = useBuyerAuth()
-const { t } = useLocale()
+const { t, locale } = useLocale()
 
 // 立即购买（2026-11-28）：PDP 带 ?offer=<offer_public_id>&qty=<n> 进来的
 // 独立直购上下文——quote 与下单两步都透传给后端（不读写购物车），页面
@@ -28,6 +29,13 @@ const directPurchase = computed(() => {
   const quantity = Number.isInteger(parsedQty) && parsedQty >= 1 && parsedQty <= 99 ? parsedQty : 1
   return { offerPublicId, quantity }
 })
+
+// 结算勾选集（2026-12-01 缺陷修复）：购物车点【去结算】时把勾选行的
+// cart item public_id 写进 `?items=`，这里解析出来原样回传给后端
+// （quote / 下单两处 `cart_item_ids`）。放在 query 上而不是内存状态，
+// 是为了「刷新付款页仍只结算勾选项」——未勾选行不会被 GET /cart 全量拉回来。
+// 空（直链进 /checkout、立即购买）时不下发，后端保持全量购物车/直购的老路径。
+const selectedItemIds = computed(() => parseCheckoutItemIds(route.query.items))
 
 const step = ref('address') // address | payment
 const selectedAddressId = ref('')
@@ -121,10 +129,38 @@ async function useSelectedAddress() {
   await enterPayment()
 }
 
+// 结算勾选相关错误码的本地化文案（后端 CART_ITEM_INVALID 原文是中文）。
+const selectionErrorMessages = computed(() => ({
+  CART_ITEM_INVALID:
+    locale.value === 'zh'
+      ? '购物车条目已变化，请返回购物车重新勾选要结算的商品。'
+      : 'Some items in your selection are no longer in the cart. Please go back to the cart.',
+  CART_INVALID:
+    locale.value === 'zh'
+      ? '购物车里有需要处理的商品，请返回购物车检查。'
+      : 'Your cart needs attention before checkout.',
+}))
+
 async function enterPayment() {
-  const response = await getQuote(selectedAddressId.value, directPurchase.value)
+  const response = await getQuote(
+    selectedAddressId.value,
+    directPurchase.value,
+    selectedItemIds.value,
+  )
   if (response?.error) {
-    error.value = response.error.message || 'Could not build the quote.'
+    const code = response.error?.code || ''
+    error.value =
+      selectionErrorMessages.value[code] || response.error.message || 'Could not build the quote.'
+    return
+  }
+  // 防御（2026-12-01）：报价里出现勾选集之外的行 = 后端没按 cart_item_ids
+  // 过滤。宁可不进付款页也绝不把未勾选商品摆上来（否则金额和商品对不上）。
+  const extraItemIds = unselectedQuoteItems(response?.items, selectedItemIds.value)
+  if (extraItemIds.length) {
+    error.value =
+      locale.value === 'zh'
+        ? '结算商品与你勾选的商品不一致，请返回购物车重新勾选。'
+        : 'The checkout items no longer match your selection. Please go back to the cart.'
     return
   }
   quote.value = response
@@ -139,6 +175,7 @@ async function payNow() {
     selectedAddressId.value,
     paymentMethod.value.toUpperCase(),
     directPurchase.value,
+    selectedItemIds.value,
   )
   submitting.value = false
   if (response?.error) {
@@ -148,6 +185,9 @@ async function payNow() {
     } else if (code === 'PAYMENT_DISABLED') {
       // 管理端编辑关闭支付权限（2026-11-27）：与白名单拦截同样走本地化文案。
       error.value = t('gate.messagePaymentDisabled')
+    } else if (selectionErrorMessages.value[code]) {
+      // 勾选条目在下单前被改动/失效（后端 CART_ITEM_INVALID 原文为中文）。
+      error.value = selectionErrorMessages.value[code]
     } else {
       error.value = response.error.message || 'Could not place the order.'
     }
@@ -244,6 +284,10 @@ const mobileShippingText = computed(() =>
 )
 const mobileTotalText = computed(() => formatMoney(quote.value?.total) ?? '—')
 
+// 2026-12-01 结算勾选：quote 带 excluded_count（未勾选、仍留在购物车的条数），
+// 付款页显式告诉用户「另有 N 件未结算」，避免以为购物车被清空/漏单。
+const excludedNote = computed(() => excludedItemsNote(quote.value?.excluded_count, locale.value))
+
 function updateAddressField(field, value) {
   newAddress.value[field] = value
 }
@@ -303,6 +347,7 @@ useHead({ title: 'Checkout' })
     :payment-methods="paymentMethods"
     :selected-address="selectedAddress"
     :quote-items="mobileQuoteItems"
+    :excluded-note="excludedNote"
     :subtotal-text="mobileSubtotalText"
     :shipping-text="mobileShippingText"
     :total-text="mobileTotalText"
@@ -466,6 +511,7 @@ useHead({ title: 'Checkout' })
                   </span>
                 </li>
               </ul>
+              <p v-if="excludedNote" class="quote-excluded" role="status">{{ excludedNote }}</p>
             </div>
 
             <div class="pay-card">
@@ -771,6 +817,13 @@ useHead({ title: 'Checkout' })
   margin: 0;
   padding: 0;
   list-style: none;
+}
+
+/* 2026-12-01 结算勾选：另有 N 件未结算（quote.excluded_count），灰字提示。 */
+.quote-excluded {
+  margin: var(--space-3) 0 0;
+  color: var(--colour-muted);
+  font-size: var(--font-size-sm);
 }
 
 /* 商品行（2026-11-28）：缩略图 + 标题/规格/数量 + 行小计，行间分隔线。 */
