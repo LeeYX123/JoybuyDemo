@@ -1,0 +1,161 @@
+/* ---------------------------------------------------------------------------
+ * folio/joybuy-ui.css — 商家端统一交互组件样式（文档05 S2-12/13/14/15/17/18）
+ * 只在 src/** 内新增，不改 index.html 的内联样式；本文件在 index.html 之后注入，
+ * 同名选择器天然覆盖（.toast / .empty-state / .shop-avatar 等）。
+ * ------------------------------------------------------------------------- */
+
+/* ---------------- 消息弹窗统一（S2-14）---------------- */
+.jy-toast-host{position:fixed;top:84px;left:50%;transform:translateX(-50%);z-index:40;display:flex;flex-direction:column;align-items:center;gap:10px;pointer-events:none}
+.toast.jy-toast{position:static;transform:none;display:inline-flex;align-items:center;gap:10px;max-width:min(640px,86vw);padding:12px 18px;border-radius:10px;font-size:13.5px;line-height:1.5;box-shadow:0 10px 28px rgba(16,24,40,.16);border:1px solid transparent;background:#fff;color:#202632;animation:jyToastIn .16s ease-out}
+.toast.jy-toast .jy-toast-text{white-space:normal;overflow-wrap:anywhere;text-align:left}
+.jy-toast-icon{flex:0 0 18px;width:18px;height:18px;border-radius:50%;display:grid;place-items:center;font-size:12px;font-weight:700;color:#fff}
+.jy-toast-success{background:#ecf8f1;border-color:#bfe6cf;color:#14663f}
+.jy-toast-success .jy-toast-icon{background:#239e75}
+.jy-toast-danger{background:#fdeff1;border-color:#f6c6cd;color:#a11226}
+.jy-toast-danger .jy-toast-icon{background:var(--red,#df2636)}
+.jy-toast-info{background:#f4f6f9;border-color:#e2e6ec;color:#3d4655}
+.jy-toast-info .jy-toast-icon{background:#7b8494}
+.toast.jy-toast.is-leaving{opacity:0;transition:opacity .2s}
+@keyframes jyToastIn{from{opacity:0;transform:translateY(-6px)}to{opacity:1;transform:none}}
+
+/* 弹窗色调成套：图标 + 底色 + 文案一致，不出现「红底配成功文案」。 */
+.jy-modal-icon{display:inline-grid;place-items:center;width:22px;height:22px;border-radius:50%;margin-right:10px;font-size:13px;font-weight:700;color:#fff;vertical-align:-4px}
+.jy-modal-icon.jy-tone-success{background:#239e75}
+.jy-modal-icon.jy-tone-danger{background:var(--red,#df2636)}
+.jy-modal-icon.jy-tone-info{background:#7b8494}
+.jy-modal[data-tone="success"]{border-top:3px solid #239e75}
+.jy-modal[data-tone="danger"]{border-top:3px solid var(--red,#df2636)}
+.jy-modal[data-tone="info"]{border-top:3px solid #d7dbe2}
+
+/* ---------------- 统一空态（S2-15 / X2-03）---------------- */
+.jy-empty{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;min-height:190px;padding:34px 20px;text-align:center;color:#8a909c}
+.jy-empty-icon{font-size:26px;line-height:1;color:#c2c8d2;border:1px dashed #dfe3ea;border-radius:50%;width:52px;height:52px;display:grid;place-items:center;background:#fafbfc}
+.jy-empty-text{margin:4px 0 0;font-size:13.5px;color:#6b7280}
+.jy-empty-hint{margin:0;font-size:12px;color:#9aa2af}
+.jy-empty-action{margin-top:12px}
+.jy-empty-error .jy-empty-icon{color:#c98a94;border-color:#f3d4d9;background:#fdf5f6}
+
+/* ---------------- 全屏图片查看器（S2-13 / X2-02）---------------- */
+html.jy-viewer-open{overflow:hidden}
+.jy-viewer{position:fixed;inset:0;z-index:60;background:rgba(12,16,22,.92);display:flex;align-items:center;justify-content:center;color:#fff;touch-action:none;user-select:none}
+.jy-viewer-stage{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;overflow:hidden}
+.jy-viewer-img{max-width:92vw;max-height:86vh;object-fit:contain;border-radius:4px;cursor:zoom-in;transition:transform .06s linear;transform-origin:center center;-webkit-user-drag:none}
+.jy-viewer[data-zoomed="1"] .jy-viewer-img{cursor:grab}
+.jy-viewer.is-dragging .jy-viewer-img{cursor:grabbing;transition:none}
+.jy-viewer-bar{position:absolute;bottom:22px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:999px;background:rgba(255,255,255,.1);backdrop-filter:blur(6px)}
+.jy-viewer-bar button{min-width:36px;height:34px;padding:0 10px;border-radius:8px;border:1px solid rgba(255,255,255,.18);background:rgba(255,255,255,.08);color:#fff;font-size:14px}
+.jy-viewer-bar button:hover:not(:disabled){background:rgba(255,255,255,.2);border-color:rgba(255,255,255,.4);color:#fff}
+.jy-viewer-bar button:disabled{opacity:.35}
+.jy-viewer-counter,.jy-viewer-zoom{font-size:12px;color:#e7ebf2;min-width:44px;text-align:center}
+.jy-viewer-tip{position:absolute;top:18px;left:50%;transform:translateX(-50%);margin:0;font-size:12px;color:rgba(255,255,255,.55)}
+@media (max-width:760px){.jy-viewer-img{max-width:100vw;max-height:80vh}.jy-viewer-tip{display:none}}
+
+/* ---------------- 店铺信息栏（S2-18）---------------- */
+.shop-profile-bar{align-items:center}
+.shop-profile-bar .shop-avatar{width:64px;height:64px;border-radius:50%;font-size:24px}
+.shop-profile-bar h2{margin:0 0 8px;font-size:19px;max-width:520px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.shop-profile-bar .profile-meta{margin:0;font-size:12px;color:#8a909c;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.shop-profile-bar .profile-id-tag{background:#f0f2f5;color:#8a909c;border-radius:4px;padding:2px 8px;font-size:11px}
+.shop-avatar img{width:100%;height:100%;object-fit:cover;border-radius:50%}
+.avatar-editor{display:flex;align-items:center;gap:16px;margin:10px 0 18px}
+.avatar-editor .shop-avatar{width:64px;height:64px;border-radius:50%;font-size:24px}
+.avatar-editor .hint{margin:6px 0 0;font-size:12px;color:#8a909c}
+.shop-profile-form .readonly-note{margin:6px 0 0;font-size:12px;color:#8a909c}
+.shop-profile-form input[readonly]{background:#f4f5f7;color:#929aa6;cursor:not-allowed}
+.shop-profile-error{margin:10px 0 0;font-size:12.5px;color:var(--red,#df2636);min-height:18px}
+
+/* ---------------- 订单详情多商品明细（S2-04）---------------- */
+.order-items{width:100%;border-collapse:collapse;font-size:13px}
+.order-items th{font-weight:600;color:#8a909c;font-size:12px;text-align:left;padding:8px 10px;border-bottom:1px solid var(--line,#eef0f3);white-space:nowrap}
+.order-items td{padding:10px;border-bottom:1px solid var(--line,#eef0f3);vertical-align:middle}
+.order-items tr:last-child td{border-bottom:0}
+.order-item-thumb{width:56px;height:56px;border-radius:6px;background:#f2f4f7;object-fit:cover;display:grid;place-items:center;overflow:hidden;color:#b7bfca;font-size:18px}
+.order-item-title{display:flex;align-items:center;gap:12px;min-width:220px}
+.order-item-title h4{margin:0 0 4px;font-size:13.5px;font-weight:600;color:var(--ink,#202632);overflow-wrap:anywhere}
+.order-item-title .small{margin:0;color:#8a909c;font-size:12px;overflow-wrap:anywhere}
+.order-items .num{text-align:right;white-space:nowrap}
+.order-amount-warn{color:var(--red,#df2636);font-weight:600}
+.order-amount-warn-note{margin:8px 0 0;font-size:12px;color:var(--red,#df2636)}
+.od-address{white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;max-width:420px;line-height:1.7}
+.od-muted{color:#9aa2af}
+
+/* ---------------- 资金明细合并行（S2-05）---------------- */
+.wallet-entry-row{cursor:pointer}
+.wallet-entry-row.is-open{background:#fafbfd}
+.wallet-entry-toggle{border:0;background:none;padding:0 0 0 6px;color:#8a909c;font-size:12px}
+.wallet-entry-toggle:hover{color:var(--red,#df2636)}
+.wallet-detail-row td{background:#fafbfd;padding:12px 16px}
+.wallet-detail-list{margin:0;padding-left:0;list-style:none;font-size:12.5px;color:#5d6572;display:grid;gap:6px}
+.wallet-detail-list li{display:flex;gap:14px;flex-wrap:wrap}
+.wallet-detail-list b{font-weight:600;color:#202632}
+.wallet-amount-zero{color:#6b7280}
+.wallet-amount-zero em{font-style:normal;color:#8a909c;font-size:12px;margin-left:4px}
+
+/* ---------------- 聊天发图（S2-12）---------------- */
+.chat-composer.drag-over{outline:2px dashed var(--red,#df2636);outline-offset:-4px;background:#fff8f9}
+.chat-attachment{display:flex;flex-wrap:wrap;gap:8px;padding:8px 0}
+.chat-attachment[hidden]{display:none}
+.chat-attachment .attachment{position:relative;width:74px;height:74px;border-radius:6px;overflow:hidden;border:1px solid var(--line,#eef0f3);background:#f6f7f9}
+.chat-attachment .attachment img{width:100%;height:100%;object-fit:cover}
+.chat-attachment .attachment button{position:absolute;top:2px;right:2px;width:20px;height:20px;padding:0;border-radius:50%;border:0;background:rgba(20,24,30,.62);color:#fff;font-size:11px;line-height:1}
+.chat-attachment .attachment.is-busy::after{content:'上传中';position:absolute;inset:0;display:grid;place-items:center;background:rgba(255,255,255,.72);font-size:11px;color:#5d6572}
+.chat-attachment .attachment.is-failed{border-color:#f0b9c1}
+.chat-attachment .attachment.is-failed::after{content:'失败 · 重试';position:absolute;inset:0;display:grid;place-items:center;background:rgba(253,239,241,.9);font-size:11px;color:#a11226;cursor:pointer}
+.chat-attachment-count{font-size:11px;color:#9aa2af;align-self:center}
+.chat-attachment-controls{display:flex;gap:8px;align-items:center}
+.chat-bubble-images{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:4px}
+.chat-bubble-images img{max-width:190px;max-height:190px;border-radius:6px;object-fit:cover;cursor:zoom-in;display:block}
+.chat-image{max-width:190px;max-height:190px;border-radius:6px;object-fit:cover}
+
+/* ---------------- 好评通知商品图（S2-10）---------------- */
+.review-product-images{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}
+.review-product-images button{padding:0;border:0;background:none;border-radius:6px;overflow:hidden}
+.review-product-images img{width:84px;height:84px;object-fit:cover;display:block}
+
+/* ---------------- 顶栏静态身份区（S2-17）---------------- */
+.topright-identity{display:inline-flex;align-items:center;gap:8px;max-width:210px;cursor:default;user-select:none}
+.topright-identity .avatar,.topright-identity .shop-avatar{width:28px;height:28px;border-radius:50%;font-size:12px;flex:0 0 28px}
+.topright-shop-name{display:inline-block;max-width:170px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;color:#202632}
+.folio-logout{border-color:#e3e6eb}
+
+/* 被统一空态接管的旧容器：清掉设计稿的 45px 内边距，避免双层留白。 */
+.empty-state.jy-empty-host{padding:0;border:0;background:transparent;color:inherit;line-height:inherit;text-align:initial}
+.empty-state.jy-empty-host .jy-empty{min-height:190px}
+
+/* ---------------- 订单详情字段表 / 手机壳版面（S2-03/S2-04 两端一致）---------------- */
+.od-fields{margin:14px 0 0;display:grid;gap:10px}
+.od-fields>div{display:flex;gap:14px;align-items:flex-start}
+.od-fields dt{flex:0 0 84px;color:#8a909c;font-size:12.5px;line-height:1.75}
+.od-fields dd{margin:0;flex:1;min-width:0;text-align:left;overflow-wrap:anywhere;line-height:1.75}
+.web-order-layout{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(0,1fr);gap:20px;align-items:start}
+.web-order-main{display:grid;gap:20px;min-width:0}
+.web-order-summary{display:flex;align-items:center;flex-wrap:wrap;gap:18px 32px;margin-bottom:20px}
+.web-order-amounts dl{margin:16px 0 0;display:grid;gap:10px}
+
+@media (max-width:780px){
+  .web-order-layout{grid-template-columns:1fr;gap:14px}
+  .web-order-summary{gap:12px;justify-content:space-between}
+  .web-order-summary strong{font-size:18px}
+  .od-fields dt{flex-basis:74px}
+  .order-items{font-size:12px}
+  /* 窄屏隐藏「单价」列，保留数量与小计，避免横向溢出。 */
+  .order-items th:nth-child(4),.order-items td:nth-child(4){display:none}
+  .order-items th,.order-items td{padding:8px 6px}
+  .order-item-thumb{width:44px;height:44px}
+  .order-item-title{min-width:0;gap:8px}
+  .shop-profile-bar{flex-wrap:wrap;gap:12px}
+  .shop-profile-bar h2{white-space:normal;max-width:100%}
+  .shop-profile-bar div{min-width:0}
+  .tablewrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
+  .tablewrap table{min-width:540px}
+  .wallet-entry-row td{white-space:nowrap}
+  .wallet-detail-row td{white-space:normal}
+  .jy-toast-host{top:calc(64px + env(safe-area-inset-top));width:calc(100% - 32px)}
+  .toast.jy-toast{max-width:100%}
+}
+
+/* 手机壳顶栏静态身份（S2-17）：头像 + 店铺名，无点击、无下拉 */
+.topright-static-identity{display:inline-flex;align-items:center;gap:6px;min-width:0;max-width:46vw}
+.topright-static-identity .avatar{width:26px;height:26px;flex:0 0 26px;font-size:12px;overflow:hidden}
+.topright-static-identity .topright-shop-name{max-width:34vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:#535d6b}
+@media (max-width:400px){.topright-static-identity .topright-shop-name{max-width:24vw}}

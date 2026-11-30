@@ -74,9 +74,14 @@ export async function apiRequest(path, options = {}) {
   const payload = contentType.includes('application/json') ? await response.json() : null
 
   if (!response.ok) {
-    const code = payload?.error?.code || 'API_ERROR'
+    // 后端统一包成 {error:{code,message}}；同时兼容扁平的 {code,message}，
+    // 避免业务提示（如「余额不足，无法发货」）被通用文案吃掉。
+    const code = payload?.error?.code || payload?.code || 'API_ERROR'
     const message =
-      MESSAGES[code] || payload?.error?.message || `请求失败（${response.status}），请稍后重试。`
+      MESSAGES[code]
+      || payload?.error?.message
+      || payload?.message
+      || `请求失败（${response.status}），请稍后重试。`
     throw new ApiError(message, {
       status: response.status,
       code,

@@ -12,6 +12,8 @@
 //    boot.js，按钮为返回商城）。
 // ---------------------------------------------------------------------------
 import './boot.css'
+// 文档05：统一弹窗 / 空态 / 图片查看器 / 店铺信息栏的样式（index.html 之后注入，同名覆盖）。
+import './joybuy-ui.css'
 import { apiRequest, setCurrentShop } from '../lib/api.js'
 import {
   bootEngine,

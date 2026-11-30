@@ -851,8 +851,58 @@ export const PHRASES = {
   暂无参与记录: 'No participations',
   '暂无符合条件的商品，请调整筛选或前往上架中心选品。':
     'No matching products. Adjust the filters or browse the Listing Center.',
-  '补缴提醒示例：保证金余额不足时，请联系客服完成补缴；补缴入账后再按要求申请恢复营业。':
-    'Top-up reminder: when the deposit balance is insufficient, contact support to top up; business resumes after the top-up is credited.',
+
+  // ---- 文档05（商家端）：订单详情 / 钱包合并行 / 空态 / 图片查看器 / 聊天发图 / 店铺资料 ----
+  收货地址: 'Shipping address',
+  未填写: 'Not provided',
+  图片: 'Image',
+  单价: 'Unit price',
+  预计订单收益: 'Estimated order profit',
+  '订单商品明细加载中…': 'Loading order items…',
+  订单不存在或已取消: 'This order does not exist or has been cancelled',
+  '请返回订单列表刷新后再试。': 'Go back to the order list and refresh.',
+  重新加载: 'Reload',
+  无法发货: 'Cannot ship',
+  '您当前店铺状态是已封店，无法发货，如需发货请联系客服。':
+    'Your shop is currently suspended, so shipping is unavailable. Please contact support if you need to ship.',
+  '您当前店铺状态是已封店，无法提现！':
+    'Your shop is currently suspended, so withdrawal is unavailable!',
+  暂无资金明细: 'No wallet transactions',
+  暂无商品明细: 'No order items',
+  '展开明细 ▼': 'Show details ▼',
+  '收起明细 ▲': 'Hide details ▲',
+  提现退回: 'Withdrawal refunded',
+  '没有符合条件的数据': 'No matching data',
+  清除筛选: 'Clear filters',
+  暂无数据: 'No data',
+  '滚轮缩放 · 双击复位 · Esc 关闭': 'Scroll to zoom · Double-click to reset · Esc to close',
+  上一张: 'Previous image',
+  下一张: 'Next image',
+  复位: 'Reset zoom',
+  发送图片: 'Send images',
+  '图片不能超过 10MB': 'Images must not exceed 10MB',
+  '仅支持 JPG、PNG、WebP 格式的图片': 'Only JPG, PNG and WebP images are supported',
+  '单条消息最多发送 9 张图片': 'Up to 9 images per message',
+  '会话尚未就绪，请稍后再试': 'This conversation is not ready yet. Please try again.',
+  '图片仍在上传，本条消息先发送了文字':
+    'Images are still uploading, so only your text was sent.',
+  个会话: 'conversations',
+  '店铺 ID：': 'Shop ID:',
+  '支持 JPG、PNG、WebP 格式，单张不超过 10MB':
+    'JPG, PNG or WebP, up to 10MB per image',
+  '店铺 ID': 'Shop ID',
+  '店铺 ID 由平台分配，不可修改': 'The shop ID is assigned by the platform and cannot be changed',
+  保存修改: 'Save changes',
+  '保存中…': 'Saving…',
+  请输入店铺名称: 'Please enter a shop name',
+  '店铺名称不能超过 30 个字': 'Shop name cannot exceed 30 characters',
+  '图片不能超过 10MB，请重新选择': 'Images must not exceed 10MB. Please choose another file.',
+  查看商品图: 'View product image',
+  商家回复: 'Merchant reply',
+  商品信息未提供: 'Product information not available',
+  '规格：': 'Spec:',
+  '数量：×': 'Qty: ×',
+  '金额：': 'Amount:',
 }
 
 // 由字典自动生成「英文 → 中文」反向表（只用于少数需要在 JS 侧把英文还原为
@@ -992,6 +1042,17 @@ export const PATTERNS = [
   ],
   [/^昨天 (.*)$/, (m) => `Yesterday ${m[1]}`],
   [/^刚刚$/, () => 'Just now'],
+
+  // ---- 文档05：带变量的新文案 ----
+  // 钱包合并行：金额变动 0.00（原 − $100.00 已退回）
+  [/^（原 (.+) 已退回）$/, (m) => `(original ${m[1]} refunded)`],
+  [/^(\d+) 个会话$/, (m) => `${m[1]} conversations`],
+  [/^单条消息最多发送 (\d+) 张图片$/, (m) => `Up to ${m[1]} images per message`],
+  [/^店铺 ID：(.+)$/, (m) => `Shop ID: ${m[1]}`],
+  [/^规格：(.+)$/, (m) => `Spec: ${m[1]}`],
+  [/^数量：× (\d+)$/, (m) => `Qty: × ${m[1]}`],
+  [/^金额：(.+)$/, (m) => `Amount: ${m[1]}`],
+  [/^订单商品明细(.+)$/, (m) => `Order items ${m[1]}`],
 ]
 
 // 精准翻译（精确字典 → 品类 → 正则）。返回 null 表示没有命中。

@@ -125,7 +125,8 @@ const historicalShipmentDates={'HW202610310084':'2026-11-01','HW202610310083':'2
 function normalizeFollowers(){let day=businessDay();if(followerState.day!==day){followerState={total:followerState.total,delta:0,day};localStorage.setItem('followerStateV1',JSON.stringify(followerState))}return followerState}
 // S06（2026-11-29）：右上角 +xx = **当日新增关注**（后端 follower_delta，跨日归零），
 // 恒显示（无新增时显示 +0），总关注仍为累计值。
-function followerCard(){let f=normalizeFollowers(),delta=Math.max(0,Number(f.delta)||0);return stat('总关注',`<span class="follower-total">${Number(f.total||0).toLocaleString()}<span class="follower-delta">+${delta.toLocaleString()}</span></span>`)}
+// 文档05 S2-08：当日新增 > 0 才渲染 +x；为 0 时不渲染该元素（不显示 +0、不留空白位）。
+function followerCard(){let f=normalizeFollowers(),delta=Math.max(0,Number(f.delta)||0);return stat('总关注',`<span class="follower-total">${Number(f.total||0).toLocaleString()}${delta>0?`<span class="follower-delta">+${delta.toLocaleString()}</span>`:''}</span>`)}
 function todayProfit(){let day=businessDay();return Math.round(orders.reduce((sum,o)=>{let date=shipmentDates[o[0]]||historicalShipmentDates[o[0]];return !unshipped(o)&&date===day?sum+totalPrice(o)-totalCost(o):sum},0)*100)/100}
 const beforeFollowerDashboard=dashboard,beforeProfitWallet=walletV2;
 dashboard=function(){return beforeFollowerDashboard().replace(/<div class="card stat"><label>今日新增关注<\/label>[\s\S]*?<\/div>/,followerCard())};
@@ -285,7 +286,6 @@ function merchantWalletPageView(){
   return head('钱包管理','',`<div class="table-actions">${action('联系客服充值','support()')}${action('申请提现','withdrawModal()',true)}</div>`)
     + securityCard
     + stats
-    + '<p class="small wallet-profit-note" style="margin:-6px 0 14px">钱包按两段式记账：发货扣成本（−成本价），订单完成回款（+零售价），净额即订单收益，可随时申请提现。</p>'
     + `<section class="card" style="margin-bottom:22px"><div class="cardhead"><h2>提现申请记录</h2></div>${withdrawTable}</section>`
     + `<section class="card"><div class="cardhead"><h2>资金明细</h2><select id="merchantWalletFilter" aria-label="资金类型" onchange="merchantWalletType=this.value;merchantWalletPage=1;render()">${['全部类型','提现申请','充值入账','订单发货','订单回款','推荐返佣'].map(t=>'<option '+(merchantWalletType===t?'selected':'')+'>'+t+'</option>').join('')}</select></div>${fundRows.length?table(['时间','交易类型','关联订单 / 单号','金额变动','账户','状态'],fundRows):'<p class="empty-state">暂无匹配记录</p>'}${pagerFoot(walletTotal,walletPageSize,merchantWalletPage,walletPages,walletLoading,'merchantWalletPage--;render()','merchantWalletPage++;render()')}</section>`
 }

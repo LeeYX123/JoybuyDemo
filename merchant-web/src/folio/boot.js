@@ -10,6 +10,8 @@
 //    merchant-mobile.js（静态稿引擎），再由 api.js 接数据。
 // ---------------------------------------------------------------------------
 import './boot.css'
+// 文档05：手机壳与桌面共用同一套弹窗 / 空态 / 图片查看器 / 店铺信息栏样式。
+import './joybuy-ui.css'
 import { apiRequest, setCurrentShop } from '../lib/api.js'
 import {
   bootEngine,

@@ -424,7 +424,10 @@
       }
     }));
     source.replaceWith(filter);
-    app.querySelector('.shop-profile-bar')?.remove();
+    // 文档05 S2-18：店铺管理页保留顶部【店铺信息】栏（头像/名称/店铺ID/编辑店铺资料），
+    // 不再移除——入口从右上角下拉迁到这里，手机端同样需要。
+    const profileBar = app.querySelector('.shop-profile-bar');
+    if (profileBar) app.querySelector('.heading')?.after(profileBar);
     for (const details of app.querySelectorAll('.product .actions [onclick^="productDetail("]')) details.remove();
     const tips = app.querySelector('.banner');
     if (current === 2 && tips) tips.remove();

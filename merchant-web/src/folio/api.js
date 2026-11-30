@@ -17,8 +17,6 @@ import {
   getCurrentShop,
 } from '../lib/api.js'
 
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api/v1'
-
 // 商城（storefront）地址：单一来源。
 // 优先级：构建期 VITE_STOREFRONT_URL > 按 host 推导 > 兜底产线 www。
 // 使用点：①头部「切换去商城」redirect_url 缺字段时的兜底；②未登录/登出/
@@ -39,6 +37,22 @@ export function storefrontUrl() {
   return 'https://www.joyfumi.com'
 }
 const STOREFRONT_URL = storefrontUrl()
+
+// C2-07：无论后端 redirect_url 指向哪个来源页，切回购物端一律落首页 '/'，
+// 只保留 handoff 查询参数（购物端首页负责兑换登录态）。
+function storefrontHomeUrl(redirectUrl) {
+  const fallback = STOREFRONT_URL
+  const raw = String(redirectUrl || fallback || '').trim()
+  if (!raw) return '/'
+  try {
+    const url = new URL(raw, typeof location === 'undefined' ? fallback : location.href)
+    url.pathname = '/'
+    url.hash = ''
+    return url.toString()
+  } catch {
+    return fallback
+  }
+}
 
 // 静态稿会把演示数据写进 localStorage；启动时全部清掉并停用写入口。
 const DEMO_STORAGE_KEYS = [
@@ -123,6 +137,16 @@ const state = {
   threadLoadedFor: '',
   reviewDetailLoaded: {},
   categories: [],
+  // 文档05：订单详情（GET /merchant/orders/<子单号>）按单缓存，页面切换不重复拉。
+  orderDetails: {},
+  orderDetailLoading: {},
+  orderDetailError: {},
+  // 文档05：发货失败原因按订单暂存，重渲染后仍显示在按钮旁（不只靠 toast）。
+  shipErrors: {},
+  // 文档05 S2-05：资金明细合并行的展开态（按服务端行 id 记，重新渲染后保持）。
+  openEntries: new Set(),
+  // 文档05 S2-12：聊天待发送图片（单条 ≤9 张；每项 {key,file,url,localUrl,busy,failed}）。
+  chatDrafts: [],
 }
 
 // 这些全局变量由静态稿 base-3.js 的分页模板读取（页码窗口/总数/加载态）。
@@ -541,11 +565,16 @@ function reviewFromNotification(n) {
     createdAt: fmtDT(n.created_at),
     merchantRead: Boolean(n.read),
     images: Array.isArray(n.images) ? n.images : [],
+    // 文档05 S2-10：好评通知要展示 商品标题 / 规格 / 数量 / 金额 / 商品图，
+    // 且**不展示商品 ID**。字段名按契约取，缺字段留空由 UI 兜底。
     product: {
-      name: p.name || p.title || '',
-      id: p.id || '',
+      name: p.name || p.title || n.product_title || '',
+      id: p.id || '', // 仅用于内部比对，模板不再渲染
       category: p.category || '',
-      price: num(p.price),
+      price: num(p.price ?? p.amount ?? n.amount),
+      spec: p.spec || p.specification || p.spec_label || n.spec || '',
+      quantity: num(p.quantity ?? p.qty ?? n.quantity),
+      image: p.image || p.image_url || n.product_image || (Array.isArray(p.images) ? p.images[0] : '') || '',
     },
     replies: [],
   }
@@ -1039,6 +1068,12 @@ function buildOrders(built) {
       qty: qtyN,
       paymentMethod: o.payment_method || '',
       region: o.recipient_region || '',
+      // 文档05：详情页金额以服务端为准，列表页也留住同一口径做兜底。
+      itemsTotal: num(o.items_total),
+      costTotal: num(o.cost_total),
+      statusCode: o.status || '',
+      title: o.title || '',
+      quantity: num(o.quantity) || qtyN,
       buyerId: null,
       settledAt: o.settled_at || '',
       autoRevision: 0,
@@ -1205,7 +1240,9 @@ function populateGlobals() {
 
   afterRows = state.afterSales.map((a) => ({ // eslint-disable-line no-undef
     id: a.id,
-    order: a.order_id,
+    // X2-01：售后列表的「关联订单」只展示**子单号**。后端字段兼容
+    // merchant_order_id / merchant_order_no / sub_order_id，缺省才退回父单号。
+    order: a.merchant_order_id || a.merchant_order_no || a.sub_order_id || a.order_id,
     type: a.kind === 'RETURN' ? '退货订单' : '用户投诉',
     issue: a.issue || '',
     state: AFTER_STATE[a.state] || a.state,
@@ -1273,12 +1310,132 @@ function applyAfterDetail(index, detail) {
 }
 
 function applyOrderDetail(od) {
+  if (!od) return
   const ord = orders.find((x) => x[0] === od.id) // eslint-disable-line no-undef
   if (!ord || !ord.orderMeta) return
   ord.orderMeta.progress = od.status === 'COMPLETED' ? 7 : od.status === 'PENDING' ? -1 : num(od.progress)
   ord.orderMeta.nodeTimes = (od.node_times || []).map((t) => fmtDT(t))
   ord.orderMeta.settledAt = od.settled_at || ''
+  // 文档05 S2-03/S2-04：详情页要完整收货地址、收货人姓名与逐行商品明细。
+  ord.orderMeta.detail = od
+  ord.orderMeta.recipient = recipientNameOf(od) || ord.orderMeta.recipient || ''
+  ord.orderMeta.address = addressOf(od) || ord.orderMeta.address || ''
+  ord.orderMeta.items = orderItemsOf(od)
+  ord.orderMeta.status = od.status || ''
+  ord.orderMeta.canShip = od.can_ship === true
 }
+
+// 收货人：兼容多种后端字段（姓名字段优先，账号/邮箱一律不用）。
+function recipientNameOf(od) {
+  const candidates = [
+    od.recipient_name,
+    od.contact_name,
+    od.receiver_name,
+    od.shipping_name,
+    od.recipient && od.recipient.name,
+    od.address && od.address.name,
+    od.shipping_address && od.shipping_address.name,
+    od.buyer && (od.buyer.name || od.buyer.display_name),
+  ]
+  for (const value of candidates) {
+    const text = String(value == null ? '' : value).trim()
+    if (text) return text
+  }
+  return ''
+}
+
+// 收货地址：优先整串地址；只有省市区字段时按层级拼出完整地址。
+function addressOf(od) {
+  const direct = [
+    od.recipient_address,
+    od.shipping_address_text,
+    od.address_text,
+    od.delivery_address,
+    od.recipient_address_text,
+    typeof od.address === 'string' ? od.address : '',
+    od.shipping_address && typeof od.shipping_address === 'string' ? od.shipping_address : '',
+  ]
+  for (const value of direct) {
+    const text = String(value == null ? '' : value).trim()
+    if (text) return text
+  }
+  const parts = [
+    od.recipient_region,
+    od.country,
+    od.province,
+    od.state,
+    od.city,
+    od.district,
+    od.street,
+    od.address_line1,
+    od.address_line2,
+    od.address_line,
+    od.postal_code,
+    od.zip_code,
+  ]
+  const nested = (od.address && typeof od.address === 'object')
+    ? [od.address.country, od.address.province, od.address.city, od.address.district, od.address.line1, od.address.line2]
+    : []
+  const merged = [...parts, ...nested]
+    .map((value) => String(value == null ? '' : value).trim())
+    .filter(Boolean)
+  // 去重后拼接，避免「中国 · 中国」这种重复层级。
+  const unique = merged.filter((item, index) => merged.indexOf(item) === index)
+  return unique.join(' ')
+}
+
+// 商品明细：契约 items[] 含图/标题/规格/数量/单价/小计；字段名做兼容。
+function orderItemsOf(od) {
+  const rows = Array.isArray(od.items) ? od.items : []
+  return rows.map((it) => {
+    const qty = num(it.quantity ?? it.qty) || 1
+    const unitPrice = num(it.unit_price ?? it.price ?? it.unitPrice)
+    const amount = num(it.amount ?? it.subtotal ?? it.line_total ?? it.total ?? unitPrice * qty)
+    const rawSpec = it.spec || it.specification || it.spec_label || it.spec_text || it.sku_spec || ''
+    let spec
+    if (rawSpec && typeof rawSpec === 'object') {
+      spec = Object.entries(rawSpec)
+        .filter(([, value]) => value !== null && value !== undefined && String(value) !== '')
+        .map(([key, value]) => `${key}: ${value}`)
+        .join(' · ')
+    } else {
+      spec = String(rawSpec || '')
+    }
+    const image = it.image_url || it.image || it.thumbnail || (Array.isArray(it.images) ? it.images[0] : '') || ''
+    return {
+      title: it.title || it.name || it.product_title || '商品',
+      spec: spec || it.sku_label || '标准款',
+      quantity: qty,
+      unitPrice,
+      amount,
+      image,
+      cost: num(it.unit_cost ?? it.cost),
+    }
+  })
+}
+
+async function loadOrderDetail(orderId, { force = false } = {}) {
+  if (!orderId) return null
+  if (!force && state.orderDetails[orderId]) return state.orderDetails[orderId]
+  if (!force && state.orderDetailError[orderId]) return null
+  if (state.orderDetailLoading[orderId]) return null
+  state.orderDetailLoading[orderId] = true
+  try {
+    const payload = await apiRequest(`/merchant/orders/${encodeURIComponent(orderId)}`)
+    const od = payload.order || payload
+    state.orderDetails[orderId] = od
+    applyOrderDetail(od)
+    delete state.orderDetailError[orderId]
+    return od
+  } catch (error) {
+    state.orderDetailError[orderId] = (error && error.message) || '订单详情加载失败，请稍后重试'
+    return null
+  } finally {
+    delete state.orderDetailLoading[orderId]
+    if (current === 4) render() // eslint-disable-line no-undef
+  }
+}
+
 
 async function refreshWallet() {
   const payload = await safe(apiRequest('/merchant/wallet'), null)
@@ -1470,7 +1627,8 @@ function overrideActions() {
       id: e.id,
       // S08：充值单号（RC…），与管理端资金流水同一个号。
       serial: e.serial || '',
-      order: e.order_id || '—',
+      // X2-01：资金流水「关联单号」只展示子单号（父单号仅后台关联用）。
+      order: e.merchant_order_no || e.merchant_order_id || e.sub_order_id || e.order_id || '—',
       amount: num(e.amount),
       state: rawState,
       // 仅提现类且确有原因的行带值；无原因保持空串（列表不占位）。
@@ -1482,19 +1640,39 @@ function overrideActions() {
   opsPayouts = () => state.withdrawalsDraft // eslint-disable-line no-undef
 
   // 3) 发货 → POST /merchant/orders/{id}/ship
+  //    文档05 S2-01/S2-02：校验顺序 ①状态不可发货 ②已封店 ③余额不足；
+  //    失败必须就近提示（详情页 #shipError / 列表页 toast），不允许「点了没反应」。
+  function shipErrorText(message) {
+    return String(message || '').trim() || '发货失败，请稍后重试'
+  }
+  function showShipError(message, orderId) {
+    const text = shipErrorText(message)
+    if (orderId) state.shipErrors[orderId] = text
+    const inline = document.getElementById('shipError')
+    if (inline) inline.textContent = text
+    toast(text, /成功/.test(text) ? 'success' : 'danger') // eslint-disable-line no-undef
+  }
   ship = async function (i) { // eslint-disable-line no-undef
     const o = orders[i] // eslint-disable-line no-undef
     if (!o || !o.orderMeta) return
-    if (o.orderMeta.progress >= 0) { toast('该订单已发货，请勿重复提交'); return } // eslint-disable-line no-undef
+    if (o.orderMeta.progress >= 0) { toast('该订单已发货，请勿重复提交', 'info'); return } // eslint-disable-line no-undef
+    // ② 封店优先于余额（后端同样校验；这里先给文案，避免无谓请求）。
+    if (merchantSuspended()) { // eslint-disable-line no-undef
+      closeModal() // eslint-disable-line no-undef
+      showShipError('您当前店铺状态是已封店，无法发货，如需发货请联系客服。', o[0])
+      return
+    }
     const onList = current === 3 // eslint-disable-line no-undef
     try {
       const payload = await merchantWrite(`/merchant/orders/${o[0]}/ship`, {})
       applyOrderDetail(payload.order)
       closeModal() // eslint-disable-line no-undef
-      toast('发货成功，订单进入待出库阶段') // eslint-disable-line no-undef
-      // 只刷新受影响的那一页：列表页原地重拉当前筛选/页码；详情页保持当前单不变。
+      delete state.shipErrors[o[0]]
+      toast('发货成功，订单进入待出库阶段', 'success') // eslint-disable-line no-undef
+      // 成功即刷新：列表状态 → 已发货；资金明细出现 −成本 一条。
       state.ordersPage.stale = true
       state.entriesPage.stale = true
+      delete state.orderDetails[o[0]]
       if (onList) {
         await loadOrdersPage({
           page: state.ordersPage.page,
@@ -1504,11 +1682,14 @@ function overrideActions() {
           end: orderTo, // eslint-disable-line no-undef
         })
       } else {
-        render() // eslint-disable-line no-undef
+        if (current === 4) await loadOrderDetail(o[0], { force: true }) // eslint-disable-line no-undef
+        else render() // eslint-disable-line no-undef
       }
       await refreshWallet()
     } catch (error) {
-      toast(error.message || '发货失败，请稍后重试') // eslint-disable-line no-undef
+      // 业务码：余额不足 / 已封店 / 已发货 —— 后端 message 原样提示。
+      showShipError(error && error.message, o[0])
+      if (current === 4) render() // eslint-disable-line no-undef
     }
   }
 
@@ -2223,6 +2404,817 @@ function overrideActions() {
     pagingInnerRender()
     hideDepositEntryWhenExempt()
   }
+
+  // 16) 文档05：《功能需求迭代文档05》第三章商家端 S2-01 ~ S2-18（含 C2-07 / X2-01）
+  installDoc05()
+}
+
+// ---------------------------------------------------------------------------
+// 文档05：商家端迭代覆盖层（S2-01 ~ S2-18 / C2-07 / X2-01）
+//
+// 渲染仍是静态稿模板（base-1..3），本段只替换「有冲突」的页面函数与动作：
+//   pages[4] 订单详情（S2-03 收货信息 / S2-04 逐行商品 / X2-01 子单号）
+//   pages[5] 钱包管理（S2-05 合并行 / S2-06 口径文案 / S2-07 删除两段式说明）
+//   pages[9] 消息中心（S2-12 两个会话都能发图 / S2-13 图片查看器）
+//   好评详情（S2-10 去掉商品 ID + 图片可放大）
+//   店铺资料（S2-18 店铺信息栏 + 10MB 头像 + 三处同步）
+//   空态（S2-15）、弹窗（S2-14，见 joybuy-ui.js）
+// ---------------------------------------------------------------------------
+function installDoc05() {
+  // 桌面壳与手机壳共用同一套页面覆盖：手机壳（merchant-mobile.js）在 base 渲染后
+  // 再做卡片化改造，这里的模板只要保持它依赖的选择器（.chat-shell / #chatInput /
+  // sendChat() / #merchantWalletFilter / .tablewrap / .empty-state）即可两端一致。
+  const desktop = window.__FOLIO_DESKTOP__ === true
+  const money2 = (v) => money(num(v)) // eslint-disable-line no-undef
+
+  // ---------- S2-03 / S2-04 / X2-01：订单详情 ----------
+  function orderStatusLabel(o) {
+    const meta = o.orderMeta || {}
+    if (orderIsConfirmed(o)) return '已完成' // eslint-disable-line no-undef
+    if (meta.progress >= 0) return '已发货'
+    return '待发货'
+  }
+
+  function itemThumbHtml(item) {
+    if (item && item.image) {
+      return `<span class="order-item-thumb"><img src="${esc(item.image)}" alt="${esc(item.title || '商品图片')}" style="width:100%;height:100%;object-fit:cover"></span>`
+    }
+    // 无图统一占位图（不空着、不破图）。
+    return '<span class="order-item-thumb" aria-label="商品暂无图片">▦</span>'
+  }
+
+  function itemsSectionHtml(o, items, itemsSum, orderTotal, loading) {
+    if (!items.length) {
+      // 加载中不显示空态；已加载但确实没有明细才显示统一空态（S2-15 三态分明）。
+      if (loading) {
+        return '<div class="card" style="border:0;box-shadow:none"><p class="small">订单商品明细加载中…</p></div>'
+      }
+      return emptyState({ kind: 'empty', text: '暂无商品明细' })
+    }
+    const mismatch = Math.abs(itemsSum - orderTotal) > 0.01
+    const rows = items.map((item) => `<tr>
+      <td>${itemThumbHtml(item)}</td>
+      <td><div class="order-item-title"><div><h4>${esc(item.title || '商品')}</h4><p class="small">${esc(item.spec || '标准款')}</p></div></div></td>
+      <td class="num">× ${num(item.quantity)}</td>
+      <td class="num">${money2(item.unitPrice)}</td>
+      <td class="num">${money2(item.amount)}</td>
+    </tr>`).join('')
+    const warn = mismatch
+      ? `<p class="order-amount-warn-note">明细小计合计 ${money2(itemsSum)} 与订单商品金额 ${money2(orderTotal)} 不一致，金额以服务端订单金额为准。</p>`
+      : ''
+    return `<div class="tablewrap" style="margin-top:14px"><table class="order-items"><thead><tr><th style="width:70px">图片</th><th>商品</th><th class="num">数量</th><th class="num">单价</th><th class="num">小计</th></tr></thead><tbody>${rows}</tbody></table></div>${warn}`
+  }
+
+  function orderDetailHtml() {
+    const o = orders[selected] // eslint-disable-line no-undef
+    if (!o) {
+      return `<section class="card">${emptyState({ kind: 'empty', text: '订单不存在或已取消', hint: '请返回订单列表刷新后再试。', action: { label: '返回订单列表', onclick: 'go(3)' } })}</section>`
+    }
+    const meta = o.orderMeta || {}
+    const orderId = o[0]
+    const detail = state.orderDetails[orderId] || meta.detail || null
+    const items = meta.items && meta.items.length ? meta.items : []
+    const itemsSum = items.reduce((sum, item) => sum + num(item.amount), 0)
+    // 金额以服务端为准：优先详情 items_total，退回列表 items_total，最后才用列表单价×数量。
+    const orderTotal = num(
+      (detail && detail.items_total != null && detail.items_total !== '')
+        ? detail.items_total
+        : (meta.itemsTotal != null ? meta.itemsTotal : totalPrice(o)), // eslint-disable-line no-undef
+    )
+    const costTotal = num(
+      (detail && detail.cost_total != null && detail.cost_total !== '')
+        ? detail.cost_total
+        : (meta.costTotal != null ? meta.costTotal : totalCost(o)), // eslint-disable-line no-undef
+    )
+    const profit = orderTotal - costTotal
+    const confirmed = orderIsConfirmed(o) // eslint-disable-line no-undef
+    // 封店也保留【发货】按钮：点击后按 S2-02 给出封店文案（而不是把按钮藏起来）。
+    const canShip = unshipped(o) // eslint-disable-line no-undef
+    const loading = Boolean(state.orderDetailLoading[orderId])
+    const failed = state.orderDetailError[orderId] || ''
+
+    if (!detail && (loading || failed)) {
+      const block = loading
+        ? '<div class="card"><p class="small">订单详情加载中…</p></div>'
+        : `<section class="card">${emptyState({ kind: 'error', text: failed, action: { label: '重新加载', onclick: `loadOrderDetailForce('${esc(orderId)}')` } })}</section>`
+      return head('订单详情', '', action('返回订单列表', 'go(3)')) + block // eslint-disable-line no-undef
+    }
+
+    const addressText = detail ? addressOf(detail) : (meta.address || '')
+    const recipientText = detail ? recipientNameOf(detail) : (meta.recipient || '')
+    const identity = `<section class="card web-order-item"><h2>订单与商品信息</h2><dl class="od-fields">
+      <div><dt>订单编号</dt><dd>${esc(orderId)}</dd></div>
+      <div><dt>下单时间</dt><dd>${esc(meta.date || '—')}</dd></div>
+      <div><dt>支付方式</dt><dd>${esc(paymentLabelOf(meta.paymentMethod))}</dd></div>
+      <div><dt>收货人</dt><dd>${recipientText ? esc(recipientText) : '<span class="od-muted">未填写</span>'}</dd></div>
+      <div><dt>收货地址</dt><dd class="od-address">${addressText ? esc(addressText) : '<span class="od-muted">未填写</span>'}</dd></div>
+    </dl>${itemsSectionHtml(o, items, itemsSum, orderTotal, loading)}</section>`
+
+    const amounts = `<section class="card web-order-amounts"><h2>订单金额</h2><dl>
+      <div><dt>订单金额</dt><dd>${money2(orderTotal)}</dd></div>
+      <div><dt>发货成本（合计）</dt><dd>${money2(costTotal)}</dd></div>
+      <div class="net"><dt>${confirmed ? '订单收益' : '预计订单收益'}</dt><dd>${money2(profit)}</dd></div>
+    </dl></section>`
+
+    const summary = `<section class="card web-order-summary">
+      <div><span class="small">订单状态</span><p>${tag(orderStatusLabel(o))}</p></div>
+      <div><span class="small">订单金额</span><strong>${money2(orderTotal)}</strong></div>
+      ${canShip ? action('发货', 'confirmShip()', true) : ''}</section>
+      <p id="shipError" class="order-amount-warn-note" role="alert">${esc(state.shipErrors[orderId] || '')}</p>`
+
+    return head('订单详情', '', action('返回订单列表', 'go(3)')) // eslint-disable-line no-undef
+      + summary
+      + `<div class="web-order-layout"><div class="web-order-main">${identity}${merchantProgressCard(o)}</div>${amounts}</div>` // eslint-disable-line no-undef
+  }
+
+  function paymentLabelOf(code) {
+    const value = String(code || '').trim()
+    if (!value) return '未提供'
+    return (window.FolioData && typeof window.FolioData.paymentLabel === 'function')
+      ? window.FolioData.paymentLabel(value)
+      : value
+  }
+
+  window.loadOrderDetailForce = function (orderId) {
+    delete state.orderDetailError[orderId]
+    delete state.orderDetails[orderId]
+    loadOrderDetail(orderId, { force: true })
+  }
+
+  pages[4] = orderDetailHtml // eslint-disable-line no-undef
+
+  // 发货确认：封店优先（S2-02 文案原文），其余交给真实发货动作。
+  const prevConfirmShip = confirmShip // eslint-disable-line no-undef
+  confirmShip = function () { // eslint-disable-line no-undef
+    if (merchantSuspended()) { // eslint-disable-line no-undef
+      modal('无法发货', '<p>您当前店铺状态是已封店，无法发货，如需发货请联系客服。</p>', action('联系客服', 'support()', true)) // eslint-disable-line no-undef
+      return
+    }
+    prevConfirmShip()
+  }
+
+  // ---------- S2-05 / S2-06 / S2-07：钱包管理 ----------
+  function entryStateLabel(entry) {
+    const raw = entry.status || entry.state || ''
+    // 后端定稿：status 为原始枚举，state_label 为中文兜底；枚举映射优先，
+    // 保证 PAID 仍显示【转账成功】（而不是「已到账」）。
+    return WD_STATE[raw] || String(entry.state_label || '').trim() || raw || '—'
+  }
+
+  function entryRowsOf() {
+    return (state.entries || []).map((e) => {
+      const details = Array.isArray(e.details) ? e.details : []
+      const withdrawalNo = e.withdrawal_no || e.serial || ''
+      const kind = e.kind || e.type || ''
+      // 后端定稿：合并行显式给 merged:true + amount_note（如「原 −100.00 已退回」）。
+      const merged = e.merged === true
+        || details.length > 1
+        || (kind === 'WITHDRAWAL' && details.length > 0 && Math.abs(num(e.amount)) < 0.005)
+      const original = details.length ? num(details[0].amount) : num(e.amount)
+      const amountNote = String(e.amount_note || '').trim()
+      return {
+        id: e.id || `${e.occurred_at}-${withdrawalNo}`,
+        time: fmtDT(e.occurred_at),
+        // kind_label 优先后端文案（提现申请 / 订单发货 / 订单回款 …）。
+        type: String(e.kind_label || '').trim() || (merged ? '提现申请' : (WALLET_TYPE[kind] || kind || '—')),
+        serial: withdrawalNo || e.merchant_order_no || e.merchant_order_id || e.sub_order_id || e.order_id || '—',
+        amount: num(e.amount),
+        original,
+        amountNote,
+        merged,
+        details,
+        stateLabel: entryStateLabel(e),
+        reason: String(e.reason || e.reason_text || e.note || ''),
+      }
+    })
+  }
+
+  window.toggleWalletEntry = function (rowId) {
+    if (state.openEntries.has(rowId)) state.openEntries.delete(rowId)
+    else state.openEntries.add(rowId)
+    render() // eslint-disable-line no-undef
+  }
+
+  function walletEntryTable(rows) {
+    if (!rows.length) {
+      return emptyState({
+        kind: hasActiveWalletFilter() ? 'filtered' : 'empty',
+        text: hasActiveWalletFilter() ? '没有符合条件的数据' : '暂无资金明细',
+        action: hasActiveWalletFilter() ? { label: '清除筛选', onclick: 'clearFilters()' } : null,
+      })
+    }
+    const body = rows.map((row) => {
+      const open = state.openEntries.has(row.id)
+      // 合并行：金额变动 0.00（原 −100 已退回），状态「已打回/转账失败」。
+      const refundNote = row.amountNote || `原 ${row.original < 0 ? '−' : '+'}${money2(Math.abs(row.original))} 已退回`
+      const amountHtml = row.merged
+        ? `<span class="wallet-amount-zero">${money2(0)}<em>（${esc(refundNote)}）</em></span>`
+        : `<span class="${row.amount > 0 ? 'green' : row.amount < 0 ? 'red' : ''}">${row.amount > 0 ? '+' : row.amount < 0 ? '−' : ''}${money2(Math.abs(row.amount))}</span>`
+      const toggle = row.merged
+        ? `<button type="button" class="wallet-entry-toggle" aria-expanded="${open ? 'true' : 'false'}" onclick="event.stopPropagation();toggleWalletEntry('${esc(row.id)}')">${open ? '收起明细 ▲' : '展开明细 ▼'}</button>`
+        : ''
+      const reason = row.reason
+        ? `<div class="small red" style="margin-top:6px;white-space:normal;overflow-wrap:anywhere">${esc(row.reason)}</div>`
+        : ''
+      const main = `<tr class="wallet-entry-row${open ? ' is-open' : ''}"${row.merged ? ` onclick="toggleWalletEntry('${esc(row.id)}')"` : ''}>
+        <td>${esc(row.time)}</td>
+        <td>${esc(row.type)}${toggle}</td>
+        <td><b class="mono">${esc(row.serial)}</b></td>
+        <td>${amountHtml}</td>
+        <td>${opsTag(row.stateLabel)}${reason}</td>
+      </tr>`
+      if (!row.merged || !open) return main
+      const detailRows = row.details.map((d) => {
+        const amount = num(d.amount)
+        return `<li><b>${d.type === 'WITHDRAWAL' || /WITHDRAW/i.test(String(d.type || '')) ? '提现申请' : (d.type === 'ADJUSTMENT' ? '提现退回' : (WALLET_TYPE[d.type] || d.type || '—'))}</b><span>${amount > 0 ? '+' : amount < 0 ? '−' : ''}${money2(Math.abs(amount))}</span><span>${esc(fmtDT(d.occurred_at || d.time))}</span></li>`
+      }).join('')
+      return main + `<tr class="wallet-detail-row"><td colspan="5"><ul class="wallet-detail-list">${detailRows}</ul></td></tr>`
+    }).join('')
+    return `<div class="tablewrap"><table><thead><tr><th>时间</th><th>交易类型</th><th>单号</th><th>金额变动</th><th>状态</th></tr></thead><tbody>${body}</tbody></table></div>`
+  }
+
+  function hasActiveWalletFilter() {
+    return merchantWalletType !== '全部类型' // eslint-disable-line no-undef
+  }
+
+  function merchantWalletPageDoc05() {
+    const rows = entryRowsOf()
+    const payouts = state.withdrawalsDraft || []
+    const suspended = merchantSuspended() // eslint-disable-line no-undef
+    const securityCard = `<section class="card wallet-security"><span class="security-icon">♧</span><div><h3>钱包密码 <span class="tag ${walletSecurity ? '' : 'orange'}">${walletSecurity ? '已设置' : '未设置'}</span></h3><p class="small">${walletSecurity ? '提现前需验证钱包密码，保护资金操作。' : '您尚未设置钱包密码，请先设置后再申请提现。'}</p></div>${action(walletSecurity ? '修改钱包密码' : '设置钱包密码', 'setWalletPassword()', !walletSecurity)}</section>` // eslint-disable-line no-undef
+    // S2-06：只展示口径，不做「余额 = 累计收益」的暗示（总收益只算已完成订单）。
+    const stats = `<div class="stats web-wallet-stats">${stat('当前钱包余额', money(balance))}${stat('今日回款', money(window.FolioData.settlementToday()))}${stat('今日新增收益', money(todayProfit()))}${stat('店铺总收益', money(window.FolioData.storeProfitTotal()))}</div>` // eslint-disable-line no-undef
+    const withdrawTable = payouts.length
+      ? table( // eslint-disable-line no-undef
+        ['申请单号 / 时间', '提现方式', '收款信息', '提现金额', '状态', '操作'],
+        payouts.map((w) => [
+          `${esc(w.serial || w.id)}<br><span class="small">${esc(w.date)}</span>`,
+          esc(w.method),
+          esc(maskAccount(w)), // eslint-disable-line no-undef
+          money(w.amount), // eslint-disable-line no-undef
+          opsTag(w.state) + (w.reason ? `<div class="small red" style="margin-top:6px;white-space:normal;overflow-wrap:anywhere">${esc(w.reason)}</div>` : ''), // eslint-disable-line no-undef
+          action('处理明细', `payoutDetail('${esc(w.id)}')`), // eslint-disable-line no-undef
+        ]),
+      )
+      : emptyState({ kind: 'empty', text: '暂无提现申请记录' })
+
+    // S2-07：两段式记账说明整句删除（只删文案，记账口径不变）。
+    return head('钱包管理', '', `<div class="table-actions">${action('联系客服充值', 'support()')}${action('申请提现', 'withdrawModal()', true, suspended)}</div>`) // eslint-disable-line no-undef
+      + (suspended ? '<p class="small red" role="status">您当前店铺状态是已封店，无法提现！</p>' : '')
+      + securityCard
+      + stats
+      + `<section class="card" style="margin-bottom:22px"><div class="cardhead"><h2>提现申请记录</h2></div>${withdrawTable}</section>`
+      + `<section class="card"><div class="cardhead"><h2>资金明细</h2><select id="merchantWalletFilter" aria-label="资金类型" onchange="merchantWalletType=this.value;merchantWalletPage=1;render()">${['全部类型', '提现申请', '充值入账', '订单发货', '订单回款', '推荐返佣'].map((t) => `<option${merchantWalletType === t ? ' selected' : ''}>${t}</option>`).join('')}</select></div>${walletEntryTable(rows)}${pagerFoot(window.walletTotal, window.walletPageSize, merchantWalletPage, window.walletPages, window.walletLoading, 'merchantWalletPage--;render()', 'merchantWalletPage++;render()')}</section>` // eslint-disable-line no-undef
+  }
+
+  pages[5] = merchantWalletPageDoc05 // eslint-disable-line no-undef
+
+  // 封店时点【申请提现】：提示原文（后端同样校验）。
+  const prevWithdrawModal = withdrawModal // eslint-disable-line no-undef
+  withdrawModal = function () { // eslint-disable-line no-undef
+    if (merchantSuspended()) { // eslint-disable-line no-undef
+      toast('您当前店铺状态是已封店，无法提现！', 'danger') // eslint-disable-line no-undef
+      return
+    }
+    prevWithdrawModal()
+  }
+
+  // ---------- S2-10：好评通知详情（不含商品 ID，图可放大） ----------
+  function reviewProductHtml(r) {
+    const p = r.product || {}
+    const imageButton = p.image
+      ? `<button type="button" onclick="openImageViewer(['${esc(p.image)}'],0)" aria-label="查看商品图"><img src="${esc(p.image)}" alt="${esc(p.name || '商品图')}" style="width:64px;height:64px;object-fit:cover;border-radius:6px"></button>`
+      : '<span class="order-item-thumb" aria-label="商品暂无图片">▦</span>'
+    const meta = [
+      p.spec ? `<span>规格：${esc(p.spec)}</span>` : '',
+      p.quantity ? `<span>数量：× ${num(p.quantity)}</span>` : '',
+      p.price ? `<span>金额：${money2(p.price)}</span>` : '',
+    ].filter(Boolean).join('　·　')
+    return `<div class="review-product">${imageButton}<div><h3>${esc(p.name || '商品')}</h3><p class="small">${meta || '商品信息未提供'}</p></div></div>`
+  }
+
+  openPushedProductReview = async function (id) { // eslint-disable-line no-undef
+    const r = state.reviews.find((item) => item.id === id)
+    if (!r) return
+    if (!state.reviewDetailLoaded[id]) {
+      const payload = await safe(apiRequest(`/merchant/notifications/${id}`), null)
+      const detail = payload && (payload.notification || payload)
+      if (detail) {
+        const p = detail.product || {}
+        r.images = Array.isArray(detail.images) ? detail.images : r.images
+        r.product = {
+          ...r.product,
+          name: p.name || p.title || r.product.name,
+          spec: p.spec || p.specification || p.spec_label || r.product.spec,
+          quantity: num(p.quantity ?? p.qty) || r.product.quantity,
+          price: num(p.price ?? p.amount) || r.product.price,
+          image: p.image || p.image_url || r.product.image,
+        }
+        r.replies = (detail.replies || []).map((x) => ({
+          id: x.id,
+          role: x.role === 'MERCHANT' ? 'merchant' : 'platform',
+          content: x.content,
+          time: fmtDT(x.created_at),
+        }))
+        state.reviewDetailLoaded[id] = true
+      }
+    }
+    r.merchantRead = true
+    if (current === 10) render() // eslint-disable-line no-undef
+    const images = Array.isArray(r.images) ? r.images : []
+    const imageBlock = images.length
+      ? `<div class="review-product-images">${images.map((src, i) => `<button type="button" onclick="openImageViewer(${JSON.stringify(images).replace(/"/g, '&quot;')},${i})" aria-label="查看评论图片${i + 1}"><img src="${esc(src)}" alt="评论图片${i + 1}"></button>`).join('')}</div>`
+      : ''
+    const body = `${reviewProductHtml(r)}<div class="review-content"><span class="review-stars">★★★★★</span><p class="review-text" style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(r.content)}</p>${imageBlock}<time class="small" style="display:block;margin-top:12px">${esc(r.createdAt)}</time></div><h3 style="margin:18px 0">回复记录</h3>${(r.replies || []).map((x) => `<div class="review-reply"><b>${x.role === 'merchant' ? '商家回复' : '平台回复'}</b><p style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(x.content)}</p><time class="small">${esc(x.time)}</time></div>`).join('')}<label class="field-label" for="pushedReviewReply">继续回复</label><textarea id="pushedReviewReply" maxlength="1000" rows="3" style="width:100%"${inputGuard()}></textarea><div id="pushedReviewError" class="small red" role="alert"></div>` // eslint-disable-line no-undef
+    modal('商品好评详情', body, action('发送回复', `replyPushedProductReview('${id}')`, true)) // eslint-disable-line no-undef
+  }
+
+  // ---------- S2-18：店铺信息栏 + 编辑店铺资料 ----------
+  function shopProfileBarHtml() {
+    const name = String((shopProfile && shopProfile.name) || '') // eslint-disable-line no-undef
+    const shopId = immutableShopId || document.documentElement.dataset.merchantId || '' // eslint-disable-line no-undef
+    return `<section class="card shop-profile-bar">${profileAvatar()}`
+      + `<div><h2 title="${esc(name)}">${esc(name)}</h2>`
+      + `<p class="profile-meta">店铺 ID：${esc(shopId || '—')}<span class="profile-id-tag">不可修改</span></p></div>`
+      + `${action('编辑店铺资料', 'editShopProfile()')}</section>` // eslint-disable-line no-undef
+  }
+
+  // 店铺管理页（catalogue own=true）顶部栏：注入在商品筛选工具栏之前。
+  const baseShopCatalogueHtml = shopCatalogueHtml
+  window.__JOYBUY_SHOP_CATALOGUE__ = function () {
+    return shopProfileBarHtml() + baseShopCatalogueHtml()
+  }
+  // 覆盖 catalogue 的 own 分支：先渲染【店铺信息】栏（S2-18 A），再是筛选栏与商品列表。
+  // own=false（商品上架中心）保持原实现不变。
+  const prevCatalogueDoc05 = catalogue // eslint-disable-line no-undef
+  catalogue = function (own) { // eslint-disable-line no-undef
+    if (own) return shopProfileBarHtml() + baseShopCatalogueHtml()
+    return prevCatalogueDoc05(false)
+  }
+
+  function defaultAvatarLetter() {
+    const name = String((shopProfile && shopProfile.name) || '店') // eslint-disable-line no-undef
+    return name.trim().slice(0, 1) || '店'
+  }
+
+  function avatarPreviewHtml(url) {
+    return url
+      ? `<span class="shop-avatar"><img src="${esc(url)}" alt="店铺头像预览"></span>`
+      : `<span class="shop-avatar">${esc(defaultAvatarLetter())}</span>`
+  }
+
+  editShopProfile = function () { // eslint-disable-line no-undef
+    avatarDraft = (shopProfile && shopProfile.avatar) || '' // eslint-disable-line no-undef
+    const shopId = immutableShopId || document.documentElement.dataset.merchantId || '' // eslint-disable-line no-undef
+    modal( // eslint-disable-line no-undef
+      '编辑店铺资料',
+      `<form id="shopProfileForm" class="shop-profile-form" onsubmit="event.preventDefault();saveShopProfile()">`
+      + `<label class="field-label">店铺头像</label><div class="avatar-editor"><span id="avatarPreview">${avatarPreviewHtml(avatarDraft)}</span><div>`
+      + `<input type="file" id="shopAvatarInput" accept="image/png,image/jpeg,image/webp" onchange="chooseShopAvatar(this)" hidden${inputGuard()}>` // eslint-disable-line no-undef
+      + `${action('上传头像', "document.getElementById('shopAvatarInput').click()")}${action('恢复默认', 'resetShopAvatar()')}` // eslint-disable-line no-undef
+      + '<p class="hint">支持 JPG、PNG、WebP 格式，单张不超过 10MB</p></div></div>'
+      + '<label class="field-label" for="shopName">店铺名称</label>'
+      + `<input id="shopName" value="${esc((shopProfile && shopProfile.name) || '')}" maxlength="30" placeholder="请输入店铺名称"${inputGuard('new-password')} style="width:100%">` // eslint-disable-line no-undef
+      + '<label class="field-label" for="shopId">店铺 ID</label>'
+      + `<input id="shopId" value="${esc(shopId)}" readonly aria-readonly="true" tabindex="-1"${inputGuard()} style="width:100%;background:#f4f5f7;color:#929aa6;cursor:not-allowed">` // eslint-disable-line no-undef
+      + '<p class="readonly-note">店铺 ID 由平台分配，不可修改</p>'
+      + '<p id="shopProfileError" class="shop-profile-error" role="alert"></p></form>',
+      '<button class="primary" type="submit" id="shopProfileSave" form="shopProfileForm">保存修改</button>',
+    )
+  }
+
+  window.resetShopAvatar = function () {
+    avatarDraft = '' // eslint-disable-line no-undef
+    pendingAvatarFile = null
+    const preview = document.getElementById('avatarPreview')
+    if (preview) preview.innerHTML = avatarPreviewHtml('')
+    const error = document.getElementById('shopProfileError')
+    if (error) error.textContent = ''
+  }
+
+  chooseShopAvatar = function (input) { // eslint-disable-line no-undef
+    const file = input.files && input.files[0]
+    if (!file) return
+    const error = document.getElementById('shopProfileError')
+    // 拍板 6：所有图片用途统一 10MB（覆盖设计稿的 2MB）。
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
+      if (error) error.textContent = '仅支持 JPG、PNG、WebP 格式的图片'
+      input.value = ''
+      return
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      if (error) error.textContent = '图片不能超过 10MB，请重新选择'
+      input.value = ''
+      return
+    }
+    pendingAvatarFile = file
+    const reader = new FileReader()
+    reader.onload = () => {
+      avatarDraft = reader.result // eslint-disable-line no-undef
+      const preview = document.getElementById('avatarPreview')
+      if (preview) preview.innerHTML = avatarPreviewHtml(avatarDraft)
+      if (error) error.textContent = ''
+    }
+    reader.readAsDataURL(file)
+  }
+
+  saveShopProfile = async function () { // eslint-disable-line no-undef
+    const nameInput = document.getElementById('shopName')
+    const error = document.getElementById('shopProfileError')
+    const button = document.getElementById('shopProfileSave')
+    const name = String(nameInput ? nameInput.value : '').trim()
+    if (!name) { if (error) error.textContent = '请填写店铺名称'; if (nameInput) nameInput.focus(); return }
+    if (name.length > 30) { if (error) error.textContent = '店铺名称不能超过 30 个字'; return }
+    if (button && button.disabled) return
+    if (error) error.textContent = ''
+    if (button) {
+      button.disabled = true
+      button.dataset.label = button.textContent
+      button.textContent = '保存中…'
+    }
+    try {
+      let avatar
+      if (pendingAvatarFile && avatarDraft) {
+        const up = await merchantUpload(pendingAvatarFile, 'avatar')
+        avatar = up.url || (up.media && up.media.url) || ''
+        if (!avatar) throw new Error('头像上传失败，请重试')
+      } else if (!avatarDraft) {
+        avatar = ''
+      } else {
+        avatar = shopProfile.avatar // eslint-disable-line no-undef
+      }
+      const payload = await merchantWrite('/merchant/profile', { name, avatar }, 'PATCH')
+      const saved = (payload && (payload.merchant || payload.profile)) || {}
+      shopProfile = { name: saved.name || name, avatar: saved.avatar || avatar || '' } // eslint-disable-line no-undef
+      if (state.merchant) {
+        state.merchant.name = shopProfile.name
+        state.merchant.avatar = shopProfile.avatar
+      }
+      pendingAvatarFile = null
+      avatarDraft = '' // eslint-disable-line no-undef
+      closeModal() // eslint-disable-line no-undef
+      // S2-18 C：本页栏位 + 顶栏（render→paintTopright）+ 左上角品牌区名称同时刷新。
+      render() // eslint-disable-line no-undef
+      toast('店铺资料已更新', 'success') // eslint-disable-line no-undef
+    } catch (err) {
+      if (error) error.textContent = (err && err.message) || '保存失败，请稍后重试'
+    } finally {
+      if (button) {
+        button.disabled = false
+        button.textContent = button.dataset.label || '保存修改'
+      }
+    }
+  }
+
+  // 手机壳顶栏身份区（S2-17 移动端）：`林先生 ⌄` 换成当前店铺头像 + 名称，
+  // 无下拉、无浮层，长名省略 + title 看全称。
+  function syncMobileHeaderIdentity() {
+    const header = document.querySelector('body > header')
+    if (!header) return
+    const name = String((shopProfile && shopProfile.name) || '') // eslint-disable-line no-undef
+    const avatarSrc = (shopProfile && shopProfile.avatar) || '' // eslint-disable-line no-undef
+    const avatarHtml = avatarSrc
+      ? `<img src="${esc(avatarSrc)}" alt="${esc(name || '店铺头像')}" style="width:100%;height:100%;object-fit:cover;border-radius:50%">`
+      : esc(name.slice(0, 1) || '店')
+    const account = header.querySelector('.topright .account')
+    if (account) {
+      account.textContent = name
+      account.setAttribute('title', name)
+      account.classList.add('topright-shop-name')
+      const avatar = header.querySelector('.topright .avatar')
+      if (avatar) avatar.innerHTML = avatarHtml
+      return
+    }
+    // base-3 给手机壳顶栏写过「店名 ⌄」按钮（点击开编辑弹窗）：S2-17 要求无箭头、
+    // 无点击动作，这里换成纯静态名称（编辑入口保留在店铺信息栏与首页身份区）。
+    const legacy = header.querySelector('.topright button[onclick="editShopProfile()"]')
+    if (legacy) {
+      const staticName = document.createElement('span')
+      staticName.className = 'topright-shop-name'
+      staticName.textContent = name
+      staticName.setAttribute('title', name)
+      legacy.replaceWith(staticName)
+      const avatar = header.querySelector('.topright .avatar')
+      if (avatar) avatar.innerHTML = avatarHtml
+      return
+    }
+    // 手机壳会重建 header（没有账号区）：补一个纯静态「头像 + 名称」，无点击、无下拉。
+    let identity = header.querySelector('.topright-static-identity')
+    if (!identity) {
+      identity = document.createElement('span')
+      identity.className = 'topright-static-identity'
+      const tools = header.querySelector('.shell-tools') || header
+      tools.appendChild(identity)
+    }
+    identity.innerHTML = `<span class="avatar" aria-hidden="true">${avatarHtml}</span><span class="topright-shop-name"></span>`
+    const nameNode = identity.querySelector('.topright-shop-name')
+    nameNode.textContent = name
+    nameNode.setAttribute('title', name)
+  }
+
+  // 左上角品牌区补一行店铺名称（S2-18 C 的第三处；index.html 不可改，运行时补齐）。
+  function syncBrandShopName() {
+    const brand = document.querySelector('.brand')
+    if (!brand) return
+    const name = String((shopProfile && shopProfile.name) || '') // eslint-disable-line no-undef
+    let node = brand.querySelector('.brand-shop-name')
+    if (!node) {
+      node = document.createElement('small')
+      node.className = 'brand-shop-name'
+      node.style.cssText = 'display:block;font-size:10px;color:#9ba0a9;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:2px'
+      const holder = brand.querySelector('.brand-name') || brand
+      holder.insertAdjacentElement('afterend', node)
+    }
+    node.textContent = name
+    node.setAttribute('title', name)
+  }
+
+  // ---------- S2-12 / S2-13：消息中心（平台客服 + 买家咨询都能发图） ----------
+  const CHAT_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp']
+  const CHAT_MAX_IMAGES = 9
+  const CHAT_MAX_BYTES = 10 * 1024 * 1024
+
+  function chatImageListOf(message) {
+    const list = []
+    if (Array.isArray(message && message[4])) list.push(...message[4])
+    else if (message && message[3]) list.push(message[3])
+    return list.filter((url) => typeof url === 'string' && (/^\/media\//.test(url) || /^https?:\/\//.test(url) || /^data:image\//.test(url)))
+  }
+
+  function chatMessageHtml(message) {
+    const images = chatImageListOf(message)
+    const text = String((message && message[1]) || '')
+    const imageHtml = images.length
+      ? `<div class="chat-bubble-images">${images.map((src, i) => `<img src="${esc(src)}" alt="会话图片${i + 1}" onclick="openChatMessageImages('${esc(message && message[5] || '')}',${i})">`).join('')}</div>`
+      : ''
+    return `${imageHtml}${text ? `<span style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(text)}</span>` : ''}`
+  }
+
+  // 同一消息内的多图：把 URL 列表挂到 window（避免把长 base64 塞进 onclick）。
+  const chatImageRegistry = new Map()
+  window.__JOYBUY_CHAT_IMAGES__ = chatImageRegistry
+  function registerChatImages(id, list) {
+    if (!id) return
+    chatImageRegistry.set(id, list)
+  }
+  window.openChatMessageImages = function (key, index) {
+    const list = chatImageRegistry.get(key) || []
+    if (list.length) openImageViewer(list, index)
+  }
+
+  function chatDraftHtml() {
+    return state.chatDrafts.map((draft, index) => {
+      const src = draft.localUrl || draft.url || ''
+      const cls = `attachment${draft.busy ? ' is-busy' : ''}${draft.failed ? ' is-failed' : ''}`
+      const retry = draft.failed ? ` onclick="retryChatDraft(${index})"` : ''
+      return `<span class="${cls}"${retry}><img src="${esc(src)}" alt="待发送图片${index + 1}"><button type="button" aria-label="移除图片" onclick="event.stopPropagation();removeChatDraft(${index})">✕</button></span>`
+    }).join('')
+  }
+
+  window.removeChatDraft = function (index) {
+    const draft = state.chatDrafts[index]
+    if (draft && draft.localUrl) { try { URL.revokeObjectURL(draft.localUrl) } catch { /* ignore */ } }
+    state.chatDrafts.splice(index, 1)
+    updateChatAttachment()
+  }
+  window.retryChatDraft = function (index) {
+    const draft = state.chatDrafts[index]
+    if (!draft || !draft.file) return
+    draft.failed = false
+    draft.busy = true
+    updateChatAttachment()
+    uploadChatDraft(draft)
+  }
+
+  function updateChatAttachment() {
+    const host = document.getElementById('chatAttachment')
+    const counter = document.querySelector('.chat-attachment-count')
+    if (counter) counter.textContent = `${state.chatDrafts.length}/${CHAT_MAX_IMAGES}`
+    if (!host) return
+    host.innerHTML = chatDraftHtml()
+    host.hidden = !state.chatDrafts.length
+    const button = document.getElementById('chatImageButton')
+    if (button) button.disabled = state.chatDrafts.length >= CHAT_MAX_IMAGES
+  }
+
+  function uploadChatDraft(draft) {
+    Promise.resolve()
+      .then(() => window.FolioData.uploadChatImage(draft.file))
+      .then((url) => {
+        draft.url = url
+        draft.busy = false
+        draft.failed = false
+      })
+      .catch((error) => {
+        draft.busy = false
+        draft.failed = true
+        toast((error && error.message) || '图片上传失败，请重试', 'danger') // eslint-disable-line no-undef
+      })
+      .then(() => updateChatAttachment())
+  }
+
+  function acceptChatImage(file) {
+    if (!file) return
+    if (!CHAT_IMAGE_TYPES.includes(file.type)) {
+      toast('仅支持 JPG、PNG、WebP 格式的图片', 'danger') // eslint-disable-line no-undef
+      return
+    }
+    if (file.size > CHAT_MAX_BYTES) {
+      toast('图片不能超过 10MB', 'danger') // eslint-disable-line no-undef
+      return
+    }
+    if (state.chatDrafts.length >= CHAT_MAX_IMAGES) {
+      toast(`单条消息最多发送 ${CHAT_MAX_IMAGES} 张图片`, 'danger') // eslint-disable-line no-undef
+      return
+    }
+    const draft = {
+      file,
+      url: '',
+      localUrl: URL.createObjectURL(file),
+      busy: true,
+      failed: false,
+    }
+    state.chatDrafts.push(draft)
+    updateChatAttachment()
+    uploadChatDraft(draft)
+  }
+
+  window.selectChatImages = function (input) {
+    const files = Array.from(input.files || [])
+    input.value = ''
+    for (const file of files) acceptChatImage(file)
+  }
+
+  window.handleChatPaste = function (event) {
+    const data = event.clipboardData
+    if (!data) return
+    const files = []
+    for (const item of Array.from(data.items || [])) {
+      if (item.kind === 'file' && CHAT_IMAGE_TYPES.includes(item.type)) {
+        const file = item.getAsFile()
+        if (file) files.push(file)
+      }
+    }
+    if (!files.length) return
+    event.preventDefault()
+    for (const file of files) acceptChatImage(file)
+  }
+
+  window.jyChatDragOver = function (event) {
+    event.preventDefault()
+    const box = event.currentTarget
+    if (box && box.classList) box.classList.add('drag-over')
+  }
+  window.jyChatDragLeave = function (event) {
+    const box = event.currentTarget
+    if (box && box.classList) box.classList.remove('drag-over')
+  }
+  window.jyChatDrop = function (event) {
+    event.preventDefault()
+    const box = event.currentTarget
+    if (box && box.classList) box.classList.remove('drag-over')
+    const files = Array.from((event.dataTransfer && event.dataTransfer.files) || [])
+    for (const file of files) acceptChatImage(file)
+  }
+
+  function chatConversationListHtml() {
+    const items = conversations.map((v, i) => ({ conv: v, index: i })) // eslint-disable-line no-undef
+    const rows = items.map(({ conv, index }) => {
+      const last = conv.messages[conv.messages.length - 1]
+      const images = chatImageListOf(last)
+      const preview = (last && last[1]) || (images.length ? `［图片${images.length > 1 ? ' ×' + images.length : ''}］` : '')
+      return `<button class="conversation ${index === activeConversation ? 'chosen' : ''}" onclick="activeConversation=${index};conversations[${index}].unread=0;persistV2();render()"><span class="user-avatar" style="background:${conv.color}">${esc(conv.initial)}</span><span class="conversation-text"><b>${esc(conv.name)}</b><small>${esc(preview)}</small></span>${conv.unread ? `<span class="unread">${conv.unread}</span>` : ''}</button>`
+    }).join('')
+    return `<button class="conversation pinned ${activeConversation === -1 ? 'chosen' : ''}" onclick="activeConversation=-1;render()"><span class="user-avatar support-avatar">客</span><span class="conversation-text"><b>客服中心</b><small>平台专属客服 · 单独联系</small></span></button>${rows}`
+  }
+
+  function chatPageDoc05() {
+    const service = activeConversation === -1 // eslint-disable-line no-undef
+    const conv = service ? null : conversations[activeConversation] // eslint-disable-line no-undef
+    if (!service && !conv) { activeConversation = -1; return chatPageDoc05() } // eslint-disable-line no-undef
+    const current = service
+      ? { name: '客服中心', initial: '客', messages: supportMessages } // eslint-disable-line no-undef
+      : conv
+    const context = service ? null : conv.contextProduct
+    const productBar = (!service && context)
+      ? `<div class="chat-product-context"><div class="chat-product-art">${context.image ? `<img src="${esc(context.image)}" alt="${esc(context.name)}" style="width:100%;height:100%;object-fit:cover;border-radius:5px">` : art('bag')}</div><div><span class="small">用户通过此商品联系商家</span><h3>${esc(context.name)}</h3><p class="small">${context.category ? esc(context.category) : '商品咨询'}</p></div><div class="chat-product-price"><b class="red">${context.price ? money(Number(context.price)) : '—'}</b><span class="small">零售价</span></div></div>` // eslint-disable-line no-undef
+      : ''
+    const messageHtml = (current.messages || []).map((m, index) => {
+      const images = chatImageListOf(m)
+      const key = `msg-${activeConversation}-${index}`
+      registerChatImages(key, images)
+      m[5] = key
+      return `<div class="chat-message ${m[0] === 'me' ? 'mine' : ''}"><span class="chat-miniavatar">${m[0] === 'me' ? '商' : current.initial}</span><div><div class="bubble">${chatMessageHtml(m)}</div><time>${esc(m[2] || '')}</time></div></div>`
+    }).join('')
+    // S2-12：两个会话（平台客服 / 买家咨询）都提供【发送图片】，支持点击/拖拽/粘贴。
+    const composer = `<div class="chat-composer" id="chatComposer" ondragover="jyChatDragOver(event)" ondragleave="jyChatDragLeave(event)" ondrop="jyChatDrop(event)"><textarea id="chatInput" placeholder="输入回复内容…（Ctrl+Enter 发送）"${inputGuard()} onkeydown="if(event.ctrlKey&&event.key==='Enter'){event.preventDefault();sendChat()}" onpaste="handleChatPaste(event)"></textarea><div id="chatAttachment" class="chat-attachment" ${state.chatDrafts.length ? '' : 'hidden'}>${chatDraftHtml()}</div><div class="chat-attachment-controls"><input id="chatImageInput" type="file" accept="image/png,image/jpeg,image/webp" multiple onchange="selectChatImages(this)" hidden${inputGuard()}><button type="button" id="chatImageButton" onclick="document.getElementById('chatImageInput').click()">发送图片</button><span class="chat-attachment-count">${state.chatDrafts.length}/${CHAT_MAX_IMAGES}</span>${action('发送消息', 'sendChat()', true)}</div></div>` // eslint-disable-line no-undef
+    return head('消息中心', '') // eslint-disable-line no-undef
+      + `<div class="chat-shell"><section class="conversation-pane"><div class="conversation-head"><b>会话列表</b><span class="small">${conversations.length + 1} 个会话</span></div>${chatConversationListHtml()}</section><section class="chat-pane"><div class="chat-title"><div><b>${esc(current.name)}</b><p class="small">${service ? '平台客服专属会话' : '商品咨询会话'}</p></div>${service ? '<span class="small">服务时间：09:00–21:00</span>' : ''}</div>${service ? '' : productBar}<div class="chat-history" id="chatHistory"><div class="chat-date">${service ? '平台客服专属沟通记录' : '用户会话记录'}</div>${messageHtml}</div>${composer}</section></div>` // eslint-disable-line no-undef
+  }
+
+  pages[9] = chatPageDoc05 // eslint-disable-line no-undef
+
+  sendChat = async function () { // eslint-disable-line no-undef
+    const input = document.getElementById('chatInput')
+    const text = input ? input.value.trim() : ''
+    const ready = state.chatDrafts.filter((d) => d.url && !d.busy)
+    const busy = state.chatDrafts.some((d) => d.busy)
+    const urls = ready.map((d) => d.url).slice(0, CHAT_MAX_IMAGES)
+    if (!text && !urls.length) {
+      toast('请输入消息内容或添加图片', 'info') // eslint-disable-line no-undef
+      return
+    }
+    if (busy && !urls.length && !text) {
+      toast('图片还在上传，请稍后再发送', 'info') // eslint-disable-line no-undef
+      return
+    }
+    const service = activeConversation === -1 // eslint-disable-line no-undef
+    const conv = service ? null : conversations[activeConversation] // eslint-disable-line no-undef
+    const convId = conv ? conv.id : state.supportConvId
+    if (!convId) { toast('会话尚未就绪，请稍后再试', 'danger'); return } // eslint-disable-line no-undef
+    const isThread = Boolean(conv && conv.chatKind === 'THREAD')
+    const now = new Date().toLocaleTimeString('zh-CN', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit' })
+    try {
+      let message
+      if (isThread) {
+        const payload = await merchantWrite(`/merchant/chats/${convId}/messages`, { body: text, image_url: urls[0] || '', image_urls: urls })
+        const sent = (payload && payload.message) || {}
+        message = ['me', sent.body || text, now, urls[0] || sent.image_url || '', urls.length ? urls : (sent.image_url ? [sent.image_url] : [])]
+        if (conv && payload && payload.thread && payload.thread.context_product) conv.contextProduct = payload.thread.context_product
+      } else {
+        // 平台客服会话：文字 + 图片一起发（后端未支持 image_url 时自动忽略，不阻塞文字）。
+        const payload = await merchantWrite(`/merchant/conversations/${convId}/messages`, { text, image_url: urls[0] || '', image_urls: urls })
+        message = ['me', (payload && payload.message && payload.message.text) || text, now, urls[0] || '', urls]
+      }
+      if (conv) conv.messages.push(message)
+      else supportMessages.push(message) // eslint-disable-line no-undef
+      state.chatDrafts = []
+      if (busy) toast('图片仍在上传，本条消息先发送了文字', 'info') // eslint-disable-line no-undef
+      render() // eslint-disable-line no-undef
+      const history = document.getElementById('chatHistory')
+      if (history) history.scrollTop = history.scrollHeight
+      const next = document.getElementById('chatInput')
+      if (next) next.focus()
+    } catch (error) {
+      toast((error && error.message) || '发送失败', 'danger') // eslint-disable-line no-undef
+    }
+  }
+
+  // 已读/会话详情懒加载后，消息里的图片列表需要重建（render 时已重建）。
+  // ---------- S2-15：统一空态（经营看板除外） ----------
+  window.clearFilters = function () {
+    if (current === 1) { search = ''; category = '全部品类'; shopProductPage = 1 } // eslint-disable-line no-undef
+    if (current === 2) { search = ''; category = '全部品类'; listingPage = 1 } // eslint-disable-line no-undef
+    if (current === 3) { queryOrder = ''; orderFilter = '全部订单'; orderFrom = ''; orderTo = ''; window.ordersPageNo = 1 } // eslint-disable-line no-undef
+    if (current === 5) { merchantWalletType = '全部类型'; merchantWalletPage = 1 } // eslint-disable-line no-undef
+    if (current === 7) { afterFilter = '全部售后' } // eslint-disable-line no-undef
+    if (current === 10) { noticeType = '全部通知' } // eslint-disable-line no-undef
+    render() // eslint-disable-line no-undef
+  }
+
+  function pageIsLoading() {
+    if (current === 2) return Boolean(state.catalogPage.loading) // eslint-disable-line no-undef
+    if (current === 1) return Boolean(state.listingsPage.loading) // eslint-disable-line no-undef
+    if (current === 3) return Boolean(state.ordersPage.loading) // eslint-disable-line no-undef
+    if (current === 5) return Boolean(state.entriesPage.loading) // eslint-disable-line no-undef
+    return false
+  }
+
+  function polishEmptyStates() {
+    // 经营看板保留 0 值展示，不做空态替换。
+    if (current === 0 || pageIsLoading()) return // eslint-disable-line no-undef
+    const app = document.getElementById('app')
+    if (!app) return
+    app.querySelectorAll('.empty-state').forEach((node) => {
+      const raw = String(node.textContent || '').trim()
+      if (!raw) return
+      // 加载中 / 加载失败是独立状态，不落到空态上。
+      if (/加载中|加载失败|正在加载|读取中/.test(raw)) return
+      const filtered = /没有符合条件|暂无符合条件|没有匹配|无匹配|暂无匹配/.test(raw)
+      const text = filtered ? '没有符合条件的数据' : raw.split('\n')[0].replace(/<[^>]*>/g, '').trim()
+      node.classList.add('jy-empty-host')
+      node.innerHTML = emptyState({
+        kind: filtered ? 'filtered' : 'empty',
+        text: text.length > 40 ? `${text.slice(0, 40)}…` : text,
+        action: filtered ? { label: '清除筛选', onclick: 'clearFilters()' } : null,
+      })
+    })
+  }
+
+  // ---------- render 收尾：详情预取 / 品牌同步 / 空态统一 ----------
+  const doc05InnerRender = render // eslint-disable-line no-undef
+  render = function () { // eslint-disable-line no-undef
+    doc05InnerRender()
+    if (current === 4) { // eslint-disable-line no-undef
+      const o = orders[selected] // eslint-disable-line no-undef
+      if (o && !state.orderDetails[o[0]] && !state.orderDetailLoading[o[0]] && !state.orderDetailError[o[0]]) {
+        loadOrderDetail(o[0])
+      }
+    }
+    syncBrandShopName()
+    if (!desktop) syncMobileHeaderIdentity()
+    polishEmptyStates()
+  }
 }
 
 let pendingAvatarFile = null
@@ -2250,6 +3242,8 @@ const ENGINE_SCRIPTS = [
   '/src/folio/base-2.js',
   '/src/folio/base-3.js',
   '/src/folio/base-4.js',
+  // 文档05：手机壳同样用统一弹窗 / 空态 / 全屏图片查看器（含双指缩放、下滑关闭）。
+  '/src/folio/joybuy-ui.js',
 ]
 
 // 桌面版（window.__FOLIO_DESKTOP__ === true，由 boot-desktop.js 打标）：
@@ -2258,6 +3252,8 @@ const DESKTOP_ENGINE_SCRIPTS = [
   '/src/folio/base-1.js',
   '/src/folio/base-2.js',
   '/src/folio/base-3.js',
+  // 文档05：统一弹窗 / 空态 / 全屏图片查看器（在静态稿之后、接线之前注入）。
+  '/src/folio/joybuy-ui.js',
 ]
 
 function injectScript(src) {
@@ -2289,7 +3285,10 @@ export async function bootEngine(entryRoute) {
     // ApiError 抛出中文提示。
     switchToMall: async () => {
       const payload = await merchantWrite('/merchant/switch-to-mall', {})
-      window.location.href = payload.redirect_url || STOREFRONT_URL
+      // C2-07：切回购物端不再有任何「已通过商家账号登录」提示，并**直接落首页 /**。
+      // handoff token 仍在 query 里（购物端首页自己兑换登录态），只把路径改成 '/'，
+      // 不回到来源页、不留在商家端路由。
+      window.location.href = storefrontHomeUrl(payload.redirect_url)
     },
     searchCatalog: (filters) => refreshCatalog(filters),
     searchListings: (filters) => refreshListings(filters),

@@ -7,8 +7,13 @@
 // 1. header topright 接线到静态稿「最终覆盖态」：平台通知 go(10) / 联系客服
 //    support() / 店铺头像+店名 / 切换回商城（.web-storefront-switch → 真实
 //    POST /merchant/switch-to-mall，照抄 merchant-mobile.js 256-275 行实现）；
-//    账号区加轻量下拉（编辑店铺资料 / 退出登录 → POST /merchant/logout → 回商城）；
 //    中文/EN 与手机版同口径：只写 localStorage joybuy.merchant.language。
+//
+// 文档05 S2-17：右上角账号区**只静态展示**「商家头像 + 商家名称」——
+// 去掉 ⌄ 下拉、"商家账号"信息浮层与点击菜单；原下拉三个入口重安置：
+//   · 切换回商城 → 顶栏独立按钮（C2-07 依赖，保留）；
+//   · 编辑店铺资料 → 店铺管理页【店铺信息】栏（S2-18，api.js 注入）；
+//   · 退出登录 → 顶栏独立按钮（与「切换回商城」同一按钮组，不额外加浮层）。
 // 2. 路由同步：go(i) 包装 → history.pushState 真实路径；popstate → 按路径回跳；
 //    /orders/:id 深链由 __JOYPLAY_ACTIONS__.openOrder（api.js 桌面分支）落位；
 //    未知路径 → /dashboard。路径集合沿用 boot.js 33-51 行（旧 Vue 路由书签不断）。
@@ -89,18 +94,16 @@
       `<button onclick="go(10)">♧ 平台通知 ${noticeBadge}</button>` +
       '<button onclick="support()">♧ 联系客服</button>' +
       '<span style="color:#e2e5e9">│</span>' +
-      `<span class="folio-shell-menu"><button type="button" class="folio-shell-trigger" aria-haspopup="true" aria-expanded="false">${profileAvatar('avatar')}<span>账号</span><span style="color:#9aa0ab">⌄</span></button>` +
-      `<span class="folio-shell-panel"><span class="folio-shell-info">寰球优选 · 商家工作空间<br>商家编号 ${esc(immutableShopId || '—')}</span>` +
-      '<button type="button" data-folio-action="edit-profile">编辑店铺资料</button>' +
-      '<button type="button" data-folio-action="logout">退出登录</button></span></span>' +
-      `<span class="topright-shop-name" title="${esc(name)}">${esc(name)}</span>` +
+      // S2-17：静态身份区（无箭头、无下拉、点击无任何动作），与左上角同一数据源。
+      `<span class="topright-identity">${profileAvatar('avatar')}<span class="topright-shop-name" title="${esc(name)}">${esc(name)}</span></span>` +
       shopSelect +
       `<span class="folio-shell-menu"><button type="button" class="folio-shell-trigger" aria-haspopup="true" aria-expanded="false"><span>${langLabel}</span><span style="color:#9aa0ab">⌄</span></button>` +
       '<span class="folio-shell-panel">' +
       `<button type="button" data-folio-action="language" data-language="简体中文"${selectedLanguage === '简体中文' ? chosen : ''}>简体中文</button>` +
       `<button type="button" data-folio-action="language" data-language="English"${selectedLanguage === 'English' ? chosen : ''}>English</button>` +
       '</span></span>' +
-      '<button type="button" class="web-storefront-switch">切换回商城</button>'
+      '<button type="button" class="web-storefront-switch">切换回商城</button>' +
+      '<button type="button" class="folio-logout">退出登录</button>'
   }
 
   function closeMenus() {
@@ -124,18 +127,19 @@
       if (item) {
         const kind = item.dataset.folioAction
         closeMenus()
-        if (kind === 'edit-profile') {
-          editShopProfile()
-        } else if (kind === 'logout') {
-          const actions = window.__JOYPLAY_ACTIONS__
-          if (actions && actions.logout) actions.logout()
-        } else if (kind === 'language') {
+        if (kind === 'language') {
           setLanguage(item.dataset.language)
         }
         return
       }
       if (event.target.closest('.web-storefront-switch')) {
         switchToMall()
+        return
+      }
+      // S2-17：退出登录 = 顶栏独立按钮（POST /merchant/logout → 回商城）。
+      if (event.target.closest('.folio-logout')) {
+        const actions = window.__JOYPLAY_ACTIONS__
+        if (actions && actions.logout) actions.logout()
         return
       }
       closeMenus()
