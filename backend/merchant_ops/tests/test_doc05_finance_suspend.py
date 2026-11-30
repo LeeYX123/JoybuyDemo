@@ -488,7 +488,8 @@ class BuyerLedgerChildOrderNoTests(CommerceTestBase):
         from accounts_staff.services import create_staff_session
 
         buyer_staff = self._make_staff(
-            ("buyers.manage", "buyers.view"), email="buyer-ledger@joybuy.test"
+            ("buyers.manage", "buyers.view", "whitelist.view"),
+            email="buyer-ledger@joybuy.test",
         )
         token, _session = create_staff_session(
             staff=buyer_staff, ip_address="127.0.0.1", user_agent="test", totp_verified=True
