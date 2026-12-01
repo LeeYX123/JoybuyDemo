@@ -20,6 +20,29 @@
 - **爬虫代理现在是关闭状态**。若要跑爬虫：要么先 `python var/clash_crawler_proxy/start_instance.py`（再按需起 `watch_rotate.py`），要么在启动进程的环境里显式 `CRAWL_HTTPS_PROXY=` / `CRAWL_HTTP_PROXY=`（空值）走直连（`load_dotenv` 不会覆盖已存在的空值）。
 - 用户当前意图是**先不用代理**，不要擅自重启它。
 
+## 0e1. 订单时间跨时区口径调查（2026-12-01，只读，**无代码改动**）
+
+> **问题**：买家/商家/管理端看到的「下单时间」各按什么时区记？跨境电商怎么算？
+>
+> **结论链路（已核对代码 + dev 真实订单 `Order.pk=254`）**
+> - **存储**：`USE_TZ=True`、`TIME_ZONE=Europe/London`（`backend/config/settings.py:221-223`），MySQL `datetime(6)` 无时区、存 **UTC 墙上值**（实测 `2026-12-01 08:02:09.587122`，`@@session.time_zone=+00:00`）。
+> - **接口**：中间件读请求头 `X-Client-Timezone`（`backend/common/client_timezone.py`），序列化时 `dj_tz.localtime(value, ZoneInfo(tz)).isoformat()`（`orders/order_views.py:18-35`、`merchant_ops/api_utils.py:50-69`），返回**带 offset 的 ISO**；头缺失/非法回退 `Europe/London`。三端序列化共用这套逻辑，所以**同一个人在三端看到同一墙上时间**。
+> - **前端**：购物端 `slice(0,16).replace('T',' ')`（`pages/account/orders/index.vue:108-111`、`[id].vue:72`）、商家端 `fmtDT()` 切片、管理端 `formatNodeTime()/formatTime()` 切片——**都不 `new Date()`**，完全信任后端转换。
+> - **实测同一母/子单**：`tz=Asia/Shanghai` → `16:02:09.587122+08:00`；`Europe/London` → `08:02:09+00:00`；`America/New_York` → `03:02:09-05:00`；无头 → `08:02:09+00:00`。
+> - **差异**：购物端列表/详情显示**父单** `Order.created_at`，商家/管理端显示**子单** `MerchantOrder.created_at`（实测差约 8ms，不可见）。
+> - **业务判定**：一律 UTC（`timezone.now()`、`ban_after_days` 的 `now - timedelta`），时区只影响展示。
+>
+> **已确认的错位/风险（未修）**
+> 1. **购物端 SSR 首屏用服务器时区**：`pages/account/orders/*` 在 `import.meta.server` 时用 Node 进程时区（本机 `Asia/Shanghai`，容器多为 UTC）打头，列表页没有 hydration 后重取 → 首屏与服务端渲染后的时间可能跳。
+> 2. **CSV 导出与页面不同口径**：商家端订单导出 `views_merchant_orders.py:391`、钱包导出 `views_merchant_wallet.py:440` 用 `timezone.localtime(...)`（London），页面用浏览器时区；管理端订单导出 `views_orders.py:911` 用 `payload["created_at"]`（客户端时区）→ 两份导出可能差 8 小时。
+> 3. **doc04「商家本地时区」未实现**：`Merchant` 无时区字段，所有「今日」（钱包 `views_merchant_wallet.py:379`、看板 `views_merchant_app.py:25/41/91`、增长 `views_growth.py:27`）都是 `Europe/London` 日。
+> 4. **看板按天聚合口径混用**：`views_merchant_app.py:35` 的 `created_at__date` 经 Django 转 London 日期，`:36` 的 `.extra(select={"day": "DATE(created_at)"})` 是裸 UTC 日期；夏令时会跨日错位。
+> 5. **订单号日期前缀用服务器时区**：`common/ids.py:88-92` 生成 `JYO+YYYYMMDD` 用 London，UTC 23:30 下单的买家（+08）页面显示次日，但单号仍是前一天。
+> 6. **演示模块硬编码 +08**：`merchant-web/src/folio/base-3.js:370/114`（OrderLifecycle 演示），不影响真实接口。
+> 7. `orders/commerce_payloads.py:14-17` 的 `_default_iso` 默认不读客户端时区；买家详情已显式传 `iso_fn`，但新调用点漏传会漏出 London 时间。
+>
+> **下一步（待用户决定，不要擅自改）**：统一 CSV 导出走同一 `iso_fn`；购物端 SSR 首屏改为客户端取时区后重取；补 `Merchant.timezone` 或统一声明「平台按 Europe/London 计日」；修看板 UTC/London 混用；订单号前缀与展示日期的口径二选一。
+
 ## 0e0. 三端部署后冒烟测试套件（2026-12-01，✅ 已交付并实测，**未部署/纯测试资产**）
 
 > **任务**：用户要求基于当前代码生成购物端/商家端/管理端冒烟用例，**每次部署后必须跑**，防止再出现 2026-11-30「产线分类全空」事故。
