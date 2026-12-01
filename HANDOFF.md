@@ -2,6 +2,34 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+## 0e3. Crisp 会话开场语改为官方客服英文问候（2026-12-01，✅ 已提交 `6bd642d`，**未部署**）
+
+> **需求（用户原话）**：「这个文案改成：您好，这里是Joybuy官方客服，请问有什么事情可以帮助到您。翻译成英文替换掉」。
+>
+> **最终英文串**（`backend/merchant_ops/crisp_mirror.py` 的 `SESSION_OPENING_MESSAGE`）：
+> `Hello, this is Joybuy official customer service. How can we help you today?`
+> 原值 `"Conversation started"`。这条消息仍是 `from=user`（访客侧）发出；**未改**发送时机、时间戳 −1s、meta/昵称逻辑、其它文案。
+
+**改动点**
+- `crisp_mirror.py`：常量替换；`ensure_session` docstring 里旧的「Conversation started」同步改为「官方客服问候（``SESSION_OPENING_MESSAGE``）」。
+- `tests/test_crisp_mirror.py`：开场语断言改为 `crisp_mirror.SESSION_OPENING_MESSAGE`（不再硬编码字符串，以后再改文案不用改测试），旧串注释同步。
+- `tests/test_crisp_images_unread.py`：仅 docstring 去掉旧串（过滤逻辑本来就比较常量，无需改，跑过确认不破）。
+
+**验证（按验证纪律仅做了针对性验证，全部通过）**
+- 后端：`cd backend && DJANGO_DATABASE_ENGINE=sqlite DJANGO_CACHE_BACKEND=locmem ../.venv/Scripts/python.exe manage.py test merchant_ops.tests.test_crisp_mirror merchant_ops.tests.test_crisp_images_unread` → **Ran 99 tests, OK**（用 sqlite 隔离，避免并行会话抢共享 `test_joybuy`）。
+- `manage.py check` → `System check identified no issues (0 silenced)`；`ruff check` 三个改动文件 → `All checks passed!`。
+- **真实 Crisp 联调（dev `.env` 已配 workspace API token + website id，`is_configured()=true`）**：
+  - `backend/var/crisp_opening_msg_20261201/verify_live.py`：新建测试线程真实镜像一条消息 → `status=sent`；GET `/conversation/{id}/messages` 读回内容逐字等于新常量（报告 `report.json`）。
+  - `probe_order.py`（带 `occurred_at = now−120s`，与真实调用链一致）→ 读回顺序 `[开场语, 正式消息]`，开场语 timestamp = `occurred_at − 1s`，`first_message_is_opening: true`（`probe_order_report.json`）。
+  - 清理：两个测试会话均已 `DELETE /website/{id}/conversation/{session}`，复查 GET 均 404 `conversation_not_found`；本地 `CrispMirrorLog` 测试行已删，**未留垃圾会话**。
+- **未验证**：没有在 Crisp Inbox 网页 UI 里人工截图确认预览（只做 API 读回）；不影响文案本身。**未部署**——按 AGENTS 纪律，部署后端后必须 `npm run smoke` 全绿才算完成，等你确认再部署。
+
+**踩坑（务必记住）**
+1. Crisp `DELETE .../conversation/{session}` 生效但**不是立即**反映：删除后立刻 GET 仍可能 200（本次第一次删除后立即回读 200，十几秒后复查才 404）；清理验证别只看第一次回读，要复查。
+2. 用 `occurred_at=None` 裸测时，本机时钟比 Crisp 服务器快约 1s，开场语时间戳落在"未来"会被 Crisp 归一化，读回顺序变成正式消息在前；**真实调用链一直传 `occurred_at=message.created_at`**（`queue_support_message_mirror`→`mirror_message`），顺序正确，与本改动无关，不必"修"。
+3. `mirror_message` 的 `sender_kind` 只接受 `user` / `merchant` / `platform` / `merchant_visitor`，传 `buyer` 会 `ValueError: unsupported sender_kind`。
+4. 独立 `GIT_INDEX_FILE` 必须先 `git read-tree HEAD` 再 `git add`：全新空 index 直接 add 三个文件后提交会把全仓其它文件当成"删除"（本次差点踩到，已重建 index 后提交）。
+
 ## 0e2. 时间展示统一为平台时区（2026-12-01，用户指令，✅ 已提交 `dbd1aef` + `8220776`，**未部署**）
 
 > **用户口径**：所有时间统一展示成平台时间（`TIME_ZONE=Europe/London`、`USE_TZ=True`），管理端/商家端/购物端一致；管理端一键下单任务也统一。**不再按访问者时区换算**。
