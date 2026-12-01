@@ -1,4 +1,3 @@
-/* eslint-disable no-undef */
 // ---------------------------------------------------------------------------
 // folio/merchant-desktop.js — 商家端桌面版壳（classic script，与 base-1..3.js
 // 共享同一全局词法环境：go/render/current/orders/shopProfile 等均由 base 注入）。
@@ -13,7 +12,7 @@
 // 去掉 ⌄ 下拉、"商家账号"信息浮层与点击菜单；原下拉三个入口重安置：
 //   · 切换回商城 → 顶栏独立按钮（C2-07 依赖，保留）；
 //   · 编辑店铺资料 → 店铺管理页【店铺信息】栏（S2-18，api.js 注入）；
-//   · 退出登录 → 顶栏独立按钮（与「切换回商城」同一按钮组，不额外加浮层）。
+//   · 退出登录 → 按 DC-01（S-01）**彻底移除**：商家端任何位置都不渲染该入口。
 // 2. 路由同步：go(i) 包装 → history.pushState 真实路径；popstate → 按路径回跳；
 //    /orders/:id 深链由 __JOYPLAY_ACTIONS__.openOrder（api.js 桌面分支）落位；
 //    未知路径 → /dashboard。路径集合沿用 boot.js 33-51 行（旧 Vue 路由书签不断）。
@@ -111,8 +110,9 @@
       `<button type="button" data-folio-action="language" data-language="简体中文"${selectedLanguage === '简体中文' ? chosen : ''}>简体中文</button>` +
       `<button type="button" data-folio-action="language" data-language="English"${selectedLanguage === 'English' ? chosen : ''}>English</button>` +
       '</span></span>' +
-      '<button type="button" class="web-storefront-switch">切换回商城</button>' +
-      '<button type="button" class="folio-logout">退出登录</button>'
+      // S-01（DC-01）：商家端彻底不提供【退出登录】——顶栏/账号区/侧栏都不渲染该入口。
+      // 换账号请清站点数据或关闭浏览器后重新进入（会话按 STAFF_SESSION_MAX_AGE_SECONDS 过期）。
+      '<button type="button" class="web-storefront-switch">切换回商城</button>'
   }
 
   function closeMenus() {
@@ -143,12 +143,6 @@
       }
       if (event.target.closest('.web-storefront-switch')) {
         switchToMall()
-        return
-      }
-      // S2-17：退出登录 = 顶栏独立按钮（POST /merchant/logout → 回商城）。
-      if (event.target.closest('.folio-logout')) {
-        const actions = window.__JOYPLAY_ACTIONS__
-        if (actions && actions.logout) actions.logout()
         return
       }
       closeMenus()

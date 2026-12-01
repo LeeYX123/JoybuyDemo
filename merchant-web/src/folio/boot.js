@@ -86,6 +86,26 @@ function showEmptyShop(logout) {
 }
 
 // ---------------------------------------------------------------------------
+// 经典脚本注入（S-09）：聊天实时通道 folio/chat-ws.js 以经典 <script> 挂在
+// window.jyChatSocket 上，必须在 bootEngine（api.js 进入消息中心会读它）之前就位。
+// 加载失败不阻断启动：api.js 没有 jyChatSocket 时自动退回原有 45s 轮询。
+// 手机壳与桌面共用同一份 api.js，因此两端都要注入，否则手机上永远只能轮询。
+// ---------------------------------------------------------------------------
+function injectClassicScript(src) {
+  return new Promise((resolve) => {
+    const script = document.createElement('script')
+    script.src = src
+    script.async = false
+    script.onload = () => resolve(true)
+    script.onerror = () => {
+      console.warn('[folio-mobile] 脚本加载失败（已降级为轮询）: ' + src)
+      resolve(false)
+    }
+    document.body.appendChild(script)
+  })
+}
+
+// ---------------------------------------------------------------------------
 // 主流程
 // ---------------------------------------------------------------------------
 async function main() {
@@ -138,6 +158,7 @@ async function main() {
   const initialShop = shops.some((s) => s.id === remembered) ? remembered : shops[0].id
   setCurrentShop(initialShop)
 
+  await injectClassicScript('/src/folio/chat-ws.js')
   await bootEngine(routeFromPath(entryPath))
   localize()
   delete document.documentElement.dataset.folioBoot

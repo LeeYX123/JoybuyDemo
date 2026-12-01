@@ -282,3 +282,56 @@ html[data-page-loading="1"] #app::before{
 @media (prefers-reduced-motion: reduce){
   .chat-skeleton-bubble{animation:none}
 }
+
+/* ===========================================================================
+   消息中心迭代 07（S-05 / S-06 / S-08 / S-11 / S-12 / S-14 / S-15，2026-12-02）
+   本段在 index.html 的内联样式之后加载，同名选择器按「后写优先」覆盖设计稿尺寸。
+   =========================================================================== */
+
+/* S-15 头像整体放大：会话列表 38 → 44px；气泡 30 → 40px。
+   S-06 / S-11 / S-14：头像统一由 <img> 承载（客服 Logo / 买家默认头像 / 店铺头像），
+   图片按圆形裁切，未上传头像时也不出现「字」底。 */
+.conversation{padding:15px 14px;gap:12px;align-items:center}
+.conversation.chosen{padding-left:11px}
+.conversation .user-avatar{width:44px;height:44px;flex:0 0 44px;border-radius:50%;overflow:hidden;background:#eef1f6;padding:0}
+.conversation .user-avatar img{width:100%;height:100%;object-fit:cover;display:block}
+/* 客服会话：品牌 Logo 是方形标，留 5px 白底内边距才不会顶满圆。 */
+.conversation .user-avatar.support-avatar{background:#fff;border:1px solid #f2e2e4;padding:5px}
+.conversation .user-avatar.support-avatar img{object-fit:contain;border-radius:3px}
+/* S-15 长昵称单行省略（不换行、不挤压预览与角标），title 里有全名。 */
+.conversation-text{min-width:0;flex:1}
+.conversation-text b{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+.conversation-text small{max-width:none}
+
+/* S-06 客服会话标题区：只留标题（+ 品牌 Logo 头像），服务时间已删除。 */
+.chat-title-main{display:flex;align-items:center;gap:12px;min-width:0}
+.chat-title-main>div{min-width:0}
+.chat-title-avatar{width:40px;height:40px;flex:0 0 40px;border-radius:50%;overflow:hidden;background:#fff;border:1px solid #f2e2e4;display:grid;place-items:center;padding:5px}
+.chat-title-avatar img{width:100%;height:100%;object-fit:contain;display:block;border-radius:3px}
+
+/* S-15 气泡头像 40px；S-14 商家头像 / S-11 买家头像都是图片。 */
+.chat-message{gap:12px}
+.chat-miniavatar{width:40px;height:40px;flex:0 0 40px;border-radius:50%;overflow:hidden;background:#eef1f6;padding:0}
+.chat-miniavatar img{width:100%;height:100%;object-fit:cover;display:block}
+
+/* S-12 进入消息中心不再「先 0 条再塞满」：
+   · 历史区固定最小高度（骨架与真实列表同高），数据到达一次替换；
+   · 关闭浏览器原生 scroll anchoring，滚动锚点由 captureChatUi/restoreChatUi 负责。 */
+.chat-history{min-height:320px;overflow-anchor:none}
+.chat-history.chat-history-loading{min-height:320px}
+
+/* S-08 / S-12 气泡图片：固定 190×190 占位（aspect-ratio 1:1），
+   图片加载完成不会把气泡撑高，点击打开全屏查看器（多图可左右切换）。 */
+.chat-bubble-images img{width:190px;height:190px;aspect-ratio:1/1;max-width:none;max-height:none;object-fit:cover;border-radius:6px;cursor:zoom-in;display:block;background:#f1f3f6}
+.chat-bubble-images img:focus-visible{outline:2px solid var(--red,#df2636);outline-offset:2px}
+.chat-image{width:190px;height:190px;aspect-ratio:1/1;max-width:none;max-height:none;object-fit:cover}
+
+/* S-10 输入框已去掉 placeholder：空态保持可点击的书写区域，不再显示提示文案。 */
+.chat-composer textarea{min-height:75px}
+
+@media (max-width:900px){
+  .chat-bubble-images img,.chat-image{width:140px;height:140px}
+  .conversation .user-avatar{width:40px;height:40px;flex:0 0 40px}
+  .chat-miniavatar{width:36px;height:36px;flex:0 0 36px}
+}
+

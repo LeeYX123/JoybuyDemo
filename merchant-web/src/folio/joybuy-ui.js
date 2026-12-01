@@ -1,4 +1,3 @@
-/* eslint-disable no-undef */
 // ---------------------------------------------------------------------------
 // folio/joybuy-ui.js — 商家端统一交互组件（需求 05：S2-13 / S2-14 / S2-15 / X2-02 / X2-03）
 //
@@ -51,7 +50,8 @@
     },
   }
 
-  window.toast = function (text, kind) {
+  // 第三参 durationMs：默认 2800ms，个别提示（如「店铺 ID 已复制」）按需求 2s 消失。
+  window.toast = function (text, kind, durationMs) {
     const message = String(text == null ? '' : text)
     const tone = toneOf(message, kind)
     const host = ToastHost.ensure()
@@ -67,7 +67,7 @@
     setTimeout(() => {
       node.classList.add('is-leaving')
       setTimeout(() => node.remove(), 220)
-    }, 2800)
+    }, Number.isFinite(durationMs) && durationMs > 0 ? durationMs : 2800)
     return node
   }
 

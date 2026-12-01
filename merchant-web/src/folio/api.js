@@ -1,4 +1,4 @@
-/* eslint-disable no-undef, no-irregular-whitespace */
+/* eslint-disable no-irregular-whitespace */
 // ---------------------------------------------------------------------------
 // folio/api.js — 商家端手机版（folio 静态稿直copy 架构）的数据层。
 //
@@ -16,6 +16,9 @@ import {
   setCurrentShop,
   getCurrentShop,
 } from '../lib/api.js'
+// G-01：时间显示统一口径（docs/datetime-format.md §2）。本模块同时把
+// window.formatDateTime / window.formatDate 挂好，供 folio 经典脚本取用。
+import { formatDateTime } from './datetime.js'
 
 // 商城（storefront）地址：单一来源。
 // 优先级：构建期 VITE_STOREFRONT_URL > 按 host 推导 > 兜底产线 www。
@@ -206,16 +209,41 @@ const num = (v) => {
   return Number.isFinite(n) ? n : 0
 }
 
+// G-01（2026-12-02，docs/datetime-format.md §2/§4）：时间只**重排格式**，不做
+// 时区换算——后端 iso() 给的是平台时区（Europe/London）墙上时间。zh/ja/ko →
+// `YYYY-MM-DD HH:mm:ss`，其它语言 → `DD/MM/YYYY HH:mm:ss`；解析不出原样透传。
+// 界面语言取 localStorage['joybuy.merchant.locale']（商家端语言键），缺失退回 <html lang>。
+function uiLocale() {
+  try {
+    return window.localStorage.getItem('joybuy.merchant.locale') || document.documentElement.lang || 'zh-CN'
+  } catch {
+    return 'zh-CN'
+  }
+}
+
 function fmtDT(iso) {
   if (!iso) return ''
   const s = String(iso)
-  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(s)) return s.slice(0, 16)
-  return s.replace('T', ' ').slice(0, 16)
+  // 幂等：已经是本口径产物的字符串直接透传。否则 fmtDT(fmtDT(x)) 会把
+  // `DD/MM/YYYY` 再当 Date 解析一次（JS 按美式 MM/DD 处理），日/月被对调。
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(s) || /^\d{2}\/\d{2}\/\d{4} \d{2}:\d{2}:\d{2}$/.test(s)) return s
+  return formatDateTime(iso, uiLocale())
 }
 
-function fmtHM(iso) {
-  const s = fmtDT(iso)
-  return s ? s.slice(11, 16) : ''
+// 平台时区的「此刻」（Europe/London 墙上时间），交给 fmtDT 统一重排。
+// 只用于本地刚发出的消息（后端回包前占位），不参与跨时区换算。
+function platformNowText() {
+  const wall = new Intl.DateTimeFormat('sv-SE', {
+    timeZone: PLATFORM_TIME_ZONE,
+    hourCycle: 'h23',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  }).format(new Date())
+  return fmtDT(wall)
 }
 
 function todayStr() {
@@ -341,7 +369,7 @@ window.FolioData = {
     try {
       // base 脚本里的全局 conversations 才是「打开会话即清零」的那份数据；
       // 用 try/catch 兜住脚本尚未加载时的 TDZ。
-      if (Array.isArray(conversations)) list = conversations // eslint-disable-line no-undef
+      if (Array.isArray(conversations)) list = conversations
     } catch {
       // 首帧 base 脚本还没执行，退回接口返回值
     }
@@ -367,8 +395,8 @@ window.FolioData = {
     let notices = null
     let readIdx = null
     try {
-      if (Array.isArray(systemNotices)) notices = systemNotices // eslint-disable-line no-undef
-      if (Array.isArray(readNotices)) readIdx = readNotices // eslint-disable-line no-undef
+      if (Array.isArray(systemNotices)) notices = systemNotices
+      if (Array.isArray(readNotices)) readIdx = readNotices
     } catch {
       // 首帧 base 脚本还没执行，退回接口返回值
     }
@@ -619,7 +647,9 @@ function draftWithdrawal(w) {
     // 用原始枚举判断（勿改回中文比较：PAID 文案已改为「转账成功」）。
     frozen: WD_OPEN_STATES.includes(w.state) ? num(w.amount) : 0,
     history: (w.history || []).map(
-      (h) => `${fmtDT(h.at).slice(5, 16)} ${h.action}${h.note ? '，' + h.note : ''}`,
+      // G-01：提现节点时间与其它地方同口径（yyyy-MM-dd HH:mm:ss / dd/MM/yyyy HH:mm:ss），
+      // 不再用 slice(5,16) 截断（截断在英文格式下会切出半个日期）。
+      (h) => `${fmtDT(h.at)} ${h.action}${h.note ? '，' + h.note : ''}`,
     ),
   }
 }
@@ -759,10 +789,10 @@ function syncPagerGlobals() {
 
 // 当前页码回写静态稿的全局变量（历史栈 viewState 依赖它们）。
 function syncPageNumbers() {
-  listingPage = state.catalogPage.page // eslint-disable-line no-undef
-  shopProductPage = state.listingsPage.page // eslint-disable-line no-undef
+  listingPage = state.catalogPage.page
+  shopProductPage = state.listingsPage.page
   window.ordersPageNo = state.ordersPage.page
-  merchantWalletPage = state.entriesPage.page // eslint-disable-line no-undef
+  merchantWalletPage = state.entriesPage.page
 }
 
 function buildProductRow(it, mode) {
@@ -795,7 +825,7 @@ function buildProductRow(it, mode) {
 // 渲染模板只认 products/orders/listed 三个全局数组；这里把它们重建成：
 // [当前页商品] + [当前页订单引用的商品]。上架/订单分页都只换这一层数据。
 function rebuildProducts() {
-  const mode = current === 1 ? 'shop' : 'catalog' // eslint-disable-line no-undef
+  const mode = current === 1 ? 'shop' : 'catalog'
   state.catalogMode = mode
   const page = mode === 'shop' ? state.listingsPage : state.catalogPage
   const built = { products: [], ids: [], byId: new Map() }
@@ -807,8 +837,8 @@ function rebuildProducts() {
   }
   state.catalogCount = built.products.length
   const builtOrders = buildOrders(built)
-  products.splice(0, products.length, ...built.products) // eslint-disable-line no-undef
-  orders.splice(0, orders.length, ...builtOrders) // eslint-disable-line no-undef
+  products.splice(0, products.length, ...built.products)
+  orders.splice(0, orders.length, ...builtOrders)
   // 切换筛选/翻页会重建订单行，orderMeta 全部重置；已缓存的详情要立刻回填，
   // 否则收货人/地址/进度/商品明细会在重新进入详情时一起丢失（P0）。
   for (const orderId of Object.keys(state.orderDetails || {})) {
@@ -816,7 +846,7 @@ function rebuildProducts() {
     if (cached) applyOrderDetail(cached)
   }
   state.productIds = built.ids
-  listed = listedIdx // eslint-disable-line no-undef
+  listed = listedIdx
   syncPagerGlobals()
 }
 
@@ -836,30 +866,30 @@ async function resolveCategoryId(category) {
 
 function revertCatalogGlobals() {
   const page = state.catalogPage
-  search = page.q // eslint-disable-line no-undef
-  category = page.category // eslint-disable-line no-undef
-  listingPage = page.page // eslint-disable-line no-undef
+  search = page.q
+  category = page.category
+  listingPage = page.page
 }
 
 function revertListingsGlobals() {
   const page = state.listingsPage
-  search = page.q // eslint-disable-line no-undef
-  category = page.category // eslint-disable-line no-undef
-  shopProductPage = page.page // eslint-disable-line no-undef
+  search = page.q
+  category = page.category
+  shopProductPage = page.page
 }
 
 function revertOrdersGlobals() {
   const page = state.ordersPage
-  orderFilter = page.status // eslint-disable-line no-undef
-  queryOrder = page.q // eslint-disable-line no-undef
-  orderFrom = page.start // eslint-disable-line no-undef
-  orderTo = page.end // eslint-disable-line no-undef
+  orderFilter = page.status
+  queryOrder = page.q
+  orderFrom = page.start
+  orderTo = page.end
   window.ordersPageNo = page.page
 }
 
 function revertEntriesGlobals() {
-  merchantWalletType = state.entriesPage.kindLabel // eslint-disable-line no-undef
-  merchantWalletPage = state.entriesPage.page // eslint-disable-line no-undef
+  merchantWalletType = state.entriesPage.kindLabel
+  merchantWalletPage = state.entriesPage.page
 }
 
 // ---------------------------------------------------------------------------
@@ -867,7 +897,8 @@ function revertEntriesGlobals() {
 // ---------------------------------------------------------------------------
 async function loadCatalogPage({ page, q, category: catLabel } = {}) {
   const target = state.catalogPage
-  if (target.loading) return
+  // S-22：切页/连续查询用递增序号丢弃旧响应（旧请求回来不覆盖新列表，也不抢渲染）。
+  const seq = (target.seq = (target.seq || 0) + 1)
   const desired = {
     page: Math.max(1, Math.floor(Number(page) || 1)),
     q: String(q == null ? target.q : q).trim(),
@@ -875,17 +906,19 @@ async function loadCatalogPage({ page, q, category: catLabel } = {}) {
   }
   target.loading = true
   syncPagerGlobals()
-  render() // eslint-disable-line no-undef
+  render()
   try {
     const params = new URLSearchParams({ page: String(desired.page), page_size: String(target.size) })
     if (desired.q) params.set('q', desired.q)
     const categoryId = await resolveCategoryId(desired.category)
     if (categoryId) params.set('category', categoryId)
     let payload = await apiRequest(`/merchant/catalog/products?${params}`)
+    if (seq !== target.seq) return
     let pages = Math.max(1, Math.ceil(num(payload.total) / target.size))
     if (desired.page > pages) {
       params.set('page', String(pages))
       payload = await apiRequest(`/merchant/catalog/products?${params}`)
+      if (seq !== target.seq) return
       target.page = pages
     } else {
       target.page = desired.page
@@ -895,20 +928,23 @@ async function loadCatalogPage({ page, q, category: catLabel } = {}) {
     target.q = desired.q
     target.category = desired.category
     target.stale = false
-    search = target.q // eslint-disable-line no-undef
-    category = target.category // eslint-disable-line no-undef
-    listingPage = target.page // eslint-disable-line no-undef
+    search = target.q
+    category = target.category
+    listingPage = target.page
   } catch (error) {
-    toast(error.message || '商品查询失败，请稍后重试') // eslint-disable-line no-undef
+    if (seq !== target.seq) return
+    toast(error.message || '商品查询失败，请稍后重试')
     revertCatalogGlobals()
   } finally {
-    target.loading = false
-    syncPagerGlobals()
-    rebuildProducts()
-    render() // eslint-disable-line no-undef
-    // 后端给 listable_sku_count / sku_total 时这里是 no-op（零额外请求）；
-    // 旧接口没有规格数字段时按当页商品兜底拉一次详情，补上卡片徽标。
-    warmCatalogSpecCounts(target.items)
+    if (seq === target.seq) {
+      target.loading = false
+      syncPagerGlobals()
+      rebuildProducts()
+      render()
+      // 后端给 listable_sku_count / sku_total 时这里是 no-op（零额外请求）；
+      // 旧接口没有规格数字段时按当页商品兜底拉一次详情，补上卡片徽标。
+      warmCatalogSpecCounts(target.items)
+    }
   }
 }
 
@@ -943,7 +979,7 @@ async function warmCatalogSpecCounts(items) {
   }
   if (changed && state.catalogMode === 'catalog') {
     rebuildProducts()
-    render() // eslint-disable-line no-undef
+    render()
   }
 }
 
@@ -962,7 +998,8 @@ function listableSkus(detail) {
 
 async function loadListingsPage({ page, q, category: catLabel } = {}) {
   const target = state.listingsPage
-  if (target.loading) return
+  // S-22：切页/连续查询用递增序号丢弃旧响应（旧请求回来不覆盖新列表，也不抢渲染）。
+  const seq = (target.seq = (target.seq || 0) + 1)
   const desired = {
     page: Math.max(1, Math.floor(Number(page) || 1)),
     q: String(q == null ? target.q : q).trim(),
@@ -970,7 +1007,7 @@ async function loadListingsPage({ page, q, category: catLabel } = {}) {
   }
   target.loading = true
   syncPagerGlobals()
-  render() // eslint-disable-line no-undef
+  render()
   try {
     const params = new URLSearchParams({
       page: String(desired.page),
@@ -984,10 +1021,12 @@ async function loadListingsPage({ page, q, category: catLabel } = {}) {
     const categoryId = await resolveCategoryId(desired.category)
     if (categoryId) params.set('category', categoryId)
     let payload = await apiRequest(`/merchant/listings?${params}`)
+    if (seq !== target.seq) return
     let pages = Math.max(1, Math.ceil(num(payload.total) / target.size))
     if (desired.page > pages) {
       params.set('page', String(pages))
       payload = await apiRequest(`/merchant/listings?${params}`)
+      if (seq !== target.seq) return
       target.page = pages
     } else {
       target.page = desired.page
@@ -997,23 +1036,27 @@ async function loadListingsPage({ page, q, category: catLabel } = {}) {
     target.q = desired.q
     target.category = desired.category
     target.stale = false
-    search = target.q // eslint-disable-line no-undef
-    category = target.category // eslint-disable-line no-undef
-    shopProductPage = target.page // eslint-disable-line no-undef
+    search = target.q
+    category = target.category
+    shopProductPage = target.page
   } catch (error) {
-    toast(error.message || '店铺商品加载失败，请稍后重试') // eslint-disable-line no-undef
+    if (seq !== target.seq) return
+    toast(error.message || '店铺商品加载失败，请稍后重试')
     revertListingsGlobals()
   } finally {
-    target.loading = false
-    syncPagerGlobals()
-    rebuildProducts()
-    render() // eslint-disable-line no-undef
+    if (seq === target.seq) {
+      target.loading = false
+      syncPagerGlobals()
+      rebuildProducts()
+      render()
+    }
   }
 }
 
 async function loadOrdersPage({ page, q, status, start, end } = {}) {
   const target = state.ordersPage
-  if (target.loading) return
+  // S-22：切页/连续查询用递增序号丢弃旧响应（旧请求回来不覆盖新列表，也不抢渲染）。
+  const seq = (target.seq = (target.seq || 0) + 1)
   const desired = {
     page: Math.max(1, Math.floor(Number(page) || 1)),
     q: String(q == null ? target.q : q).trim(),
@@ -1023,7 +1066,7 @@ async function loadOrdersPage({ page, q, status, start, end } = {}) {
   }
   target.loading = true
   syncPagerGlobals()
-  render() // eslint-disable-line no-undef
+  render()
   try {
     const params = new URLSearchParams({ page: String(desired.page), page_size: String(target.size) })
     if (desired.q) params.set('q', desired.q)
@@ -1032,10 +1075,12 @@ async function loadOrdersPage({ page, q, status, start, end } = {}) {
     if (desired.start) params.set('start', desired.start)
     if (desired.end) params.set('end', desired.end)
     let payload = await apiRequest(`/merchant/orders?${params}`)
+    if (seq !== target.seq) return
     let pages = Math.max(1, Math.ceil(num(payload.total) / target.size))
     if (desired.page > pages) {
       params.set('page', String(pages))
       payload = await apiRequest(`/merchant/orders?${params}`)
+      if (seq !== target.seq) return
       target.page = pages
     } else {
       target.page = desired.page
@@ -1048,43 +1093,49 @@ async function loadOrdersPage({ page, q, status, start, end } = {}) {
     target.start = desired.start
     target.end = desired.end
     target.stale = false
-    orderFilter = target.status // eslint-disable-line no-undef
-    queryOrder = target.q // eslint-disable-line no-undef
-    orderFrom = target.start // eslint-disable-line no-undef
-    orderTo = target.end // eslint-disable-line no-undef
+    orderFilter = target.status
+    queryOrder = target.q
+    orderFrom = target.start
+    orderTo = target.end
     window.ordersPageNo = target.page
     // 侧栏/首页的待处理徽标始终用响应里的聚合计数，不是当前页条数。
     window.FolioData.counts.pending = num((target.counts || {}).PENDING)
   } catch (error) {
-    toast(error.message || '订单加载失败，请稍后重试') // eslint-disable-line no-undef
+    if (seq !== target.seq) return
+    toast(error.message || '订单加载失败，请稍后重试')
     revertOrdersGlobals()
   } finally {
-    target.loading = false
-    syncPagerGlobals()
-    rebuildProducts()
-    render() // eslint-disable-line no-undef
+    if (seq === target.seq) {
+      target.loading = false
+      syncPagerGlobals()
+      rebuildProducts()
+      render()
+    }
   }
 }
 
 async function loadEntriesPage({ page, kindLabel } = {}) {
   const target = state.entriesPage
-  if (target.loading) return
+  // S-22：切页/连续查询用递增序号丢弃旧响应（旧请求回来不覆盖新列表，也不抢渲染）。
+  const seq = (target.seq = (target.seq || 0) + 1)
   const desired = {
     page: Math.max(1, Math.floor(Number(page) || 1)),
     kindLabel: kindLabel || target.kindLabel || '全部类型',
   }
   target.loading = true
   syncPagerGlobals()
-  render() // eslint-disable-line no-undef
+  render()
   try {
     const params = new URLSearchParams({ page: String(desired.page), page_size: String(target.size) })
     const kind = WALLET_KIND[desired.kindLabel] || 'ALL'
     if (kind !== 'ALL') params.set('kind', kind)
     let payload = await apiRequest(`/merchant/wallet/entries?${params}`)
+    if (seq !== target.seq) return
     let pages = Math.max(1, Math.ceil(num(payload.total) / target.size))
     if (desired.page > pages) {
       params.set('page', String(pages))
       payload = await apiRequest(`/merchant/wallet/entries?${params}`)
+      if (seq !== target.seq) return
       target.page = pages
     } else {
       target.page = desired.page
@@ -1094,15 +1145,18 @@ async function loadEntriesPage({ page, kindLabel } = {}) {
     target.kindLabel = desired.kindLabel
     target.stale = false
     state.entries = target.items
-    merchantWalletType = target.kindLabel // eslint-disable-line no-undef
-    merchantWalletPage = target.page // eslint-disable-line no-undef
+    merchantWalletType = target.kindLabel
+    merchantWalletPage = target.page
   } catch (error) {
-    toast(error.message || '资金明细加载失败，请稍后重试') // eslint-disable-line no-undef
+    if (seq !== target.seq) return
+    toast(error.message || '资金明细加载失败，请稍后重试')
     revertEntriesGlobals()
   } finally {
-    target.loading = false
-    syncPagerGlobals()
-    render() // eslint-disable-line no-undef
+    if (seq === target.seq) {
+      target.loading = false
+      syncPagerGlobals()
+      render()
+    }
   }
 }
 
@@ -1113,6 +1167,26 @@ async function refreshCatalog({ q = '', category: catLabel = '全部品类' } = 
 
 async function refreshListings({ q = '', category: catLabel = '全部品类' } = {}) {
   return loadListingsPage({ page: 1, q, category: catLabel })
+}
+
+// S-28（2026-12-02）：店铺管理「商品品类」下拉 = 【全部品类】+ 本店在售商品用到的品类
+// 去重集合（某品类全部下架后自动消失）。后端没有品类统计接口，这里一次拉本店在售
+// SPU（page_size 取大值，只读 1 页）在本地去重；失败时保留上一次结果，不清空下拉。
+let listedCategories = []
+
+async function refreshListedCategories() {
+  try {
+    const payload = await apiRequest('/merchant/listings?group=spu&status=ACTIVE&page=1&page_size=200')
+    const seen = []
+    for (const item of payload.items || []) {
+      const label = String(item.merchant_category_label || '').trim()
+      if (label && !seen.includes(label)) seen.push(label)
+    }
+    listedCategories = seen
+  } catch {
+    // 拉不到就沿用旧集合（下拉不至于忽然只剩「全部品类」）。
+  }
+  return listedCategories
 }
 
 // 订单「商品总数量」：所有商品行数量之和（买 3 件就是 3，多商品订单是各行之和）。
@@ -1158,7 +1232,7 @@ function buildOrders(built) {
     const progress = step == null
       ? (o.status === 'PENDING' ? -1 : o.status === 'COMPLETED' ? 7 : num(o.progress))
       : step
-    const ord = [o.id, pIdx, fmtHM(o.created_at), unitPrice, '']
+    const ord = [o.id, pIdx, fmtDT(o.created_at), unitPrice, '']
     // 列表行自带的商品明细（后端给了就直接用，没给由展开动作按需拉详情）。
     const rowItems = Array.isArray(o.items) ? orderItemsOf(o) : []
     ord.orderMeta = {
@@ -1227,7 +1301,7 @@ function buildConversations() {
         image_urls: c.last_message_image_urls || c.last_image_urls,
         image_url: c.last_message_image,
       })
-      supportMsgs = [['them', c.last_message || '', fmtHM(c.last_message_at), images[0] || '', images]]
+      supportMsgs = [['them', c.last_message || '', fmtDT(c.last_message_at), images[0] || '', images]]
       continue
     }
     const images = messageImageUrls({
@@ -1248,7 +1322,7 @@ function buildConversations() {
       contextProduct: c.product || null,
       messages: [
         (c.last_message || images.length)
-          ? ['them', c.last_message || '', fmtHM(c.last_message_at), images[0] || '', images]
+          ? ['them', c.last_message || '', fmtDT(c.last_message_at), images[0] || '', images]
           : ['them', '（暂无消息）', ''],
       ],
     })
@@ -1267,6 +1341,8 @@ function buildConversations() {
       id: t.id,
       chatKind: 'THREAD',
       name: buyer.display_name || '买家',
+      // S-11：买家有真实头像（buyer.avatar）时优先用，没有则回落购物端默认头像。
+      avatar: buyer.avatar || buyer.avatar_url || '',
       region: '',
       order: '',
       color: colors[convs.length % colors.length],
@@ -1274,7 +1350,7 @@ function buildConversations() {
       // 契约：买家会话每行给 merchant_unread；缺失时回落 unread。
       unread: num(t.merchant_unread == null ? t.unread : t.merchant_unread),
       contextProduct: t.context_product || null,
-      messages: [['them', preview, fmtHM(t.last_message_at), images[0] || '', images]],
+      messages: [['them', preview, fmtDT(t.last_message_at), images[0] || '', images]],
     })
   }
   if (!supportMsgs) supportMsgs = [['them', '您好，欢迎来到客服中心。充值、保证金、店铺及订单问题，都可以在这里咨询。', '09:00']]
@@ -1284,7 +1360,7 @@ function buildConversations() {
 // 售后列表：接口数据 → 静态稿全局行（afterRows）+ 处理记录缓存（afterAudit）。
 // 首屏由 populateGlobals 调用；【重新加载】走 reloadAfterSales 再次调用。
 function syncAfterRows() {
-  afterRows = (state.afterSales || []).map((a) => ({ // eslint-disable-line no-undef
+  afterRows = (state.afterSales || []).map((a) => ({
     id: a.id,
     // X2-01：售后列表的「关联订单」只展示**子单号**。后端字段兼容
     // merchant_order_id / merchant_order_no / sub_order_id，缺省才退回父单号。
@@ -1298,12 +1374,12 @@ function syncAfterRows() {
   for (const a of state.afterSales || []) {
     audit[a.id] = {
       // 已加载过的处理记录不因重新加载而丢（详情接口回填的历史）。
-      history: (afterAudit && afterAudit[a.id] && afterAudit[a.id].history) || [], // eslint-disable-line no-undef
+      history: (afterAudit && afterAudit[a.id] && afterAudit[a.id].history) || [],
       proof: (a.proof || []).map((url, j) => ({ name: `凭证${j + 1}`, data: url })),
       result: a.result || '',
     }
   }
-  afterAudit = audit // eslint-disable-line no-undef
+  afterAudit = audit
 }
 
 function buildNotices() {
@@ -1348,25 +1424,25 @@ function populateGlobals() {
   const { notices, readIdx } = buildNotices()
 
   // —— 全局状态对象（base 脚本声明的 let/const 绑定）——
-  balance = num(wallet.balance) // eslint-disable-line no-undef
-  sealed = !(merchant.can_operate ?? true) // eslint-disable-line no-undef
-  enabled = Boolean(deposit.enabled) // eslint-disable-line no-undef
-  immutableShopId = merchant.id || '' // eslint-disable-line no-undef
+  balance = num(wallet.balance)
+  sealed = !(merchant.can_operate ?? true)
+  enabled = Boolean(deposit.enabled)
+  immutableShopId = merchant.id || ''
   // 2026-11-27 全站编号改造：静态稿里不属于本模块作用域的编号展示（base-1 店铺状态
   // 页、base-2 账号弹窗）从 dataset 读数据槽，避免再写死演示用 MER 号。
   document.documentElement.dataset.merchantId = merchant.id || ''
   // 文档04 M06：封店判定要看真实状态（SUSPENDED），不能只看 can_operate——
   // 保证金未缴也是 can_operate=False，提示语不同（见 merchantSuspended）。
   document.documentElement.dataset.merchantStatus = merchant.status || ''
-  shopProfile = { name: merchant.name || '商家店铺', avatar: merchant.avatar || '' } // eslint-disable-line no-undef
-  walletSecurity = wallet.wallet_password_configured ? { remote: true } : null // eslint-disable-line no-undef
-  passwordGuard = { // eslint-disable-line no-undef
+  shopProfile = { name: merchant.name || '商家店铺', avatar: merchant.avatar || '' }
+  walletSecurity = wallet.wallet_password_configured ? { remote: true } : null
+  passwordGuard = {
     failures: 0,
     until: wallet.wallet_password_locked_until ? Date.parse(wallet.wallet_password_locked_until) : 0,
   }
-  resetRequest = null // eslint-disable-line no-undef
-  opsScenario = '接单中' // eslint-disable-line no-undef
-  followerState = { // eslint-disable-line no-undef
+  resetRequest = null
+  opsScenario = '接单中'
+  followerState = {
     total: num(stats.follower_total),
     delta: num(stats.follower_delta),
     day: todayStr(),
@@ -1375,47 +1451,47 @@ function populateGlobals() {
   // products/orders/listed 由当前页数据重建（上架中心第 1 页 + 订单第 1 页）。
   rebuildProducts()
   const realNodeLabels = (((state.ordersPage && state.ordersPage.items) || [])[0] || {}).node_labels
-  milestones.splice(0, milestones.length, ...(Array.isArray(realNodeLabels) && realNodeLabels.length ? realNodeLabels : milestones)) // eslint-disable-line no-undef
+  milestones.splice(0, milestones.length, ...(Array.isArray(realNodeLabels) && realNodeLabels.length ? realNodeLabels : milestones))
 
-  joined = state.activities // eslint-disable-line no-undef
+  joined = state.activities
     .map((a, i) => (a.joined ? i : -1))
     .filter((i) => i >= 0)
-  sent = [] // eslint-disable-line no-undef
-  read = [] // eslint-disable-line no-undef
+  sent = []
+  read = []
 
-  conversations = convs // eslint-disable-line no-undef
-  supportMessages = supportMsgs // eslint-disable-line no-undef
+  conversations = convs
+  supportMessages = supportMsgs
   // 平台客服会话的未读不在 conversations 里（它被置顶单独渲染），单独存一份。
   state.supportUnread = supportUnread
-  activeConversation = -1 // eslint-disable-line no-undef
+  activeConversation = -1
 
-  systemNotices.splice(0, systemNotices.length, ...notices) // eslint-disable-line no-undef
-  readNotices = readIdx // eslint-disable-line no-undef
-  noticeType = '全部通知' // eslint-disable-line no-undef
+  systemNotices.splice(0, systemNotices.length, ...notices)
+  readNotices = readIdx
+  noticeType = '全部通知'
 
-  withdrawals = state.withdrawalsDraft // eslint-disable-line no-undef
-  payoutExamples = [] // eslint-disable-line no-undef
+  withdrawals = state.withdrawalsDraft
+  payoutExamples = []
   // 钱包页「今日新增收益」→ 后端 overview.stats.shipping_profit_today（真实值），
   // 不再用静态稿基于演示发货日期的本地推算。
   // S07（2026-11-29）两段式：今日新增收益 = 当日回款 − 当日回款订单成本，后端 /merchant/wallet
   // 直出 profit_today；overview.stats.shipping_profit_today 为同口径兜底。
-  function merchantProfitToday() { // eslint-disable-line no-undef
+  function merchantProfitToday() {
     const wallet = state.wallet || {}
     if (wallet.profit_today != null) return num(wallet.profit_today)
     return num(((state.overview || {}).stats || {}).shipping_profit_today)
   }
-  todayProfit = () => merchantProfitToday() // eslint-disable-line no-undef
-  merchantWalletType = state.entriesPage.kindLabel // eslint-disable-line no-undef
-  merchantWalletPage = state.entriesPage.page // eslint-disable-line no-undef
-  fundKind = '全部类型' // eslint-disable-line no-undef
-  fundQuery = '' // eslint-disable-line no-undef
-  fundFrom = '' // eslint-disable-line no-undef
-  fundTo = '' // eslint-disable-line no-undef
+  todayProfit = () => merchantProfitToday()
+  merchantWalletType = state.entriesPage.kindLabel
+  merchantWalletPage = state.entriesPage.page
+  fundKind = '全部类型'
+  fundQuery = ''
+  fundFrom = ''
+  fundTo = ''
 
   syncAfterRows()
-  afterFilter = '全部售后' // eslint-disable-line no-undef
+  afterFilter = '全部售后'
 
-  activityItems.splice(0, activityItems.length, ...state.activities.map((a) => { // eslint-disable-line no-undef
+  activityItems.splice(0, activityItems.length, ...state.activities.map((a) => {
     const timeRange = a.kind === 'PERMANENT' || !a.start
       ? '长期有效'
       : `${String(a.start).replace(/-/g, '.')} — ${String(a.end || '').replace(/-/g, '.')}`
@@ -1432,34 +1508,34 @@ function populateGlobals() {
     item.image = typeof a.image === 'string' ? a.image : ''
     return item
   }))
-  activityCategory = '全部' // eslint-disable-line no-undef
+  activityCategory = '全部'
 
   // 检索/筛选类纯 UI 状态归零（列表分页状态已在 fetchAll 里重置为第 1 页）
-  search = state.catalogPage.q // eslint-disable-line no-undef
-  category = state.catalogPage.category // eslint-disable-line no-undef
-  orderFilter = state.ordersPage.status // eslint-disable-line no-undef
-  selected = 0 // eslint-disable-line no-undef
-  queryOrder = state.ordersPage.q // eslint-disable-line no-undef
-  orderFrom = state.ordersPage.start // eslint-disable-line no-undef
-  orderTo = state.ordersPage.end // eslint-disable-line no-undef
-  listingPage = state.catalogPage.page // eslint-disable-line no-undef
-  shopProductPage = state.listingsPage.page // eslint-disable-line no-undef
-  shopProductFilterKey = '' // eslint-disable-line no-undef
-  withdrawTab = '银行卡' // eslint-disable-line no-undef
-  pendingListing = null // eslint-disable-line no-undef
-  pendingWithdrawal = null // eslint-disable-line no-undef
-  avatarDraft = '' // eslint-disable-line no-undef
+  search = state.catalogPage.q
+  category = state.catalogPage.category
+  orderFilter = state.ordersPage.status
+  selected = 0
+  queryOrder = state.ordersPage.q
+  orderFrom = state.ordersPage.start
+  orderTo = state.ordersPage.end
+  listingPage = state.catalogPage.page
+  shopProductPage = state.listingsPage.page
+  shopProductFilterKey = ''
+  withdrawTab = '银行卡'
+  pendingListing = null
+  pendingWithdrawal = null
+  avatarDraft = ''
   syncPageNumbers()
   syncPagerGlobals()
 }
 
 function applyAfterDetail(index, detail) {
-  const r = afterRows[index] // eslint-disable-line no-undef
+  const r = afterRows[index]
   if (!r || !detail) return
   r.state = AFTER_STATE[detail.state] || detail.state
   r.progress = detail.progress || ''
   r.result = detail.result || ''
-  afterAudit[r.id] = { // eslint-disable-line no-undef
+  afterAudit[r.id] = {
     history: (detail.events || []).map((e) => [fmtDT(e.created_at), e.action || '', e.content || '']),
     proof: (detail.proof || []).map((url, j) => ({ name: `凭证${j + 1}`, data: url })),
     result: detail.result || '',
@@ -1502,7 +1578,7 @@ function progressUpdateOf(od) {
 
 function applyOrderDetail(od) {
   if (!od) return
-  const ord = orders.find((x) => x[0] === od.id) // eslint-disable-line no-undef
+  const ord = orders.find((x) => x[0] === od.id)
   const detailItems = orderItemsOf(od)
   // 详情一拉到就记下商品总件数（列表接口没给 total_quantity 时的兜底来源）。
   const totalQty = detailItems.reduce((sum, it) => sum + (num(it.quantity) || 1), 0)
@@ -1655,7 +1731,7 @@ async function loadOrderDetail(orderId, { force = false } = {}) {
     return null
   } finally {
     delete state.orderDetailLoading[orderId]
-    if (current === 4) render() // eslint-disable-line no-undef
+    if (current === 4) render()
   }
 }
 
@@ -1666,9 +1742,9 @@ async function refreshWallet() {
     state.wallet = payload
     // 资金明细列表的页码/总数由 entriesPage 维护，这里只刷新余额与安全状态，
     // 不用 /merchant/wallet 自带的「第 1 页」覆盖当前页数据。
-    balance = num(payload.balance) // eslint-disable-line no-undef
-    walletSecurity = payload.wallet_password_configured ? { remote: true } : null // eslint-disable-line no-undef
-    passwordGuard = { // eslint-disable-line no-undef
+    balance = num(payload.balance)
+    walletSecurity = payload.wallet_password_configured ? { remote: true } : null
+    passwordGuard = {
       failures: 0,
       until: payload.wallet_password_locked_until ? Date.parse(payload.wallet_password_locked_until) : 0,
     }
@@ -1704,8 +1780,8 @@ function priceRangeText(min, max) {
   const lo = min == null || min === '' ? null : num(min)
   const hi = max == null || max === '' ? null : num(max)
   if (lo === null && hi === null) return '—'
-  if (lo !== null && hi !== null && Math.abs(lo - hi) > 0.004) return `${money(lo)} – ${money(hi)}` // eslint-disable-line no-undef
-  return money(lo === null ? hi : lo) // eslint-disable-line no-undef
+  if (lo !== null && hi !== null && Math.abs(lo - hi) > 0.004) return `${money(lo)} – ${money(hi)}`
+  return money(lo === null ? hi : lo)
 }
 
 function specText(spec) {
@@ -1736,9 +1812,9 @@ function skuPriceRangeText(item, prefix) {
   if (!item || typeof item !== 'object') return ''
   const lo = firstPrice(item[`${prefix}_min`])
   const hi = firstPrice(item[`${prefix}_max`])
-  if (lo != null && hi != null) return priceRangeText(lo, hi) // eslint-disable-line no-undef
+  if (lo != null && hi != null) return priceRangeText(lo, hi)
   const single = firstPrice(item[prefix], hi, lo)
-  return single == null ? '' : priceRangeText(single, single) // eslint-disable-line no-undef
+  return single == null ? '' : priceRangeText(single, single)
 }
 
 // 商品卡/详情的价格文案：规格级（skuPrice）优先，缺失回落整品（basePrice），再回落 '—'。
@@ -1756,7 +1832,7 @@ function productNameClip(name) {
 
 function shopThumbHtml(item) {
   // productThumb 读 p[5]（真实图 URL）与 p[4]（无图时的 SVG 类型）。
-  return productThumb([ // eslint-disable-line no-undef
+  return productThumb([
     item.name || '商品', '', 0, 0, artTypeOf(item.name), item.image_url || item.image || '',
   ])
 }
@@ -1781,10 +1857,10 @@ function shopCardHtml(item, index) {
   const status = item.status || 'LISTED'
   const statusLabel = SHOP_ITEM_STATUS_LABEL[status] || '已上架'
   const listedCount = shopListedCount(item, listedShopVariants(item))
-  const buttons = [action('查看详情', `productDetail(${index})`)] // eslint-disable-line no-undef
+  const buttons = [action('查看详情', `productDetail(${index})`)]
   if (status !== 'LISTED') {
     // 未上架 / 部分上架：一次补齐该商品全部在售规格（后端幂等，已上架的会跳过）。
-    buttons.push(action('上架商品', `listProductFromShop('${item.product_id}')`, true)) // eslint-disable-line no-undef
+    buttons.push(action('上架商品', `listProductFromShop('${item.product_id}')`, true))
   }
   // 商家端不提供「下架」：上架后想下架只能联系平台客服（2026-11-29 用户口径）。
   // 卡片显示「在售规格数」（Q3：只给数量，不显示 N/M 分数）。
@@ -1793,13 +1869,16 @@ function shopCardHtml(item, index) {
 
 function shopCatalogueHtml() {
   const items = shopPageItems()
-  const categories = ['全部品类', ...platformCategories] // eslint-disable-line no-undef
+  // S-28：只列本店在售商品用到的品类；集合尚未就绪时用当前页商品兜底。
+  const fallback = items.map((item) => String(item.merchant_category_label || '').trim()).filter(Boolean)
+  const source = listedCategories.length ? listedCategories : fallback
+  const categories = ['全部品类', ...source.filter((name, index) => source.indexOf(name) === index)]
   const select = `<select onchange="category=this.value;shopProductPage=1;render()">${categories
-    .map((name) => `<option${category === name ? ' selected' : ''}>${esc(name)}</option>`) // eslint-disable-line no-undef
+    .map((name) => `<option${category === name ? ' selected' : ''}>${esc(name)}</option>`)
     .join('')}</select>`
-  const toolbar = `<section class="card" style="margin-bottom:22px"><div class="toolbar" style="margin-bottom:0"><label class="small">商品品类</label>${select}<input id="query" placeholder="输入商品名称搜索" value="${esc(search)}"${inputGuard()}><button class="primary" onclick="search=document.getElementById('query').value;shopProductPage=1;render()">查询</button><button onclick="search='';category='全部品类';shopProductPage=1;render()">重置</button></div></section>` // eslint-disable-line no-undef
-  const pager = `<div class="${pagerClass(window.shopPages, shopProductPage)}"><div>${action('上一页', 'shopProductPage--;render()', false, shopProductPage === 1 || window.shopLoading)}${pageWindow(window.shopPages, shopProductPage, (page) => action(String(page), `shopProductPage=${page};render()`, shopProductPage === page, window.shopLoading))}${action('下一页', 'shopProductPage++;render()', false, shopProductPage === window.shopPages || window.shopLoading)}</div></div>` // eslint-disable-line no-undef
-  return head('店铺管理', '管理本店已上架商品，查看商品信息与销售价格。', action('前往选品上架', 'go(2)', true)) // eslint-disable-line no-undef
+  const toolbar = `<section class="card" style="margin-bottom:22px"><div class="toolbar" style="margin-bottom:0"><label class="small">商品品类</label>${select}<input id="query" placeholder="输入商品名称搜索" value="${esc(search)}"${inputGuard()}><button class="primary" onclick="search=document.getElementById('query').value;shopProductPage=1;render()">查询</button><button onclick="search='';category='全部品类';shopProductPage=1;render()">重置</button></div></section>`
+  const pager = `<div class="${pagerClass(window.shopPages, shopProductPage)}"><div>${action('上一页', 'shopProductPage--;render()', false, shopProductPage === 1 || window.shopLoading)}${pageWindow(window.shopPages, shopProductPage, (page) => action(String(page), `shopProductPage=${page};render()`, shopProductPage === page, window.shopLoading))}${action('下一页', 'shopProductPage++;render()', false, shopProductPage === window.shopPages || window.shopLoading)}</div></div>`
+  return head('店铺管理', '管理本店已上架商品，查看商品信息与销售价格。', action('前往选品上架', 'go(2)', true))
     + toolbar
     + `<div class="section-label"><b>本店商品</b><span>共 ${num(window.shopTotal)} 件商品</span></div>`
     + `<div class="products">${items.map(shopCardHtml).join('')}</div>`
@@ -1821,7 +1900,7 @@ function shopVariantTableHtml(variants) {
 
 function moneyOrDash(value) {
   if (value === null || value === undefined || value === '') return '—'
-  return money(num(value)) // eslint-disable-line no-undef
+  return money(num(value))
 }
 
 function openShopProductDetail(index) {
@@ -1831,28 +1910,28 @@ function openShopProductDetail(index) {
   const listedCount = shopListedCount(item, variants)
   const buttons = []
   if (item.status !== 'LISTED') {
-    buttons.push(action('上架全部规格', `listProductFromShop('${item.product_id}')`, true)) // eslint-disable-line no-undef
+    buttons.push(action('上架全部规格', `listProductFromShop('${item.product_id}')`, true))
   }
   // 商家端没有「下架该商品」：下架需联系平台客服（2026-11-29 用户口径）。
   // 注意：base-3 的 modal 会跑 compactCopy()，它会把 <div class="rule"> 整块按白名单
   // 过滤掉（规格表会被吃掉）。规格区因此用 <p class="small"> + .tablewrap，不用 .rule。
   const body = `<div class="product-detail-art">${shopThumbHtml(item)}</div><h3>${esc(item.name || '平台商品')}</h3><div class="info"><div><label>商品ID</label>${esc(item.product_id)}</div><div><label>商品品类</label>${esc(item.merchant_category_label || '—')}</div><div><label>零售价</label><b class="red">${priceTextWithSku(item, 'sku_price', 'price')}</b></div><div><label>在售规格</label>${listedCount}</div></div><p class="small" style="margin-top:14px"><b>本店规格（${variants.length} 个）</b></p>${shopVariantTableHtml(variants)}<p class="small" style="margin-top:10px">上架时该商品全部在售规格一起上架。</p><p class="small" style="margin-top:6px">如需下架商品，请联系平台客服。</p>`
-  modal(esc(`商品详情 · ${item.name || ''}`), body, buttons.join('')) // eslint-disable-line no-undef
+  modal(esc(`商品详情 · ${item.name || ''}`), body, buttons.join(''))
 }
 
 async function refreshShopListings() {
   // 写操作后只重拉「店铺管理」当前页（保持页码与筛选），其它模块不重绘。
   state.listingsPage.stale = true
   state.catalogPage.stale = true
-  if (current === 1) { // eslint-disable-line no-undef
+  if (current === 1) {
     await loadListingsPage({
       page: state.listingsPage.page,
-      q: search, // eslint-disable-line no-undef
-      category, // eslint-disable-line no-undef
+      q: search,
+      category,
     })
-    render() // eslint-disable-line no-undef
+    render()
   } else {
-    render() // eslint-disable-line no-undef
+    render()
   }
 }
 
@@ -1861,21 +1940,21 @@ async function refreshShopListings() {
 // ---------------------------------------------------------------------------
 function overrideActions() {
   // 1) 演示持久化与模拟器全部停用（渲染函数不动）。
-  save = () => {} // eslint-disable-line no-undef
-  persistV2 = () => {} // eslint-disable-line no-undef
-  syncReferralReceipts = () => {} // eslint-disable-line no-undef
-  recordMerchantOnline = () => {} // eslint-disable-line no-undef
-  auditShipping = () => {} // eslint-disable-line no-undef
-  runMerchantAutoProgress = () => false // eslint-disable-line no-undef
-  merchantAutoProgressTimer = () => {} // eslint-disable-line no-undef
-  syncConfirmedOrders = () => {} // eslint-disable-line no-undef
-  scheduleFollowerMidnight = () => {} // eslint-disable-line no-undef
-  normalizeFollowers = () => followerState // eslint-disable-line no-undef
-  payoutExamples = [] // eslint-disable-line no-undef
+  save = () => {}
+  persistV2 = () => {}
+  syncReferralReceipts = () => {}
+  recordMerchantOnline = () => {}
+  auditShipping = () => {}
+  runMerchantAutoProgress = () => false
+  merchantAutoProgressTimer = () => {}
+  syncConfirmedOrders = () => {}
+  scheduleFollowerMidnight = () => {}
+  normalizeFollowers = () => followerState
+  payoutExamples = []
 
   // 2) 资金明细 / 提现记录 → 真实数据
   // 资金明细 → 当前服务端页（含 WITHDRAWAL 的占款/退回流水，它本身就是资金变动）。
-  allFundRows = () => state.entries.map((e) => { // eslint-disable-line no-undef
+  allFundRows = () => state.entries.map((e) => {
     const withdrawal = e.kind === 'WITHDRAWAL' && e.withdrawal_id
       ? state.withdrawalsDraft.find((w) => w.id === e.withdrawal_id)
       : null
@@ -1903,7 +1982,7 @@ function overrideActions() {
       payout: withdrawal ? withdrawal.id : null,
     }
   })
-  opsPayouts = () => state.withdrawalsDraft // eslint-disable-line no-undef
+  opsPayouts = () => state.withdrawalsDraft
 
   // 3) 发货 → POST /merchant/orders/{id}/ship
   //    文档05 S2-01/S2-02：校验顺序 ①状态不可发货 ②已封店 ③余额不足；
@@ -1916,25 +1995,25 @@ function overrideActions() {
     if (orderId) state.shipErrors[orderId] = text
     const inline = document.getElementById('shipError')
     if (inline) inline.textContent = text
-    toast(text, /成功/.test(text) ? 'success' : 'danger') // eslint-disable-line no-undef
+    toast(text, /成功/.test(text) ? 'success' : 'danger')
   }
-  ship = async function (i) { // eslint-disable-line no-undef
-    const o = orders[i] // eslint-disable-line no-undef
+  ship = async function (i) {
+    const o = orders[i]
     if (!o || !o.orderMeta) return
-    if (o.orderMeta.progress >= 0) { toast('该订单已发货，请勿重复提交', 'info'); return } // eslint-disable-line no-undef
+    if (o.orderMeta.progress >= 0) { toast('该订单已发货，请勿重复提交', 'info'); return }
     // ② 封店优先于余额（后端同样校验；这里先给文案，避免无谓请求）。
-    if (merchantSuspended()) { // eslint-disable-line no-undef
-      closeModal() // eslint-disable-line no-undef
+    if (merchantSuspended()) {
+      closeModal()
       showShipError('您当前店铺状态是已封店，无法发货，如需发货请联系客服。', o[0])
       return
     }
-    const onList = current === 3 // eslint-disable-line no-undef
+    const onList = current === 3
     try {
       const payload = await merchantWrite(`/merchant/orders/${o[0]}/ship`, {})
       applyOrderDetail(payload.order)
-      closeModal() // eslint-disable-line no-undef
+      closeModal()
       delete state.shipErrors[o[0]]
-      toast('发货成功，订单进入待出库阶段', 'success') // eslint-disable-line no-undef
+      toast('发货成功，订单进入待出库阶段', 'success')
       // 成功即刷新：列表状态 → 已发货；资金明细出现 −成本 一条。
       state.ordersPage.stale = true
       state.entriesPage.stale = true
@@ -1942,30 +2021,30 @@ function overrideActions() {
       if (onList) {
         await loadOrdersPage({
           page: state.ordersPage.page,
-          q: queryOrder, // eslint-disable-line no-undef
-          status: orderFilter, // eslint-disable-line no-undef
-          start: orderFrom, // eslint-disable-line no-undef
-          end: orderTo, // eslint-disable-line no-undef
+          q: queryOrder,
+          status: orderFilter,
+          start: orderFrom,
+          end: orderTo,
         })
       } else {
-        if (current === 4) await loadOrderDetail(o[0], { force: true }) // eslint-disable-line no-undef
-        else render() // eslint-disable-line no-undef
+        if (current === 4) await loadOrderDetail(o[0], { force: true })
+        else render()
       }
       await refreshWallet()
     } catch (error) {
       // 业务码：余额不足 / 已封店 / 已发货 —— 后端 message 原样提示。
       showShipError(error && error.message, o[0])
-      if (current === 4) render() // eslint-disable-line no-undef
+      if (current === 4) render()
     }
   }
 
   // 4) 上架 → POST /merchant/listings（确认弹层沿用原码结构）
-  const prevListProduct = listProduct // eslint-disable-line no-undef
-  listProduct = function (i) { // eslint-disable-line no-undef
+  const prevListProduct = listProduct
+  listProduct = function (i) {
     // 文档04 M06：封店只拦新增上架（含商品池 publish），提示语按文档统一。
-    if (merchantSuspended()) { toast('店铺已封店，请联系平台'); return } // eslint-disable-line no-undef
-    if (listed.includes(i)) { toast('该商品已上架'); return } // eslint-disable-line no-undef
-    if (!products[i]) return // eslint-disable-line no-undef
+    if (merchantSuspended()) { toast('店铺已封店，请联系平台'); return }
+    if (listed.includes(i)) { toast('该商品已上架'); return }
+    if (!products[i]) return
     prevListProduct(i)
   }
   // 上架结果提示（多规格一致化 R1.4）：后端整批处理，返回 listed（真正上架的数量）
@@ -1974,52 +2053,52 @@ function overrideActions() {
     const listedCount = num(payload && payload.listed)
     const skipped = Array.isArray(payload && payload.skipped) ? payload.skipped : []
     const removed = skipped.filter((row) => row && row.reason === 'REMOVED_BY_PLATFORM').length
-    if (removed) toast(`已上架 ${listedCount} 个规格，跳过 ${removed} 个平台已下架规格`) // eslint-disable-line no-undef
-    else if (listedCount) toast(`已上架 ${listedCount} 个规格`) // eslint-disable-line no-undef
-    else toast('该商品已在您的店铺在售') // eslint-disable-line no-undef
+    if (removed) toast(`已上架 ${listedCount} 个规格，跳过 ${removed} 个平台已下架规格`)
+    else if (listedCount) toast(`已上架 ${listedCount} 个规格`)
+    else toast('该商品已在您的店铺在售')
   }
-  confirmListing = async function (i) { // eslint-disable-line no-undef
-    if (merchantSuspended()) { closeModal(); toast('店铺已封店，请联系平台'); return } // eslint-disable-line no-undef
-    if (pendingListing !== i) return // eslint-disable-line no-undef
-    pendingListing = null // eslint-disable-line no-undef
+  confirmListing = async function (i) {
+    if (merchantSuspended()) { closeModal(); toast('店铺已封店，请联系平台'); return }
+    if (pendingListing !== i) return
+    pendingListing = null
     const productId = state.productIds[i]
-    if (!productId) { toast('商品数据缺失，无法上架'); return } // eslint-disable-line no-undef
+    if (!productId) { toast('商品数据缺失，无法上架'); return }
     try {
       const payload = await merchantWrite('/merchant/listings', { product_id: productId })
-      closeModal() // eslint-disable-line no-undef
+      closeModal()
       listingResultToast(payload)
       // 写操作只刷新受影响的那一页：保持当前页码与筛选，重拉后 listed 标记随之下发。
       state.listingsPage.stale = true
       state.catalogPage.stale = true
-      if (current === 2) { // eslint-disable-line no-undef
+      if (current === 2) {
         await loadCatalogPage({
           page: state.catalogPage.page,
-          q: search, // eslint-disable-line no-undef
-          category, // eslint-disable-line no-undef
+          q: search,
+          category,
         })
-      } else if (current === 1) { // eslint-disable-line no-undef
+      } else if (current === 1) {
         await loadListingsPage({
           page: state.listingsPage.page,
-          q: search, // eslint-disable-line no-undef
-          category, // eslint-disable-line no-undef
+          q: search,
+          category,
         })
       } else {
-        render() // eslint-disable-line no-undef
+        render()
       }
     } catch (error) {
-      closeModal() // eslint-disable-line no-undef
-      toast(error.message || '上架失败') // eslint-disable-line no-undef
+      closeModal()
+      toast(error.message || '上架失败')
     }
   }
 
   // 4b) 店铺管理（商家商品管理）→ 每个商品（SPU）一行，规格在详情里看/选
   //     （2026-11-29 用户口径：与购物端店铺页同一套商品、规格在详情里选）。
-  const baseCatalogue = catalogue // eslint-disable-line no-undef
-  catalogue = function (own) { // eslint-disable-line no-undef
+  const baseCatalogue = catalogue
+  catalogue = function (own) {
     return own ? shopCatalogueHtml() : baseCatalogue(false)
   }
-  const baseProductDetail = productDetail // eslint-disable-line no-undef
-  productDetail = function (i) { // eslint-disable-line no-undef
+  const baseProductDetail = productDetail
+  productDetail = function (i) {
     if (state.catalogMode === 'shop') {
       openShopProductDetail(i)
       return
@@ -2039,12 +2118,12 @@ function overrideActions() {
     const p = products[index]
     if (!p) return
     const specCount = p[6]
-    const isListed = listed.includes(index) // eslint-disable-line no-undef
+    const isListed = listed.includes(index)
     const info = `<div class="info"><div><label>商品ID</label>${esc(productId || '—')}</div><div><label>商品品类</label>${esc(p[1])}</div><div><label>成本价</label><b>${p[8] || money(p[3])}</b></div><div><label>零售价</label><b class="red">${p[9] || money(p[2])}</b></div></div>`
     const specBlock = `<p class="small" style="margin-top:14px"><b id="catalogSpecTitle">商品规格${specCount != null ? `（${specCount} 个）` : ''}</b></p><div id="catalogSpecTable"><p class="small">规格加载中…</p></div>`
-    const body = `<div class="product-detail-art">${productThumb(p)}</div><h3>${esc(p[0])}</h3>${info}${specBlock}<p class="small" style="margin-top:10px">上架时该商品全部在售规格一起上架。</p><p class="small" style="margin-top:6px">如需下架商品，请联系平台客服。</p>` // eslint-disable-line no-undef
-    const buttons = isListed ? '' : action('上架至我的店铺', `listProduct(${index})`, true) // eslint-disable-line no-undef
-    modal('商品详情', body, buttons) // eslint-disable-line no-undef
+    const body = `<div class="product-detail-art">${productThumb(p)}</div><h3>${esc(p[0])}</h3>${info}${specBlock}<p class="small" style="margin-top:10px">上架时该商品全部在售规格一起上架。</p><p class="small" style="margin-top:6px">如需下架商品，请联系平台客服。</p>`
+    const buttons = isListed ? '' : action('上架至我的店铺', `listProduct(${index})`, true)
+    modal('商品详情', body, buttons)
     state.detailFor = productId || ''
     if (!productId) {
       const table = document.getElementById('catalogSpecTable')
@@ -2069,7 +2148,7 @@ function overrideActions() {
       if (title && count != null) title.textContent = `商品规格（${count} 个）`
       if (specCount == null) {
         rebuildProducts()
-        render() // eslint-disable-line no-undef
+        render()
       }
     }).catch(() => {
       if (state.detailFor !== productId) return
@@ -2100,25 +2179,25 @@ function overrideActions() {
   // 上架：确认后一次上架该商品全部在售规格（后端按 SKU 幂等，已上架的跳过）。
   window.listProductFromShop = function (productId) {
     // 商品池整品/全部规格上架（批量上架）：封店时同样拒绝，提示语按文档。
-    if (merchantSuspended()) { toast('店铺已封店，请联系平台'); return } // eslint-disable-line no-undef
+    if (merchantSuspended()) { toast('店铺已封店，请联系平台'); return }
     const item = shopItemByProductId(productId)
-    if (!item) { toast('商品数据缺失，无法上架'); return } // eslint-disable-line no-undef
-    modal( // eslint-disable-line no-undef
+    if (!item) { toast('商品数据缺失，无法上架'); return }
+    modal(
       esc(`确认上架 · ${item.name || ''}`),
       `<div class="review-product"><div class="review-product-art">${shopThumbHtml(item)}</div><div><h3>${esc(item.name || '')}</h3><p class="small">${esc(item.merchant_category_label || '')}　·　共 ${num(item.total_sku_count)} 个规格</p></div></div><div class="info"><div><label>零售价</label><b class="red">${priceTextWithSku(item, 'sku_price', 'price')}</b></div><div><label>上架规格</label>${num(item.total_sku_count)} 个（全部在售规格）</div></div><p class="small" style="margin-top:14px">确认将该商品的全部在售规格上架至您的店铺？平台已下架的规格不会被上架。</p>`,
-      action('确认上架', `confirmShopListing('${item.product_id}')`, true), // eslint-disable-line no-undef
+      action('确认上架', `confirmShopListing('${item.product_id}')`, true),
     )
   }
   window.confirmShopListing = async function (productId) {
-    if (merchantSuspended()) { closeModal(); toast('店铺已封店，请联系平台'); return } // eslint-disable-line no-undef
+    if (merchantSuspended()) { closeModal(); toast('店铺已封店，请联系平台'); return }
     try {
       const payload = await merchantWrite('/merchant/listings', { product_id: productId })
-      closeModal() // eslint-disable-line no-undef
+      closeModal()
       listingResultToast(payload)
       await refreshShopListings()
     } catch (error) {
-      closeModal() // eslint-disable-line no-undef
-      toast(error.message || '上架失败') // eslint-disable-line no-undef
+      closeModal()
+      toast(error.message || '上架失败')
     }
   }
 
@@ -2130,64 +2209,64 @@ function overrideActions() {
   // 0mf-d：若本次设置是由「申请提现」在未设密码时引导出来的（__wpinThenWithdraw
   // 意图标记），设置成功后自动接回申请提现弹层；轻量重拉 wallet 保证 balance /
   // wallet_password_configured 最新。意图在 closeModal 里兜底清除（取消即作废）。
-  saveWalletPassword = async function () { // eslint-disable-line no-undef
-    if (passwordBusy) return // eslint-disable-line no-undef
+  saveWalletPassword = async function () {
+    if (passwordBusy) return
     const pass = document.getElementById('newWpin').value
     const confirm = document.getElementById('confirmWpin').value
     const error = document.getElementById('passwordError')
     if (!/^\d{6}$/.test(pass)) { error.textContent = '钱包密码必须为6位数字'; return }
     if (pass !== confirm) { error.textContent = '两次输入的密码不一致'; return }
-    passwordBusy = true // eslint-disable-line no-undef
+    passwordBusy = true
     const button = document.getElementById('passwordSaveButton')
     button.disabled = true
     try {
       const body = { new_password: pass, confirm_password: confirm }
-      if (walletSecurity) body.old_password = document.getElementById('oldWpin').value // eslint-disable-line no-undef
+      if (walletSecurity) body.old_password = document.getElementById('oldWpin').value
       await merchantWrite('/merchant/wallet/password', body)
-      walletSecurity = { remote: true } // eslint-disable-line no-undef
-      const thenWithdraw = window.__wpinThenWithdraw === true // eslint-disable-line no-undef
-      window.__wpinThenWithdraw = false // eslint-disable-line no-undef
-      closeModal() // eslint-disable-line no-undef
-      render() // eslint-disable-line no-undef
-      toast('钱包密码已设置') // eslint-disable-line no-undef
+      walletSecurity = { remote: true }
+      const thenWithdraw = window.__wpinThenWithdraw === true
+      window.__wpinThenWithdraw = false
+      closeModal()
+      render()
+      toast('钱包密码已设置')
       if (thenWithdraw) {
         await refreshWallet()
-        withdrawModal() // eslint-disable-line no-undef
+        withdrawModal()
       }
     } catch (err) {
       error.textContent = err.message || '密码保存失败，请重试'
     } finally {
-      passwordBusy = false // eslint-disable-line no-undef
+      passwordBusy = false
       button.disabled = false
     }
   }
 
   // 6) 提现验证弹层（去掉示例手续费/示例报价卡）+ 提交 → POST withdrawals
-  verifyWithdrawalModal = function () { // eslint-disable-line no-undef
-    const w = pendingWithdrawal // eslint-disable-line no-undef
+  verifyWithdrawalModal = function () {
+    const w = pendingWithdrawal
     if (!w) return
-    modal( // eslint-disable-line no-undef
+    modal(
       '验证钱包密码',
-      `<p class="small">本次申请提现</p><h2 class="red" style="margin:15px 0">${money(w.amount)}</h2>` + // eslint-disable-line no-undef
-      `<p class="small">收款方式：${w.method}　${esc(maskAccount(w))}</p>` + // eslint-disable-line no-undef
+      `<p class="small">本次申请提现</p><h2 class="red" style="margin:15px 0">${money(w.amount)}</h2>` +
+      `<p class="small">收款方式：${w.method}　${esc(maskAccount(w))}</p>` +
       (w.coin ? `<p class="small">币种：${esc(w.coin)}　链类型：${esc(w.network)}</p>` : '') +
       // 0mf-d：钱包密码输入防浏览器自动填充/保存（同 base-3 setWalletPassword 组合）。
       `<form id="withdrawPasswordForm" onsubmit="event.preventDefault();confirmWithdrawal()"><label class="field-label" for="withdrawWpin">钱包密码</label><input id="withdrawWpin" data-wpin="1" type="text" minlength="6" maxlength="6" inputmode="numeric" pattern="[0-9]{6}" placeholder="请输入钱包密码" required${inputGuard('new-password')} style="width:100%;-webkit-text-security:disc"><p id="withdrawPasswordError" class="small red" role="alert"></p></form>`,
       '<button class="primary" id="withdrawConfirmButton" type="submit" form="withdrawPasswordForm">确认提现</button>',
     )
-    wpinGuard() // eslint-disable-line no-undef
+    wpinGuard()
   }
-  confirmWithdrawal = async function () { // eslint-disable-line no-undef
-    if (passwordBusy || !pendingWithdrawal) return // eslint-disable-line no-undef
+  confirmWithdrawal = async function () {
+    if (passwordBusy || !pendingWithdrawal) return
     const error = document.getElementById('withdrawPasswordError')
     const pass = document.getElementById('withdrawWpin').value
     const button = document.getElementById('withdrawConfirmButton')
     if (!/^\d{6}$/.test(pass)) { error.textContent = '钱包密码必须为6位数字'; return }
-    passwordBusy = true // eslint-disable-line no-undef
+    passwordBusy = true
     button.disabled = true
     try {
-      const w = pendingWithdrawal // eslint-disable-line no-undef
-      if (num(w.amount) > num(balance)) { error.textContent = '可用余额已变更，请重新申请'; return } // eslint-disable-line no-undef
+      const w = pendingWithdrawal
+      if (num(w.amount) > num(balance)) { error.textContent = '可用余额已变更，请重新申请'; return }
       const body = { method: w.bank ? 'BANK' : 'CHAIN', amount: w.amount, wallet_password: pass }
       if (w.bank) {
         body.bank = { name: w.bank.name, account: w.account, holder: w.bank.holder, branch: w.bank.branch, code: w.bank.code }
@@ -2196,105 +2275,105 @@ function overrideActions() {
       }
       const payload = await merchantWrite('/merchant/wallet/withdrawals', body)
       state.withdrawalsDraft.unshift(draftWithdrawal(payload.withdrawal))
-      withdrawals = state.withdrawalsDraft // eslint-disable-line no-undef
-      pendingWithdrawal = null // eslint-disable-line no-undef
-      closeModal() // eslint-disable-line no-undef
+      withdrawals = state.withdrawalsDraft
+      pendingWithdrawal = null
+      closeModal()
       await refreshWallet()
       // 新提现会在钱包流水里生成一条 WITHDRAWAL 占款记录：原地刷新当前页。
-      if (current === 5) { // eslint-disable-line no-undef
-        await loadEntriesPage({ page: state.entriesPage.page, kindLabel: merchantWalletType }) // eslint-disable-line no-undef
+      if (current === 5) {
+        await loadEntriesPage({ page: state.entriesPage.page, kindLabel: merchantWalletType })
       } else {
         state.entriesPage.stale = true
-        render() // eslint-disable-line no-undef
+        render()
       }
-      modal( // eslint-disable-line no-undef
+      modal(
         '提现申请成功',
-        `<div class="success-icon">✓</div><p style="text-align:center">${money(w.amount)} 的提现申请已提交</p>` + // eslint-disable-line no-undef
+        `<div class="success-icon">✓</div><p style="text-align:center">${money(w.amount)} 的提现申请已提交</p>` +
         '<div class="rule">钱包密码验证通过。申请状态：待审核。您可以在提现申请记录中查看处理进度。</div>',
       )
     } catch (err) {
       error.textContent = err.message || '验证失败，请重试'
     } finally {
-      passwordBusy = false // eslint-disable-line no-undef
+      passwordBusy = false
       button.disabled = false
     }
   }
 
   // 7) 钱包密码找回：无对应后端流程，改为联系客服引导（原演示提交流程删除）。
-  requestWalletReset = function () { // eslint-disable-line no-undef
-    modal( // eslint-disable-line no-undef
+  requestWalletReset = function () {
+    modal(
       '找回钱包密码',
-      `<div class="info"><div><label>店铺名称</label>${esc(shopProfile.name)}</div><div><label>店铺 ID</label>${esc(immutableShopId)}</div></div>` + // eslint-disable-line no-undef
+      `<div class="info"><div><label>店铺名称</label>${esc(shopProfile.name)}</div><div><label>店铺 ID</label>${esc(immutableShopId)}</div></div>` +
       '<div class="rule">钱包密码找回需联系平台客服，核实店铺资料后由客服重置。</div>',
-      action('联系客服', 'support()', true), // eslint-disable-line no-undef
+      action('联系客服', 'support()', true),
     )
   }
-  submitResetRequest = () => {} // eslint-disable-line no-undef
-  completeWalletReset = () => {} // eslint-disable-line no-undef
+  submitResetRequest = () => {}
+  completeWalletReset = () => {}
 
   // 8) 消息发送
   //    - 买家↔商家会话（chatKind=THREAD）→ POST /merchant/chats/{id}/messages，
   //      需求 2：body + image_url 一起发（文字与图片至少一个）；
   //    - 平台客服/旧买家咨询（SupportConversation）→ POST /merchant/conversations/{id}/messages，纯文字。
-  sendChat = async function () { // eslint-disable-line no-undef
+  sendChat = async function () {
     const el = document.getElementById('chatInput')
     const v = el.value.trim()
     let image = ''
     try {
-      if (chatImageUploading) { toast('图片还在上传，请稍后再发送'); return } // eslint-disable-line no-undef
-      if (chatImageDraft && chatImageDraft.conversation === activeConversation) image = chatImageDraft.url // eslint-disable-line no-undef
+      if (chatImageUploading) { toast('图片还在上传，请稍后再发送'); return }
+      if (chatImageDraft && chatImageDraft.conversation === activeConversation) image = chatImageDraft.url
     } catch { /* base 脚本尚未加载（理论上不会走到） */ }
-    if (!v && !image) { toast('请输入消息内容或添加图片'); return } // eslint-disable-line no-undef
-    const conv = activeConversation === -1 ? null : conversations[activeConversation] // eslint-disable-line no-undef
+    if (!v && !image) { toast('请输入消息内容或添加图片'); return }
+    const conv = activeConversation === -1 ? null : conversations[activeConversation]
     const convId = conv ? conv.id : state.supportConvId
-    if (!convId) { toast('会话尚未就绪，请稍后再试'); return } // eslint-disable-line no-undef
+    if (!convId) { toast('会话尚未就绪，请稍后再试'); return }
     const isThread = Boolean(conv && conv.chatKind === 'THREAD')
     try {
       let msg
       if (isThread) {
         const payload = await merchantWrite(`/merchant/chats/${convId}/messages`, { body: v, image_url: image })
         const sent = payload.message || {}
-        msg = ['me', sent.body || '', fmtHM(sent.created_at), sent.image_url || '']
-        chatImageDraft = null // eslint-disable-line no-undef
-        chatImageUploading = false // eslint-disable-line no-undef
+        msg = ['me', sent.body || '', fmtDT(sent.created_at), sent.image_url || '']
+        chatImageDraft = null
+        chatImageUploading = false
         if (conv && payload.thread && payload.thread.context_product) conv.contextProduct = payload.thread.context_product
       } else {
         const payload = await merchantWrite(`/merchant/conversations/${convId}/messages`, { text: v })
-        msg = ['me', payload.message.text, fmtHM(payload.message.created_at)]
+        msg = ['me', payload.message.text, fmtDT(payload.message.created_at)]
       }
       if (conv) conv.messages.push(msg)
-      else supportMessages.push(msg) // eslint-disable-line no-undef
+      else supportMessages.push(msg)
       // 发送成功才清空输入框（渲染层会恢复草稿，这里必须先清）。
       if (el) el.value = ''
       chatDraftText = ''
       scrollChatToBottomNext()
-      render() // eslint-disable-line no-undef
+      render()
       document.getElementById('chatInput').focus()
       const h = document.getElementById('chatHistory')
       h.scrollTop = h.scrollHeight
     } catch (error) {
-      toast(error.message || '发送失败') // eslint-disable-line no-undef
+      toast(error.message || '发送失败')
     }
   }
 
   // 9) 会话详情懒加载（列表只带最后一条，进线程再取全量；打开即已读）。
   //    需求 3：买家↔商家会话每次「切换到这个会话」都重拉一次详情，顺带刷新
   //    context_product——买家换了商品，商家端切回会话即可看到 B 商品。
-  const folioRender = render // eslint-disable-line no-undef
+  const folioRender = render
   let threadLoading = false
-  render = function () { // eslint-disable-line no-undef
+  render = function () {
     folioRender()
     maybeLoadThread()
   }
   function maybeLoadThread() {
-    if (current !== 9 || threadLoading) return // eslint-disable-line no-undef
+    if (current !== 9 || threadLoading) return
     const shell = document.querySelector('.chat-shell')
     if (!shell) return
     // dataset.view === 'thread' 是手机壳（merchant-mobile.js）的打开态标记；
     // 桌面版没有这个壳，选中会话即视为打开（__FOLIO_DESKTOP__ 守卫，手机路径零影响）。
     const wantsThread = shell.dataset.view === 'thread' || window.__FOLIO_DESKTOP__ === true
     if (!wantsThread) return
-    const conv = activeConversation === -1 ? null : conversations[activeConversation] // eslint-disable-line no-undef
+    const conv = activeConversation === -1 ? null : conversations[activeConversation]
     const convId = conv ? conv.id : state.supportConvId
     if (!convId) return
     const isThread = Boolean(conv && conv.chatKind === 'THREAD')
@@ -2313,14 +2392,14 @@ function overrideActions() {
         const images = messageImageUrls(m)
         const role = m.sender === 'MERCHANT' || m.sender_kind === 'merchant' ? 'me' : 'them'
         const text = isThread ? (m.body || '') : (m.text || '')
-        return [role, text, fmtHM(m.created_at), images[0] || '', images]
+        return [role, text, fmtDT(m.created_at), images[0] || '', images]
       })
       if (conv) {
         conv.messages = msgs.length ? msgs : conv.messages
         conv.unread = 0
         if (isThread && payload.thread) conv.contextProduct = payload.thread.context_product || conv.contextProduct || null
       } else {
-        supportMessages = msgs.length ? msgs : supportMessages // eslint-disable-line no-undef
+        supportMessages = msgs.length ? msgs : supportMessages
         // 平台客服会话的未读红标只在商家主动点开会话时清零（openSupportConversation）；
         // 这里的详情拉取是首帧预取，不能顺手把红标抹掉。
       }
@@ -2329,36 +2408,42 @@ function overrideActions() {
       threadLoading = false
       // 会话正文首帧到位后贴底（打开会话要停在最新消息）。
       scrollChatToBottomNext()
-      render() // eslint-disable-line no-undef
-    }).catch(() => { threadLoading = false })
+      render()
+    }).catch(() => {
+      threadLoading = false
+      // S-12：详情拉取失败也要撤掉骨架，否则消息区会永远停在 loading。
+      if (isThread) state.threadLoadedFor = convId
+      else state.convLoaded[convId] = true
+      render()
+    })
   }
 
   // 10) 通知：详情懒加载 + 已读 + 回复 → /merchant/notifications/*
-  viewNotice = async function (i) { // eslint-disable-line no-undef
-    const n = systemNotices[i] // eslint-disable-line no-undef
+  viewNotice = async function (i) {
+    const n = systemNotices[i]
     if (!n) return
-    if (n.__nid && !readNotices.includes(i)) { // eslint-disable-line no-undef
+    if (n.__nid && !readNotices.includes(i)) {
       await safe(apiRequest(`/merchant/notifications/${n.__nid}`), null)
-      readNotices.push(i) // eslint-disable-line no-undef
+      readNotices.push(i)
     }
-    render() // eslint-disable-line no-undef
-    modal(n[0], `<h3>${n[1]}</h3><p>${n[2]}</p><p class="small">${n[3]}</p>`) // eslint-disable-line no-undef
+    render()
+    modal(n[0], `<h3>${n[1]}</h3><p>${n[2]}</p><p class="small">${n[3]}</p>`)
   }
-  markAllPushedNoticesRead = async function () { // eslint-disable-line no-undef
+  markAllPushedNoticesRead = async function () {
     await safe(merchantWrite('/merchant/notifications/mark-all-read', {}), null)
-    readNotices = systemNotices.map((_, i) => i) // eslint-disable-line no-undef
+    readNotices = systemNotices.map((_, i) => i)
     state.reviews.forEach((r) => { r.merchantRead = true })
-    render() // eslint-disable-line no-undef
+    render()
   }
-  merchantProductReviews = () => state.reviews // eslint-disable-line no-undef
-  saveMerchantReviewChange = (id, fn) => { // eslint-disable-line no-undef
+  merchantProductReviews = () => state.reviews
+  saveMerchantReviewChange = (id, fn) => {
     const r = state.reviews.find((item) => item.id === id)
     if (!r) return null
     fn(r)
     return r
   }
-  const prevOpenPushedProductReview = openPushedProductReview // eslint-disable-line no-undef
-  openPushedProductReview = async function (id) { // eslint-disable-line no-undef
+  const prevOpenPushedProductReview = openPushedProductReview
+  openPushedProductReview = async function (id) {
     const r = state.reviews.find((item) => item.id === id)
     if (r && !state.reviewDetailLoaded[id]) {
       const payload = await safe(apiRequest(`/merchant/notifications/${id}`), null)
@@ -2369,6 +2454,8 @@ function overrideActions() {
           id: x.id,
           role: x.role === 'MERCHANT' ? 'merchant' : 'platform',
           content: x.content,
+          // S-24：后端回复也会带图片（平台回复 + 商家自己发过的图）。
+          images: Array.isArray(x.images) ? x.images : [],
           time: fmtDT(x.created_at),
         }))
         r.merchantRead = true
@@ -2377,28 +2464,39 @@ function overrideActions() {
     }
     prevOpenPushedProductReview(id)
   }
-  replyPushedProductReview = async function (id) { // eslint-disable-line no-undef
+  replyPushedProductReview = async function (id) {
     const content = document.getElementById('pushedReviewReply').value.trim()
     const errEl = document.getElementById('pushedReviewError')
-    if (!content || content.length > 1000) { errEl.textContent = '请输入1至1000字回复'; return }
+    // S-24：图片与文字同为回复内容，可只发图；两条都空才拦。
+    const images = (reviewImages(`pushed:${id}`) || []).filter(Boolean)
+    if (!content && !images.length) { errEl.textContent = '请输入回复内容或添加图片'; return }
+    if (content.length > 1000) { errEl.textContent = '请输入1至1000字回复'; return }
     try {
-      const payload = await merchantWrite(`/merchant/notifications/${id}/replies`, { content })
+      const payload = await merchantWrite(`/merchant/notifications/${id}/replies`, { content, images })
       const r = state.reviews.find((item) => item.id === id)
       if (r) {
-        r.replies.push({ id: payload.reply.id, role: 'merchant', content: payload.reply.content, time: fmtDT(payload.reply.created_at) })
+        const saved = (payload && payload.reply) || {}
+        r.replies.push({
+          id: saved.id,
+          role: 'merchant',
+          content: saved.content || content,
+          images: Array.isArray(saved.images) && saved.images.length ? saved.images : images,
+          time: fmtDT(saved.created_at),
+        })
         r.merchantRead = true
       }
-      openPushedProductReview(id) // eslint-disable-line no-undef
-      toast('回复已发送') // eslint-disable-line no-undef
+      reviewImages(`pushed:${id}`).length = 0
+      openPushedProductReview(id)
+      toast('回复已发送')
     } catch (error) {
       errEl.textContent = error.message || '回复失败'
     }
   }
 
   // 11) 售后：详情懒加载 + 进度/平台介入/完成/凭证 → /merchant/after-sales/*
-  const prevHandleAfter = handleAfter // eslint-disable-line no-undef
-  handleAfter = async function (i) { // eslint-disable-line no-undef
-    const r = afterRows[i] // eslint-disable-line no-undef
+  const prevHandleAfter = handleAfter
+  handleAfter = async function (i) {
+    const r = afterRows[i]
     if (r && !r.__detailLoaded) {
       const payload = await safe(apiRequest(`/merchant/after-sales/${r.id}`), null)
       if (payload && payload.after_sale) {
@@ -2408,11 +2506,11 @@ function overrideActions() {
     }
     prevHandleAfter(i)
   }
-  updateAfter = async function (i, done) { // eslint-disable-line no-undef
+  updateAfter = async function (i, done) {
     const v = document.getElementById('afterReply').value.trim()
     const errEl = document.getElementById('afterError')
     if (!v) { errEl.textContent = '请填写处理说明'; return }
-    const r = afterRows[i] // eslint-disable-line no-undef
+    const r = afterRows[i]
     try {
       const payload = await merchantWrite(
         `/merchant/after-sales/${r.id}/actions`,
@@ -2420,77 +2518,77 @@ function overrideActions() {
       )
       applyAfterDetail(i, payload.after_sale)
       r.__detailLoaded = true
-      closeModal() // eslint-disable-line no-undef
-      render() // eslint-disable-line no-undef
-      toast(done ? '售后已完成' : '售后进度已更新') // eslint-disable-line no-undef
-      handleAfter(i) // eslint-disable-line no-undef
+      closeModal()
+      render()
+      toast(done ? '售后已完成' : '售后进度已更新')
+      handleAfter(i)
     } catch (error) {
       errEl.textContent = error.message || '更新失败'
     }
   }
-  escalateAfter = async function (i) { // eslint-disable-line no-undef
+  escalateAfter = async function (i) {
     const v = document.getElementById('afterReply').value.trim()
     const errEl = document.getElementById('afterError')
     if (!v) { errEl.textContent = '请填写申请介入的原因'; return }
-    const r = afterRows[i] // eslint-disable-line no-undef
+    const r = afterRows[i]
     try {
       const payload = await merchantWrite(`/merchant/after-sales/${r.id}/actions`, { action: 'escalate', note: v })
       applyAfterDetail(i, payload.after_sale)
       r.__detailLoaded = true
-      closeModal() // eslint-disable-line no-undef
-      render() // eslint-disable-line no-undef
-      toast('已申请平台介入') // eslint-disable-line no-undef
-      handleAfter(i) // eslint-disable-line no-undef
+      closeModal()
+      render()
+      toast('已申请平台介入')
+      handleAfter(i)
     } catch (error) {
       errEl.textContent = error.message || '申请失败'
     }
   }
-  addAfterProof = function (i, input) { // eslint-disable-line no-undef
+  addAfterProof = function (i, input) {
     const f = input.files && input.files[0]
     if (!f) return
     if (!['image/png', 'image/jpeg', 'image/webp'].includes(f.type) || f.size > 10 * 1024 * 1024) {
-      toast('请选择10MB以内的 JPG、PNG 或 WebP 图片'); return // eslint-disable-line no-undef
+      toast('请选择10MB以内的 JPG、PNG 或 WebP 图片'); return
     }
-    const r = afterRows[i] // eslint-disable-line no-undef
+    const r = afterRows[i]
     merchantUpload(f, 'review').then((up) => {
       const url = up.url || (up.media && up.media.url) || ''
       return merchantWrite(`/merchant/after-sales/${r.id}/actions`, { action: 'proof', images: [url] })
     }).then((payload) => {
       applyAfterDetail(i, payload.after_sale)
       r.__detailLoaded = true
-      handleAfter(i) // eslint-disable-line no-undef
-      toast('凭证已上传') // eslint-disable-line no-undef
+      handleAfter(i)
+      toast('凭证已上传')
     }).catch((error) => {
-      toast(error.message || '凭证上传失败') // eslint-disable-line no-undef
+      toast(error.message || '凭证上传失败')
     })
   }
 
   // 12) 活动 → POST /merchant/activities/{id}/join
-  joinV2 = async function (i) { // eslint-disable-line no-undef
-    if (joined.includes(i)) return // eslint-disable-line no-undef
-    const a = activityItems[i] // eslint-disable-line no-undef
+  joinV2 = async function (i) {
+    if (joined.includes(i)) return
+    const a = activityItems[i]
     if (!a || !a.__id) return
     try {
       await merchantWrite(`/merchant/activities/${a.__id}/join`, {})
-      joined.push(i) // eslint-disable-line no-undef
-      render() // eslint-disable-line no-undef
-      toast('已记录活动参与意向') // eslint-disable-line no-undef
+      joined.push(i)
+      render()
+      toast('已记录活动参与意向')
     } catch (error) {
-      toast(error.message || '参与失败') // eslint-disable-line no-undef
+      toast(error.message || '参与失败')
     }
   }
 
   // 13) 推荐返佣 modal 数据源 → /merchant/referral
-  currentMerchantReferralCode = () => (state.referral && state.referral.referral_code) || '' // eslint-disable-line no-undef
-  merchantReferralRules = () => ({ // eslint-disable-line no-undef
+  currentMerchantReferralCode = () => (state.referral && state.referral.referral_code) || ''
+  merchantReferralRules = () => ({
     tiers: (state.referral && state.referral.tiers) || [],
     months: (state.referral && state.referral.valid_months) || 12,
     day: 1,
   })
   // 推荐返佣弹层沿用静态稿字段名：后端 referrals/commissions 需映射一次，
   // 否则「我推荐的新商家 / 推荐与返佣明细」两张表会渲染成 undefined。
-  const REF_STATE = { PENDING_PAY: '待发放', PAID: '已到账' }
-  ownReferralRecords = () => ((state.referral && state.referral.commissions) || []).map((c) => ({ // eslint-disable-line no-undef
+  const REF_STATE = { PENDING_CALC: '待核算', CALCULATING: '待核算', PENDING_PAY: '待发放', PAID: '已到账' }
+  ownReferralRecords = () => ((state.referral && state.referral.commissions) || []).map((c) => ({
     id: c.id,
     month: c.period,
     name: c.referee,
@@ -2502,7 +2600,7 @@ function overrideActions() {
     calculatedAt: fmtDT(c.calculated_at),
     settledAt: c.paid_at ? fmtDT(c.paid_at) : '—',
   }))
-  ownBoundReferralMerchants = () => ((state.referral && state.referral.referrals) || []).map((r) => ({ // eslint-disable-line no-undef
+  ownBoundReferralMerchants = () => ((state.referral && state.referral.referrals) || []).map((r) => ({
     newMerchantName: r.name,
     newMerchant: r.merchant_id,
     code: r.code_used,
@@ -2510,7 +2608,7 @@ function overrideActions() {
   }))
 
   // 14) 店铺资料编辑 → /merchant/media 上传 + PATCH /merchant/profile
-  chooseShopAvatar = function (input) { // eslint-disable-line no-undef
+  chooseShopAvatar = function (input) {
     const f = input.files && input.files[0]
     if (!f) return
     const error = document.getElementById('shopProfileError')
@@ -2522,33 +2620,33 @@ function overrideActions() {
     pendingAvatarFile = f
     const reader = new FileReader()
     reader.onload = () => {
-      avatarDraft = reader.result // eslint-disable-line no-undef
-      document.getElementById('avatarPreview').innerHTML = `<span class="shop-avatar"><img src="${esc(avatarDraft)}" alt="新头像预览"></span>` // eslint-disable-line no-undef
+      avatarDraft = reader.result
+      document.getElementById('avatarPreview').innerHTML = `<span class="shop-avatar"><img src="${esc(avatarDraft)}" alt="新头像预览"></span>`
       error.textContent = ''
     }
     reader.readAsDataURL(f)
   }
-  saveShopProfile = async function () { // eslint-disable-line no-undef
+  saveShopProfile = async function () {
     const name = document.getElementById('shopName').value.trim()
     const error = document.getElementById('shopProfileError')
     if (!name || name.length > 30) { error.textContent = '请输入1至30字的店铺名称'; return }
     try {
       let avatar
-      if (pendingAvatarFile && avatarDraft) { // eslint-disable-line no-undef
+      if (pendingAvatarFile && avatarDraft) {
         const up = await merchantUpload(pendingAvatarFile, 'avatar')
         avatar = up.url || (up.media && up.media.url) || ''
-      } else if (!avatarDraft) { // eslint-disable-line no-undef
+      } else if (!avatarDraft) {
         avatar = ''
       } else {
-        avatar = shopProfile.avatar // eslint-disable-line no-undef
+        avatar = shopProfile.avatar
       }
       const payload = await merchantWrite('/merchant/profile', { name, avatar }, 'PATCH')
-      shopProfile = { name: payload.merchant.name, avatar: payload.merchant.avatar || '' } // eslint-disable-line no-undef
+      shopProfile = { name: payload.merchant.name, avatar: payload.merchant.avatar || '' }
       pendingAvatarFile = null
-      avatarDraft = '' // eslint-disable-line no-undef
-      closeModal() // eslint-disable-line no-undef
-      render() // eslint-disable-line no-undef
-      toast('店铺资料已更新') // eslint-disable-line no-undef
+      avatarDraft = ''
+      closeModal()
+      render()
+      toast('店铺资料已更新')
     } catch (err) {
       error.textContent = err.message || '保存失败'
     }
@@ -2558,123 +2656,113 @@ function overrideActions() {
   //     这里在每次 render 前对比「页面当前数据」和「全局筛选状态」，不一致就
   //     按当前页码/筛选重新请求，请求回来后再渲染。页码窗口 pageWindow 不动。
   function syncRouteData() {
-    if (current === 2) { // eslint-disable-line no-undef
+    if (current === 2) {
       const page = state.catalogPage
       if (page.loading) return
       if (page.stale) {
         // 写操作后的补拉必须跟随「当前 UI 筛选/页码」，不能用写操作前的旧筛选。
-        loadCatalogPage({ page: listingPage, q: search, category }) // eslint-disable-line no-undef
+        loadCatalogPage({ page: listingPage, q: search, category })
         return
       }
       if (
-        search !== page.q || // eslint-disable-line no-undef
-        category !== page.category || // eslint-disable-line no-undef
-        listingPage !== page.page // eslint-disable-line no-undef
+        search !== page.q ||
+        category !== page.category ||
+        listingPage !== page.page
       ) {
-        loadCatalogPage({ page: listingPage, q: search, category }) // eslint-disable-line no-undef
+        loadCatalogPage({ page: listingPage, q: search, category })
       }
-    } else if (current === 1) { // eslint-disable-line no-undef
+    } else if (current === 1) {
       const page = state.listingsPage
       if (page.loading) return
       if (page.stale) {
-        loadListingsPage({ page: shopProductPage, q: search, category }) // eslint-disable-line no-undef
+        loadListingsPage({ page: shopProductPage, q: search, category })
         return
       }
       if (
-        search !== page.q || // eslint-disable-line no-undef
-        category !== page.category || // eslint-disable-line no-undef
-        shopProductPage !== page.page // eslint-disable-line no-undef
+        search !== page.q ||
+        category !== page.category ||
+        shopProductPage !== page.page
       ) {
-        loadListingsPage({ page: shopProductPage, q: search, category }) // eslint-disable-line no-undef
+        loadListingsPage({ page: shopProductPage, q: search, category })
       }
-    } else if (current === 3) { // eslint-disable-line no-undef
+    } else if (current === 3) {
       const page = state.ordersPage
       if (page.loading) return
       if (page.stale) {
         loadOrdersPage({
           page: window.ordersPageNo,
-          q: queryOrder, // eslint-disable-line no-undef
-          status: orderFilter, // eslint-disable-line no-undef
-          start: orderFrom, // eslint-disable-line no-undef
-          end: orderTo, // eslint-disable-line no-undef
+          q: queryOrder,
+          status: orderFilter,
+          start: orderFrom,
+          end: orderTo,
         })
         return
       }
       if (
-        queryOrder !== page.q || // eslint-disable-line no-undef
-        orderFilter !== page.status || // eslint-disable-line no-undef
-        orderFrom !== page.start || // eslint-disable-line no-undef
-        orderTo !== page.end || // eslint-disable-line no-undef
+        queryOrder !== page.q ||
+        orderFilter !== page.status ||
+        orderFrom !== page.start ||
+        orderTo !== page.end ||
         window.ordersPageNo !== page.page
       ) {
         // 筛选变化必须回第 1 页；只有纯翻页才沿用当前页码。
         const filtersDiffer =
-          queryOrder !== page.q || // eslint-disable-line no-undef
-          orderFilter !== page.status || // eslint-disable-line no-undef
-          orderFrom !== page.start || // eslint-disable-line no-undef
-          orderTo !== page.end // eslint-disable-line no-undef
+          queryOrder !== page.q ||
+          orderFilter !== page.status ||
+          orderFrom !== page.start ||
+          orderTo !== page.end
         loadOrdersPage({
           page: filtersDiffer ? 1 : window.ordersPageNo,
-          q: queryOrder, // eslint-disable-line no-undef
-          status: orderFilter, // eslint-disable-line no-undef
-          start: orderFrom, // eslint-disable-line no-undef
-          end: orderTo, // eslint-disable-line no-undef
+          q: queryOrder,
+          status: orderFilter,
+          start: orderFrom,
+          end: orderTo,
         })
       }
-    } else if (current === 5) { // eslint-disable-line no-undef
+    } else if (current === 5) {
       const page = state.entriesPage
       if (page.loading) return
       if (page.stale) {
         loadEntriesPage({
-          page: merchantWalletPage, // eslint-disable-line no-undef
-          kindLabel: merchantWalletType, // eslint-disable-line no-undef
+          page: merchantWalletPage,
+          kindLabel: merchantWalletType,
         })
         return
       }
       if (
-        merchantWalletType !== page.kindLabel || // eslint-disable-line no-undef
-        merchantWalletPage !== page.page // eslint-disable-line no-undef
+        merchantWalletType !== page.kindLabel ||
+        merchantWalletPage !== page.page
       ) {
         loadEntriesPage({
-          page: merchantWalletPage, // eslint-disable-line no-undef
-          kindLabel: merchantWalletType, // eslint-disable-line no-undef
+          page: merchantWalletPage,
+          kindLabel: merchantWalletType,
         })
       }
     }
   }
 
-  // S02（2026-11-29）：免保证金商家（requires_deposit=false / deposit_enabled=false）
-  // 菜单里不能出现【保证金管理】。静态稿的准入过滤只在 admissionPolicy 注入时生效
-  // （桌面端从不注入），这里按接口的 deposit.enabled 在每次渲染后兜底移除。
+  // S-02（RK-02 根治，2026-12-02）：免保证金商家的【保证金管理】菜单不再靠「渲染后删 DOM」
+  // —— 那会被每页重建导航覆盖（必复发）。真正的过滤在 base-2 的 navEntryVisible()：
+  // 导航数据在建 DOM 前就按 enabled / admissionPolicy.depositEnabled 过滤。
+  // 这里只保留「直接访问 /deposit」的无权限兜底（不回退成可点菜单，也不删 DOM 项）。
   function hideDepositEntryWhenExempt() {
     const deposit = state.deposit || {}
     if (deposit.enabled) return
-    const nav = document.getElementById('nav')
-    if (!nav) return
-    nav.querySelectorAll('button').forEach((button) => {
-      if ((button.getAttribute('onclick') || '').replace(/\s/g, '') === 'go(6)') button.remove()
-    })
-    // 直接访问 /deposit 或被按钮带进来时，主区显示无权限说明并回看板，不留空白页。
-    if (current === 6) {
-      const app = document.getElementById('app') // eslint-disable-line no-undef
-      if (app) {
-        app.innerHTML =
-          '<section class="card empty-state">该店铺无需缴纳保证金，无法访问保证金管理。<br>已返回经营看板。</section>' // eslint-disable-line no-undef
-        setTimeout(() => {
-          if (window.history && window.history.replaceState) {
-            window.history.replaceState(null, '', '/dashboard')
-          }
-          go(0) // eslint-disable-line no-undef
-        }, 900)
-      }
+    // 纯路由守卫：侧栏项已由 base-2 建导航时过滤（navEntryVisible），这里只拦「直接访问
+    // /deposit」——提示后回到经营看板。不改任何 DOM（不删节点、不替换 innerHTML）。
+    if (current !== 6) return
+    if (window.history && window.history.replaceState) {
+      window.history.replaceState(null, '', '/dashboard')
     }
+    toast('该店铺无需缴纳保证金，无法访问保证金管理', 'danger')
+    go(0)
   }
 
-  const pagingInnerRender = render // eslint-disable-line no-undef
-  render = function () { // eslint-disable-line no-undef
+  const pagingInnerRender = render
+  render = function () {
     // 店铺商品/上架中心共用 products 数组：路由切换后按当前页重建一次，
     // 保证商品卡与订单引用的商品下标不错位。
-    const mode = current === 1 ? 'shop' : 'catalog' // eslint-disable-line no-undef
+    const mode = current === 1 ? 'shop' : 'catalog'
     if (mode !== state.catalogMode) rebuildProducts()
     syncRouteData()
     pagingInnerRender()
@@ -2722,6 +2810,15 @@ window.jyChatDraftChange = (value) => {
   chatDraftText = String(value == null ? '' : value)
 }
 
+// S-10（2026-12-02）：Enter 发送、Shift+Enter 换行；中文输入法组词期间按 Enter
+// 只上屏不发送（isComposing / keyCode 229 两个判断都做，兼容 Safari 与旧 Chromium）。
+window.jyChatKeydown = function (event) {
+  if (!event || event.key !== 'Enter' || event.shiftKey) return
+  if (event.isComposing || event.keyCode === 229 || event.which === 229) return
+  event.preventDefault()
+  sendChat()
+}
+
 function clearChatDraft() {
   chatDraftText = ''
   const input = document.getElementById('chatInput')
@@ -2737,7 +2834,7 @@ function pinChatDraft() {
 
 function chatActiveKey() {
   try {
-    return String(activeConversation) // eslint-disable-line no-undef
+    return String(activeConversation)
   } catch {
     return ''
   }
@@ -2747,9 +2844,80 @@ function scrollChatToBottomNext() {
   chatForceBottom = true
 }
 
+// ---------------------------------------------------------------------------
+// S-09（迭代 07）：聊天 WebSocket —— 连接生命周期在 folio/chat-ws.js（经典脚本），
+// 本模块只决定「何时连/断」并处理收到的消息数据。
+//   · 进入消息中心（current === 9）connect，离开 disconnect，切会话不重建连接；
+//   · 45s 未读轮询在 WS 已连接时暂停（chatWsLive，pollNavCounts 读）。
+// ---------------------------------------------------------------------------
+let chatWsLive = false
+
+function chatWsThread() {
+  try {
+    return activeConversation === -1 ? 'support' : 'merchant'
+  } catch {
+    return 'support'
+  }
+}
+
+function routeIsChat() {
+  try {
+    return current === 9
+  } catch {
+    return false
+  }
+}
+
+function connectChatWs() {
+  const socket = window.jyChatSocket
+  if (socket && typeof socket.connect === 'function') socket.connect()
+}
+
+function disconnectChatWs() {
+  const socket = window.jyChatSocket
+  if (socket && typeof socket.disconnect === 'function') socket.disconnect()
+  chatWsLive = false
+  hideChatNewMessagePill()
+}
+
+// 路由守卫：每条渲染路径都调用一次，幂等。
+function syncChatSocketRoute() {
+  if (routeIsChat()) connectChatWs()
+  else disconnectChatWs()
+}
+
+function subscribeChatWsThread() {
+  const socket = window.jyChatSocket
+  if (socket && typeof socket.subscribe === 'function') socket.subscribe(chatWsThread())
+}
+
+// 「有新消息」浮标（只在用户上滚、不贴底时出现）。
+window.jyDismissChatNewMessage = function () {
+  const history = document.getElementById('chatHistory')
+  if (history) history.scrollTop = history.scrollHeight
+  hideChatNewMessagePill()
+}
+
+function showChatNewMessagePill() {
+  if (document.getElementById('chatNewMessagePill')) return
+  const pill = document.createElement('button')
+  pill.type = 'button'
+  pill.id = 'chatNewMessagePill'
+  pill.textContent = '有新消息'
+  pill.setAttribute('aria-label', '有新消息，点击查看最新')
+  pill.style.cssText = 'position:fixed;right:32px;bottom:180px;z-index:30;border:0;border-radius:999px;background:#df2636;color:#fff;font-size:13px;padding:9px 18px;box-shadow:0 8px 20px rgba(223,38,54,.28);cursor:pointer'
+  pill.onclick = window.jyDismissChatNewMessage
+  document.body.appendChild(pill)
+}
+
+function hideChatNewMessagePill() {
+  const pill = document.getElementById('chatNewMessagePill')
+  if (pill) pill.remove()
+}
+
 function captureChatUi() {
   try {
-    if (current !== 9) return null // eslint-disable-line no-undef
+    if (current !== 9) return null
   } catch {
     return null
   }
@@ -2808,7 +2976,7 @@ function installDoc05() {
   // 再做卡片化改造，这里的模板只要保持它依赖的选择器（.chat-shell / #chatInput /
   // sendChat() / #merchantWalletFilter / .tablewrap / .empty-state）即可两端一致。
   const desktop = window.__FOLIO_DESKTOP__ === true
-  const money2 = (v) => money(num(v)) // eslint-disable-line no-undef
+  const money2 = (v) => money(num(v))
 
   // ---------- 三态判定只信后端 status（2026-12-01 用户实测：发货后仍显示待发货） ----------
   // 根因：静态稿 base-3.js:340 用 progress 推三态（progress>=1 才算已发货），
@@ -2823,18 +2991,18 @@ function installDoc05() {
     CANCELED: '已取消',
     CANCELLED: '已取消',
   }
-  const statusBeforeBackend = status // eslint-disable-line no-undef
+  const statusBeforeBackend = status
   // 注意：window.status 是历史遗留的可写字符串属性，这里必须显式改全局绑定
   // （function 声明已在 base-1 落地为可写全局函数），加 no-global-assign 豁免。
-  status = function (o) { // eslint-disable-line no-undef, no-global-assign
+  status = function (o) { // eslint-disable-line no-global-assign
     const code = String((o && o.orderMeta && o.orderMeta.statusCode) || '').trim().toUpperCase()
     if (code && BACKEND_STATUS_LABEL[code]) return BACKEND_STATUS_LABEL[code]
     return statusBeforeBackend(o)
   }
 
   // 已完成同样只信后端：status=COMPLETED 即已完成（progress 仅作旧接口兜底）。
-  const orderIsConfirmedBeforeBackend = orderIsConfirmed // eslint-disable-line no-undef
-  orderIsConfirmed = function (o) { // eslint-disable-line no-undef
+  const orderIsConfirmedBeforeBackend = orderIsConfirmed
+  orderIsConfirmed = function (o) {
     const code = String((o && o.orderMeta && o.orderMeta.statusCode) || '').trim().toUpperCase()
     if (code) return code === 'COMPLETED'
     return orderIsConfirmedBeforeBackend(o)
@@ -2842,8 +3010,8 @@ function installDoc05() {
 
   // 能否发货 = 后端还是 PENDING；后端给了 can_ship 时以它为准（封店/can_ship=false
   // 仍保留按钮给文案，所以这里只用来判断「已发货」不再显示发货入口）。
-  const unshippedBeforeBackend = unshipped // eslint-disable-line no-undef
-  unshipped = function (o) { // eslint-disable-line no-undef
+  const unshippedBeforeBackend = unshipped
+  unshipped = function (o) {
     const code = String((o && o.orderMeta && o.orderMeta.statusCode) || '').trim().toUpperCase()
     if (code) return code === 'PENDING'
     return unshippedBeforeBackend(o)
@@ -2852,7 +3020,7 @@ function installDoc05() {
   // ---------- S2-03 / S2-04 / X2-01：订单详情 ----------
   function orderStatusLabel(o) {
     // 文案统一走 status()（后端 status 优先，见上方覆盖），不再本地按 progress 推导。
-    return status(o) // eslint-disable-line no-undef
+    return status(o)
   }
 
   function itemThumbHtml(item) {
@@ -2869,7 +3037,7 @@ function installDoc05() {
       if (loading) {
         return '<div class="card" style="border:0;box-shadow:none"><p class="small">订单商品明细加载中…</p></div>'
       }
-      return emptyState({ kind: 'empty', text: '暂无商品明细' })
+      return window.emptyState({ kind: 'empty', text: '暂无商品明细' })
     }
     const mismatch = Math.abs(itemsSum - orderTotal) > 0.01
     const rows = items.map((item) => `<tr>
@@ -2886,9 +3054,9 @@ function installDoc05() {
   }
 
   function orderDetailHtml() {
-    const o = orders[selected] // eslint-disable-line no-undef
+    const o = orders[selected]
     if (!o) {
-      return `<section class="card">${emptyState({ kind: 'empty', text: '订单不存在或已取消', hint: '请返回订单列表刷新后再试。', action: { label: '返回订单列表', onclick: 'go(3)' } })}</section>`
+      return `<section class="card">${window.emptyState({ kind: 'empty', text: '订单不存在或已取消', hint: '请返回订单列表刷新后再试。', action: { label: '返回订单列表', onclick: 'go(3)' } })}</section>`
     }
     const meta = o.orderMeta || {}
     const orderId = o[0]
@@ -2902,25 +3070,25 @@ function installDoc05() {
     const orderTotal = num(
       (detail && detail.items_total != null && detail.items_total !== '')
         ? detail.items_total
-        : (meta.itemsTotal != null ? meta.itemsTotal : totalPrice(o)), // eslint-disable-line no-undef
+        : (meta.itemsTotal != null ? meta.itemsTotal : totalPrice(o)),
     )
     const costTotal = num(
       (detail && detail.cost_total != null && detail.cost_total !== '')
         ? detail.cost_total
-        : (meta.costTotal != null ? meta.costTotal : totalCost(o)), // eslint-disable-line no-undef
+        : (meta.costTotal != null ? meta.costTotal : totalCost(o)),
     )
     const profit = orderTotal - costTotal
-    const confirmed = orderIsConfirmed(o) // eslint-disable-line no-undef
+    const confirmed = orderIsConfirmed(o)
     // 封店也保留【发货】按钮：点击后按 S2-02 给出封店文案（而不是把按钮藏起来）。
-    const canShip = unshipped(o) // eslint-disable-line no-undef
+    const canShip = unshipped(o)
     const loading = Boolean(state.orderDetailLoading[orderId])
     const failed = state.orderDetailError[orderId] || ''
 
     if (!detail && (loading || failed)) {
       const block = loading
         ? '<div class="card"><p class="small">订单详情加载中…</p></div>'
-        : `<section class="card">${emptyState({ kind: 'error', text: failed, action: { label: '重新加载', onclick: `loadOrderDetailForce('${esc(orderId)}')` } })}</section>`
-      return head('订单详情', '', action('返回订单列表', 'go(3)')) + block // eslint-disable-line no-undef
+        : `<section class="card">${window.emptyState({ kind: 'error', text: failed, action: { label: '重新加载', onclick: `loadOrderDetailForce('${esc(orderId)}')` } })}</section>`
+      return head('订单详情', '', action('返回订单列表', 'go(3)')) + block
     }
 
     const addressText = detail ? addressOf(detail) : (meta.address || '')
@@ -2945,9 +3113,9 @@ function installDoc05() {
       ${canShip ? action('发货', 'confirmShip()', true) : ''}</section>
       <p id="shipError" class="order-amount-warn-note" role="alert">${esc(state.shipErrors[orderId] || '')}</p>`
 
-    return head('订单详情', '', action('返回订单列表', 'go(3)')) // eslint-disable-line no-undef
+    return head('订单详情', '', action('返回订单列表', 'go(3)'))
       + summary
-      + `<div class="web-order-layout"><div class="web-order-main">${identity}${merchantProgressCard(o)}</div>${amounts}</div>` // eslint-disable-line no-undef
+      + `<div class="web-order-layout"><div class="web-order-main">${identity}${merchantProgressCard(o)}</div>${amounts}</div>`
   }
 
   function paymentLabelOf(code) {
@@ -2964,7 +3132,7 @@ function installDoc05() {
     loadOrderDetail(orderId, { force: true })
   }
 
-  pages[4] = orderDetailHtml // eslint-disable-line no-undef
+  pages[4] = orderDetailHtml
 
   // ---------- 订单管理列表（2026-12-01 用户实测修复） ----------
   // 1)「数量」列 = 该订单所有商品数量之和（见 orderTotalQuantityOf）；
@@ -2991,20 +3159,20 @@ function installDoc05() {
     return items.length || 1
   }
 
-  window.toggleOrderItems = async function (orderId) { // eslint-disable-line no-undef
+  window.toggleOrderItems = async function (orderId) {
     if (!orderId) return
     if (state.openOrderItems.has(orderId)) {
       state.openOrderItems.delete(orderId)
-      render() // eslint-disable-line no-undef
+      render()
       return
     }
     state.openOrderItems.add(orderId)
-    render() // eslint-disable-line no-undef
+    render()
     // 列表没给明细就按需拉一次详情（只针对被点开的这一单，绝不批量预取）。
-    const o = orders.find((x) => x[0] === orderId) // eslint-disable-line no-undef
+    const o = orders.find((x) => x[0] === orderId)
     if (o && !orderItemsFor(o).length) {
       await loadOrderDetail(orderId)
-      render() // eslint-disable-line no-undef
+      render()
     }
   }
 
@@ -3030,13 +3198,13 @@ function installDoc05() {
   }
 
   function orderListHtml() {
-    const rows = orders.slice() // eslint-disable-line no-undef
+    const rows = orders.slice()
     const headers = ['订单号', '商品名称', '数量', '下单时间', '订单金额', '成本价', '订单状态', '操作']
     const body = rows.map((o) => {
       const dt = o.orderMeta ? String(o.orderMeta.date) : ''
       const listItems = orderItemsFor(o)
       // 摘要商品名：契约 items[0].title 优先，其次列表行的首商品名。
-      const title = (listItems[0] && listItems[0].title) || (products[o[1]] && products[o[1]][0]) || '平台商品' // eslint-disable-line no-undef
+      const title = (listItems[0] && listItems[0].title) || (products[o[1]] && products[o[1]][0]) || '平台商品'
       const count = orderItemCount(o)
       const open = state.openOrderItems.has(o[0])
       // 展开入口常驻：列表行没带明细时点一下按需拉该单详情（用户主动触发，不是预取）；
@@ -3058,56 +3226,49 @@ function installDoc05() {
       return main + orderItemsDetailRow(o, headers.length)
     }).join('')
     const tableHtml = `<div class="tablewrap"><table class="orders-table"><thead><tr>${headers.map((h) => `<th>${h}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table></div>`
-    return head('订单管理', '') // eslint-disable-line no-undef
-      + `<section class="card">${chips(['全部订单', '待发货', '已发货', '已完成'], orderFilter, (i) => `orderFilter=['全部订单','待发货','已发货','已完成'][${i}];ordersPageNo=1;render()`)}` // eslint-disable-line no-undef
-      + `<div class="toolbar"><input id="opsOrderSearch" placeholder="搜索订单号 / 商品名称" value="${esc(queryOrder)}"${inputGuard()}>${action('查询', "queryOrder=document.getElementById('opsOrderSearch').value.trim();ordersPageNo=1;render()", true)}${action('重置', "queryOrder='';orderFilter='全部订单';ordersPageNo=1;render()")}</div>` // eslint-disable-line no-undef
+    return head('订单管理', '')
+      + `<section class="card">${chips(['全部订单', '待发货', '已发货', '已完成'], orderFilter, (i) => `orderFilter=['全部订单','待发货','已发货','已完成'][${i}];ordersPageNo=1;render()`)}`
+      + `<div class="toolbar"><input id="opsOrderSearch" placeholder="搜索订单号 / 商品名称" value="${esc(queryOrder)}"${inputGuard()}>${action('查询', "queryOrder=document.getElementById('opsOrderSearch').value.trim();ordersPageNo=1;render()", true)}${action('重置', "queryOrder='';orderFilter='全部订单';ordersPageNo=1;render()")}</div>`
       + tableHtml
       + (rows.length ? '' : '<p class="empty-state">暂无匹配订单</p>')
-      + pagerFoot(window.ordersTotal, window.ordersPageSize, window.ordersPageNo, window.ordersPages, window.ordersLoading, 'ordersPageNo--;render()', 'ordersPageNo++;render()') // eslint-disable-line no-undef
+      + pagerFoot(window.ordersTotal, window.ordersPageSize, window.ordersPageNo, window.ordersPages, window.ordersLoading, 'ordersPageNo--;render()', 'ordersPageNo++;render()')
       + '</section>'
   }
 
-  orderPage = orderListHtml // eslint-disable-line no-undef
-  pages[3] = orderListHtml // eslint-disable-line no-undef
+  orderPage = orderListHtml
+  pages[3] = orderListHtml
 
   // 发货确认：封店优先（S2-02 文案原文），其余交给真实发货动作。
-  const prevConfirmShip = confirmShip // eslint-disable-line no-undef
-  confirmShip = function (retry) { // eslint-disable-line no-undef
-    if (merchantSuspended()) { // eslint-disable-line no-undef
-      modal('无法发货', '<p>您当前店铺状态是已封店，无法发货，如需发货请联系客服。</p>', action('联系客服', 'support()', true)) // eslint-disable-line no-undef
+  const prevConfirmShip = confirmShip
+  confirmShip = function (retry) {
+    if (merchantSuspended()) {
+      modal('无法发货', '<p>您当前店铺状态是已封店，无法发货，如需发货请联系客服。</p>', action('联系客服', 'support()', true))
       return
     }
-    const o = orders[selected] // eslint-disable-line no-undef
+    const o = orders[selected]
     if (!o || !o.orderMeta) {
       prevConfirmShip()
       return
     }
-    if (!unshipped(o)) { toast('该订单已发货'); return } // eslint-disable-line no-undef
+    if (!unshipped(o)) { toast('该订单已发货'); return }
     // 2026-12-01：弹窗里的商品数量也必须是商品总件数（原来是首行数量）。
     // 注意：base-3 的 compactCopy() 用非贪婪正则 `<div class="rule">[\s\S]*?</div>` 过滤
     // 弹窗正文，.rule 里**不能嵌 <div>**（会在第一个 </div> 处截断、整块被丢）。
     // 所以多商品明细放在 .rule 之外。
-    const cost = totalCost(o) // eslint-disable-line no-undef
+    const cost = totalCost(o)
     const items = orderItemsFor(o)
-    const rule = `<div class="rule">商品数量：<b>${qty(o)}</b> 件${items.length > 1 ? `（${items.length} 个商品）` : ''}<br>本次发货扣款：<b class="red">${money(cost)}</b><br>扣款后钱包余额：${money(balance - cost)}</div>` // eslint-disable-line no-undef
-    // 2026-12-01 用户实测：多商品弹窗里长商品名会折行、把弹窗撑宽。
-    // 改成「左侧商品名单行省略号（title 给全名） + 右侧固定『规格 · ×数量』」。
-    const lines = items.length > 1
-      ? `<div class="order-ship-items">${items.map((item) => {
-        const name = String(item.title || '商品')
-        const spec = String(item.spec || '').trim() || '标准款'
-        const qtyN = num(item.quantity) || 1
-        return `<div><span class="ship-item-title" title="${esc(name)}">${esc(name)}</span>`
-          + `<b class="ship-item-spec">${esc(spec)}<span class="ship-item-qty"> · ×${qtyN}</span></b></div>`
-      }).join('')}</div>`
-      : ''
-    const body = `<p>订单 ${esc(o[0])}</p>${rule}${lines}`
+    // S-03（2026-12-02）：弹窗不再列商品行（名称/图/规格/单价），只保留一行
+    // 「本单共 N 件商品」——件数 = 多 SKU 合计（后端 items_quantity_total /
+    // total_quantity 优先，缺失时前端按明细累加）。
+    const totalQty = orderTotalQuantityOf(o)
+    const rule = `<div class="rule">本单共 <b>${totalQty}</b> 件商品<br>本次发货扣款：<b class="red">${money(cost)}</b><br>扣款后钱包余额：${money(balance - cost)}</div>`
+    const body = `<p>订单 ${esc(o[0])}</p>${rule}`
     // 列表行拿不到明细时按需拉一次详情再开弹窗（只这一单，且只重试一次，避免死循环）。
     if (!items.length && !retry) {
-      loadOrderDetail(o[0]).then(() => confirmShip(true)).catch(() => {}) // eslint-disable-line no-undef
+      loadOrderDetail(o[0]).then(() => confirmShip(true)).catch(() => {})
       return
     }
-    modal('确认发货', body, action('确认发货', `ship(${selected})`, true)) // eslint-disable-line no-undef
+    modal('确认发货', body, action('确认发货', `ship(${selected})`, true))
   }
 
   // ---------- S2-05 / S2-06 / S2-07：钱包管理 ----------
@@ -3175,12 +3336,12 @@ function installDoc05() {
   window.toggleWalletEntry = function (rowId) {
     if (state.openEntries.has(rowId)) state.openEntries.delete(rowId)
     else state.openEntries.add(rowId)
-    render() // eslint-disable-line no-undef
+    render()
   }
 
   function walletEntryTable(rows) {
     if (!rows.length) {
-      return emptyState({
+      return window.emptyState({
         kind: hasActiveWalletFilter() ? 'filtered' : 'empty',
         text: hasActiveWalletFilter() ? '没有符合条件的数据' : '暂无资金明细',
         action: hasActiveWalletFilter() ? { label: '清除筛选', onclick: 'clearFilters()' } : null,
@@ -3229,40 +3390,40 @@ function installDoc05() {
   }
 
   function hasActiveWalletFilter() {
-    return merchantWalletType !== '全部类型' // eslint-disable-line no-undef
+    return merchantWalletType !== '全部类型'
   }
 
   function merchantWalletPageDoc05() {
     const rows = entryRowsOf()
     const payouts = state.withdrawalsDraft || []
-    const suspended = merchantSuspended() // eslint-disable-line no-undef
-    const securityCard = `<section class="card wallet-security"><span class="security-icon">♧</span><div><h3>钱包密码 <span class="tag ${walletSecurity ? '' : 'orange'}">${walletSecurity ? '已设置' : '未设置'}</span></h3><p class="small">${walletSecurity ? '提现前需验证钱包密码，保护资金操作。' : '您尚未设置钱包密码，请先设置后再申请提现。'}</p></div>${action(walletSecurity ? '修改钱包密码' : '设置钱包密码', 'setWalletPassword()', !walletSecurity)}</section>` // eslint-disable-line no-undef
+    const securityCard = `<section class="card wallet-security"><span class="security-icon">♧</span><div><h3>钱包密码 <span class="tag ${walletSecurity ? '' : 'orange'}">${walletSecurity ? '已设置' : '未设置'}</span></h3><p class="small">${walletSecurity ? '提现前需验证钱包密码，保护资金操作。' : '您尚未设置钱包密码，请先设置后再申请提现。'}</p></div>${action(walletSecurity ? '修改钱包密码' : '设置钱包密码', 'setWalletPassword()', !walletSecurity)}</section>`
     // S2-06：只展示口径，不做「余额 = 累计收益」的暗示（总收益只算已完成订单）。
-    const stats = `<div class="stats web-wallet-stats">${stat('当前钱包余额', money(balance))}${stat('今日回款', money(window.FolioData.settlementToday()))}${stat('今日新增收益', money(todayProfit()))}${stat('店铺总收益', money(window.FolioData.storeProfitTotal()))}</div>` // eslint-disable-line no-undef
+    const stats = `<div class="stats web-wallet-stats">${stat('当前钱包余额', money(balance))}${stat('今日回款', money(window.FolioData.settlementToday()))}${stat('今日新增收益', money(todayProfit()))}${stat('店铺总收益', money(window.FolioData.storeProfitTotal()))}</div>`
     const withdrawTable = payouts.length
-      ? table( // eslint-disable-line no-undef
+      ? table(
         ['申请单号 / 时间', '提现方式', '收款信息', '提现金额', '状态', '操作'],
         payouts.map((w) => [
           `${esc(w.serial || w.id)}<br><span class="small">${esc(w.date)}</span>`,
           esc(w.method),
-          esc(maskAccount(w)), // eslint-disable-line no-undef
-          money(w.amount), // eslint-disable-line no-undef
-          opsTag(w.state) + (w.reason ? `<div class="small red" style="margin-top:6px;white-space:normal;overflow-wrap:anywhere">${esc(w.reason)}</div>` : ''), // eslint-disable-line no-undef
-          action('处理明细', `payoutDetail('${esc(w.id)}')`), // eslint-disable-line no-undef
+          esc(maskAccount(w)),
+          money(w.amount),
+          opsTag(w.state) + (w.reason ? `<div class="small red" style="margin-top:6px;white-space:normal;overflow-wrap:anywhere">${esc(w.reason)}</div>` : ''),
+          action('处理明细', `payoutDetail('${esc(w.id)}')`),
         ]),
       )
-      : emptyState({ kind: 'empty', text: '暂无提现申请记录' })
+      : window.emptyState({ kind: 'empty', text: '暂无提现申请记录' })
 
     // S2-07：两段式记账说明整句删除（只删文案，记账口径不变）。
-    return head('钱包管理', '', `<div class="table-actions">${action('联系客服充值', 'support()')}${action('申请提现', 'withdrawModal()', true, suspended)}</div>`) // eslint-disable-line no-undef
-      + (suspended ? '<p class="small red" role="status">您当前店铺状态是已封店，无法提现！</p>' : '')
+    // S-17：去掉「您当前店铺状态是已封店，无法提现！」常驻提示（页面不留空白）；
+    // S-18：【申请提现】封店时仍可点击（不 disabled、不置灰），点击才弹提示（见 withdrawModal）。
+    return head('钱包管理', '', `<div class="table-actions">${action('联系客服充值', 'support()')}${action('申请提现', 'withdrawModal()', true)}</div>`)
       + securityCard
       + stats
       + `<section class="card" style="margin-bottom:22px"><div class="cardhead"><h2>提现申请记录</h2></div>${withdrawTable}</section>`
-      + `<section class="card"><div class="cardhead"><h2>资金明细</h2><select id="merchantWalletFilter" aria-label="资金类型" onchange="merchantWalletType=this.value;merchantWalletPage=1;render()">${['全部类型', '提现申请', '充值入账', '订单发货', '订单回款', '推荐返佣'].map((t) => `<option${merchantWalletType === t ? ' selected' : ''}>${t}</option>`).join('')}</select></div>${walletEntryTable(rows)}${pagerFoot(window.walletTotal, window.walletPageSize, merchantWalletPage, window.walletPages, window.walletLoading, 'merchantWalletPage--;render()', 'merchantWalletPage++;render()')}</section>` // eslint-disable-line no-undef
+      + `<section class="card"><div class="cardhead"><h2>资金明细</h2><select id="merchantWalletFilter" aria-label="资金类型" onchange="merchantWalletType=this.value;merchantWalletPage=1;render()">${['全部类型', '提现申请', '充值入账', '订单发货', '订单回款', '推荐返佣'].map((t) => `<option${merchantWalletType === t ? ' selected' : ''}>${t}</option>`).join('')}</select></div>${walletEntryTable(rows)}${pagerFoot(window.walletTotal, window.walletPageSize, merchantWalletPage, window.walletPages, window.walletLoading, 'merchantWalletPage--;render()', 'merchantWalletPage++;render()')}</section>`
   }
 
-  pages[5] = merchantWalletPageDoc05 // eslint-disable-line no-undef
+  pages[5] = merchantWalletPageDoc05
 
   // ---------- S2-15 / X2-03：售后中心（全部售后 / 用户投诉 / 退货订单）三态 ----------
   // 原设计稿在列表为空时整块白板；这里统一：无数据 → 按 tab 区分的空态；
@@ -3275,17 +3436,17 @@ function installDoc05() {
   }
 
   function afterSalesPageDoc05() {
-    const all = Array.isArray(afterRows) ? afterRows : [] // eslint-disable-line no-undef
-    const tab = afterFilter // eslint-disable-line no-undef
+    const all = Array.isArray(afterRows) ? afterRows : []
+    const tab = afterFilter
     const rows = all
       .map((r, i) => [r, i])
       .filter(([r]) => tab === '全部售后' || r.type === tab)
-    const chipsHtml = chips(AFTER_TABS, tab, (i) => `afterFilter=${JSON.stringify(AFTER_TABS).replace(/"/g, "'")}[${i}];render()`) // eslint-disable-line no-undef
+    const chipsHtml = chips(AFTER_TABS, tab, (i) => `afterFilter=${JSON.stringify(AFTER_TABS).replace(/"/g, "'")}[${i}];render()`)
     let body
     if (state.afterSalesLoading) {
       body = '<p class="small" role="status">售后记录加载中…</p>'
     } else if (state.afterSalesError) {
-      body = emptyState({ // eslint-disable-line no-undef
+      body = window.emptyState({
         kind: 'error',
         text: state.afterSalesError,
         hint: '售后记录暂时无法读取，请稍后重试。',
@@ -3293,26 +3454,26 @@ function installDoc05() {
       })
     } else if (!rows.length) {
       const filtered = all.length > 0
-      body = emptyState({ // eslint-disable-line no-undef
+      body = window.emptyState({
         kind: filtered ? 'filtered' : 'empty',
         text: filtered ? '没有符合条件的数据' : (AFTER_EMPTY_TEXT[tab] || '暂无售后记录'),
         hint: filtered ? '' : '用户投诉与退货订单会显示在这里。',
         action: filtered ? { label: '清除筛选', onclick: 'clearFilters()' } : null,
       })
     } else {
-      body = table( // eslint-disable-line no-undef
+      body = table(
         ['售后单号', '关联订单', '类型 / 问题', '售后状态', '当前处理进度', '操作'],
         rows.map(([r, i]) => [
-          esc(r.id), // eslint-disable-line no-undef
-          esc(r.order || '—'), // eslint-disable-line no-undef
-          `${esc(r.type)}<br><span class="small">${esc(r.issue)}</span>`, // eslint-disable-line no-undef
-          tag(r.state), // eslint-disable-line no-undef
-          esc(r.progress || '—'), // eslint-disable-line no-undef
-          action(r.state === '已完成' ? '查看详情' : '处理售后', `handleAfter(${i})`, r.state !== '已完成'), // eslint-disable-line no-undef
+          esc(r.id),
+          esc(r.order || '—'),
+          `${esc(r.type)}<br><span class="small">${esc(r.issue)}</span>`,
+          tag(r.state),
+          esc(r.progress || '—'),
+          action(r.state === '已完成' ? '查看详情' : '处理售后', `handleAfter(${i})`, r.state !== '已完成'),
         ]),
       )
     }
-    return head('售后中心', '集中处理用户投诉与退货订单，持续跟进处理进度。') // eslint-disable-line no-undef
+    return head('售后中心', '集中处理用户投诉与退货订单，持续跟进处理进度。')
       + '<div class="banner">ⓘ　收货成功后不可发起退货类售后，商家可继续跟进投诉和咨询。</div>'
       + `<section class="card">${chipsHtml}${body}</section>`
   }
@@ -3320,7 +3481,7 @@ function installDoc05() {
   window.reloadAfterSales = async function () {
     state.afterSalesLoading = true
     state.afterSalesError = ''
-    render() // eslint-disable-line no-undef
+    render()
     try {
       await loadAfterSalesData()
       syncAfterRows()
@@ -3328,20 +3489,20 @@ function installDoc05() {
       // loadAfterSalesData 已写入错误文案，交给 error 空态渲染。
     } finally {
       state.afterSalesLoading = false
-      render() // eslint-disable-line no-undef
+      render()
     }
   }
 
-  pages[7] = afterSalesPageDoc05 // eslint-disable-line no-undef
+  pages[7] = afterSalesPageDoc05
 
-  // 封店时点【申请提现】：提示原文（后端同样校验）。
-  const prevWithdrawModal = withdrawModal // eslint-disable-line no-undef
-  withdrawModal = function () { // eslint-disable-line no-undef
-    if (merchantSuspended()) { // eslint-disable-line no-undef
-      toast('您当前店铺状态是已封店，无法提现！', 'danger') // eslint-disable-line no-undef
+  // S-18：封店时【申请提现】仍可点击，点击后弹提示（原文），关闭弹窗留在原页，不发起提现请求。
+  const prevWithdrawModal = withdrawModal
+  withdrawModal = function (...args) {
+    if (merchantSuspended()) {
+      modal('无法提现', '<p>您当前店铺状态是已封店，无法提现！</p>', action('我知道了', 'closeModal()', true))
       return
     }
-    prevWithdrawModal()
+    prevWithdrawModal(...args)
   }
 
   // ---------- S2-10：好评通知详情（不含商品 ID，图可放大） ----------
@@ -3358,7 +3519,7 @@ function installDoc05() {
     return `<div class="review-product">${imageButton}<div><h3>${esc(p.name || '商品')}</h3><p class="small">${meta || '商品信息未提供'}</p></div></div>`
   }
 
-  openPushedProductReview = async function (id) { // eslint-disable-line no-undef
+  openPushedProductReview = async function (id) {
     const r = state.reviews.find((item) => item.id === id)
     if (!r) return
     if (!state.reviewDetailLoaded[id]) {
@@ -3379,29 +3540,38 @@ function installDoc05() {
           id: x.id,
           role: x.role === 'MERCHANT' ? 'merchant' : 'platform',
           content: x.content,
+          // S-24：后端回复也会带图片（平台回复 + 商家自己发过的图）。
+          images: Array.isArray(x.images) ? x.images : [],
           time: fmtDT(x.created_at),
         }))
         state.reviewDetailLoaded[id] = true
       }
     }
     r.merchantRead = true
-    if (current === 10) render() // eslint-disable-line no-undef
+    if (current === 10) render()
     const images = Array.isArray(r.images) ? r.images : []
     const imageBlock = images.length
       ? `<div class="review-product-images">${images.map((src, i) => `<button type="button" onclick="openImageViewer(${JSON.stringify(images).replace(/"/g, '&quot;')},${i})" aria-label="查看评论图片${i + 1}"><img src="${esc(src)}" alt="评论图片${i + 1}"></button>`).join('')}</div>`
       : ''
-    const body = `${reviewProductHtml(r)}<div class="review-content"><span class="review-stars">★★★★★</span><p class="review-text" style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(r.content)}</p>${imageBlock}<time class="small" style="display:block;margin-top:12px">${esc(r.createdAt)}</time></div><h3 style="margin:18px 0">回复记录</h3>${(r.replies || []).map((x) => `<div class="review-reply"><b>${x.role === 'merchant' ? '商家回复' : '平台回复'}</b><p style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(x.content)}</p><time class="small">${esc(x.time)}</time></div>`).join('')}<label class="field-label" for="pushedReviewReply">继续回复</label><textarea id="pushedReviewReply" maxlength="1000" rows="3" style="width:100%"${inputGuard()}></textarea><div id="pushedReviewError" class="small red" role="alert"></div>` // eslint-disable-line no-undef
-    modal('商品好评详情', body, action('发送回复', `replyPushedProductReview('${id}')`, true)) // eslint-disable-line no-undef
+    // S-24：继续回复支持图片（≤9 张、单张 ≤10MB），已发图片缩略图可点开大图。
+    const imageKey = `pushed:${id}`
+    reviewReopen[imageKey] = () => openPushedProductReview(id)
+    const replyHtml = (r.replies || []).map((x) => {
+      const replyImages = Array.isArray(x.images) ? x.images : []
+      return `<div class="review-reply"><b>${x.role === 'merchant' ? '商家回复' : '平台回复'}</b><p style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(x.content)}</p>${replyImages.length ? reviewImageThumbs(replyImages, '') : ''}<time class="small">${esc(x.time)}</time></div>`
+    }).join('')
+    const body = `${reviewProductHtml(r)}<div class="review-content"><span class="review-stars">★★★★★</span><p class="review-text" style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(r.content)}</p>${imageBlock}<time class="small" style="display:block;margin-top:12px">${esc(r.createdAt)}</time></div><h3 style="margin:18px 0">回复记录</h3>${replyHtml}<label class="field-label" for="pushedReviewReply">继续回复</label><textarea id="pushedReviewReply" maxlength="1000" rows="3" style="width:100%"${inputGuard()}></textarea>${reviewImageControls(imageKey)}<div id="pushedReviewError" class="small red" role="alert"></div>`
+    modal('商品好评详情', body, action('发送回复', `replyPushedProductReview('${id}')`, true))
   }
 
   // ---------- S2-18：店铺信息栏 + 编辑店铺资料 ----------
   function shopProfileBarHtml() {
-    const name = String((shopProfile && shopProfile.name) || '') // eslint-disable-line no-undef
-    const shopId = immutableShopId || document.documentElement.dataset.merchantId || '' // eslint-disable-line no-undef
+    const name = String((shopProfile && shopProfile.name) || '')
+    const shopId = immutableShopId || document.documentElement.dataset.merchantId || ''
     return `<section class="card shop-profile-bar">${profileAvatar()}`
       + `<div><h2 title="${esc(name)}">${esc(name)}</h2>`
-      + `<p class="profile-meta">店铺 ID：${esc(shopId || '—')}<span class="profile-id-tag">不可修改</span></p></div>`
-      + `${action('编辑店铺资料', 'editShopProfile()')}</section>` // eslint-disable-line no-undef
+      + `<p class="profile-meta">店铺 ID：${esc(shopId || '—')}<button type="button" class="profile-id-copy" onclick="copyShopId()">复制ID</button></p></div>`
+      + `${action('编辑店铺资料', 'editShopProfile()')}</section>`
   }
 
   // 店铺管理页（catalogue own=true）顶部栏：注入在商品筛选工具栏之前。
@@ -3411,14 +3581,14 @@ function installDoc05() {
   }
   // 覆盖 catalogue 的 own 分支：先渲染【店铺信息】栏（S2-18 A），再是筛选栏与商品列表。
   // own=false（商品上架中心）保持原实现不变。
-  const prevCatalogueDoc05 = catalogue // eslint-disable-line no-undef
-  catalogue = function (own) { // eslint-disable-line no-undef
+  const prevCatalogueDoc05 = catalogue
+  catalogue = function (own) {
     if (own) return shopProfileBarHtml() + baseShopCatalogueHtml()
     return prevCatalogueDoc05(false)
   }
 
   function defaultAvatarLetter() {
-    const name = String((shopProfile && shopProfile.name) || '店') // eslint-disable-line no-undef
+    const name = String((shopProfile && shopProfile.name) || '店')
     return name.trim().slice(0, 1) || '店'
   }
 
@@ -3428,28 +3598,28 @@ function installDoc05() {
       : `<span class="shop-avatar">${esc(defaultAvatarLetter())}</span>`
   }
 
-  editShopProfile = function () { // eslint-disable-line no-undef
-    avatarDraft = (shopProfile && shopProfile.avatar) || '' // eslint-disable-line no-undef
-    const shopId = immutableShopId || document.documentElement.dataset.merchantId || '' // eslint-disable-line no-undef
-    modal( // eslint-disable-line no-undef
+  editShopProfile = function () {
+    avatarDraft = (shopProfile && shopProfile.avatar) || ''
+    const shopId = immutableShopId || document.documentElement.dataset.merchantId || ''
+    modal(
       '编辑店铺资料',
       `<form id="shopProfileForm" class="shop-profile-form" onsubmit="event.preventDefault();saveShopProfile()">`
       + `<label class="field-label">店铺头像</label><div class="avatar-editor"><span id="avatarPreview">${avatarPreviewHtml(avatarDraft)}</span><div>`
-      + `<input type="file" id="shopAvatarInput" accept="image/png,image/jpeg,image/webp" onchange="chooseShopAvatar(this)" hidden${inputGuard()}>` // eslint-disable-line no-undef
-      + `${action('上传头像', "document.getElementById('shopAvatarInput').click()")}${action('恢复默认', 'resetShopAvatar()')}` // eslint-disable-line no-undef
+      + `<input type="file" id="shopAvatarInput" accept="image/png,image/jpeg,image/webp" onchange="chooseShopAvatar(this)" hidden${inputGuard()}>`
+      + `${action('上传头像', "document.getElementById('shopAvatarInput').click()")}${action('恢复默认', 'resetShopAvatar()')}`
       + '<p class="hint">支持 JPG、PNG、WebP 格式，单张不超过 10MB</p></div></div>'
       + '<label class="field-label" for="shopName">店铺名称</label>'
-      + `<input id="shopName" value="${esc((shopProfile && shopProfile.name) || '')}" maxlength="30" placeholder="请输入店铺名称"${inputGuard('new-password')} style="width:100%">` // eslint-disable-line no-undef
+      + `<input id="shopName" value="${esc((shopProfile && shopProfile.name) || '')}" maxlength="30" placeholder="请输入店铺名称"${inputGuard('new-password')} style="width:100%">`
       + '<label class="field-label" for="shopId">店铺 ID</label>'
-      + `<input id="shopId" value="${esc(shopId)}" readonly aria-readonly="true" tabindex="-1"${inputGuard()} style="width:100%;background:#f4f5f7;color:#929aa6;cursor:not-allowed">` // eslint-disable-line no-undef
-      + '<p class="readonly-note">店铺 ID 由平台分配，不可修改</p>'
+      + `<input id="shopId" value="${esc(shopId)}" readonly aria-readonly="true" tabindex="-1"${inputGuard()} style="width:100%;background:#f4f5f7;color:#929aa6;cursor:not-allowed">`
+      + '<p class="readonly-note">店铺 ID 由平台分配，不可修改 <button type="button" class="profile-id-copy" onclick="copyShopId()">复制ID</button></p>'
       + '<p id="shopProfileError" class="shop-profile-error" role="alert"></p></form>',
       '<button class="primary" type="submit" id="shopProfileSave" form="shopProfileForm">保存修改</button>',
     )
   }
 
   window.resetShopAvatar = function () {
-    avatarDraft = '' // eslint-disable-line no-undef
+    avatarDraft = ''
     pendingAvatarFile = null
     const preview = document.getElementById('avatarPreview')
     if (preview) preview.innerHTML = avatarPreviewHtml('')
@@ -3457,7 +3627,7 @@ function installDoc05() {
     if (error) error.textContent = ''
   }
 
-  chooseShopAvatar = function (input) { // eslint-disable-line no-undef
+  chooseShopAvatar = function (input) {
     const file = input.files && input.files[0]
     if (!file) return
     const error = document.getElementById('shopProfileError')
@@ -3475,7 +3645,7 @@ function installDoc05() {
     pendingAvatarFile = file
     const reader = new FileReader()
     reader.onload = () => {
-      avatarDraft = reader.result // eslint-disable-line no-undef
+      avatarDraft = reader.result
       const preview = document.getElementById('avatarPreview')
       if (preview) preview.innerHTML = avatarPreviewHtml(avatarDraft)
       if (error) error.textContent = ''
@@ -3483,7 +3653,7 @@ function installDoc05() {
     reader.readAsDataURL(file)
   }
 
-  saveShopProfile = async function () { // eslint-disable-line no-undef
+  saveShopProfile = async function () {
     const nameInput = document.getElementById('shopName')
     const error = document.getElementById('shopProfileError')
     const button = document.getElementById('shopProfileSave')
@@ -3506,21 +3676,21 @@ function installDoc05() {
       } else if (!avatarDraft) {
         avatar = ''
       } else {
-        avatar = shopProfile.avatar // eslint-disable-line no-undef
+        avatar = shopProfile.avatar
       }
       const payload = await merchantWrite('/merchant/profile', { name, avatar }, 'PATCH')
       const saved = (payload && (payload.merchant || payload.profile)) || {}
-      shopProfile = { name: saved.name || name, avatar: saved.avatar || avatar || '' } // eslint-disable-line no-undef
+      shopProfile = { name: saved.name || name, avatar: saved.avatar || avatar || '' }
       if (state.merchant) {
         state.merchant.name = shopProfile.name
         state.merchant.avatar = shopProfile.avatar
       }
       pendingAvatarFile = null
-      avatarDraft = '' // eslint-disable-line no-undef
-      closeModal() // eslint-disable-line no-undef
+      avatarDraft = ''
+      closeModal()
       // S2-18 C：本页栏位 + 顶栏（render→paintTopright）+ 左上角品牌区名称同时刷新。
-      render() // eslint-disable-line no-undef
-      toast('店铺资料已更新', 'success') // eslint-disable-line no-undef
+      render()
+      toast('店铺资料已更新', 'success')
     } catch (err) {
       if (error) error.textContent = (err && err.message) || '保存失败，请稍后重试'
     } finally {
@@ -3536,8 +3706,8 @@ function installDoc05() {
   function syncMobileHeaderIdentity() {
     const header = document.querySelector('body > header')
     if (!header) return
-    const name = String((shopProfile && shopProfile.name) || '') // eslint-disable-line no-undef
-    const avatarSrc = (shopProfile && shopProfile.avatar) || '' // eslint-disable-line no-undef
+    const name = String((shopProfile && shopProfile.name) || '')
+    const avatarSrc = (shopProfile && shopProfile.avatar) || ''
     const avatarHtml = avatarSrc
       ? `<img src="${esc(avatarSrc)}" alt="${esc(name || '店铺头像')}" style="width:100%;height:100%;object-fit:cover;border-radius:50%">`
       : esc(name.slice(0, 1) || '店')
@@ -3577,21 +3747,11 @@ function installDoc05() {
     nameNode.setAttribute('title', name)
   }
 
-  // 左上角品牌区补一行店铺名称（S2-18 C 的第三处；index.html 不可改，运行时补齐）。
+  // S-25（2026-12-02）：左上角不再显示商家名（也不再补 GLOBAL MERCHANT 副标题）。
+  // 品牌名「Joybuy商家端」固定在顶栏水平居中（见 index.html + boot.css .topbar-brand）；
+  // 这里只负责清掉历史会话里可能残留的旧节点。
   function syncBrandShopName() {
-    const brand = document.querySelector('.brand')
-    if (!brand) return
-    const name = String((shopProfile && shopProfile.name) || '') // eslint-disable-line no-undef
-    let node = brand.querySelector('.brand-shop-name')
-    if (!node) {
-      node = document.createElement('small')
-      node.className = 'brand-shop-name'
-      node.style.cssText = 'display:block;font-size:10px;color:#9ba0a9;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:2px'
-      const holder = brand.querySelector('.brand-name') || brand
-      holder.insertAdjacentElement('afterend', node)
-    }
-    node.textContent = name
-    node.setAttribute('title', name)
+    document.querySelectorAll('.brand-shop-name').forEach((node) => node.remove())
   }
 
   // ---------- S2-12 / S2-13：消息中心（平台客服 + 买家咨询都能发图） ----------
@@ -3627,11 +3787,41 @@ function installDoc05() {
     return list.filter((url) => typeof url === 'string' && (/^\/\S+$/.test(url) || /^https?:\/\//.test(url) || /^data:image\//.test(url)))
   }
 
+  // S-05（2026-12-02）：内容与图片都为空的消息**不渲染**（不是渲染成空气泡）。
+  // 首条消息 content 为空 / 只有空白时接口与静态稿欢迎语拼接会出现空记录，
+  // 这里在渲染前统一拦掉；真实图片消息仍然保留。
+  function chatMessageHasBody(message) {
+    if (!message) return false
+    if (String((message && message[1]) || '').trim()) return true
+    return chatImageListOf(message).length > 0
+  }
+
+  // S-06 / S-11 / S-14（2026-12-02）头像资源：
+  //   · 客服侧 = 商家端品牌 Logo（与顶栏同一个本地资源 favicon.svg）；
+  //   · 买家侧 = 购物端默认头像（storefront/public 同款，本地复制到 merchant-web/public）；
+  //   · 商家自己 = 店铺已上传头像 shopProfile.avatar，未上传回落品牌 Logo。
+  const MERCHANT_LOGO_SRC = '/favicon.svg'
+  const BUYER_AVATAR_SRC = '/images/merchant/buyer-avatar.svg'
+
+  // service 必须由调用方显式传入：列表渲染时 activeConversation 可能还是「客服中心」，
+  // 用全局判断会把所有买家行都画成品牌 Logo。
+  function chatPartyAvatarHtml(isMine, conv, service) {
+    if (isMine) {
+      // S-14：换头像后 shopProfile 已更新，render 即同步（无需重新登录）。
+      const shopAvatar = (typeof shopProfile !== 'undefined' && shopProfile && shopProfile.avatar) || ''
+      return `<img src="${esc(shopAvatar || MERCHANT_LOGO_SRC)}" alt="店铺头像">`
+    }
+    if (service) return `<img src="${MERCHANT_LOGO_SRC}" alt="客服中心">`
+    const buyerAvatar = (typeof conv !== 'undefined' && conv && conv.avatar) || ''
+    // alt 留空：昵称就在同一行，避免本地化层把用户昵称当界面文案翻译。
+    return `<img src="${esc(buyerAvatar || BUYER_AVATAR_SRC)}" alt="">`
+  }
+
   function chatMessageHtml(message) {
     const images = chatImageListOf(message)
     const text = String((message && message[1]) || '')
     const imageHtml = images.length
-      ? `<div class="chat-bubble-images">${images.map((src, i) => `<img src="${esc(src)}" alt="会话图片${i + 1}" onclick="openChatMessageImages('${esc(message && message[5] || '')}',${i})">`).join('')}</div>`
+      ? `<div class="chat-bubble-images">${images.map((src, i) => `<img src="${esc(src)}" alt="会话图片${i + 1}" role="button" tabindex="0" aria-label="放大查看图片${i + 1}" onclick="openChatMessageImages(event,'${esc(message && message[5] || '')}',${i})" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();openChatMessageImages(event,'${esc(message && message[5] || '')}',${i})}">`).join('')}</div>`
       : ''
     return `${imageHtml}${text ? `<span style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(text)}</span>` : ''}`
   }
@@ -3643,9 +3833,17 @@ function installDoc05() {
     if (!id) return
     chatImageRegistry.set(id, list)
   }
-  window.openChatMessageImages = function (key, index) {
+  // S-08：气泡图片 → 全屏查看器（joybuy-ui.js 的 openImageViewer，S-24 售后/好评图共用同一套）。
+  // 同一消息的多图可左右切换、Esc/点遮罩关闭、关闭后回到原滚动位置。
+  // registry 缺失（例如 DOM 早于本次 render 生成）时回落到被点的单张图，绝不静默失败。
+  window.openChatMessageImages = function (event, key, index) {
     const list = chatImageRegistry.get(key) || []
-    if (list.length) openImageViewer(list, index)
+    if (list.length) {
+      openImageViewer(list, index)
+      return
+    }
+    const node = (event && (event.currentTarget || event.target)) || null
+    if (node && node.tagName === 'IMG' && node.currentSrc) openImageViewer([node.currentSrc], 0)
   }
 
   function chatDraftHtml() {
@@ -3700,7 +3898,7 @@ function installDoc05() {
         draft.failed = true
         // fix6：单图上传超 30s → 中止（lib/api.js AbortController）+ 失败态，
         // 缩略图保留重试入口（点击即 retryChatDraft 重新上传）。
-        toast(isTimeoutError(error) ? '发送超时，请重试' : ((error && error.message) || '图片上传失败，请重试'), 'danger') // eslint-disable-line no-undef
+        toast(isTimeoutError(error) ? '发送超时，请重试' : ((error && error.message) || '图片上传失败，请重试'), 'danger')
       })
       .then(() => updateChatAttachment())
   }
@@ -3708,15 +3906,15 @@ function installDoc05() {
   function acceptChatImage(file) {
     if (!file) return
     if (!CHAT_IMAGE_TYPES.includes(file.type)) {
-      toast('仅支持 JPG、PNG、WebP 格式的图片', 'danger') // eslint-disable-line no-undef
+      toast('仅支持 JPG、PNG、WebP 格式的图片', 'danger')
       return
     }
     if (file.size > CHAT_MAX_BYTES) {
-      toast('图片不能超过 10MB', 'danger') // eslint-disable-line no-undef
+      toast('图片不能超过 10MB', 'danger')
       return
     }
     if (state.chatDrafts.length >= CHAT_MAX_IMAGES) {
-      toast(`单条消息最多发送 ${CHAT_MAX_IMAGES} 张图片`, 'danger') // eslint-disable-line no-undef
+      toast(`单条消息最多发送 ${CHAT_MAX_IMAGES} 张图片`, 'danger')
       return
     }
     const draft = {
@@ -3789,30 +3987,35 @@ function installDoc05() {
   }
 
   function chatConversationListHtml() {
-    const items = conversations.map((v, i) => ({ conv: v, index: i })) // eslint-disable-line no-undef
+    const items = conversations.map((v, i) => ({ conv: v, index: i }))
     const rows = items.map(({ conv, index }) => {
       const last = conv.messages[conv.messages.length - 1]
       const preview = chatPreviewOf(last)
-      return `<button class="conversation ${index === activeConversation ? 'chosen' : ''}" onclick="jyScrollChatBottom();activeConversation=${index};conversations[${index}].unread=0;persistV2();render()"><span class="user-avatar" style="background:${conv.color}">${esc(conv.initial)}</span><span class="conversation-text"><b>${esc(conv.name)}</b><small>${esc(preview)}</small></span>${unreadBadgeHtml(conv.unread)}</button>`
+      // S-11 / S-15：买家头像统一用购物端默认头像（真实头像优先），44px 圆头像；
+      // 昵称单行省略 + title，避免长昵称把列表挤成两行（S-15）。
+      const name = String(conv.name || '买家')
+      return `<button class="conversation ${index === activeConversation ? 'chosen' : ''}" onclick="jyScrollChatBottom();activeConversation=${index};conversations[${index}].unread=0;persistV2();render()"><span class="user-avatar">${chatPartyAvatarHtml(false, conv, false)}</span><span class="conversation-text"><b title="${esc(name)}">${esc(name)}</b><small>${esc(preview)}</small></span>${unreadBadgeHtml(conv.unread)}</button>`
     }).join('')
     // 平台客服会话置顶：未读红标 + 图片消息预览（crisp 客服回复的图）。
     let supportLast = null
     try {
-      if (Array.isArray(supportMessages) && supportMessages.length) supportLast = supportMessages[supportMessages.length - 1] // eslint-disable-line no-undef
+      if (Array.isArray(supportMessages) && supportMessages.length) supportLast = supportMessages[supportMessages.length - 1]
     } catch { /* base 脚本尚未加载 */ }
     const supportImages = chatImageListOf(supportLast)
     const supportPreview = supportImages.length
       ? `［图片 ×${supportImages.length}］`
       : (String((supportLast && supportLast[1]) || '').trim() || '平台专属客服 · 单独联系')
-    return `<button class="conversation pinned ${activeConversation === -1 ? 'chosen' : ''}" onclick="openSupportConversation()"><span class="user-avatar support-avatar">客</span><span class="conversation-text"><b>客服中心</b><small>${esc(supportPreview)}</small></span>${unreadBadgeHtml(state.supportUnread)}</button>${rows}`
+    // S-06：客服侧头像改为商家端品牌 Logo（与顶栏同一个本地资源），不再用「客」字红底。
+    return `<button class="conversation pinned ${activeConversation === -1 ? 'chosen' : ''}" onclick="openSupportConversation()"><span class="user-avatar support-avatar"><img src="${MERCHANT_LOGO_SRC}" alt="客服中心"></span><span class="conversation-text"><b title="客服中心">客服中心</b><small>${esc(supportPreview)}</small></span>${unreadBadgeHtml(state.supportUnread)}</button>${rows}`
   }
 
   // 打开平台客服会话：清零未读红标（服务端已读由会话详情接口顺带完成）。
   window.openSupportConversation = function () {
-    activeConversation = -1 // eslint-disable-line no-undef
+    activeConversation = -1
     state.supportUnread = 0
+    hideChatNewMessagePill()
     scrollChatToBottomNext()
-    render() // eslint-disable-line no-undef
+    render()
   }
 
   // 消息中心进入态骨架（fix6）：布局占位与最终聊天区一致（标题条 + 历史 + 输入区），
@@ -3823,38 +4026,374 @@ function installDoc05() {
     return `<div class="chat-history chat-history-loading" id="chatHistory" aria-busy="true"><div class="chat-date">${service ? '平台客服专属沟通记录' : '用户会话记录'}</div><div class="chat-skeleton-body" role="status" aria-label="消息加载中">${items}</div></div>`
   }
 
+  // S-12（2026-12-02）：正文没到位之前一律先给骨架，数据到达后一次替换，
+  // 不允许「先渲染 0 条 / 旧列表，再塞满」造成高度跳动。
+  //   · state.chatEntering：切 tab 重拉期间；
+  //   · 会话详情（/merchant/chats/{id}/messages 或 /merchant/conversations/{id}）未加载。
+  function chatDetailPending(service, conv) {
+    if (state.chatEntering === true) return true
+    const convId = service ? state.supportConvId : (conv && conv.id)
+    if (!convId) return false
+    if (service) return !state.convLoaded[convId]
+    if (conv && conv.chatKind === 'THREAD') return state.threadLoadedFor !== convId
+    return !state.convLoaded[convId]
+  }
+
   function chatPageDoc05() {
-    const service = activeConversation === -1 // eslint-disable-line no-undef
-    const conv = service ? null : conversations[activeConversation] // eslint-disable-line no-undef
-    if (!service && !conv) { activeConversation = -1; return chatPageDoc05() } // eslint-disable-line no-undef
+    const service = activeConversation === -1
+    const conv = service ? null : conversations[activeConversation]
+    if (!service && !conv) { activeConversation = -1; return chatPageDoc05() }
     const current = service
-      ? { name: '客服中心', initial: '客', messages: supportMessages } // eslint-disable-line no-undef
+      ? { name: '客服中心', initial: '客', messages: supportMessages }
       : conv
     const context = service ? null : conv.contextProduct
-    const entering = state.chatEntering === true
-    const productBar = (!service && context && !entering)
-      ? `<div class="chat-product-context"><div class="chat-product-art">${context.image ? `<img src="${esc(context.image)}" alt="${esc(context.name)}" style="width:100%;height:100%;object-fit:cover;border-radius:5px">` : art('bag')}</div><div><span class="small">用户通过此商品联系商家</span><h3>${esc(context.name)}</h3><p class="small">${context.category ? esc(context.category) : '商品咨询'}</p></div><div class="chat-product-price"><b class="red">${context.price ? money(Number(context.price)) : '—'}</b><span class="small">零售价</span></div></div>` // eslint-disable-line no-undef
+    const pending = chatDetailPending(service, conv)
+    const productBar = (!service && context && !pending)
+      ? `<div class="chat-product-context"><div class="chat-product-art">${context.image ? `<img src="${esc(context.image)}" alt="${esc(context.name)}" style="width:100%;height:100%;object-fit:cover;border-radius:5px">` : art('bag')}</div><div><span class="small">用户通过此商品联系商家</span><h3>${esc(context.name)}</h3><p class="small">${context.category ? esc(context.category) : '商品咨询'}</p></div><div class="chat-product-price"><b class="red">${context.price ? money(Number(context.price)) : '—'}</b><span class="small">零售价</span></div></div>`
       : ''
-    const messageHtml = (current.messages || []).map((m, index) => {
+    const messageHtml = (current.messages || []).filter(chatMessageHasBody).map((m, index) => {
       const images = chatImageListOf(m)
       const key = `msg-${activeConversation}-${index}`
       registerChatImages(key, images)
       m[5] = key
-      return `<div class="chat-message ${m[0] === 'me' ? 'mine' : ''}"><span class="chat-miniavatar">${m[0] === 'me' ? '商' : current.initial}</span><div><div class="bubble">${chatMessageHtml(m)}</div><time>${esc(m[2] || '')}</time></div></div>`
+      return `<div class="chat-message ${m[0] === 'me' ? 'mine' : ''}"><span class="chat-miniavatar">${chatPartyAvatarHtml(m[0] === 'me', conv, service)}</span><div><div class="bubble">${chatMessageHtml(m)}</div><time>${esc(m[2] || '')}</time></div></div>`
     }).join('')
     // S2-12：两个会话（平台客服 / 买家咨询）都提供【发送图片】，支持点击/拖拽/粘贴。
-    const composer = `<div class="chat-composer" id="chatComposer" ondragover="jyChatDragOver(event)" ondragleave="jyChatDragLeave(event)" ondrop="jyChatDrop(event)"><textarea id="chatInput" placeholder="输入回复内容…（Ctrl+Enter 发送）"${inputGuard()} oninput="jyChatDraftChange(this.value)" onkeydown="if(event.ctrlKey&&event.key==='Enter'){event.preventDefault();sendChat()}" onpaste="handleChatPaste(event)"></textarea><div id="chatAttachment" class="chat-attachment" ${state.chatDrafts.length ? '' : 'hidden'}>${chatDraftHtml()}</div><div class="chat-attachment-controls"><input id="chatImageInput" type="file" accept="image/png,image/jpeg,image/webp" multiple onchange="selectChatImages(this)" hidden${inputGuard()}><button type="button" id="chatImageButton" onclick="document.getElementById('chatImageInput').click()">发送图片</button><span class="chat-attachment-count">${state.chatDrafts.length}/${CHAT_MAX_IMAGES}</span>${state.chatSending ? '<button type="button" class="primary" id="chatSendButton" disabled aria-busy="true">发送中…</button>' : '<button type="button" class="primary" id="chatSendButton" onclick="sendChat()">发送消息</button>'}</div></div>` // eslint-disable-line no-undef
-    return head('消息中心', '') // eslint-disable-line no-undef
-      + `<div class="chat-shell"><section class="conversation-pane"><div class="conversation-head"><b>会话列表</b><span class="small">${conversations.length + 1} 个会话</span></div>${chatConversationListHtml()}</section><section class="chat-pane"><div class="chat-title"><div><b>${esc(current.name)}</b><p class="small">${service ? '平台客服专属会话' : '商品咨询会话'}</p></div>${service ? '<span class="small">服务时间：09:00–21:00</span>' : ''}</div>${service ? '' : productBar}${entering ? chatSkeletonHtml(service) : `<div class="chat-history" id="chatHistory"><div class="chat-date">${service ? '平台客服专属沟通记录' : '用户会话记录'}</div>${messageHtml}</div>`}${composer}</section></div>` // eslint-disable-line no-undef
+    // S-10：Enter 直接发送（Shift+Enter 换行、输入法组词期间的 Enter 不发送），输入框无 placeholder。
+    const composer = `<div class="chat-composer" id="chatComposer" ondragover="jyChatDragOver(event)" ondragleave="jyChatDragLeave(event)" ondrop="jyChatDrop(event)"><textarea id="chatInput" rows="3" aria-label="回复内容"${inputGuard()} oninput="jyChatDraftChange(this.value)" onkeydown="jyChatKeydown(event)" onpaste="handleChatPaste(event)"></textarea><div id="chatAttachment" class="chat-attachment" ${state.chatDrafts.length ? '' : 'hidden'}>${chatDraftHtml()}</div><div class="chat-attachment-controls"><input id="chatImageInput" type="file" accept="image/png,image/jpeg,image/webp" multiple onchange="selectChatImages(this)" hidden${inputGuard()}><button type="button" id="chatImageButton" onclick="document.getElementById('chatImageInput').click()">发送图片</button><span class="chat-attachment-count">${state.chatDrafts.length}/${CHAT_MAX_IMAGES}</span>${state.chatSending ? '<button type="button" class="primary" id="chatSendButton" disabled aria-busy="true">发送中…</button>' : '<button type="button" class="primary" id="chatSendButton" onclick="sendChat()">发送消息</button>'}</div></div>`
+    // S-07：客服会话标题区不再显示「服务时间：09:00–21:00」，只留会话标题 + Logo 头像（S-06）。
+    // S-09：渲染时同步订阅当前 tab（merchant/support），切会话只发 subscribe，不重建连接。
+    subscribeChatWsThread()
+    return head('消息中心', '')
+      + `<div class="chat-shell" data-chat-pending="${pending ? '1' : '0'}"><section class="conversation-pane"><div class="conversation-head"><b>会话列表</b><span class="small">${conversations.length + 1} 个会话</span></div>${chatConversationListHtml()}</section><section class="chat-pane"><div class="chat-title"><div class="chat-title-main">${service ? `<span class="chat-title-avatar"><img src="${MERCHANT_LOGO_SRC}" alt="客服中心"></span>` : ''}<div><b>${esc(current.name)}</b><p class="small">${service ? '平台客服专属会话' : '商品咨询会话'}</p></div></div></div>${service ? '' : productBar}${pending ? chatSkeletonHtml(service) : `<div class="chat-history" id="chatHistory"><div class="chat-date">${service ? '平台客服专属沟通记录' : '用户会话记录'}</div>${messageHtml}</div>`}${composer}</section></div>`
   }
 
-  pages[9] = chatPageDoc05 // eslint-disable-line no-undef
+  pages[9] = chatPageDoc05
 
-  sendChat = async function () { // eslint-disable-line no-undef
+  // ---------- S-09（迭代 07）：实时消息落到静态稿数据 / 局部 DOM ----------
+  // chat-ws.js 只发「连接状态 + 原始 payload」，这里负责：
+  //   · 按 message.id 去重；会话内按 seq 升序插入；
+  //   · 会话预览 / 未读数 / 侧栏 badge 同步；
+  //   · 已打开会话只追加气泡（不整页 render，保留输入框草稿与滚动位置）；
+  //   · 重连 / 回前台走 REST 全量补拉（按 id 去重）。
+  const wsSeenMessageIds = new Set()
+  const wsPendingSelf = []
+  let chatFallbackTimer = null
+
+  function wsMarkSeen(id) {
+    if (id == null) return false
+    const key = String(id)
+    if (wsSeenMessageIds.has(key)) return true
+    wsSeenMessageIds.add(key)
+    // 只留最近 500 个 id（Set 保持插入顺序，删最早的即可）。
+    while (wsSeenMessageIds.size > 500) {
+      const oldest = wsSeenMessageIds.values().next().value
+      wsSeenMessageIds.delete(oldest)
+    }
+    return false
+  }
+
+  function chatImageSignature(message) {
+    return chatImageListOf(message).join('|')
+  }
+
+  function noteSelfSent(convId, message) {
+    wsPendingSelf.push({
+      convId: String(convId || ''),
+      text: String((message && message[1]) || ''),
+      images: chatImageSignature(message),
+      at: Date.now(),
+    })
+    if (wsPendingSelf.length > 20) wsPendingSelf.shift()
+  }
+
+  function chatTupleFromRow(row) {
+    const message = row || {}
+    const images = messageImageUrls(message)
+    const role = message.sender === 'MERCHANT' || message.sender_kind === 'merchant' ? 'me' : 'them'
+    const text = message.body != null ? message.body : (message.text || '')
+    const tuple = [role, String(text || ''), fmtDT(message.created_at), images[0] || '', images]
+    if (message.id != null) tuple.__id = message.id
+    if (message.seq != null) tuple.__seq = message.seq
+    return tuple
+  }
+
+  function messageListHasId(list, id) {
+    if (id == null) return false
+    return (list || []).some((m) => m && m.__id != null && String(m.__id) === String(id))
+  }
+
+  // 会话内按 seq 升序插入：没有 seq 的历史消息（REST 补拉 / 首帧）保持在前面。
+  function insertWsMessage(list, tuple) {
+    if (messageListHasId(list, tuple.__id)) return false
+    const seq = tuple.__seq
+    if (seq == null) {
+      list.push(tuple)
+      return true
+    }
+    let at = list.length
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const prevSeq = list[i] && list[i].__seq
+      if (prevSeq == null) continue
+      if (num(prevSeq) > num(seq)) at = i
+      else break
+    }
+    list.splice(at, 0, tuple)
+    return true
+  }
+
+  function mergeRestAndLocal(local, rest) {
+    const ids = new Set()
+    rest.forEach((m) => { if (m && m.__id != null) ids.add(String(m.__id)) })
+    const extra = (local || []).filter((m) => m && m.__id != null && !ids.has(String(m.__id)))
+    return extra.length ? rest.concat(extra) : rest
+  }
+
+  function wsTargetOf(thread, threadId) {
+    if (thread === 'support') return { service: true, conv: null }
+    let list
+    try {
+      list = Array.isArray(conversations) ? conversations : null
+    } catch {
+      return null
+    }
+    if (!list) return null
+    let idx = list.findIndex((c) => c && c.chatKind === 'THREAD' && String(c.id) === String(threadId))
+    if (idx < 0) idx = list.findIndex((c) => c && String(c.id) === String(threadId))
+    if (idx < 0) return null
+    return { service: false, conv: list[idx], index: idx }
+  }
+
+  function chatOpenForWs(target) {
+    if (!routeIsChat()) return false
+    const shell = document.querySelector('.chat-shell')
+    if (shell && shell.dataset && shell.dataset.view && shell.dataset.view !== 'thread' && window.__FOLIO_DESKTOP__ !== true) {
+      return false
+    }
+    if (target.service) return activeConversation === -1
+    const opened = conversations[activeConversation]
+    return Boolean(opened && String(opened.id) === String(target.conv.id))
+  }
+
+  function paintChatWsBadge() {
+    let total
+    try {
+      total = window.FolioData.navUnreadCount()
+      window.FolioData.counts.unread = total
+    } catch {
+      total = 0
+    }
+    paintNavBadge(9, total)
+  }
+
+  function paintChatListPane() {
+    if (!routeIsChat()) return
+    const pane = document.querySelector('.conversation-pane')
+    if (!pane) return
+    let count
+    try {
+      count = conversations.length + 1
+    } catch {
+      count = 0
+    }
+    pane.innerHTML = `<div class="conversation-head"><b>会话列表</b><span class="small">${count} 个会话</span></div>${chatConversationListHtml()}`
+  }
+
+  function appendWsBubble(target, tuple) {
+    if (state.chatEntering === true) return
+    const history = document.getElementById('chatHistory')
+    if (!history || history.classList.contains('chat-history-loading')) return
+    const key = `ws-${tuple.__id != null ? tuple.__id : Date.now()}`
+    registerChatImages(key, chatImageListOf(tuple))
+    tuple[5] = key
+    const row = document.createElement('div')
+    row.className = 'chat-message' + (tuple[0] === 'me' ? ' mine' : '')
+    row.innerHTML = `<span class="chat-miniavatar">${chatPartyAvatarHtml(tuple[0] === 'me', target.service ? null : target.conv, target.service)}</span><div><div class="bubble">${chatMessageHtml(tuple)}</div><time>${esc(tuple[2] || '')}</time></div>`
+    history.appendChild(row)
+    history.dataset.lastMessageId = tuple.__id != null ? String(tuple.__id) : ''
+    const atBottom = history.scrollHeight - history.scrollTop - history.clientHeight < 40
+    if (atBottom) {
+      history.scrollTop = history.scrollHeight
+      hideChatNewMessagePill()
+    } else {
+      showChatNewMessagePill()
+    }
+  }
+
+  function applyWsMessage(payload) {
+    try {
+      if (!payload || payload.type !== 'message') return
+      const thread = payload.thread === 'merchant' ? 'merchant' : 'support'
+      const raw = payload.message || {}
+      if (wsMarkSeen(raw.id)) return
+      const target = wsTargetOf(thread, payload.thread_id)
+      if (!target) {
+        // 新买家会话不在当前列表：静默 REST 补拉一次（不重置已打开的会话）。
+        refreshChatFromRest({ render: routeIsChat() })
+        return
+      }
+      const tuple = chatTupleFromRow(raw)
+      const mine = tuple[0] === 'me'
+      const open = chatOpenForWs(target)
+      const list = target.service ? supportMessages : target.conv.messages
+      // 自己刚发自 REST 的消息被 WS 回推：只补 id/seq，避免重复气泡。
+      if (mine && wsPendingSelf.length) {
+        const convKey = target.service ? String(state.supportConvId) : String(target.conv.id)
+        const hit = wsPendingSelf.findIndex((p) => p.convId === convKey && p.text === tuple[1] && p.images === chatImageSignature(tuple))
+        if (hit >= 0) {
+          wsPendingSelf.splice(hit, 1)
+          for (let i = list.length - 1; i >= 0; i -= 1) {
+            if (list[i] && list[i][0] === 'me' && list[i].__id == null && String(list[i][1] || '') === tuple[1]) {
+              list[i].__id = tuple.__id
+              list[i].__seq = tuple.__seq
+              break
+            }
+          }
+          paintChatListPane()
+          paintChatWsBadge()
+          return
+        }
+      }
+      insertWsMessage(list, tuple)
+      if (target.service) {
+        state.supportUnread = open ? 0 : num(state.supportUnread) + (mine ? 0 : 1)
+      } else {
+        target.conv.unread = open ? 0 : num(target.conv.unread) + (mine ? 0 : 1)
+      }
+      paintChatListPane()
+      paintChatWsBadge()
+      if (open) appendWsBubble(target, tuple)
+    } catch (error) {
+      console.warn('[folio] WS 消息处理失败（忽略）:', error && error.message)
+    }
+  }
+
+  // 用最新 REST 列表重建静态稿会话数组，但保留已打开会话的消息正文与选中态，
+  // 避免重连补拉 / 回前台刷新把用户正在看的会话重置成客服中心。
+  function syncChatListsPreservingOpen() {
+    const built = buildConversations()
+    let list
+    let supports
+    try {
+      list = Array.isArray(conversations) ? conversations : null
+      supports = Array.isArray(supportMessages) ? supportMessages : null
+    } catch {
+      return
+    }
+    if (!list || !supports) return
+    const oldMap = new Map()
+    list.forEach((c) => oldMap.set(`${c.chatKind}:${c.id}`, c))
+    built.convs.forEach((fresh) => {
+      const old = oldMap.get(`${fresh.chatKind}:${fresh.id}`)
+      if (!old) return
+      if (old.messages && old.messages.length) fresh.messages = old.messages
+      fresh.contextProduct = fresh.contextProduct || old.contextProduct || null
+    })
+    const openId = activeConversation >= 0 && list[activeConversation] ? String(list[activeConversation].id) : ''
+    const supportOpen = routeIsChat() && activeConversation === -1
+    if (openId) {
+      const fresh = built.convs.find((c) => String(c.id) === openId)
+      if (fresh) fresh.unread = 0
+    }
+    list.splice(0, list.length, ...built.convs)
+    const nextSupport = supports.length > 1 ? supports.slice() : built.supportMsgs
+    supports.splice(0, supports.length, ...nextSupport)
+    const openIndex = openId ? list.findIndex((c) => String(c.id) === openId) : -1
+    activeConversation = openIndex
+    state.supportUnread = supportOpen ? 0 : built.supportUnread
+  }
+
+  async function reloadOpenChatDetailQuietly() {
+    const service = activeConversation === -1
+    const conv = service ? null : conversations[activeConversation]
+    const convId = service ? state.supportConvId : (conv && conv.id)
+    if (!convId) return
+    const isThread = Boolean(conv && conv.chatKind === 'THREAD')
+    const path = isThread ? `/merchant/chats/${convId}/messages` : `/merchant/conversations/${convId}`
+    const payload = await safe(apiRequest(path), null)
+    if (!payload) return
+    const rows = isThread ? (payload.messages || []) : ((payload.conversation || {}).messages || [])
+    const fresh = rows.map((row) => chatTupleFromRow(row))
+    if (!fresh.length) return
+    if (conv) {
+      conv.messages = mergeRestAndLocal(conv.messages, fresh)
+      conv.unread = 0
+      if (isThread && payload.thread) conv.contextProduct = payload.thread.context_product || conv.contextProduct || null
+      state.threadLoadedFor = convId
+    } else {
+      supportMessages = mergeRestAndLocal(supportMessages, fresh)
+      state.convLoaded[convId] = true
+      if (activeConversation === -1) state.supportUnread = 0
+    }
+  }
+
+  async function refreshChatFromRest(options = {}) {
+    // 进入消息中心的骨架重拉期间让位给 refreshRouteData(9)，避免两路数据互相覆盖。
+    if (state.chatEntering === true) return
+    try {
+      const [convPayload, threadsPayload] = await Promise.all([
+        safe(apiRequest(`/merchant/conversations?${pageQuery(30)}`), null),
+        safe(apiRequest('/merchant/chats'), null),
+      ])
+      if (convPayload) {
+        state.conversations = convPayload.items || []
+        state.supportUnreadApi = convPayload.support_unread == null ? null : num(convPayload.support_unread)
+      }
+      if (threadsPayload) state.chatThreads = threadsPayload.items || []
+      if (convPayload || threadsPayload) syncChatListsPreservingOpen()
+    } catch (error) {
+      console.warn('[folio] 聊天 REST 补拉失败（忽略）:', error && error.message)
+    }
+    if (routeIsChat()) {
+      await reloadOpenChatDetailQuietly()
+      if (options.render !== false) render()
+    }
+    paintChatWsBadge()
+  }
+
+  function startChatFallbackPolling() {
+    if (chatFallbackTimer) return
+    chatFallbackTimer = window.setInterval(() => {
+      if (document.hidden) return
+      refreshChatFromRest({ render: routeIsChat() })
+    }, 10_000)
+    refreshChatFromRest({ render: routeIsChat() })
+  }
+
+  function stopChatFallbackPolling() {
+    if (!chatFallbackTimer) return
+    window.clearInterval(chatFallbackTimer)
+    chatFallbackTimer = null
+  }
+
+  function handleChatWsStatus(update) {
+    const status = update && update.status
+    if (!status) return
+    chatWsLive = status === 'open'
+    if (status === 'degraded') startChatFallbackPolling()
+    else stopChatFallbackPolling()
+  }
+
+  function notifyChatWs(kind) {
+    if (typeof window.toast !== 'function') return
+    if (kind === 'auth-expired') window.toast('登录状态已失效，请重新登录', 'danger')
+    else if (kind === 'reconnected') window.toast('已重新连接', 'success')
+    else if (kind === 'degraded') window.toast('实时连接不可用，已切换为定时刷新', 'info')
+  }
+
+  window.jyChatSocketBridge = {
+    apply: applyWsMessage,
+    refresh: () => refreshChatFromRest({ render: routeIsChat() }),
+    status: handleChatWsStatus,
+    notify: notifyChatWs,
+    currentThread: chatWsThread,
+  }
+
+  sendChat = async function () {
     // fix6：整段发送锁定 —— 点击后直到消息真正发出去（或失败/超时）期间，
     // 按钮为「发送中…」禁用态，不允许重复点击（纯文本同样锁定）。
     if (state.chatSending) {
-      toast('正在发送，请稍候', 'info') // eslint-disable-line no-undef
+      toast('正在发送，请稍候', 'info')
       return
     }
     const input = document.getElementById('chatInput')
@@ -3863,20 +4402,20 @@ function installDoc05() {
     const busy = state.chatDrafts.some((d) => d.busy)
     const urls = ready.map((d) => d.url).slice(0, CHAT_MAX_IMAGES)
     if (!text && !urls.length) {
-      toast('请输入消息内容或添加图片', 'info') // eslint-disable-line no-undef
+      toast('请输入消息内容或添加图片', 'info')
       return
     }
     // fix6：上传中与投递中都不允许发送 —— 多图全部 done 才允许点发送。
     if (busy) {
-      toast('图片还在上传，请稍后再发送', 'info') // eslint-disable-line no-undef
+      toast('图片还在上传，请稍后再发送', 'info')
       return
     }
-    const service = activeConversation === -1 // eslint-disable-line no-undef
-    const conv = service ? null : conversations[activeConversation] // eslint-disable-line no-undef
+    const service = activeConversation === -1
+    const conv = service ? null : conversations[activeConversation]
     const convId = conv ? conv.id : state.supportConvId
-    if (!convId) { toast('会话尚未就绪，请稍后再试', 'danger'); return } // eslint-disable-line no-undef
+    if (!convId) { toast('会话尚未就绪，请稍后再试', 'danger'); return }
     const isThread = Boolean(conv && conv.chatKind === 'THREAD')
-    const now = new Date().toLocaleTimeString('zh-CN', { timeZone: 'Europe/London', hour: '2-digit', minute: '2-digit' })
+    const now = platformNowText()
     setChatSendBusy(true)
     try {
       let message
@@ -3891,7 +4430,9 @@ function installDoc05() {
         message = ['me', (payload && payload.message && payload.message.text) || text, now, urls[0] || '', urls]
       }
       if (conv) conv.messages.push(message)
-      else supportMessages.push(message) // eslint-disable-line no-undef
+      else supportMessages.push(message)
+      // S-09：记下「自己刚发出」的签名，WS 回推同一条时只补 id/seq，不重复追加气泡。
+      noteSelfSent(convId, message)
       state.chatDrafts = []
       // 只有【发送】成功后才清空输入框与待发图片；渲染阶段草稿由 captureChatUi 保护，
       // 这里必须先清空（含影子副本），否则会被「草稿恢复」原样写回去。
@@ -3899,14 +4440,14 @@ function installDoc05() {
       scrollChatToBottomNext()
       // 先解锁再渲染：composer 重绘时才会是可点的「发送消息」态。
       setChatSendBusy(false)
-      render() // eslint-disable-line no-undef
+      render()
       const history = document.getElementById('chatHistory')
       if (history) history.scrollTop = history.scrollHeight
       const next = document.getElementById('chatInput')
       if (next) next.focus()
     } catch (error) {
       // fix6：超时/失败保留输入框与待发图片（重试入口 = 直接再点一次发送）。
-      toast(isTimeoutError(error) ? '发送超时，请重试' : ((error && error.message) || '发送失败'), 'danger') // eslint-disable-line no-undef
+      toast(isTimeoutError(error) ? '发送超时，请重试' : ((error && error.message) || '发送失败'), 'danger')
     } finally {
       setChatSendBusy(false)
     }
@@ -3915,20 +4456,20 @@ function installDoc05() {
   // 已读/会话详情懒加载后，消息里的图片列表需要重建（render 时已重建）。
   // ---------- S2-15：统一空态（经营看板除外） ----------
   window.clearFilters = function () {
-    if (current === 1) { search = ''; category = '全部品类'; shopProductPage = 1 } // eslint-disable-line no-undef
-    if (current === 2) { search = ''; category = '全部品类'; listingPage = 1 } // eslint-disable-line no-undef
-    if (current === 3) { queryOrder = ''; orderFilter = '全部订单'; orderFrom = ''; orderTo = ''; window.ordersPageNo = 1 } // eslint-disable-line no-undef
-    if (current === 5) { merchantWalletType = '全部类型'; merchantWalletPage = 1 } // eslint-disable-line no-undef
-    if (current === 7) { afterFilter = '全部售后' } // eslint-disable-line no-undef
-    if (current === 10) { noticeType = '全部通知' } // eslint-disable-line no-undef
-    render() // eslint-disable-line no-undef
+    if (current === 1) { search = ''; category = '全部品类'; shopProductPage = 1 }
+    if (current === 2) { search = ''; category = '全部品类'; listingPage = 1 }
+    if (current === 3) { queryOrder = ''; orderFilter = '全部订单'; orderFrom = ''; orderTo = ''; window.ordersPageNo = 1 }
+    if (current === 5) { merchantWalletType = '全部类型'; merchantWalletPage = 1 }
+    if (current === 7) { afterFilter = '全部售后' }
+    if (current === 10) { noticeType = '全部通知' }
+    render()
   }
 
   function pageIsLoading() {
-    if (current === 2) return Boolean(state.catalogPage.loading) // eslint-disable-line no-undef
-    if (current === 1) return Boolean(state.listingsPage.loading) // eslint-disable-line no-undef
-    if (current === 3) return Boolean(state.ordersPage.loading) // eslint-disable-line no-undef
-    if (current === 5) return Boolean(state.entriesPage.loading) // eslint-disable-line no-undef
+    if (current === 2) return Boolean(state.catalogPage.loading)
+    if (current === 1) return Boolean(state.listingsPage.loading)
+    if (current === 3) return Boolean(state.ordersPage.loading)
+    if (current === 5) return Boolean(state.entriesPage.loading)
     return false
   }
 
@@ -3942,7 +4483,7 @@ function installDoc05() {
 
   function polishEmptyStates() {
     // 经营看板保留 0 值展示，不做空态替换。
-    if (current === 0 || pageIsLoading()) return // eslint-disable-line no-undef
+    if (current === 0 || pageIsLoading()) return
     const app = document.getElementById('app')
     if (!app) return
     app.querySelectorAll('.empty-state').forEach((node) => {
@@ -3953,7 +4494,7 @@ function installDoc05() {
       const filtered = /没有符合条件|暂无符合条件|没有匹配|无匹配|暂无匹配/.test(raw)
       const text = filtered ? '没有符合条件的数据' : raw.split('\n')[0].replace(/<[^>]*>/g, '').trim()
       node.classList.add('jy-empty-host')
-      node.innerHTML = emptyState({
+      node.innerHTML = window.emptyState({
         kind: filtered ? 'filtered' : 'empty',
         text: text.length > 40 ? `${text.slice(0, 40)}…` : text,
         action: filtered ? { label: '清除筛选', onclick: 'clearFilters()' } : null,
@@ -3973,10 +4514,10 @@ function installDoc05() {
       state.ordersPage.stale = true
       await loadOrdersPage({
         page: window.ordersPageNo,
-        q: queryOrder, // eslint-disable-line no-undef
-        status: orderFilter, // eslint-disable-line no-undef
-        start: orderFrom, // eslint-disable-line no-undef
-        end: orderTo, // eslint-disable-line no-undef
+        q: queryOrder,
+        status: orderFilter,
+        start: orderFrom,
+        end: orderTo,
       })
       return
     }
@@ -3985,28 +4526,38 @@ function installDoc05() {
       await Promise.all([
         refreshWallet(),
         loadEntriesPage({
-          page: merchantWalletPage, // eslint-disable-line no-undef
-          kindLabel: merchantWalletType, // eslint-disable-line no-undef
+          page: merchantWalletPage,
+          kindLabel: merchantWalletType,
         }),
       ])
-      render() // eslint-disable-line no-undef
+      render()
       return
     }
     if (route === 1) {
       state.listingsPage.stale = true
-      await loadListingsPage({ page: shopProductPage, q: search, category }) // eslint-disable-line no-undef
+      await Promise.all([
+        loadListingsPage({ page: shopProductPage, q: search, category }),
+        refreshListedCategories(),
+      ])
+      // S-28：当前筛选的品类若已全部下架（不在集合里），回落【全部品类】并重查一次。
+      if (category !== '全部品类' && !listedCategories.includes(category)) {
+        category = '全部品类'
+        shopProductPage = 1
+        await loadListingsPage({ page: 1, q: search, category: '全部品类' })
+      }
+      render()
       return
     }
     if (route === 2) {
       state.catalogPage.stale = true
-      await loadCatalogPage({ page: listingPage, q: search, category }) // eslint-disable-line no-undef
+      await loadCatalogPage({ page: listingPage, q: search, category })
       return
     }
     if (route === 4) {
-      const o = orders[selected] // eslint-disable-line no-undef
+      const o = orders[selected]
       if (!o) return
       await loadOrderDetail(o[0], { force: true })
-      render() // eslint-disable-line no-undef
+      render()
       return
     }
     if (route === 6) {
@@ -4016,7 +4567,7 @@ function installDoc05() {
         state.depositItems = payload.items || []
       }
       populateGlobals()
-      render() // eslint-disable-line no-undef
+      render()
       return
     }
     if (route === 7) {
@@ -4028,8 +4579,8 @@ function installDoc05() {
       if (payload) state.activities = payload.items || []
       populateGlobals()
       // 活动页的筛选是纯 UI 态，重拉后回到「全部」，避免停在一个已无数据的分类上。
-      activityCategory = '全部' // eslint-disable-line no-undef
-      render() // eslint-disable-line no-undef
+      activityCategory = '全部'
+      render()
       return
     }
     if (route === 9) {
@@ -4048,14 +4599,14 @@ function installDoc05() {
       populateGlobals()
       // fix6：数据就绪后再撤 loading 骨架并一次性渲染真实内容（聊天框不再闪动）。
       state.chatEntering = false
-      render() // eslint-disable-line no-undef
+      render()
       return
     }
     if (route === 10) {
       const payload = await safe(apiRequest(`/merchant/notifications?${pageQuery(50)}`), null)
       if (payload) state.notifications = payload.items || []
       populateGlobals()
-      render() // eslint-disable-line no-undef
+      render()
       return
     }
     // 0 = 经营看板：概览 + 钱包余额（侧栏徽标/统计卡都从这里来）。
@@ -4070,10 +4621,10 @@ function installDoc05() {
     }
     if (wallet) state.wallet = wallet
     populateGlobals()
-    render() // eslint-disable-line no-undef
+    render()
   }
 
-  const navGoInner = go // eslint-disable-line no-undef
+  const navGoInner = go
   // fix6（2026-12-01 用户再报「切 tab 后还是没刷新」）：每次切到**不同 tab** 时，
   // 该页查询状态（页码/筛选词/日期）全部重置回默认再拉数——钱包管理把资金明细切到
   // 第 2 页后切走再切回，必须回第 1 页/默认筛选，否则用户感知就是「没刷新」。
@@ -4081,21 +4632,23 @@ function installDoc05() {
   // 手机壳返回键回栈恢复视图（restoreView）时不清，由 __JOYBUY_RESTORE_VIEW__ 标记门控。
   function resetRouteQueryState(target) {
     if (window.__JOYBUY_RESTORE_VIEW__) return
-    if (target === 1) { search = ''; category = '全部品类'; shopProductPage = 1 } // eslint-disable-line no-undef
-    if (target === 2) { search = ''; category = '全部品类'; listingPage = 1 } // eslint-disable-line no-undef
-    if (target === 3) { queryOrder = ''; orderFilter = '全部订单'; orderFrom = ''; orderTo = ''; window.ordersPageNo = 1; state.openOrderItems.clear() } // eslint-disable-line no-undef
-    if (target === 5) { merchantWalletType = '全部类型'; merchantWalletPage = 1; state.openEntries.clear() } // eslint-disable-line no-undef
-    if (target === 7) { afterFilter = '全部售后' } // eslint-disable-line no-undef
-    if (target === 10) { noticeType = '全部通知' } // eslint-disable-line no-undef
+    if (target === 1) { search = ''; category = '全部品类'; shopProductPage = 1 }
+    if (target === 2) { search = ''; category = '全部品类'; listingPage = 1 }
+    if (target === 3) { queryOrder = ''; orderFilter = '全部订单'; orderFrom = ''; orderTo = ''; window.ordersPageNo = 1; state.openOrderItems.clear() }
+    if (target === 5) { merchantWalletType = '全部类型'; merchantWalletPage = 1; state.openEntries.clear() }
+    if (target === 7) { afterFilter = '全部售后' }
+    if (target === 10) { noticeType = '全部通知' }
   }
-  go = function (route) { // eslint-disable-line no-undef
-    const prev = current // eslint-disable-line no-undef
+  go = function (route) {
+    const prev = current
     const target = Number(route)
     const switching = Number.isFinite(target) && target !== Number(prev)
     // 进入消息中心：重拉期间右侧聊天区显示 loading 骨架（fix6 聊天框闪动修复）。
     if (switching && target === 9) state.chatEntering = true
     if (switching) resetRouteQueryState(target)
     navGoInner(route)
+    // S-09：进入消息中心建连、离开断开（幂等，实际以 render 收尾的 sync 为准）。
+    syncChatSocketRoute()
     // 同一页面重复点当前 tab 不刷。
     if (!switching) return
     // 进入消息中心：首帧贴底（打开会话要停在最新消息）。
@@ -4107,17 +4660,17 @@ function installDoc05() {
     })
   }
   // 首屏数据已由 bootEngine 的 fetchAll 拉过，记一次时间戳。
-  state.pageLoadedAt[current] = Date.now() // eslint-disable-line no-undef
+  state.pageLoadedAt[current] = Date.now()
 
   // ---------- render 收尾：详情预取 / 品牌同步 / 空态统一 ----------
-  const doc05InnerRender = render // eslint-disable-line no-undef
-  render = function () { // eslint-disable-line no-undef
+  const doc05InnerRender = render
+  render = function () {
     // 消息中心：先记快照，再渲染，最后恢复滚动位置与草稿（见 captureChatUi）。
     const chatSnap = captureChatUi()
     doc05InnerRender()
     restoreChatUi(chatSnap)
-    if (current === 4) { // eslint-disable-line no-undef
-      const o = orders[selected] // eslint-disable-line no-undef
+    if (current === 4) {
+      const o = orders[selected]
       if (o && !state.orderDetails[o[0]] && !state.orderDetailLoading[o[0]] && !state.orderDetailError[o[0]]) {
         loadOrderDetail(o[0])
       }
@@ -4126,6 +4679,8 @@ function installDoc05() {
     if (!desktop) syncMobileHeaderIdentity()
     polishEmptyStates()
     syncRouteLoadingBar()
+    // S-09：渲染收尾统一校验实时通道（进入消息中心连接 / 离开断开）。
+    syncChatSocketRoute()
   }
 }
 
@@ -4198,7 +4753,7 @@ async function reloadDataForLocale() {
   populateGlobals()
   rebuildProducts()
   warmCatalogSpecCounts(state.catalogPage.items)
-  render() // eslint-disable-line no-undef
+  render()
 }
 
 // 切语言（由 merchant-desktop.js / merchant-mobile.js 的语言菜单调用）。
@@ -4228,7 +4783,7 @@ export async function switchLanguage(option) {
     try { i18n.setLang(prevOption) } catch { /* ignore */ }
     try { await reloadDataForLocale() } catch { /* 回滚重拉失败时至少语言已还原 */ }
     setGlobalLoading(false)
-    toast(next === 'en' ? 'Language switch failed, please try again.' : '语言切换失败，请稍后重试', 'danger') // eslint-disable-line no-undef
+    toast(next === 'en' ? 'Language switch failed, please try again.' : '语言切换失败，请稍后重试', 'danger')
     return false
   }
 }
@@ -4292,11 +4847,13 @@ export async function pollNavCounts() {
   navPollBusy = true
   try {
     // 注意：变量名不能叫 orders —— 那会遮蔽全局的订单数组（orders[selected]）。
+    // S-09：WS 已连接时未读由推送维护，这里只保留订单计数，避免双通道浪费。
+    const skipChatPoll = chatWsLive === true
     const [ordersPayload, conversationsPayload, threadsPayload] = await Promise.all([
       // 1 条足够：只需要 counts 聚合，不替换正在展示的列表。
       safe(apiRequest('/merchant/orders?page=1&page_size=1'), null),
-      safe(apiRequest(`/merchant/conversations?${pageQuery(30)}`), null),
-      safe(apiRequest('/merchant/chats'), null),
+      skipChatPoll ? null : safe(apiRequest(`/merchant/conversations?${pageQuery(30)}`), null),
+      skipChatPoll ? null : safe(apiRequest('/merchant/chats'), null),
     ])
     if (ordersPayload && ordersPayload.counts) {
       state.ordersPage.counts = ordersPayload.counts
@@ -4304,12 +4861,12 @@ export async function pollNavCounts() {
     }
     paintNavBadge(3, (state.ordersPage.counts || {}).PENDING)
     // 详情页：静默重拉当前单，物流节点由管理端推进 —— 商家端停留不刷新也不能看旧节点。
-    if (current === 4) { // eslint-disable-line no-undef
-      const o = orders[selected] // eslint-disable-line no-undef
+    if (current === 4) {
+      const o = orders[selected]
       if (o && o[0]) await loadOrderDetail(o[0], { force: true })
     }
     // 消息中心当前页自己维护未读（打开会话会清零），轮询时让位给页面。
-    if (conversationsPayload && current !== 9) { // eslint-disable-line no-undef
+    if (conversationsPayload && current !== 9) {
       state.supportUnreadApi = conversationsPayload.support_unread == null
         ? null
         : num(conversationsPayload.support_unread)
@@ -4426,25 +4983,28 @@ export async function bootEngine(entryRoute) {
   // 「N 个规格」徽标的兜底拉取；后端已下发规格数字段时是 no-op。
   warmCatalogSpecCounts(state.catalogPage.items)
 
+  // S-28：首屏先把「本店在售商品品类」集合拉出来，店铺管理下拉直接可用。
+  await refreshListedCategories().then(() => render())
+
   // 入口路由映射（?p= → 静态稿 route id），地址条还原为干净路径由 boot.js 完成。
   if (entryRoute) {
     if (entryRoute.route === 4) {
-      let idx = orders.findIndex((o) => o[0] === entryRoute.orderId) // eslint-disable-line no-undef
+      let idx = orders.findIndex((o) => o[0] === entryRoute.orderId)
       if (idx < 0) {
         // 订单详情深链：该单不一定在第 1 页，按订单号服务端定位后并入当前页。
         const hit = await locateOrderForEntry(entryRoute.orderId)
-        if (hit) idx = orders.findIndex((o) => o[0] === entryRoute.orderId) // eslint-disable-line no-undef
+        if (hit) idx = orders.findIndex((o) => o[0] === entryRoute.orderId)
       }
       if (idx >= 0) {
-        selected = idx // eslint-disable-line no-undef
-        current = 4 // eslint-disable-line no-undef
+        selected = idx
+        current = 4
       } else {
-        current = 3 // eslint-disable-line no-undef
+        current = 3
       }
     } else {
-      current = entryRoute.route // eslint-disable-line no-undef
+      current = entryRoute.route
     }
-    render() // eslint-disable-line no-undef
+    render()
     window.scrollTo(0, 0)
   }
 }
@@ -4474,18 +5034,18 @@ async function locateOrderForEntry(orderId) {
 // 会话内等价操作）。当前页找不到就服务端定位；找不到单子回订单列表（go 已被
 // merchant-desktop.js 包装，地址条同步为 /orders）。返回是否成功落位详情。
 async function openOrderById(orderId) {
-  let idx = orders.findIndex((o) => o[0] === orderId) // eslint-disable-line no-undef
+  let idx = orders.findIndex((o) => o[0] === orderId)
   if (idx < 0) {
     const hit = await locateOrderForEntry(orderId)
-    if (hit) idx = orders.findIndex((o) => o[0] === orderId) // eslint-disable-line no-undef
+    if (hit) idx = orders.findIndex((o) => o[0] === orderId)
   }
   if (idx < 0) {
-    go(3) // eslint-disable-line no-undef
+    go(3)
     return false
   }
-  selected = idx // eslint-disable-line no-undef
-  current = 4 // eslint-disable-line no-undef
-  render() // eslint-disable-line no-undef
+  selected = idx
+  current = 4
+  render()
   window.scrollTo(0, 0)
   return true
 }
@@ -4506,13 +5066,13 @@ export async function switchShop(id) {
     state.reviewDetailLoaded = {}
     populateGlobals()
     // 重置纯 UI 状态到首页，避免上一店的 selected/activeConversation 悬空。
-    current = 0 // eslint-disable-line no-undef
-    selected = 0 // eslint-disable-line no-undef
-    activeConversation = -1 // eslint-disable-line no-undef
+    current = 0
+    selected = 0
+    activeConversation = -1
     rebuildProducts()
-    render() // eslint-disable-line no-undef
+    render()
     window.scrollTo(0, 0)
-    toast('已切换店铺') // eslint-disable-line no-undef
+    toast('已切换店铺')
   } finally {
     document.documentElement.dataset.folioBoot = 'ready'
   }

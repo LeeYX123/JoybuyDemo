@@ -207,3 +207,134 @@ html[data-folio-guest] body > header {
   font-size: 17px;
   letter-spacing: 0;
 }
+
+/* ---------------------------------------------------------------------------
+ * S-25（2026-12-02）顶栏品牌居中：左上角不再有 GLOBAL MERCHANT 副标题与商家名，
+ * 「Joybuy商家端」放进 header 水平居中（1280 / 1440 / 1920 同一中心）。
+ *
+ * 为什么改成三列 grid：旧实现把品牌绝对定位到 50%，面包屑 display:none 后
+ * header 只剩 .topright 一个 flex 子项，space-between 失效 → 整块右侧贴左
+ * （实测 left=252，宽 536），绝对定位的品牌就直接压在这些按钮上。
+ * 两侧列等宽（1fr）⇒ 中间列恒在几何中心；列与列不重叠是 grid 的布局保证，
+ * 不再依赖「目测宽度够不够」。
+ * ------------------------------------------------------------------------- */
+body > header {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  column-gap: 16px;
+  /* 语言下拉面板会溢出到 header 下方，不能被裁掉。 */
+  overflow: visible;
+}
+/* 面包屑 DOM 保留（#crumb 仍被 render 写入），不再占格：品牌第 2 列、右区第 3 列。 */
+body > header > .crumb { display: none; }
+body > header .topbar-brand {
+  grid-column: 2;
+  grid-row: 1;
+  justify-self: center;
+  position: static;
+  transform: none;
+  font-size: 19px;
+  font-weight: 600;
+  letter-spacing: 1px;
+  color: var(--ink, #202632);
+  white-space: nowrap;
+  pointer-events: none;
+}
+body > header > .topright {
+  grid-column: 3;
+  grid-row: 1;
+  justify-self: end;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: nowrap;
+}
+/* 右区项目一律不折行：flex 空间不足时宁可整块变宽（由下面各档断点收内容），
+   也不允许「联系客服 / 中文」被压成两行（header 高度固定 68px，折行会顶出画面）。 */
+body > header > .topright button,
+body > header > .topright .folio-shell-trigger { white-space: nowrap; }
+
+/* ≥1600：空间充裕，右侧全部完整展示（「切换回商城」整词 + 店名全称）。 */
+@media (min-width: 1600px) {
+  body > header { column-gap: 20px; }
+  body > header > .topright { gap: 18px; }
+  body > header .topright-shop-name { max-width: 170px; }
+}
+
+/* ≤1500：先收敛「切换回商城」——文字收成短标签「回商城」（font-size:0 + ::before，
+ * 完整文案「切换回商城」仍在 DOM 里给读屏与检索用），店名 96px 省略
+ * （title 由 JS 写在节点上，悬停仍可看全称）。 */
+@media (max-width: 1500px) {
+  body > header { column-gap: 14px; }
+  body > header > .topright { gap: 12px; }
+  body > header > .topright .web-storefront-switch { font-size: 0; padding: 7px 9px; }
+  body > header > .topright .web-storefront-switch::before { content: '回商城'; font-size: 12px; }
+  body > header .topright-shop-name { max-width: 96px; }
+  /* 多店账号会多出一个店铺下拉（.folio-shop-switch），它本身就显示当前店名——
+     身份区（头像 + 店名）此时是重复信息，且 1280/1440 下会把右区顶进品牌。
+     这里整体隐去身份区，店铺身份改由下拉承载（头像仍可在店铺资料页看到）。 */
+  body > header > .topright:has(.folio-shop-switch) .topright-identity { display: none; }
+  body > header > .topright .folio-shop-switch { max-width: 104px; }
+}
+
+/* ≤1320：1280 下若再窄一点，品牌（居中）与右侧五件就要抢同一段空间。
+ * 继续收敛：分隔符「│」只是视觉装饰，去掉；店名 84px；间距 10px。
+ * 这些改动只影响窄屏的可读密度，每一项仍完整可点。 */
+@media (max-width: 1320px) {
+  body > header { column-gap: 12px; }
+  body > header .topbar-brand { font-size: 17px; letter-spacing: 0; }
+  body > header > .topright { gap: 10px; }
+  body > header > .topright > span:not([class]) { display: none; }
+  body > header .topright-shop-name { max-width: 84px; }
+  /* 多店账号在 1280 下再多一件店铺下拉：把下拉与间距再收一档，
+     并去掉只剩一个空头像的身份区（店名已隐藏，店铺身份由下拉承载），
+     保证未读红标出现时也不会贴到品牌上。 */
+  body > header > .topright:has(.folio-shop-switch) { gap: 8px; }
+  body > header > .topright:has(.folio-shop-switch) .topright-identity { display: none; }
+  body > header > .topright .folio-shop-switch { max-width: 100px; }
+}
+
+/* ≤1240：≥1250 时居中品牌两侧各还剩 40px 以上的余量；再窄，居中品牌（约 120px）
+ * + 五件右侧动作（约 390px）就挤不出安全间距了（通知红标一出现就会贴上去）。
+ * 此处让品牌退回第一列左对齐（三列变 auto / 1fr / auto），仍在网格列内
+ * ⇒ 与右侧不会重叠；右侧功能一个都不砍。1280 / 1440 / 1920 仍是居中。 */
+@media (max-width: 1240px) {
+  body > header { grid-template-columns: auto minmax(0, 1fr) auto; }
+  body > header .topbar-brand { grid-column: 1; justify-self: start; }
+}
+/* 品牌区只剩 Logo：高度与原先两行文字一致，菜单起点不变。 */
+body > aside .brand { padding: 22px; }
+/* S-27：店铺 ID 旁的【复制ID】按钮（替代原灰标签「不可修改」）。 */
+.profile-meta .profile-id-copy,
+.readonly-note .profile-id-copy {
+  margin-left: 8px;
+  padding: 2px 10px;
+  border-radius: 10px;
+  background: #fff0f1;
+  border-color: #f5cfd3;
+  color: var(--red, #df2636);
+  font-size: 12px;
+  line-height: 18px;
+  vertical-align: middle;
+}
+/* S-24：好评回复的图片草稿与已发图片缩略图。 */
+.review-image-controls { display: flex; align-items: center; gap: 10px; margin: 6px 0 10px; }
+.review-reply-images { display: flex; flex-wrap: wrap; gap: 10px; margin: 10px 0; }
+.review-image-thumb { position: relative; display: inline-block; }
+.review-image-thumb img { width: 84px; height: 84px; object-fit: cover; border-radius: 6px; display: block; }
+.review-image-thumb > button { padding: 0; border: 0; background: none; }
+.review-image-thumb .review-image-remove {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  width: 20px;
+  height: 20px;
+  border-radius: 10px;
+  background: #4b5563;
+  color: #fff;
+  font-size: 11px;
+  line-height: 18px;
+  padding: 0;
+}

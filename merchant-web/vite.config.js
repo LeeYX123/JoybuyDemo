@@ -11,16 +11,29 @@ const here = dirname(fileURLToPath(import.meta.url))
 // 这些路径是字符串不是 import，rollup 不会打包它们；构建后必须原样拷进 dist，
 // 否则 dist 里的 index.html / mobile.html 会在注入引擎时 404（dev 下由 vite 静态服务）。
 function copyFolioEngineScripts() {
+  // 目标目录跟随实际 build.outDir（`vite build --outDir ../var/x` 也能拿到引擎脚本，
+  // 否则只有默认 dist 才是完整的，验证/预览时会缺文件）。
+  let outDirPath = resolve(here, 'dist')
   return {
     apply: 'build',
+    configResolved(config) {
+      outDirPath = resolve(config.root || here, config.build.outDir)
+    },
     closeBundle() {
-      const outDir = resolve(here, 'dist/src/folio')
+      const outDir = join(outDirPath, 'src/folio')
       mkdirSync(outDir, { recursive: true })
       for (const name of [
         'base-1.js',
         'base-2.js',
         'base-3.js',
         'base-4.js',
+        // 迭代 07（S-08）：joybuy-ui.js 也是运行时注入的经典脚本（全屏图片查看器 /
+        // 统一弹窗 / 空态），漏拷会让产线的聊天图片点开直接报
+        // 「脚本加载失败: /src/folio/joybuy-ui.js」。
+        'joybuy-ui.js',
+        // 迭代 07（S-09）：chat-ws.js 由 boot-desktop.js 以 classic script 注入，
+        // 漏拷会让产线 WS 连接脚本 404 → 静默退回 45s 轮询（实时能力消失）。
+        'chat-ws.js',
         'merchant-desktop.js',
         'merchant-mobile.js',
       ]) {
