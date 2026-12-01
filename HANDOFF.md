@@ -2,6 +2,76 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+## 0dt. 产线部署 abedea8（迭代05+修复批+滑动会话+PDP 移商家模块+商家端 i18n+类目名补丁；2026-12-01）
+
+### 我们在做什么
+按 `docs/24-deployment-notes-20261201.md` 与 `功能需求迭代文档06.md` 第七章，将产线服务器（`joybuy-do`，`/srv/joybuy`）从 `62e1511` 推进到 `abedea8`（共 47 个增量提交：迭代 05 全量 52 条、实测修复批 1/2、滑动空闲过期、商品池规格级定价、PDP 移除多商家模块与商家/自营标签、商家端 i18n 引擎/词表、类目名数据补丁），重建三端并完成硬性冒烟门禁。
+
+### 已经完成了什么（步骤与验证结果）
+1. **产前整库备份**：`/srv/backups/joybuy_predeploy_20261201.sql.gz`（`231,909,220 B`，权限 `600`，`gzip -t` 通过），SHA256：`9c3697153cea2847ed23ba423ce84c1ec9e6216e143623edad2fcf16fe8196a8`。
+2. **代码拉取**：`git -C /srv/joybuy pull --ff-only origin main`，`62e1511 -> abedea8`（47 commits，工作区仅 `backend/var/` 历史产物，未阻挡 pull，后端与三端无新增依赖包）。
+3. **数据库迁移**：
+   - 迁移前 `showmigrations catalog`：`0022/0023/0024/0025/0026` 均 `[X]`，无冲突。
+   - `manage.py migrate --plan` 命中 6 条，`manage.py migrate --noinput` 全部 OK：
+     `media.0005_chat_kind`、`merchant_ops.0013_s2_16_participation_left_at`、`merchant_ops.0014_merchant_chat_image_urls`、`merchant_ops.0015_chat_message_images_guest_support`、`merchants.0013_a2_01_merchant_unsuspended_at`、`notifications.0004_a2_08_merchantnotificationreply_images`。
+   - 迁移后 `manage.py migrate --plan` 为空；`manage.py makemigrations --check --dry-run` → `No changes detected`。
+4. **环境变量核对（`.env` 一行未动）**：
+   - `/srv/joybuy/.env` 保持 `DEBUG=false`、`MEDIA_BACKEND=s3`；
+   - 未设 `SESSION_IDLE_TTL_SECONDS` / `SESSION_COOKIE_LIFETIME_SECONDS`（Django 运行时实测生效 `259200` / `34560000`）；
+   - 未设 `CRISP_MEDIA_PUBLIC_BASE_URL`（走生产默认 `https://www.joyfumi.com`），未设 `CRISP_MEDIA_ALLOW_LOCAL`（生产默认 false，确认非 true）；旧 `BUYER_SESSION_MAX_AGE_SECONDS`/`STAFF_SESSION_MAX_AGE_SECONDS` 未设。
+5. **类目名数据补丁（doc06 §7.4）**：
+   - 写前导出 15 个目标 slug 快照至 `/srv/backups/category_names_before_20261201.json`（权限 `600`）。
+   - `fix_category_names.py --dry-run`：修改 18 / 跳过 0 / 失败 0。
+   - 正式执行 `fix_category_names.py`：修改 18（4 条 `name_zh`：`robotics/drones/networking-devices/vr-simulation`；4 条 `name_de`；2 条 `name_fr`；8 条 `name_nl`，含 4 条 `HIDDEN` 类目 `squash-cordial/cider/biscuits/vapes`）、跳过 0、失败 0。
+   - 再次 `--dry-run` 幂等复核：修改 0 / 跳过（keep）18 / 失败 0。
+6. **三端构建（服务器上）**：
+   - `storefront`：`pnpm build` exit 0，`.output/server/index.mjs`（mtime `2026-12-01 10:13 UTC`，总计 5.65 MB）。
+   - `admin-web`：`npx vite build --base=/admin18vm6u4b83sf/` exit 0，`dist/index.html`（1066 B，mtime `10:13:39 UTC`），新产物 `dist/assets/index-Bt03dvc2.js`、`ProductPoolView-COR-5Hqa.js`、`FinanceView-Cw3TekZV.js` 等。
+   - `merchant-web`：`npm run build` exit 0（未对 `src/folio/*.js` 跑 prettier），`dist/index.html`（36727 B）/ `dist/mobile.html`（43563 B，mtime `10:13:40 UTC`），新产物 `dist/assets/main-BAROTzOi.js`、`i18n-fqkslyhj.js`、`i18n-D7D_-4tI.css`。
+7. **服务重启与服务器侧 curl 地面真值**：
+   - `systemctl restart joybuy-api joybuy-storefront` → 双服务 `active`；重启后 `journalctl` 均无 traceback / 5xx / H3Error。
+   - 服务器侧 curl：`https://www.joyfumi.com/api/v1/health` 200、`https://www.joyfumi.com/api/v1/categories` 200（`roots=11 / children=145`，`zh-CN` 下 `robotics=机器人 / drones=无人机系统 / networking-devices=网络设备 / vr-simulation=VR和模拟设备`）、`https://www.joyfumi.com/` 200、`https://www.joyfumi.com/admin18vm6u4b83sf/` 200（引用新 `index-Bt03dvc2.js`）、`https://merchant.joyfumi.com/` 200（引用新 `main-BAROTzOi.js` 与 `i18n-fqkslyhj.js`）、抽检媒体 `/media/products/original/07/eb/07ebdf2e4154d257e250024c7ee1681ab96f79d8baeec90f095fe5535af43ed1.jpg` 200（`image/jpeg`，688,492 B）。
+8. **产线冒烟门禁（硬性，`npm run smoke`）**：
+   - 命令：仓库根执行 `npm run smoke`（带 `SMOKE_ADMIN_EMAIL=lshm2026admin@qq.com`、`SMOKE_ADMIN_PASSWORD`；未设 `SMOKE_STAFF_EMAIL/PASSWORD`）。
+   - 结果：**20 passed / 0 failed / 1 skipped（1.8m，exit 0）**。
+     - 全部通过：S01–S12（含 S13 console/pageerror=0；S03 `/api/v1/categories` 守门通过；此前产线唯一红灯 **S09 退货页已转绿**）、M01–M03、A01–A05（含管理端真实登录 + 商品池）。
+     - 跳过 1 条：**M04（因无产线商家账号凭据跳过）**。
+   - 报告与产物：`var/smoke-report/index.html`（本地，不入库）。
+9. **只读人工抽查（截图与 JSON 存本地 `var/deploy_20261201/`，不造任何业务数据）**：
+   - **滑动会话 3 天（PASS）**：查产线库最新 `StaffSession`（`lshm2026admin@qq.com`），`created=2026-12-01T10:15:54Z`、`expires=2026-12-04T10:15:54Z`，差值 `259200.0s`（精确 `3.0000` 天）。
+   - **管理端商品池一 SKU 一行 + 规格级价格（PASS）**：`GET /api/v1/admin/products` 总计 `35,986` 行，含 `sku_id`/`spec_label`/`sku_price`/`sku_cost` 字段；页面 `admin_product_pool.png` 展示「列表一行一个规格（SKU）」说明与 `$` 金额列；产线多规格 SPU `fa05f52c-9b08-488b-9938-829dab8c6e5f`（`spu_retail=37.99`）各规格独立报价 `35.99 / 34.99 / 37.99 / 32.99`。
+   - **PDP 移除多商家模块与自营标签（PASS）**：打开 `/p/aed941b2-0c88-4fda-83d0-6ec04af6ecdd`（`storefront_pdp.png`），`sellersNodes=0`、`hasJoybuySelfOpText=false`，Electronics 类目保留 `1 Year Manufacturer's Warranty`，无商家/自营归属信息。
+   - **类目名补丁接口实测（PASS）**：`/api/v1/categories`（156 ACTIVE）已返回中文 `机器人/无人机系统/网络设备/VR和模拟设备` 及 `de/fr/nl` 新译名（4 条 HIDDEN 不出现在接口，属预期）。
+   - **商家端新 bundle 线上核验（部分 PASS / 登录态项跳过）**：`https://merchant.joyfumi.com/` 匿名访问按预期重定向回 `https://www.joyfumi.com/`；直取线上 `assets/i18n-fqkslyhj.js`（200，143,855 B）确认已包含 `OPTION` 节点 `setAttribute('value', ...)` 固定修复、无 30ms `setTimeout` 防抖、`Ongoing campaign`、`Limited-time`、`Processing history/details` 词条。**doc06 §7.5 四条商家端登录态 UI 实机点检因无产线商家账号凭据未执行（未标为通过）**。
+   - **doc24 §5 写操作类抽查未执行**：游客发图到 Crisp、购物车勾选 2/4 下单、管理端推节点同步商家端、整品下架再恢复保价——均按产线只读红线未在产线造数执行（由 dev 单测与实测覆盖）。
+
+### 行为变化要点（doc24 §3 摘要）
+1. 登录态改为 3 天滑动空闲过期（无绝对上限，现有会话首次访问自动升级，无需重登）。
+2. 订单三态三端同源 `status` 优先（`orders/states.py`）。
+3. 订单节点时间错误提示与 `X-Client-Timezone` 解释口径统一，`NODE_IN_FUTURE` 仅真未来触发。
+4. 结算 `POST /checkout/quote` 与 `POST /orders` 支持可选 `cart_item_ids`（不传仍为整车）。
+5. 资金流水 note 改为白话，管理端资金状态语义色。
+6. 商品池一 SKU 一行，提供规格级 `sku_price`/`sku_cost`，整品下架再恢复不再抹平规格价。
+7. 商家端订单列表新契约字段、金额全 `$`、英文切页去防抖+品类 `option value` 固定；购物端 PDP 彻底移除多商家模块与商家/自营标签。
+
+### 当前卡在哪里 / 遗留项（doc24 §7 + doc06 §7.6）
+1. **271 条商品详情的英文缺失（L-14）**：源数据 `content_sections` 含中文且缺 `en` 详情行，英文站看到这些中文段落**不算本次部署失败**，待后续翻译任务补齐。
+2. **商家端 M04 冒烟与 doc06 §7.5 四条登录态人工抽查**：因无产线商家负责人账号凭据未跑，有凭据后补跑 `SMOKE_STAFF_EMAIL/PASSWORD` 下的 `npm run smoke` 与 4 条只读人工检查。
+3. **`buyer_session` / `staff_session` 过期行只增不删**：当前无定期清理 cron，建议后续加定时清理 `expires_at < now() - 30 DAY`。
+4. **购物端界面文案全量实机巡检（L-06/L-07）**及 `de/fr/nl/ja/ko` 商品数据翻译（L-01/L-02）不在本轮范围。
+5. **活动页 292 SPU 缺口同步**明确不在本轮范围；`Spu.retail_price` 仅作兜底/起售价，不得当规格售价回填。
+6. 本地 `test_joybuy` 残留与 sqlite 无 `JSON_LENGTH` 仅影响测试环境，与生产无关。
+
+### 回滚点与踩坑提醒
+- **整库回滚点**：`/srv/backups/joybuy_predeploy_20261201.sql.gz`（`231,909,220 B`，SHA256 `9c3697153cea2847ed23ba423ce84c1ec9e6216e143623edad2fcf16fe8196a8`），步骤见 `docs/BACKUP_AND_ROLLBACK.md`。
+- **代码与迁移回退**：代码可回退至 `62e1511` 并重建三端；若需回退 6 个迁移（会丢新增列/约束，回退前先确认无新写入）：`manage.py migrate media 0004`、`migrate merchant_ops 0012`、`migrate merchants 0012`、`migrate notifications 0003`；会话 `expires_at` 新旧代码兼容不会互相破坏。
+- **类目名补丁回滚快照**：`/srv/backups/category_names_before_20261201.json`（含 15 个 slug 改前 `name_zh/de/fr/nl`）。
+- **提醒**：`admin-web` 构建必须保留 `--base=/admin18vm6u4b83sf/`；禁止对 `merchant-web/src/folio/*.js` 跑 `prettier --write`；生产 `.env` 绝不可设 `CRISP_MEDIA_ALLOW_LOCAL=true`。
+
+### 下一步计划
+1. 提供产线只读商家账号凭据后，补跑带 `SMOKE_STAFF_EMAIL/PASSWORD` 的 `npm run smoke`（覆盖 M04）及 doc06 §7.5 四条商家端只读巡检。
+2. 安排会话过期表定期清理 cron（`expires_at < now() - 30 DAY`）与后续翻译任务（L-14 271 条英文详情等）。
+
 ## 0e1. 本地服务巡检 + 爬虫代理按用户要求关闭（2026-12-01 13:35，无代码改动）
 
 ### 我们在做什么
