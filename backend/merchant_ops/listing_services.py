@@ -16,7 +16,7 @@ from django.utils import timezone
 from accounts_staff.api_exceptions import StaffApiError
 from audit.services import record_audit
 from catalog.models import Spu
-from merchant_ops.services import compute_listing_cost
+from merchant_ops.services import compute_listing_cost_for_base, spec_base_prices
 from merchants.models import Merchant
 from merchants.services import discount_missing
 from offers.models import Market, Offer
@@ -113,14 +113,9 @@ def list_spu_for_merchant(merchant, spu, *, request=None, actor=None, market=Non
             status_code=400,
         )
     # 成本价 = 向上取整(零售价 × (1 − 商家折扣%))；未设置折扣 = 零售价。
-    listing_cost = compute_listing_cost(merchant, spu)
-    if listing_cost is None:
-        raise StaffApiError(
-            business_code="PRODUCT_PRICE_MISSING",
-            message="商品缺少零售价，暂不能上架。",
-            status_code=400,
-        )
-    # 上架 = 该商品全部在售规格一起上，不再只上第一个 SKU。
+    # 2026-12-01 规格级口径：基价不再是 SPU 零售价，而是逐 SKU 的
+    # ``spec_base_price``（自营 ACTIVE 价 → 最低 ACTIVE 价 → SPU 兜底），
+    # 多规格商品上架后各规格各价（用户报的「所有规格同价」P0 就出在这里）。
     active_skus = list(spu.skus.filter(status="ACTIVE").order_by("pk"))
     if not active_skus:
         raise StaffApiError(
@@ -128,6 +123,18 @@ def list_spu_for_merchant(merchant, spu, *, request=None, actor=None, market=Non
             message="该商品没有可售规格，不能上架。",
             status_code=400,
         )
+    base_prices = spec_base_prices(active_skus, spu=spu)
+    listing_costs = {}
+    for sku in active_skus:
+        base = base_prices.get(sku.pk)
+        cost = compute_listing_cost_for_base(merchant, base, is_activity=spu.is_activity)
+        if cost is None:
+            raise StaffApiError(
+                business_code="PRODUCT_PRICE_MISSING",
+                message="商品缺少零售价，暂不能上架。",
+                status_code=400,
+            )
+        listing_costs[sku.pk] = (base, cost)
 
     market = market or default_market()
     listed_offers: list[Offer] = []
@@ -145,6 +152,7 @@ def list_spu_for_merchant(merchant, spu, *, request=None, actor=None, market=Non
         }
         for sku in active_skus:
             existing = existing_by_sku.get(sku.pk)
+            base_price, spec_cost = listing_costs[sku.pk]
             if existing is not None and existing.removed_by_platform:
                 # 平台下架的规格商家不能自行复活，只回报原因，不中断整批上架。
                 skipped.append({"sku_id": str(sku.public_id), "reason": "REMOVED_BY_PLATFORM"})
@@ -157,7 +165,8 @@ def list_spu_for_merchant(merchant, spu, *, request=None, actor=None, market=Non
                 # 商家侧下架后再上架（历史自助下架 / 管理端整批下架）：复用原关系，
                 # 保留历史流水，不新建一行。**成交价与成本价沿用原快照**：恢复
                 # 上架不应改写已成交价/自定义价（C4 验收：「价格/成本未被覆盖」）。
-                # 只有成本价为空的历史行才补算一次，避免订单利润算不出成本。
+                # 只有成本价为空的历史行才补算一次（按该规格的基价折算），
+                # 避免订单利润算不出成本。
                 existing.status = Offer.Status.ACTIVE
                 existing.removed_at = None
                 existing.removed_by_platform = False
@@ -170,19 +179,21 @@ def list_spu_for_merchant(merchant, spu, *, request=None, actor=None, market=Non
                     "updated_at",
                 ]
                 if existing.cost_price is None:
-                    existing.cost_price = listing_cost
+                    existing.cost_price = spec_cost
                     update_fields.append("cost_price")
                 existing.save(update_fields=update_fields)
                 offer = existing
             else:
+                # 新建报价：成交价/划线价 = 该规格自己的基价（不打折），成本 =
+                # 基价 × (1 − 折扣)。多规格商品各规格各价（2026-12-01 口径）。
                 offer = Offer.objects.create(
                     merchant=merchant,
                     sku=sku,
                     market=market,
                     currency=market.default_currency,
-                    current_price=spu.retail_price,
-                    list_price=spu.retail_price,
-                    cost_price=listing_cost,
+                    current_price=base_price,
+                    list_price=base_price,
+                    cost_price=spec_cost,
                     local_inventory=999,
                     source_availability=Offer.SourceAvailability.IN_STOCK,
                     status=Offer.Status.ACTIVE,
@@ -202,8 +213,8 @@ def list_spu_for_merchant(merchant, spu, *, request=None, actor=None, market=Non
                         "merchant": str(merchant.public_id),
                         "product": str(spu.public_id),
                         "sku": str(sku.public_id),
-                        "cost": str(listing_cost),
-                        "price": str(spu.retail_price),
+                        "cost": str(spec_cost),
+                        "price": str(base_price),
                     },
                     tenant_type="MERCHANT",
                     tenant_id=str(merchant.public_id),

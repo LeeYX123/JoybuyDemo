@@ -289,10 +289,19 @@ def _detail_summary_from_row(row, *, video_count=0) -> dict:
     }
 
 
-def _spu_payload(spu: Spu, *, images=None, stores=0, detail_summary=None, locale=None) -> dict:
+def _spu_payload(
+    spu: Spu,
+    *,
+    images=None,
+    stores=0,
+    detail_summary=None,
+    locale=None,
+    sku: Sku | None = None,
+    offer_stats: dict | None = None,
+) -> dict:
     images = images or []
     summary = detail_summary or _detail_summary(None)
-    return {
+    payload = {
         "id": str(spu.public_id),
         "name": _title_for(spu, locale),
         "category": _category_payload(spu.local_category),
@@ -316,6 +325,13 @@ def _spu_payload(spu: Spu, *, images=None, stores=0, detail_summary=None, locale
         "ai_summary": summary["ai_summary"],
         "source_updated_at": summary["source_updated_at"],
     }
+    # 规格级价格（2026-12-01，增量字段，旧消费方可忽略）：调用方传入 ``sku``
+    # 时按该规格自己的报价带 ``sku_price`` / ``sku_cost``（含来源标记）。
+    # ``price`` / ``cost`` 保持 SPU 建议价语义不变。商家端商品池卡片/详情
+    # 用这两个字段展示「每个规格自己的价」。
+    if sku is not None:
+        payload.update(_sku_price_fields(offer_stats, spu))
+    return payload
 
 
 def _sku_price_fields(stats: dict | None, spu: Spu) -> dict:
@@ -359,6 +375,79 @@ def _sku_price_fields(stats: dict | None, spu: Spu) -> dict:
         "sku_cost": money_str(cost) if cost is not None else None,
         "sku_cost_source": cost_source if cost is not None else "",
     }
+
+
+def _offer_stats_for_skus(sku_pks) -> dict:
+    """批量算一组 SKU 的在售统计 + 规格级价格（一条聚合 SQL）。
+
+    返回 ``{sku_id: stats}``，``stats`` 的键与 ``_EMPTY_OFFER_STATS`` 一致：
+    ``active_offers`` / ``merchants`` / ``platform_removed`` /
+    ``self_operated_price`` / ``self_operated_cost`` / ``lowest_active_price`` /
+    ``lowest_active_cost``。商品池列表与商家端商品池卡片/详情共用，价格不会
+    为每行多查一次库。
+    """
+
+    sku_pks = [pk for pk in sku_pks if pk is not None]
+    if not sku_pks:
+        return {}
+    stats: dict = {}
+    for (
+        sku_id,
+        active_offers,
+        merchants,
+        platform_removed,
+        self_operated_price,
+        self_operated_cost,
+        lowest_active_price,
+        lowest_active_cost,
+    ) in (
+        Offer.objects.filter(sku_id__in=sku_pks)
+        .values("sku_id")
+        .annotate(
+            active_offers=Count("id", filter=Q(status=Offer.Status.ACTIVE)),
+            merchants=Count("merchant_id", filter=Q(status=Offer.Status.ACTIVE), distinct=True),
+            platform_removed=Count(
+                "id",
+                filter=Q(status=Offer.Status.INACTIVE, removed_by_platform=True),
+            ),
+            self_operated_price=Min(
+                "current_price",
+                filter=Q(
+                    status=Offer.Status.ACTIVE,
+                    merchant_id=SELF_OPERATED_MERCHANT_ID,
+                ),
+            ),
+            self_operated_cost=Min(
+                "cost_price",
+                filter=Q(
+                    status=Offer.Status.ACTIVE,
+                    merchant_id=SELF_OPERATED_MERCHANT_ID,
+                ),
+            ),
+            lowest_active_price=Min("current_price", filter=Q(status=Offer.Status.ACTIVE)),
+            lowest_active_cost=Min("cost_price", filter=Q(status=Offer.Status.ACTIVE)),
+        )
+        .values_list(
+            "sku_id",
+            "active_offers",
+            "merchants",
+            "platform_removed",
+            "self_operated_price",
+            "self_operated_cost",
+            "lowest_active_price",
+            "lowest_active_cost",
+        )
+    ):
+        stats[sku_id] = {
+            "active_offers": active_offers,
+            "merchants": merchants,
+            "platform_removed": platform_removed,
+            "self_operated_price": self_operated_price,
+            "self_operated_cost": self_operated_cost,
+            "lowest_active_price": lowest_active_price,
+            "lowest_active_cost": lowest_active_cost,
+        }
+    return stats
 
 
 def _product_category_breadcrumb(spu: Spu) -> list[dict]:
@@ -573,63 +662,7 @@ class AdminProductPoolView(OpsAPIView):
         # 一条 SQL 批量算每个规格的在售 Offer 数 / 商家数 / 平台下架 Offer 数，
         # 以及规格级价格（自营价 / 全部 ACTIVE 最低价 / 各自成本）。整页仍然只有
         # 这一条 Offer 聚合查询，价格不会为每行多查一次库。
-        offer_stats = {}
-        for (
-            sku_id,
-            active_offers,
-            merchants,
-            platform_removed,
-            self_operated_price,
-            self_operated_cost,
-            lowest_active_price,
-            lowest_active_cost,
-        ) in (
-            Offer.objects.filter(sku_id__in=sku_pks)
-            .values("sku_id")
-            .annotate(
-                active_offers=Count("id", filter=Q(status=Offer.Status.ACTIVE)),
-                merchants=Count("merchant_id", filter=Q(status=Offer.Status.ACTIVE), distinct=True),
-                platform_removed=Count(
-                    "id",
-                    filter=Q(status=Offer.Status.INACTIVE, removed_by_platform=True),
-                ),
-                self_operated_price=Min(
-                    "current_price",
-                    filter=Q(
-                        status=Offer.Status.ACTIVE,
-                        merchant_id=SELF_OPERATED_MERCHANT_ID,
-                    ),
-                ),
-                self_operated_cost=Min(
-                    "cost_price",
-                    filter=Q(
-                        status=Offer.Status.ACTIVE,
-                        merchant_id=SELF_OPERATED_MERCHANT_ID,
-                    ),
-                ),
-                lowest_active_price=Min("current_price", filter=Q(status=Offer.Status.ACTIVE)),
-                lowest_active_cost=Min("cost_price", filter=Q(status=Offer.Status.ACTIVE)),
-            )
-            .values_list(
-                "sku_id",
-                "active_offers",
-                "merchants",
-                "platform_removed",
-                "self_operated_price",
-                "self_operated_cost",
-                "lowest_active_price",
-                "lowest_active_cost",
-            )
-        ):
-            offer_stats[sku_id] = {
-                "active_offers": active_offers,
-                "merchants": merchants,
-                "platform_removed": platform_removed,
-                "self_operated_price": self_operated_price,
-                "self_operated_cost": self_operated_cost,
-                "lowest_active_price": lowest_active_price,
-                "lowest_active_cost": lowest_active_cost,
-            }
+        offer_stats = _offer_stats_for_skus(sku_pks)
         sku_counts = dict(
             Sku.objects.filter(spu_id__in=spu_pks)
             .values("spu_id")

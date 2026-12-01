@@ -29,7 +29,6 @@ from accounts_staff.models import (
 from accounts_staff.services import create_staff_session
 from audit.models import AuditLog
 from catalog.models import LocalCategory, Sku, Spu, SpuTranslation
-from merchant_ops.services import compute_listing_cost
 from merchants.models import Merchant, MerchantMembership, MerchantRole
 from offers.models import Currency, Market, Offer
 
@@ -73,12 +72,15 @@ class MultiSkuDataMixin:
             activity_discount_rate=Decimal("0.01"),
         )
 
-    def make_spu(self, *, title="多规格商品", price="20.00", sku_count=3, status=Spu.Status.ACTIVE):
+    def make_spu(self, *, title="多规格商品", price="20.00", sku_count=3, status=Spu.Status.ACTIVE, merchant_category="ELECTRONICS"):
         spu = Spu.objects.create(
             local_category=self.category,
             status=status,
             cost_price=None,
             retail_price=Decimal(price) if price is not None else None,
+            # 商家端上架要求已归类（S09：未分类商品不能上架）——默认给一个
+            # 合法品类，需要测「未分类」时显式传空串。
+            merchant_category=merchant_category,
             description="多规格演示",
         )
         SpuTranslation.objects.create(spu=spu, locale="zh-CN", title=title)
@@ -455,9 +457,15 @@ class AdminMerchantListingSpuTests(AdminSessionMixin, MultiSkuDataMixin, TestCas
             merchant=self.merchant, sku__spu=spu, status=Offer.Status.ACTIVE
         )
         self.assertEqual(new_offers.count(), 2)
+        # 2026-12-01 规格级口径：sku0 另一商家在售 @20.00 → 基价取该规格最低
+        # ACTIVE 报价；sku1/sku2 无报价 → 回落 SPU 零售价。成本 = 基价 × (1−折扣)。
         for offer in new_offers:
-            self.assertEqual(offer.current_price, Decimal("25.00"))
-            self.assertEqual(offer.cost_price, compute_listing_cost(self.merchant, spu))
+            if offer.sku == skus[0]:
+                self.assertEqual(offer.current_price, Decimal("20.00"))
+                self.assertEqual(offer.cost_price, Decimal("20.00"))
+            else:
+                self.assertEqual(offer.current_price, Decimal("25.00"))
+                self.assertEqual(offer.cost_price, Decimal("25.00"))
         blocked = Offer.objects.get(merchant=self.merchant, sku=skus[0])
         self.assertTrue(blocked.removed_by_platform)
 

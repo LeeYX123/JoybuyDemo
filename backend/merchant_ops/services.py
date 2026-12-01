@@ -8,7 +8,7 @@ from datetime import datetime, time
 from decimal import ROUND_CEILING, Decimal
 
 from django.db import transaction
-from django.db.models import Sum
+from django.db.models import Min, Q, Sum
 from django.utils import timezone
 
 from merchant_ops.models import (
@@ -27,61 +27,156 @@ MONEY = Decimal("0.0001")
 CENT = Decimal("0.01")
 
 
+def _discount_rate(merchant, *, is_activity: bool) -> Decimal:
+    """商家折扣（减免百分比）：活动商品优先用活动折扣，否则普通折扣。
+
+    与 ``compute_listing_cost`` 的历史口径一致（2026-11-10 拍板）：未设置折扣
+    视为减免 0%。
+    """
+
+    if is_activity and merchant.activity_discount_rate is not None:
+        return Decimal(str(merchant.activity_discount_rate))
+    if merchant.discount_rate is not None:
+        return Decimal(str(merchant.discount_rate))
+    return Decimal("0")
+
+
+def compute_listing_cost_for_base(merchant, base_price, *, is_activity: bool = False):
+    """按商家折扣对**规格级基价**折算上架成本价（2026-12-01 规格级口径）。
+
+    成本价 = 基价 × (1 - 折扣%)，向上取整到分（ROUND_CEILING）。折扣语义与
+    ``compute_listing_cost`` 完全一致（管理端设置的减免百分比，活动商品优先用
+    活动折扣）；唯一区别是基数从 ``Spu.retail_price`` 换成调用方给的
+    ``base_price``（= ``spec_base_price`` 的规格级基价），多规格商品不再被
+    SPU 整体基数抹成同价。``base_price`` 为 None（算不出基价）返回 None；
+    折扣超过 100% 时钳到 0，不允许出现负成本。
+    """
+
+    if base_price is None:
+        return None
+    rate = _discount_rate(merchant, is_activity=is_activity)
+    factor = Decimal("1") - rate / Decimal("100")
+    value = Decimal(str(base_price)) * factor
+    if value < 0:
+        value = Decimal("0")
+    return value.quantize(CENT, rounding=ROUND_CEILING)
+
+
 def compute_listing_cost(merchant, spu):
-    """按商家折扣计算上架成本价（2026-11-10 最终口径，取代旧口径）。
+    """按商家折扣计算上架成本价（2026-11-10 最终口径，2026-12-01 起为规格级口径的 SPU 入口）。
 
     成本价 = 零售价 × (1 - 折扣%)，向上取整到分（ROUND_CEILING）。
     管理端设置的折扣是「减免百分比」：折扣 20% → 成本价 = 零售价 × 80%
     （零售 200、折扣 20% → 160.00；零售 25.99、折扣 20% → ceil(20.792) = 20.80）。
     商家未设置折扣视为减免 0%，即成本价 = 零售价。
 
-    口径沿革（现行只有一个口径，旧口径全部作废，勿再回退）：
+    口径沿革：
+    - 2026-12-01：新增规格级口径 ``compute_listing_cost_for_base`` + ``spec_base_price``，
+      多规格商品的上架/改价管线改为逐规格取基价；本函数保留为「SPU 兜底基价」入口
+      （恢复路径、商家端卡片成本等仍在用），公式语义不变；
     - 2026-11-10 定稿：基数 = ``Spu.retail_price``（爬虫抓取价已入库为零售价），
       取代 2026-11-08 的「平台成本价 × (1 - 折扣%)」——只是基数换了，减免语义不变；
     - 2026-11-08：成本价 = 平台成本价 × (1 - 折扣%)——已作废；
     - 2026-11-08 之前：向上取整(零售价 × 折扣)——已作废。
     ``Spu.cost_price`` 不参与本公式：爬虫商品成本价为 NULL 也能算出成本并上架；
     ``retail_price`` 为 NULL 时返回 None（商家端 can_list=False 行为保持不变）。
-
-    取折扣顺序（文档拍板）：活动商品优先用活动折扣（同为减免百分比），
-    否则用普通折扣。顾客看到的价格仍是零售价，不随折扣变化。
     """
 
-    if spu.retail_price is None:
-        return None
-    rate = Decimal("0")
-    if spu.is_activity and merchant.activity_discount_rate is not None:
-        rate = Decimal(str(merchant.activity_discount_rate))
-    elif merchant.discount_rate is not None:
-        rate = Decimal(str(merchant.discount_rate))
-    factor = Decimal("1") - rate / Decimal("100")
-    value = spu.retail_price * factor
-    if value < 0:
-        # 折扣超过 100% 时钳到 0，不允许出现负成本。
-        value = Decimal("0")
-    return value.quantize(CENT, rounding=ROUND_CEILING)
+    return compute_listing_cost_for_base(
+        merchant, spu.retail_price, is_activity=spu.is_activity
+    )
+
+
+def spec_base_price(sku, spu=None):
+    """单个规格（SKU）的**规格级基价**（2026-12-01 多规格同价修复）。
+
+    取值优先级（与商品池 ``sku_price`` 展示口径一致）：
+
+    1. 该 SKU 的**自营**（``SELF_OPERATED_MERCHANT_ID``）ACTIVE Offer 最低
+       ``current_price``；
+    2. 该 SKU 全部 ACTIVE Offer 最低 ``current_price``；
+    3. ``spu.retail_price`` 兜底。
+
+    全部缺失（无报价且 SPU 无零售价）返回 None。批量场景用
+    ``spec_base_prices``（一条 SQL）。
+    """
+
+    return spec_base_prices([sku], spu=spu)[sku.pk]
+
+
+def spec_base_prices(skus, spu=None) -> dict:
+    """批量规格级基价：``{sku_id: Decimal | None}``（一条聚合 SQL）。
+
+    ``skus`` 的每个元素需要带 ``pk``；``spu`` 用于无报价 SKU 的兜底（缺省时用
+    ``sku.spu``，调用方需保证已取到该关系）。自营价 / 最低价都取 ACTIVE Offer。
+    """
+
+    from merchants.services import SELF_OPERATED_MERCHANT_ID
+    from offers.models import Offer
+
+    skus = list(skus)
+    aggregates: dict = {}
+    sku_ids = [sku.pk for sku in skus]
+    if sku_ids:
+        rows = (
+            Offer.objects.filter(sku_id__in=sku_ids, status=Offer.Status.ACTIVE)
+            .values("sku_id")
+            .annotate(
+                self_operated_price=Min(
+                    "current_price", filter=Q(merchant_id=SELF_OPERATED_MERCHANT_ID)
+                ),
+                lowest_active_price=Min("current_price"),
+            )
+        )
+        for row in rows:
+            aggregates[row["sku_id"]] = row
+
+    result: dict = {}
+    for sku in skus:
+        row = aggregates.get(sku.pk)
+        base = None
+        if row is not None:
+            if row["self_operated_price"] is not None:
+                base = row["self_operated_price"]
+            elif row["lowest_active_price"] is not None:
+                base = row["lowest_active_price"]
+        if base is None:
+            resolved_spu = spu if spu is not None else getattr(sku, "spu", None)
+            base = resolved_spu.retail_price if resolved_spu is not None else None
+        result[sku.pk] = base
+    return result
 
 
 def reprice_listed_offers(*, merchant=None, spu=None) -> int:
-    """按当前折扣与零售价重算已上架 ACTIVE Offer 的成本价。
+    """按当前折扣与**规格级基价**重算已上架 ACTIVE Offer 的成本价。
 
-    折扣、活动折扣、零售价或活动标记变化后必须调用，否则已上架商品的成本价
-    还停在上架时的快照（商家端显示的成本与预估盈利都会错）。
+    折扣、活动折扣或规格级基价变化后必须调用，否则已上架商品的成本价还停在
+    上架时的快照（商家端显示的成本与预估盈利都会错）。2026-12-01 起：
+    基数从 ``Spu.retail_price`` 改为逐 SKU 的 ``spec_base_price``——多规格商品
+    各规格成本按自己的基价折算，不再被 SPU 价抹平。SPU 零售价变化只影响
+    「没有任何报价兜底到 SPU 价」的规格。
     返回实际被更新的 Offer 行数。
     """
 
     from offers.models import Offer
 
     queryset = Offer.objects.filter(status=Offer.Status.ACTIVE).select_related(
-        "merchant", "sku__spu"
+        "merchant", "sku", "sku__spu"
     )
     if merchant is not None:
         queryset = queryset.filter(merchant=merchant)
     if spu is not None:
         queryset = queryset.filter(sku__spu=spu)
+    offers = list(queryset)
+    if not offers:
+        return 0
+    bases = spec_base_prices({offer.sku for offer in offers})
     updated = 0
-    for offer in queryset:
-        cost = compute_listing_cost(offer.merchant, offer.sku.spu)
+    for offer in offers:
+        base = bases.get(offer.sku_id)
+        cost = compute_listing_cost_for_base(
+            offer.merchant, base, is_activity=offer.sku.spu.is_activity
+        )
         # 成本价缺失时保留原快照，避免把已上架商品变成「算不出成本」。
         if cost is None or money(offer.cost_price) == money(cost):
             continue

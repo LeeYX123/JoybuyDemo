@@ -331,8 +331,13 @@ class CrispMirrorServiceTests(TestCase):
         self.assertEqual(
             platform_body["user"], {"type": "website", "nickname": "Joybuy 客服"}
         )
-        # 会话已存在且 meta 已有昵称 → 不再重复 PATCH。
-        self.patch_http.assert_not_called()
+        # 会话已存在且 meta 已有昵称 → 不再重复 PATCH meta。
+        # 2026-12-01：平台客服消息发送成功后会把会话标回「未读」（operator 消息
+        # 不响铃的兜底）—— 这里唯一的一次 PATCH 就是 unread，见下。
+        self.patch_http.assert_called_once()
+        unread_path, unread_body = self.patch_http.call_args.args
+        self.assertEqual(unread_path, "/website/website-123/conversation/session-abc/unread")
+        self.assertEqual(unread_body, {"from": "user"})
 
     @override_settings(**CONFIGURED)
     def test_anonymous_existing_session_is_backfilled_once(self):
@@ -1196,3 +1201,135 @@ class CrispMirrorCheckCommandTests(TestCase):
         self.assertIn("未配置，跳过镜像", output)
         self.assertIn("CRISP_WEBSITE_ID", output)
         self.assertFalse(CrispMirrorLog.objects.exists())
+
+
+class OperatorMessageUnreadTests(TestCase):
+    """商家/平台客服 operator 消息发送成功后把会话标回「未读」（2026-12-01）。
+
+    背景：``bm:``（买家 ↔ 商家）线程里商家回复以 ``from=operator`` 发进 Crisp，
+    Crisp 不会为操作员自己的消息响铃 —— 客服端「能看到内容但没叮咚」。API 侧
+    能做的上限是把会话标回 unread（``PATCH .../unread``，body ``{"from":"user"}``）：
+    Inbox 显示未读角标；真正的铃声仍只对访客来信触发，浏览器通知取决于客服
+    自己的 Crisp 通知设置。
+    """
+
+    def setUp(self):
+        patcher = mock.patch.object(crisp_mirror, "RETRY_DELAY_SECONDS", 0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patch = mock.patch.object(crisp_mirror, "_http_patch", return_value={})
+        self.patch_http = patch.start()
+        self.addCleanup(patch.stop)
+        get = mock.patch.object(
+            crisp_mirror, "_http_get", return_value={"data": {"nickname": "已有昵称"}}
+        )
+        self.get_http = get.start()
+        self.addCleanup(get.stop)
+        crisp_mirror._META_READY.clear()
+        self.addCleanup(crisp_mirror._META_READY.clear)
+
+    @override_settings(**CONFIGURED)
+    def test_bm_merchant_operator_message_marks_conversation_unread(self):
+        CrispMirrorSession.objects.create(
+            thread_key="bm:BUYER1:MER1", session_id="session-bm"
+        )
+        with mock.patch.object(crisp_mirror, "_http_post", return_value={}) as http:
+            result = mirror_message(
+                "bm:BUYER1:MER1", "merchant", "演示店铺", "商家回复", None, "401"
+            )
+        self.assertEqual(result["status"], STATUS_SENT)
+        self.assertEqual(http.call_count, 1)  # 只有正式消息，没有开场语（会话已存在）
+        self.patch_http.assert_called_once()
+        path, body = self.patch_http.call_args.args
+        self.assertEqual(path, "/website/website-123/conversation/session-bm/unread")
+        self.assertEqual(body, {"from": "user"})
+
+    @override_settings(**CONFIGURED)
+    def test_bm_buyer_message_does_not_mark_unread(self):
+        """买家消息本来就是 from=user（访客来信，Crisp 自会响铃）→ 不标 unread。"""
+        CrispMirrorSession.objects.create(
+            thread_key="bm:BUYER1:MER1", session_id="session-bm"
+        )
+        with mock.patch.object(crisp_mirror, "_http_post", return_value={}):
+            result = mirror_message(
+                "bm:BUYER1:MER1", "user", "买家昵称", "买家咨询", None, "402"
+            )
+        self.assertEqual(result["status"], STATUS_SENT)
+        self.patch_http.assert_not_called()
+
+    @override_settings(**CONFIGURED)
+    def test_duplicate_mirror_does_not_mark_unread_again(self):
+        """幂等：同一消息重复镜像（已 SENT）不再重复打 unread。"""
+        CrispMirrorSession.objects.create(
+            thread_key="bm:BUYER1:MER1", session_id="session-bm"
+        )
+        with mock.patch.object(crisp_mirror, "_http_post", return_value={}):
+            mirror_message("bm:BUYER1:MER1", "merchant", "演示店铺", "商家回复", None, "403")
+            self.patch_http.assert_called_once()
+            self.patch_http.reset_mock()
+            result = mirror_message(
+                "bm:BUYER1:MER1", "merchant", "演示店铺", "商家回复", None, "403"
+            )
+        self.assertEqual(result["status"], STATUS_DUPLICATE)
+        self.patch_http.assert_not_called()
+
+    @override_settings(**CONFIGURED)
+    def test_unread_failure_does_not_break_delivery(self):
+        """unread PATCH 失败只 warning，消息投递结果不受影响。"""
+        CrispMirrorSession.objects.create(
+            thread_key="bm:BUYER1:MER1", session_id="session-bm"
+        )
+        self.patch_http.side_effect = CrispRequestError(
+            "PATCH /unread -> HTTP 500"
+        )
+        with mock.patch.object(crisp_mirror, "_http_post", return_value={}):
+            result = mirror_message(
+                "bm:BUYER1:MER1", "merchant", "演示店铺", "商家回复", None, "404"
+            )
+        self.assertEqual(result["status"], STATUS_SENT)
+        self.assertEqual(
+            CrispMirrorLog.objects.get(thread_key="bm:BUYER1:MER1", message_id="404").status,
+            CrispMirrorLog.Status.SENT,
+        )
+
+    @override_settings(**CONFIGURED, CRISP_MARK_UNREAD_ON_OPERATOR_MESSAGE=False)
+    def test_flag_off_disables_unread_marking(self):
+        """开关 ``CRISP_MARK_UNREAD_ON_OPERATOR_MESSAGE=False`` → 不打 unread。"""
+        CrispMirrorSession.objects.create(
+            thread_key="bm:BUYER1:MER1", session_id="session-bm"
+        )
+        with mock.patch.object(crisp_mirror, "_http_post", return_value={}):
+            result = mirror_message(
+                "bm:BUYER1:MER1", "merchant", "演示店铺", "商家回复", None, "405"
+            )
+        self.assertEqual(result["status"], STATUS_SENT)
+        self.patch_http.assert_not_called()
+
+    @override_settings(**CONFIGURED)
+    def test_platform_reply_on_merchant_thread_marks_unread(self):
+        """``merchant:`` 线程的平台客服回复也是 operator → 标 unread。"""
+        CrispMirrorSession.objects.create(
+            thread_key="merchant:MER001001", session_id="session-mp"
+        )
+        with mock.patch.object(crisp_mirror, "_http_post", return_value={}):
+            result = mirror_message(
+                "merchant:MER001001", "platform", "客服小王", "平台回复", None, "406"
+            )
+        self.assertEqual(result["status"], STATUS_SENT)
+        self.patch_http.assert_called_once()
+        path, body = self.patch_http.call_args.args
+        self.assertEqual(path, "/website/website-123/conversation/session-mp/unread")
+        self.assertEqual(body, {"from": "user"})
+
+    @override_settings(**CONFIGURED)
+    def test_merchant_visitor_message_on_merchant_thread_not_marked(self):
+        """``merchant:`` 线程的商家消息是 from=user（访客来信）→ 不标 unread。"""
+        CrispMirrorSession.objects.create(
+            thread_key="merchant:MER001001", session_id="session-mp"
+        )
+        with mock.patch.object(crisp_mirror, "_http_post", return_value={}):
+            result = mirror_message(
+                "merchant:MER001001", "merchant_visitor", "演示店铺", "商家咨询", None, "407"
+            )
+        self.assertEqual(result["status"], STATUS_SENT)
+        self.patch_http.assert_not_called()

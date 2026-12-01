@@ -30,7 +30,9 @@ from merchant_ops.services import compute_listing_cost
 from merchant_ops.views_catalog import (
     _category_payload,
     _detail_summary,
+    _offer_stats_for_skus,
     _primary_images,
+    _sku_price_fields,
     _spu_payload,
     _title_for,
 )
@@ -430,13 +432,29 @@ class MerchantCatalogProductsView(MerchantAPIView):
             .values_list("sku__spu_id", "blocked")
         )
         locale = request_locale(request)
+        # 规格级价格（2026-12-01）：每张商品卡片带「代表规格」的 sku_price /
+        # sku_cost（自营价 → 最低 ACTIVE 报价 → SPU 兜底），一条 IN 聚合批量取，
+        # 不逐商品查。旧 price / cost 字段（SPU 建议价）原样保留。
+        representative_skus = {}
+        for spu in rows:
+            skus = list(spu.skus.all())
+            active_skus = [sku for sku in skus if sku.status == Sku.Status.ACTIVE]
+            representative_skus[spu.pk] = (active_skus or skus)[0] if skus else None
+        offer_stats = _offer_stats_for_skus(
+            [sku.pk for sku in representative_skus.values() if sku is not None]
+        )
         items = []
         for spu in rows:
             skus = list(spu.skus.all())
             active_skus = [sku for sku in skus if sku.status == Sku.Status.ACTIVE]
             primary_image = images.get(spu.pk)
+            rep_sku = representative_skus.get(spu.pk)
             payload = _spu_payload(
-                spu, images=[primary_image] if primary_image else [], locale=locale
+                spu,
+                images=[primary_image] if primary_image else [],
+                locale=locale,
+                sku=rep_sku,
+                offer_stats=offer_stats.get(rep_sku.pk) if rep_sku is not None else None,
             )
             # 商品卡片的成本价按当前商家折扣折算（文档 M03 §2），与上架快照一致。
             discount_cost = compute_listing_cost(merchant, spu)
@@ -521,10 +539,13 @@ class MerchantCatalogProductDetailView(MerchantAPIView):
         )
         skus = list(spu.skus.all())
         active_skus = [sku for sku in skus if sku.status == Sku.Status.ACTIVE]
-        # 2026-11-29 多规格一致化（增量字段，旧消费方忽略即可）：
-        # 规格级价/平台下架标记供商家端详情表渲染；listable_sku_count 与列表
-        # 徽标同口径（ACTIVE 规格中扣除平台已下架）。前端已按「要么过滤、要么
-        # 带 removed_by_platform」两种口径实现，这里给标记，不隐藏行。
+        # 规格级价格（2026-12-01）：一条 IN 聚合批量取每个规格的
+        # sku_price / sku_cost（自营价 → 最低 ACTIVE 报价 → SPU 兜底），
+        # 顶部字段 = 代表规格（第一个在售规格），skus[] 每条也带自己的值。
+        offer_stats = _offer_stats_for_skus([sku.pk for sku in skus[:50]])
+        rep_sku = (active_skus or skus)[0] if skus else None
+        if rep_sku is not None:
+            payload.update(_sku_price_fields(offer_stats.get(rep_sku.pk), spu))
         sku_payloads = []
         for sku in skus[:50]:
             offer = offers_by_sku.get(sku.pk)
@@ -532,18 +553,19 @@ class MerchantCatalogProductDetailView(MerchantAPIView):
             is_listable = sku.status == Sku.Status.ACTIVE and not removed_by_platform
             price = offer.current_price if offer is not None else spu.retail_price
             cost = offer.cost_price if offer is not None else discount_cost
-            sku_payloads.append(
-                {
-                    "id": str(sku.public_id),
-                    "specification": sku.specification or {},
-                    "status": sku.status,
-                    "price": money_str(price) if price is not None else None,
-                    "cost": money_str(cost) if cost is not None else None,
-                    "listed": bool(offer is not None and offer.status == Offer.Status.ACTIVE),
-                    "removed_by_platform": removed_by_platform,
-                    "listable": is_listable,
-                }
-            )
+            sku_entry = {
+                "id": str(sku.public_id),
+                "specification": sku.specification or {},
+                "status": sku.status,
+                "price": money_str(price) if price is not None else None,
+                "cost": money_str(cost) if cost is not None else None,
+                "listed": bool(offer is not None and offer.status == Offer.Status.ACTIVE),
+                "removed_by_platform": removed_by_platform,
+                "listable": is_listable,
+            }
+            # 规格级价/成本 + 来源标记（与商品池 ``sku_price`` 口径一致）。
+            sku_entry.update(_sku_price_fields(offer_stats.get(sku.pk), spu))
+            sku_payloads.append(sku_entry)
         # 计数覆盖全部规格（不受上面 skus 截断 50 条影响），与列表徽标同口径。
         listable = sum(
             1

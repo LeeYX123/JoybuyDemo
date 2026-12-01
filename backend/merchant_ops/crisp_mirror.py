@@ -313,6 +313,12 @@ def _conversation_meta_path(session_id: str) -> str:
     return f"/website/{crisp_config()['website_id']}/conversation/{session_id}/meta"
 
 
+def _conversation_unread_path(session_id: str) -> str:
+    """Mark Conversation As Unread 路由（``PATCH .../unread``，body ``{"from":"user"}``）。"""
+
+    return f"/website/{crisp_config()['website_id']}/conversation/{session_id}/unread"
+
+
 def _extract_session_id(response: dict) -> str:
     data = response.get("data") if isinstance(response, dict) else None
     if isinstance(data, dict):
@@ -378,6 +384,65 @@ def fetch_conversation_meta(session_id: str) -> dict | None:
         return None
     data = response.get("data") if isinstance(response, dict) else None
     return data if isinstance(data, dict) else None
+
+
+# ---------------------------------------------------------------------------
+# 商家回复的未读提醒（2026-12-01）
+#
+# ``bm:``（买家 ↔ 商家）线程里商家回复以 ``from=operator`` 发进 Crisp —— Crisp
+# **不会为操作员自己的消息响铃**，客服端「能看到内容但没叮咚」。API 侧能做的
+# 上限：把会话标回「未读」（``PATCH .../unread``，body ``{"from":"user"}``），
+# 会话在客服端 Inbox 显示未读角标（浏览器/桌面通知仍取决于客服自己的 Crisp
+# 通知设置；真正的响铃只对访客来信触发）。
+#
+# 覆盖范围（拍板）：``bm:`` 线程的商家消息（operator）与 ``merchant:`` 线程的
+# 平台客服消息（operator）。``merchant:`` 线程里商家的消息本来就是
+# ``from=user``（访客来信，Crisp 自会响铃），``bp:``/``bpg:`` 线程不在本次范围。
+# 开关 ``CRISP_MARK_UNREAD_ON_OPERATOR_MESSAGE`` 默认开，env/settings 可关。
+# ---------------------------------------------------------------------------
+
+UNREAD_MARK_FROM = "user"
+
+
+def mark_unread_on_operator_message() -> bool:
+    """开关 ``CRISP_MARK_UNREAD_ON_OPERATOR_MESSAGE``（默认 True，env 可关）。"""
+
+    return _as_bool(_raw_setting_or_env("CRISP_MARK_UNREAD_ON_OPERATOR_MESSAGE"), True)
+
+
+def _thread_needs_operator_unread(thread_key: str, sender_kind: str) -> bool:
+    """该条镜像消息是否属于「operator 发言、需要标回未读」的范围。"""
+
+    if sender_kind == SENDER_MERCHANT:
+        # ``bm:``（买家 ↔ 商家）：商家回复是 operator，Crisp 不响铃 → 标未读。
+        return thread_key.startswith(f"{META_THREAD_BUYER_MERCHANT}:")
+    if sender_kind == SENDER_PLATFORM:
+        # ``merchant:``（商家 ↔ 平台）：平台客服回复也是 operator → 标未读。
+        return thread_key.startswith(f"{META_THREAD_MERCHANT_PLATFORM}:")
+    return False
+
+
+def mark_conversation_unread(session_id: str) -> bool:
+    """把 Crisp 会话标回「未读」（Inbox 显示未读角标）。
+
+    失败只记 warning、返回 False，**绝不影响消息投递**（unread 只是提醒增强）。
+    """
+
+    try:
+        _patch_with_retry(
+            _conversation_unread_path(session_id), {"from": UNREAD_MARK_FROM}
+        )
+    except CrispRequestError as exc:
+        logger.warning(
+            "crisp mark conversation unread failed",
+            extra={
+                "event": "crisp_mark_unread_failed",
+                "session_id": session_id,
+            },
+        )
+        logger.debug("crisp mark unread error: %s", exc)
+        return False
+    return True
 
 
 # 本进程内 meta 已补全（nickname + data + segments）的会话：历史会话只补一次，
@@ -927,6 +992,19 @@ def mirror_message(
         overall = STATUS_SENT
     else:
         overall = STATUS_DUPLICATE
+
+    # 商家/平台客服的 operator 消息发成功后，把会话标回「未读」（2026-12-01）。
+    # 幂等口径：只有本次真正发送过（overall == SENT）才打 unread —— 同一条消息
+    # 重复镜像时各投递单元命中的是已 SENT 的 CrispMirrorLog（duplicate），不会
+    # 再次标未读；失败/未配置时也不标，重试补发成功的那次会标。
+    if (
+        overall == STATUS_SENT
+        and session_id
+        and mark_unread_on_operator_message()
+        and _thread_needs_operator_unread(thread_key, sender_kind)
+    ):
+        mark_conversation_unread(session_id)
+
     return {"status": overall, "session_id": session_id, "error": "; ".join(errors)}
 
 
