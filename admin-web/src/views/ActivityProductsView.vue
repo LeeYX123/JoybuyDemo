@@ -209,7 +209,9 @@ onMounted(() => load())
             </tr>
           </thead>
           <tbody>
-            <tr v-for="row in state.items" :key="row.id">
+            <!-- 商品池接口是一行一个规格（SKU），同一 SPU 会连续出现多行；
+                 key 必须带上 sku_id，否则同商品多行重复 key 会让 Vue 复用错行。 -->
+            <tr v-for="row in state.items" :key="row.sku_id ? `${row.id}:${row.sku_id}` : row.id">
               <td class="activity-cell-product">
                 <div class="pool-product">
                   <img v-if="row.images?.length" :src="row.images[0]" alt="" class="thumb" />
@@ -219,6 +221,8 @@ onMounted(() => load())
                     <span class="cell-sub"
                       >{{ row.id }}<template v-if="row.activity"> · 活动商品</template></span
                     >
+                    <!-- 一行一个规格：同一商品多行时靠这一行区分是哪个规格。 -->
+                    <span class="cell-sub">{{ row.spec_label || '无规格' }}</span>
                     <span v-if="row.has_detail" class="pool-badges">
                       <span class="badge-mini">图文 {{ row.section_count }}</span>
                       <span v-if="row.spec_table_count" class="badge-mini"
@@ -232,8 +236,10 @@ onMounted(() => load())
                 </div>
               </td>
               <td>{{ categoryLabel(row.category) }}</td>
-              <td class="num">{{ row.cost ? `$ ${row.cost}` : '—' }}</td>
-              <td class="num">{{ row.price ? `$ ${row.price}` : '—' }}</td>
+              <!-- 价格取规格级（sku_price/sku_cost）：一行一个 SKU，多规格商品
+                   每个规格价格不同，用 SPU 建议价会显示成「所有规格同价」。 -->
+              <td class="num">{{ row.sku_cost ? `$ ${row.sku_cost}` : '—' }}</td>
+              <td class="num">{{ row.sku_price ? `$ ${row.sku_price}` : '—' }}</td>
               <td><StatusTag :value="row.status" :labels="PRODUCT_STATUS_LABELS" /></td>
               <td>
                 <div class="row-actions">

@@ -254,7 +254,14 @@ class AdminProductPoolSkuTests(AdminSessionMixin, MultiSkuDataMixin, TestCase):
             ).exists()
         )
 
-    def test_sku_publish_restores_platform_removed_offers_with_publish_pricing(self):
+    def test_sku_publish_restores_platform_removed_offers_keeping_their_prices(self):
+        """恢复不重新定价（2026-12-01 口径修正）。
+
+        旧行为：恢复时把 ``current_price`` / ``list_price`` 重置为
+        ``spu.retail_price``、成本按商家折扣重算——多规格商品「下架 → 恢复」
+        一次，2TB 2599 就被抹成 SPU 价，这正是商品池「所有规格同价」的另一半。
+        新口径：Offer 只是被置 INACTIVE，价格字段还在，恢复必须原样保留。
+        """
         spu, skus = self.make_spu(price="30.00", sku_count=2)
         Merchant.objects.filter(pk=self.other_merchant.pk).update(
             onboarding_status=Merchant.OnboardingStatus.SUSPENDED
@@ -277,7 +284,9 @@ class AdminProductPoolSkuTests(AdminSessionMixin, MultiSkuDataMixin, TestCase):
             price="12.00",
             removed_by_platform=True,
         )
-        Offer.objects.filter(pk__in=[offer_a.pk, offer_b.pk]).update(removed_at=removed_at)
+        Offer.objects.filter(pk__in=[offer_a.pk, offer_b.pk]).update(
+            removed_at=removed_at, list_price=Decimal("15.00")
+        )
 
         with patch(
             "catalog.search_services.refresh_spu_search_documents", return_value=0
@@ -295,14 +304,48 @@ class AdminProductPoolSkuTests(AdminSessionMixin, MultiSkuDataMixin, TestCase):
         self.assertEqual(offer_a.status, Offer.Status.ACTIVE)
         self.assertFalse(offer_a.removed_by_platform)
         self.assertIsNone(offer_a.removed_at)
-        self.assertEqual(offer_a.current_price, Decimal("30.00"))
-        self.assertEqual(offer_a.list_price, Decimal("30.00"))
-        self.assertEqual(offer_a.cost_price, compute_listing_cost(self.merchant, spu))
+        # 价格 / 划线价 / 成本快照全保留，不再被 SPU 零售价 + 折扣覆盖。
+        self.assertEqual(offer_a.current_price, Decimal("12.00"))
+        self.assertEqual(offer_a.list_price, Decimal("15.00"))
+        self.assertEqual(offer_a.cost_price, Decimal("9.00"))
         offer_b.refresh_from_db()
         self.assertEqual(offer_b.status, Offer.Status.INACTIVE)
         self.assertTrue(offer_b.removed_by_platform)
         skus[0].refresh_from_db()
         self.assertEqual(skus[0].status, Sku.Status.ACTIVE)
+
+    def test_sku_unpublish_then_publish_keeps_each_spec_price(self):
+        """用户场景：逐规格定价的商品「下架此规格 → 恢复此规格」价格必须不变。"""
+        spu, skus = self.make_spu(price="1499.00", sku_count=2)
+        offers = {}
+        for sku, price in zip(skus, ("1699.00", "2599.00"), strict=True):
+            offers[sku.pk] = self.make_offer(
+                spu, sku=sku, merchant=self.merchant, price=price, cost="1199.20"
+            )
+
+        with patch("catalog.search_services.refresh_spu_search_documents", return_value=0):
+            for sku in skus:
+                unpublish = self.post_json(
+                    f"/api/v1/admin/skus/{sku.public_id}/actions", {"action": "unpublish"}
+                )
+                self.assertEqual(unpublish.status_code, 200, unpublish.content)
+            for sku in skus:
+                publish = self.post_json(
+                    f"/api/v1/admin/skus/{sku.public_id}/actions", {"action": "publish"}
+                )
+                self.assertEqual(publish.status_code, 200, publish.content)
+                self.assertEqual(publish.json()["sku"]["changed_offers"], 1)
+
+        for sku in skus:
+            offer = offers[sku.pk]
+            offer.refresh_from_db()
+            self.assertEqual(offer.status, Offer.Status.ACTIVE)
+            self.assertFalse(offer.removed_by_platform)
+            self.assertEqual(
+                offer.current_price,
+                Decimal("1699.00") if sku.pk == skus[0].pk else Decimal("2599.00"),
+            )
+            self.assertEqual(offer.cost_price, Decimal("1199.20"))
 
     def test_sku_actions_reject_unknown_sku_and_action(self):
         _spu, skus = self.make_spu(sku_count=1)

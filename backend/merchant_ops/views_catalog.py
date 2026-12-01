@@ -51,9 +51,31 @@ from merchant_ops.api_utils import (
     require,
 )
 from merchant_ops.localization import pick_title
+from merchants.services import SELF_OPERATED_MERCHANT_ID
 from offers.models import Offer
 
 MAX_IMAGES = 5
+
+# --- 商品池规格级价格口径（2026-12-01 修复「多规格同价」） ---
+# 商品池列表自 2026-11-29 起是**一行一个 SKU**，但 ``price`` / ``cost`` 一直是
+# SPU 级字段（``spu.retail_price`` / ``spu.cost_price``），同一个 SPU 的每个规格行
+# 都拿到同一个数字 → 运营看到「256G/512G/1TB/2TB 全部同价」。
+# 新增的 ``sku_price`` / ``sku_cost`` 才是规格级价格，``price`` / ``cost`` 保留
+# 原语义（SPU 建议价，商品选择器、活动商品页等消费方继续可用）。
+SKU_PRICE_SOURCE_SELF_OPERATED = "SELF_OPERATED"  # 本规格的自营 ACTIVE 报价
+SKU_PRICE_SOURCE_LOWEST_OFFER = "LOWEST_ACTIVE_OFFER"  # 本规格全部 ACTIVE 报价最低价
+SKU_PRICE_SOURCE_SPU = "SPU_FALLBACK"  # 本规格没有任何 ACTIVE 报价 → SPU 兜底
+SKU_COST_SOURCE_OFFER = "OFFER"  # 只在自营/SPU 都没成本价时才用商家报价快照
+
+_EMPTY_OFFER_STATS = {
+    "active_offers": 0,
+    "merchants": 0,
+    "platform_removed": 0,
+    "self_operated_price": None,
+    "self_operated_cost": None,
+    "lowest_active_price": None,
+    "lowest_active_cost": None,
+}
 
 
 def _category_payload(category: LocalCategory | None) -> dict | None:
@@ -296,6 +318,49 @@ def _spu_payload(spu: Spu, *, images=None, stores=0, detail_summary=None, locale
     }
 
 
+def _sku_price_fields(stats: dict | None, spu: Spu) -> dict:
+    """算出某一行（某规格）的规格级零售价 / 成本价。
+
+    取值优先级（2026-12-01，用户口径「自营 → 最低 ACTIVE 报价 → SPU 兜底」）：
+
+    * ``sku_price``：本 SKU 的**自营**（``SELF_OPERATED_MERCHANT_ID``）ACTIVE
+      Offer 成交价 → 本 SKU 全部 ACTIVE Offer 最低成交价 → ``spu.retail_price``；
+    * ``sku_cost``：本 SKU 自营 ACTIVE Offer 的成本快照 → ``spu.cost_price``
+      （平台建议成本）→ 本 SKU 全部 ACTIVE Offer 的最低成本快照（商家自主录入，
+      所以只在前面都没有时才用，并如实标出来源）。
+
+    ``sku_price_source`` / ``sku_cost_source`` 让前端与排障能看出这个数字是
+    「哪个商家、哪一层」给的，避免再把 SPU 兜底价误当成规格真实售价。
+    """
+
+    stats = stats or _EMPTY_OFFER_STATS
+
+    price = stats["self_operated_price"]
+    price_source = SKU_PRICE_SOURCE_SELF_OPERATED
+    if price is None:
+        price = stats["lowest_active_price"]
+        price_source = SKU_PRICE_SOURCE_LOWEST_OFFER
+    if price is None:
+        price = spu.retail_price
+        price_source = SKU_PRICE_SOURCE_SPU
+
+    cost = stats["self_operated_cost"]
+    cost_source = SKU_PRICE_SOURCE_SELF_OPERATED
+    if cost is None:
+        cost = spu.cost_price
+        cost_source = SKU_PRICE_SOURCE_SPU
+    if cost is None:
+        cost = stats["lowest_active_cost"]
+        cost_source = SKU_COST_SOURCE_OFFER
+
+    return {
+        "sku_price": money_str(price) if price is not None else None,
+        "sku_price_source": price_source if price is not None else "",
+        "sku_cost": money_str(cost) if cost is not None else None,
+        "sku_cost_source": cost_source if cost is not None else "",
+    }
+
+
 def _product_category_breadcrumb(spu: Spu) -> list[dict]:
     """爬到的商品类目（最多两级），与购物端 category_breadcrumb 同构。"""
 
@@ -474,8 +539,8 @@ class AdminProductPoolView(OpsAPIView):
         # all=True → UNION ALL，规格行与占位行互不重复，MySQL 无需去重排序。
         # 排序：未分类标记升序（0 有类目 → 1 未分类）→ SPU 主键倒序（= 最近导入
         # 的商品在前，与旧版 -created_at 等价，爬虫导入时两列同序）→ 规格主键。
-        # 同 SPU 的所有行共享 (row_no_category, row_spu_pk)，仍连续成块，
-        # 前端按 SPU 合并单元格不受影响；未分类只在末页出现且内部同样按时间倒序。
+        # 同 SPU 的所有行共享 (row_no_category, row_spu_pk)，因此在结果里连续成块
+        # （2026-12-01 起前端不再合并单元格，只用这层连续性画分组分隔线）。
         union = sku_rows.union(orphan_spu_rows, all=True)
         return _PoolRowQueryset(sku_rows, orphan_spu_rows, union)
 
@@ -505,25 +570,66 @@ class AdminProductPoolView(OpsAPIView):
             )
         }
         images = _primary_images(spu_pks)
-        # 一条 SQL 批量算每个规格的在售 Offer 数 / 商家数 / 平台下架 Offer 数。
-        offer_stats = {
-            sku_id: (active_offers, merchants, platform_removed)
-            for sku_id, active_offers, merchants, platform_removed in (
-                Offer.objects.filter(sku_id__in=sku_pks)
-                .values("sku_id")
-                .annotate(
-                    active_offers=Count("id", filter=Q(status=Offer.Status.ACTIVE)),
-                    merchants=Count(
-                        "merchant_id", filter=Q(status=Offer.Status.ACTIVE), distinct=True
+        # 一条 SQL 批量算每个规格的在售 Offer 数 / 商家数 / 平台下架 Offer 数，
+        # 以及规格级价格（自营价 / 全部 ACTIVE 最低价 / 各自成本）。整页仍然只有
+        # 这一条 Offer 聚合查询，价格不会为每行多查一次库。
+        offer_stats = {}
+        for (
+            sku_id,
+            active_offers,
+            merchants,
+            platform_removed,
+            self_operated_price,
+            self_operated_cost,
+            lowest_active_price,
+            lowest_active_cost,
+        ) in (
+            Offer.objects.filter(sku_id__in=sku_pks)
+            .values("sku_id")
+            .annotate(
+                active_offers=Count("id", filter=Q(status=Offer.Status.ACTIVE)),
+                merchants=Count("merchant_id", filter=Q(status=Offer.Status.ACTIVE), distinct=True),
+                platform_removed=Count(
+                    "id",
+                    filter=Q(status=Offer.Status.INACTIVE, removed_by_platform=True),
+                ),
+                self_operated_price=Min(
+                    "current_price",
+                    filter=Q(
+                        status=Offer.Status.ACTIVE,
+                        merchant_id=SELF_OPERATED_MERCHANT_ID,
                     ),
-                    platform_removed=Count(
-                        "id",
-                        filter=Q(status=Offer.Status.INACTIVE, removed_by_platform=True),
+                ),
+                self_operated_cost=Min(
+                    "cost_price",
+                    filter=Q(
+                        status=Offer.Status.ACTIVE,
+                        merchant_id=SELF_OPERATED_MERCHANT_ID,
                     ),
-                )
-                .values_list("sku_id", "active_offers", "merchants", "platform_removed")
+                ),
+                lowest_active_price=Min("current_price", filter=Q(status=Offer.Status.ACTIVE)),
+                lowest_active_cost=Min("cost_price", filter=Q(status=Offer.Status.ACTIVE)),
             )
-        }
+            .values_list(
+                "sku_id",
+                "active_offers",
+                "merchants",
+                "platform_removed",
+                "self_operated_price",
+                "self_operated_cost",
+                "lowest_active_price",
+                "lowest_active_cost",
+            )
+        ):
+            offer_stats[sku_id] = {
+                "active_offers": active_offers,
+                "merchants": merchants,
+                "platform_removed": platform_removed,
+                "self_operated_price": self_operated_price,
+                "self_operated_cost": self_operated_cost,
+                "lowest_active_price": lowest_active_price,
+                "lowest_active_cost": lowest_active_cost,
+            }
         sku_counts = dict(
             Sku.objects.filter(spu_id__in=spu_pks)
             .values("spu_id")
@@ -543,9 +649,10 @@ class AdminProductPoolView(OpsAPIView):
             if spu is None:
                 continue
             sku = skus.get(row["row_sku_pk"]) if row["row_sku_pk"] is not None else None
-            active_offers, merchants, platform_removed = offer_stats.get(
-                row["row_sku_pk"], (0, 0, 0)
-            )
+            stats = offer_stats.get(row["row_sku_pk"])
+            active_offers = (stats or _EMPTY_OFFER_STATS)["active_offers"]
+            merchants = (stats or _EMPTY_OFFER_STATS)["merchants"]
+            platform_removed = (stats or _EMPTY_OFFER_STATS)["platform_removed"]
             if active_offers:
                 pool_status = self.pool_status_listed
             elif platform_removed:
@@ -584,6 +691,10 @@ class AdminProductPoolView(OpsAPIView):
             payload["sku_status"] = sku.status if sku is not None else None
             payload["active_offer_count"] = active_offers
             payload["platform_removed_offer_count"] = platform_removed
+            # 规格级价格（2026-12-01）：一行一个 SKU，价格必须来自该规格自己的
+            # Offer，否则同一 SPU 的每个规格行都会显示 SPU 建议价（多规格同价）。
+            # 无规格占位行（sku_id=null）没有 Offer，自然回落到 SPU 价格。
+            payload.update(_sku_price_fields(stats, spu))
             items.append(payload)
         return Response({"items": items, **meta})
 
@@ -859,6 +970,43 @@ class AdminProductPoolDetailView(OpsAPIView):
         return Response({"product": response_payload})
 
 
+def _restored_offer_values(offer, spu, *, now) -> dict:
+    """上架 / 恢复在售时要写回 Offer 的字段（2026-12-01 修正）。
+
+    历史行为是把 ``current_price`` / ``list_price`` 无条件重置成
+    ``spu.retail_price``：多规格商品「整品下架 → 整品恢复」（或规格级
+    下架 → 恢复）走一次，2TB 的 2599 / 1TB 的 2299 就被抹成 SPU 价 1499，
+    这和「商品池所有规格显示同一个价」是同一个坑的另一半。
+
+    新口径（用户 2026-12-01 拍板）：**Offer 上已有的价格一律保留**——下架只改
+    状态，价格字段还在，恢复时不需要也不应该重新定价。只有 Offer 自身价格缺失
+    （None / ≤ 0，典型是导入异常或从未定过价的 DRAFT）才用 ``spu.retail_price``
+    初始化，此时 SPU 也没有零售价才报 400。成本快照同理：已有值保留，缺失才按
+    商家当前折扣用 ``compute_listing_cost`` 重算。
+    """
+
+    from merchant_ops.services import compute_listing_cost
+
+    values = {
+        "status": Offer.Status.ACTIVE,
+        "listed_at": now,
+        "removed_at": None,
+        "removed_by_platform": False,
+        "updated_at": now,
+    }
+    if offer.current_price is None or offer.current_price <= 0:
+        if spu.retail_price is None:
+            raise StaffApiError(
+                business_code="PRODUCT_PRICE_MISSING",
+                message="商品缺少零售价，不能上架到购物端。",
+                status_code=400,
+            )
+        values["current_price"] = spu.retail_price
+    if offer.cost_price is None:
+        values["cost_price"] = compute_listing_cost(offer.merchant, spu)
+    return values
+
+
 def _activate_offers_on_publish(spu) -> int:
     """管理端上架即可售：把该商品的商家报价一并开售（2026-11-10 口径）。
 
@@ -869,13 +1017,12 @@ def _activate_offers_on_publish(spu) -> int:
       爬虫导入的商家可能还没走完入驻审核（`admission_approved=False`），平台主动
       上架不受此限制（否则这批商品永远无法出现在购物端）。
 
-    成本价按当前零售价 × (1 − 商家折扣%) 重算，成交价同步为零售价。
+    价格口径见 ``_restored_offer_values``：已有成交价/成本快照原样保留，只有
+    缺失时才用零售价初始化（2026-12-01 起不再「恢复即重置价格」）。
     商品既没有可激活的报价、也没有已上架报价时抛 400（否则「上架」后
-    购物端永远搜不到）；需要激活且有零售价缺失时同样抛 400。
-    返回激活的 Offer 行数。
+    购物端永远搜不到）。返回激活的 Offer 行数。
     """
 
-    from merchant_ops.services import compute_listing_cost
     from merchants.models import Merchant
     from merchants.services import discount_missing
 
@@ -911,25 +1058,13 @@ def _activate_offers_on_publish(spu) -> int:
             message="该商品没有可上架的商家报价（报价未激活或商家已停止接单），无法在购物端上架。",
             status_code=400,
         )
-    if spu.retail_price is None:
-        raise StaffApiError(
-            business_code="PRODUCT_PRICE_MISSING",
-            message="商品缺少零售价，不能上架到购物端。",
-            status_code=400,
-        )
 
     now = timezone.now()
-    for offer in candidates:
-        Offer.objects.filter(pk=offer.pk).update(
-            status=Offer.Status.ACTIVE,
-            current_price=spu.retail_price,
-            cost_price=compute_listing_cost(offer.merchant, spu),
-            listed_at=now,
-            removed_at=None,
-            removed_by_platform=False,
-            updated_at=now,
-        )
-    return len(candidates)
+    # 先全部算好（含可能的价格缺失 400），再统一写库，避免半途失败留下脏状态。
+    updates = [(offer, _restored_offer_values(offer, spu, now=now)) for offer in candidates]
+    for offer, values in updates:
+        Offer.objects.filter(pk=offer.pk).update(**values)
+    return len(updates)
 
 
 class AdminProductPoolActionsView(OpsAPIView):
@@ -1017,16 +1152,16 @@ class AdminProductPoolActionsView(OpsAPIView):
 def _activate_sku_offers_on_publish(sku) -> tuple[int, int]:
     """规格级恢复：把该 SKU 的平台下架 Offer 全部恢复在售（R4.3 / Q17=A）。
 
-    价格口径与整品恢复 ``_activate_offers_on_publish`` 一致（既有行为，不要改）：
-    成交价 / 划线价重置为 ``spu.retail_price``，成本价按商家当前折扣
-    ``compute_listing_cost`` 重算，``listed_at`` 记为恢复时间。
+    价格口径与整品恢复完全一致，见 ``_restored_offer_values``：**该 Offer 已有的
+    成交价 / 划线价 / 成本快照原样保留**（2026-12-01 起；此前是无条件重置为
+    ``spu.retail_price``，会让 2TB 2599 恢复成 1499），只有价格缺失时才用零售价
+    初始化；``listed_at`` 记为恢复时间。
 
     只复活 ``removed_by_platform=True`` 的 Offer（商家自己下架、DRAFT 不动）；
     封店/关店商家（``onboarding_status != ACTIVE``）的报价不复活，与整品恢复
     的既有口径一致。返回 ``(activated, skipped)``。
     """
 
-    from merchant_ops.services import compute_listing_cost
     from merchants.models import Merchant
     from merchants.services import discount_missing
 
@@ -1048,26 +1183,12 @@ def _activate_sku_offers_on_publish(sku) -> tuple[int, int]:
         eligible = [offer for offer in eligible if not discount_missing(offer.merchant)]
     if not eligible:
         return 0, len(candidates)
-    if spu.retail_price is None:
-        raise StaffApiError(
-            business_code="PRODUCT_PRICE_MISSING",
-            message="商品缺少零售价，不能上架到购物端。",
-            status_code=400,
-        )
 
     now = timezone.now()
-    for offer in eligible:
-        Offer.objects.filter(pk=offer.pk).update(
-            status=Offer.Status.ACTIVE,
-            current_price=spu.retail_price,
-            list_price=spu.retail_price,
-            cost_price=compute_listing_cost(offer.merchant, spu),
-            listed_at=now,
-            removed_at=None,
-            removed_by_platform=False,
-            updated_at=now,
-        )
-    return len(eligible), len(candidates) - len(eligible)
+    updates = [(offer, _restored_offer_values(offer, spu, now=now)) for offer in eligible]
+    for offer, values in updates:
+        Offer.objects.filter(pk=offer.pk).update(**values)
+    return len(updates), len(candidates) - len(eligible)
 
 
 class AdminSkuActionsView(OpsAPIView):
@@ -1076,7 +1197,8 @@ class AdminSkuActionsView(OpsAPIView):
     - ``unpublish``：该 SKU 在**所有商家**的 ACTIVE Offer → INACTIVE +
       ``removed_by_platform=True`` + ``removed_at=now``，并刷新该 SPU 搜索文档；
     - ``publish``：该 SKU 的 ``removed_by_platform=True`` Offer 恢复在售并清空
-      下架标记，价格沿用整品恢复口径（``_activate_offers_on_publish``）。
+      下架标记，**价格按 Offer 原值保留**（与整品恢复同一口径
+      ``_restored_offer_values``）；只有价格缺失时才用 SPU 零售价初始化。
     ``Sku.status`` 两种动作都**不变**（不可售由 Offer 表达，Q16）。
     整品下架/恢复（``/admin/products/<spu>/actions``）保持原样。
     """
