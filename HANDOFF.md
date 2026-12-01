@@ -11425,3 +11425,274 @@ Playwright 注入 `joybuy_staff_session`（`path=/api/v1/`）+ `localStorage['jo
 - 类目名 4 条 `status=HIDDEN`（squash-cordial/cider/biscuits/vapes）已改库但接口不下发，放开显示时需复核。
 - 同形词保留未改（de: Smart Home/Laptops/Gaming、fr: Biscuits/Drones、nl: Drones/Water/Laptops/Gaming/Consoles、ko: DIY）。
 - 购物端/管理端尚未做同等的实机语言巡检（脚本目前只覆盖商家端）。
+
+---
+
+## 迭代文档07 出稿（2026-12-01 23:30，文档 only，未改代码）
+
+**任务**：用户口述 45 条需求（商家端 28 / 购物端 13 / 管理端 4 + 4 条跨端全局），产出 `功能需求迭代文档07.md`。
+
+**已核到根因的 4 个"老问题"（写进 RK-01~RK-04，直接照抄结论即可开工）**
+1. **钱包页白屏 `emptyState is not defined`**：`emptyState` 只挂在 `joybuy-ui.js` 的 `window` 上，
+   而 `api.js:3254 / 3288 / 3296` 等**直接用裸名**调用；部分调用点自带 `// eslint-disable-line no-undef`
+   把这条规则静音了 → 无提现记录的账号进钱包必崩。修法：统一 `window.emptyState(...)` 或显式导入，**并删掉这些 disable 注释**。
+2. **保证金菜单删了又回来**：`api.js hideDepositEntryWhenExempt()` 是"渲染后删 DOM"，
+   而侧栏每页由 `base-2.js:96 names.splice(...)` 重建 → 顺序一变就复发。
+   修法：**构建导航时按准入过滤数据**，不要事后删 DOM。
+3. **品类页混入其他品类（反复出现）**：品类页除主列表外还有"推荐/热销/猜你喜欢"区块，本就不受 category 过滤，
+   视觉连成一片 → 每轮都被判"混入"；另需排查 SPU 多类目挂载。**必须先拍板品类页是否允许推荐区块（DC-04）**，
+   否则改法完全不同。
+4. **Crisp 消息未收到 / 标题只有 emoji**：`merchant_ops/crisp_mirror.py` 靠**会话 meta nickname** 区分身份
+   （Inbox 不认消息级 nickname），注释写明目标格式 `🟢 买家 ➡️ 🟠 商家ID`。标题异常疑为 PATCH 失败被吞 /
+   按字节截断 emoji；消息未送达疑为 `from=operator` 凭据或权限缺失。**本会话未连 Crisp 实号验证**，需先取一次真实请求日志。
+
+**另外两条数据结论**
+- 商品 `a59e18cf…`（spu 8586）两个 SKU（Orange/Silver）**`variant_archives` 均为 0 条** → 银色无图是因为整 SPU 没有变体档案图，
+  前端应回退 SPU 主图（当前未回退）。
+- `games-accessories` 现为 `name=Gaming / name_zh=游戏`，改名只需改这一行（三端共读）。
+
+**八个待拍板决策**见文档第七章 DC-01~DC-08，其中三个会影响能否开工：
+DC-04（品类页推荐区块去留）、DC-05（库存是否彻底不扣）、DC-01（商家端到底要不要登出）。
+
+**2026-12-01 23:35（文档07 升 v1.1，6 条决策已落定）**
+- **DC-01**：商家端**彻底不提供【退出登录】**（不渲染，非隐藏）。配套：会话 8h 过期自动失效；
+  运营手册需写"换账号=清站点数据/关浏览器"；公用电脑需提示。**不要再加回任何隐藏入口。**
+- **DC-02**：搜索结果页**彻底去掉【清除筛选】**，不做"重置条件"替代。
+- **DC-04**：品类页**不允许**推荐/热销/猜你喜欢等非过滤区块，主列表严格按 category 过滤；搜索页可保留但必须有独立标题分隔。
+- **DC-05**：库存**不展示、不扣减、不拦截**；前提是当前仅白名单用户可购买（不会超卖）。
+  ⚠️ 写进代码注释：白名单是唯一闸门；将来开放全量用户必须先恢复库存校验；库存列保留不删；限量秒杀类玩法本期不可实现。
+- **C-08**：密码 8–30、不限字符、空格剔除、加小眼睛；**覆盖文档05 C2-01** 的旧强度口径。
+- **G-01**：**允许改后端**——接口改回返回 ISO/UTC 原始时间，格式化放前端；排查 order/chat/wallet/notification 里所有 `strftime` 类预格式化输出。
+- **DC-06（我按假设处理）**：游戏类目中文「游戏与配件」，英文同步改 `Gaming & Accessories`；要保留 `Gaming` 说一声，改一行数据即可。
+- **仍待定 3 条**：DC-03 聊天实时方案（轮询/SSE/WS）、DC-07 密码规则是否覆盖管理端、DC-08 语言偏好落库粒度（单字段 vs 账号+设备）。
+
+**2026-12-01 23:38（文档07 升 v1.2，8 条决策全部落定）**
+- **DC-03 = WebSocket**（用户否决了推荐的 5s 轮询）。S-09 已重写为 WS 版：staff 会话鉴权、按店铺订阅、
+  seq 去重排序、重连先 REST 补拉、心跳 25–30s、指数退避（1→30s，失败 3 次降级 10s 轮询）。
+  **运维阻塞项**：Nginx 需透传 `Upgrade/Connection`、`proxy_http_version 1.1`、调大 `proxy_read_timeout`；
+  多副本必须接 Redis pub/sub 广播，否则跨实例丢消息。**S-09 单独排期（P1.5），不与其他聊天项同批上线。**
+- **DC-07 = 仅购物端**：C-08 的 8–30 不限字符只作用于购物端三处（设置/修改/重置）；管理端与商家端维持现有强度。
+- **DC-08 = BuyerAccount.last_locale 单字段**：所有设备共用；上线顺序「先迁移加字段 → 再发前端」。
+- 至此 8 条决策无待定项（DC-06 按假设：英文 `Gaming & Accessories`）。
+- 下一步：按文档第八章 P0 开工（7 条止血缺陷），S-09 单独走 P1.5。
+
+**2026-12-01 23:50（S-13/S-16 复核：结论与用户猜测不同，已改文档 07 为 v1.3）**
+
+**实测手段**：直接调 `crisp_mirror.fetch_conversation_meta()` 读 Crisp 真实 meta，并查 `CrispMirrorLog` / `MerchantChatMessage`。
+
+**结论 1：标题拼接是对的，不存在"emoji + > + Joy"的脏数据**
+- `merchant:JYM2XG3RN5AO0`（新）→ `🟠 JYM2XG3RN5AO0 ➡️ JoyBuy客服`（24 字）
+- `merchant:JYMWMRIH9DQQJ`（旧）→ `🟠 JYMWMRIH9DQQJ ➡️ JoyBuy客服`（24 字）
+- 两条**格式完全一致、都未超过 40 上限、emoji 完整**。
+- 看到「🟠 > Joy」的原因是：①`➡️`(U+27A1+FE0F) 在 Inbox 列表字体下降级显示成 `>`；
+  ②列宽不足被右截断。→ 修法：箭头换 `→`(U+2192)，商家 ID 标题里只留后 6 位。
+
+**结论 2：旧账号的消息根本没落库（真 bug，与 Crisp 无关）**
+- 旧商家 `JYMWMRIH9DQQJ`（merchant id=5）名下 3 个会话：`thread 23` 消息停在 **11-23**，
+  `thread 25 / 26` **消息数 0**；`CrispMirrorLog` 里该线程最后一条 `sent` 也是 11-23。
+- 新商家 `JYM2XG3RN5AO0`（id=1042）的 thread 29 有 17 条、多条 sent。
+- 今天 17 条消息里 `crisp_status=None` 的那批是 E2E 脚本直接写库造的（绕过 API），不构成证据。
+- **所以 S-13 的真问题是"前端发送失败被静默"**：消息没入库 → 当然也不会镜像。
+  `thread 25/26` 这种"建了会话 0 消息"的记录就是失败留下的痕迹。
+
+**下一步（实施第一步，禁止靠猜）**：用旧商家账号登录 → 打开客服会话 → 发一条 →
+看 ①气泡是否提示失败 ②Network `/merchant/conversations/*/messages` 状态码 ③`MerchantChatMessage` 是否新增。
+注意：`backend/logs` 目录不存在，后端没有可查的访问日志，这也是排查困难的原因之一（文档中已要求补结构化日志）。
+
+**2026-12-01 23:55（纠正：问题商家不是 JYMWMRIH9DQQJ，用户指认 JYMGQMWOWYVK3）**
+- **`JYMGQMWOWYVK3` 在 dev 库不存在**：`Merchant.objects.filter(public_id=...)` 为 None，
+  `SELECT ... WHERE public_id REGEXP '^JYMGQMWOWYVK3$'` 也是 0，`sessions/thread_key` 模糊搜同样 0。
+  → 该商家应在**产线库**或 ID 抄录有误。**下次排查先确认环境，别再拿本地库猜。**
+- dev 库现存"建了会话但 0 消息"的只有 3 个：`HOMCOM(JYMWMRIH9DQQJ)` 的 thread 25/26（11-23、11-27 创建）、
+  `测试商家(JYMSAHELWJBZT)` 的 thread 15（11-22）。这三个是"首条消息未成功"的痕迹，可作为 S-13 的本地样本。
+- 我之前把 JYMWMRIH9DQQJ 当成"用户说的旧账号"是错的——它是 HOMCOM，且失败记录停在 11-23，不是今天。
+- 结论仍成立：**Crisp 标题是身份标签、不随消息变化**；「🟠 > Joy」是 Inbox 截断 + `➡️` 降级，不是脏数据。
+
+**2026-12-02 00:00（S-13 定论：消息没丢，是标题不可辨识；但发现图片重复投递）**
+- 用户确认 `JYMGQMWOWYVK3` 是**产线商家**（本地 dev 库没有，正常）。
+- 直连产线 Crisp API 实测该商家两个会话：
+  - `session_1d4d767f…`（商家↔客服）：**11 条消息全在**（19:53 开场 → 21:01），其中 9 条是图片；
+  - `session_12bc19c2…`（买家↔商家）：6 条，买家与商家消息均在；
+  - meta：`🟠 JYMGQMWOWYVK3 ➡️ JoyBuy客服`（**27 字，未超 40，未被截断**）、
+    `data={thread:merchant, scenario:商家咨询平台, merchant_id:JYMGQMWOWYVK3}`、`segments=['商家咨询平台']`。
+- **结论**：不是发送失败、不是镜像丢失，是 **Inbox 标题被截成「🟠 > Joy」导致客服认不出**（`➡️` 降级为 `>`）。
+- **新发现的真问题**：同一张图片**重复投递**——20:07 那批 `a822d82c….png` 出现 3 次、`c93134b3….png` 2 次。
+  需查 `mirror_message` 多图+重试是否重复入队（fingerprint 只在单条分支用了？）。
+- **修法（已写入文档07 S-13/S-16）**：箭头 `➡️` → `→`(U+2192)；商家ID 只留后 6 位；平台名简写「客服」；
+  `build_session_title` 补单测（40 字上限下箭头与右侧名称不得截断）。
+- **可复用的取证脚本**：`var/crisp_probe_20261201.py`（列会话消息）。
+  注意 Crisp 取消息的正确路由是 `/website/{wid}/conversation/{sid}/messages`（**不带 timestamp**；
+  带 timestamp 会 404 "route does not exist"）。
+
+**2026-12-02 00:02（S-16 范围收窄：只改箭头）**
+- 用户拍板：**只把 `➡️` 改成 `→`**；商家 ID 保持完整、平台名保持「JoyBuy客服」（其他会话同样完整显示，说明列表宽度够用）。
+- 实现要点：`crisp_mirror.META_TITLE_ARROW` 由 `"➡️"` 改 `"→"`；同步改模块 docstring、`build_session_title` 示例与单测里的箭头字面量。
+  因 `→` 的 `len()`=1（原 `➡️`=2），40 字上限下左侧多出 1 字空间。
+- **存量会话不会变**：`patch_conversation_meta` 只在 nickname 为空时补写，老会话标题仍是 `➡️`。本期不迁移，新会话生效即可。
+- 仍待处理（真 bug，与标题无关）：同一图片重复投递（`a822d82c….png` 出现 3 次），需查 `mirror_message` 多图分支的幂等。
+
+**2026-12-02 00:08（箭头改动已落地；图片明确不去重）**
+
+**改动**（`backend/merchant_ops/`）
+- `crisp_mirror.py`：`META_TITLE_ARROW` `➡️` → **`→`(U+2192)**；同步更新注释里"两个码位/占宽"的说明，
+  改为记录"为何改"（Inbox 显示成 `>` 且异常占宽）。全文件 15 处箭头字面量一并替换。
+- 三个测试文件共替换 18 处箭头字面量，并修 3 处**因箭头变短而失效**的断言：
+  1. `test_long_merchant_id_truncates_id_not_platform_suffix`：`count("\ufe0f")` 1 → **0**（新箭头无变体选择符）；
+  2. `test_long_buyer_name_keeps_right_emoji_and_arrow`：同上 1 → **0**；
+  3. `test_overlong_right_name_truncated_but_keeps_emoji_prefix`：右侧可容纳的"店" 31 → **32**
+     （箭头少 1 码位，左侧/右侧多 1 字空间）。
+- **验证（针对性）**：`manage.py test merchant_ops.tests.test_crisp_mirror --keepdb` → **62 tests OK**；
+  `test_merchant_chat + test_support_chat` → **59 tests OK**。未跑全量。
+
+**用户拍板：图片不做去重**
+- 同一张图重复投递**保留原样**：重复发送就要重复显示给客服端，不得按 `image_url`/`fingerprint` 合并或丢弃。
+- 因此 `mirror_message` 的多图分支**不要**加去重逻辑；只保留"失败可重试"的既有机制。
+- 文档07 已删掉原 S-13 的"图片不得重复投递"要求，改为明确"不做去重"，并补验收：
+  连续两次发同一张图 → Crisp 侧显示两条。
+
+**存量会话**：`patch_conversation_meta` 只在 nickname 为空时补写，老会话标题仍是 `➡️`，本期不迁移。
+
+**2026-12-02 00:14（S-26 按设计稿展开，核对出列表卡片缺失）**
+- 基准：`商家端及平台管理端文档/海外电商商家后台.html` 的 `pages[8]` 注入 + `referralMerchantActivity()` + `allFundRows`。
+- **现状核对结果**
+  - ✅ 弹框 `referralMerchantActivity()` 已实现（`base-3.js:312`），四个区块与设计稿一致：
+    我的推荐码(含复制) / 返佣规则表(两列) / 我推荐的新商家(四列) / 推荐与返佣明细(八列)。
+  - ✅ 资金明细联动已有（`beforeReferralFundRows` 追加 `推荐返佣` 行 + `推荐返佣详情` 弹框）。
+  - ❌ **活动列表卡片未实现**：`base-2.js` 的 `activityItems` 只有「全球品质好物计划 / 双十一 / 冬日家居焕新季」，
+    全仓搜 `查看推荐码与返佣` 只在 `locale-en.js` 词表里出现一次 → 用户点不到入口。
+- 需求已写入文档07 S-26（v1.8），含：卡片五要素（邀/常驻活动/推荐新商家入驻/一句话描述/按钮）、
+  tab 可见性（限时活动不显示）、四区块结构、两张表列名、`待核算` 显示 `—`、空态文案、
+  以及 GWT 验收 7 条。
+- 实施提示：卡片需插到活动列表**首位**，并复用现有 modal；数据仍走 `GET /merchant/referral`，不要新增接口。
+
+**2026-12-02 00:22（A-01 扩为三端；核对结果：仅管理端未实现）**
+
+| 端 | 实现 | 状态 |
+|----|------|------|
+| 购物端 | `catalog/search_normalize.compact_text`（去空白 + `- _ . / , & ' ( ) +`）+ `search_services._compact_expression`（SQL 等价） | ✅ 已有 |
+| 商家端 | `merchant_ops/search_utils.normalise_search_text`（去半角/全角/不换行空格、`- ‐ ‑ _` + 小写 + 三条件并集 + 相关度排序），服务 `/merchant/catalog/products`、`/merchant/listings` | ✅ 已有（S11, 2026-11-29） |
+| 管理端 | `views_catalog.AdminProductPoolView._apply_pool_filters` 仅 `SpuTranslation.title__icontains=query` + UUID 精确/前缀 | ❌ **未实现** |
+
+- 文档 07 升 **v1.9**：新增 **G-05**（三端统一口径，明确管理端**必须复用** `search_utils.normalise_search_text`，禁止另写一份），
+  A-01 收窄为"管理端落地"并要求 `grep "title__icontains"` 全量排查（不止商品池主列表，还有可搜索下拉、活动选品），
+  A-02 扩为"所有商品/商家搜索框"：点【查询】以输入框当前值发请求、回车同效、下拉选中后自动查询、连点去重。
+- 实施注意：UUID 检索分支保持原样，**不要**把归一化套到 UUID 匹配上（会把前缀搜索搞坏）。
+
+**2026-12-02 00:26（A-04 精确定位，纠正页面误记）**
+- ❌ 我上一版把 A-04 记成「新建一键下单任务」页（`/auto-orders`，`AutoOrdersView.vue`）——**错了**：
+  该页只有「触发时间」一个时间字段，只校验非空，没有「待发货时间」可比较。
+- ✅ 真正触发页面：**管理端 → 订单管理 `/orders`**（`admin-web/src/views/MerchantOrdersView.vue`）
+  → 订单详情 → 时间信息/时间轴 → 【✎ 修改时间】或「下单时间」旁的修改 → 选**晚于「待发货」**的时间 → 提交。
+- 根因（代码行）：`commitEdit()`(`:408`) 校验失败 → `reject()`(`:403`) 设置 `timeError` 渲染页内红条(`:910`) +
+  `notify()` toast。**不消失的是红条，不是 toast**（toast 4.2s 自灭）；红条只在成功编辑/重新进入/切单时清（`:438/:464/:526`）。
+  更关键的是 `:416-421`「值未改动」分支**故意保留**错误提示 → 被拦回后输入已还原、红条还在。
+- 改法：①文案写具体对比对象 ②取消/重选/3s 自动消失 ③删掉"值未改动就保留提示"这一分支 ④同屏只留一条 ⑤toast 与红条不重复同一句。
+
+**2026-12-02 01:16（答问：买家改名后 Crisp 标题会不会变 → 不会）**
+- 结论：**不会**。`_backfill_conversation_meta`（`crisp_mirror.py:490`）条件为
+  `if wants_nickname and not (meta.get("nickname") or "").strip()` → 标题已有就永不覆盖；
+  另有 `_META_READY` 进程缓存（`:483`），ready 后连 GET 都不做；
+  `PATCH /api/v1/account/profile` 只改 `display_name`，**没有 Crisp 同步钩子**。
+- 只有买家昵称会过期；商家侧标题用 `Merchant.public_id`、平台侧固定 `JoyBuy客服`，均不受改名影响。
+- 已写入文档07 **S-30**（标注"待确认是否修"）：A 每条消息比对 / **B 改名时刷新（推荐）** / C 不修。
+  若做 B：`_backfill_conversation_meta` 加 `force` 参数 + 清 `_META_READY`；新增 `refresh_titles_for_buyer`
+  按 `bp:<buyer>` 与 `bm:<buyer>:` 两个前缀找会话；在 `transaction.on_commit` 里调用，失败只 warning；
+  改名接口需限频，避免被用来刷 Crisp API。
+
+**2026-12-02 01:20（答问：在 Crisp 删会话后再发消息会怎样 → 消息直接发失败，不会显示旧名）**
+- `ensure_session`（`crisp_mirror.py:514`）命中 `CrispMirrorSession` 就**直接复用 session_id，不校验存活**；
+  往已删会话 POST → 404；异常分支只 `_mark(FAILED)` + `continue`，**全仓无 404→删映射→重建 的逻辑**。
+- 所以"删 Crisp 会话"不是"改名"，是**断链路**：该 thread 后续所有镜像都 failed，前端无感知，
+  必须人工删 `CrispMirrorSession` 对应 thread_key 行才会重建（重建时用当前昵称 → 标题才是新名）。
+- 已写入文档07 **S-31**（待评估）：建议 404 时自动删映射并重建一次（用当前昵称重算标题，顺带覆盖 S-30），
+  前端对 `crisp_status=failed` 给提示；运维临时处置命令见文档。
+- 用户已决定 **S-30 暂不改**（改名不刷新标题），本次仅记录，未改任何代码。
+
+**2026-12-02 01:26（S-31 补全自愈设计，文档 v2.3）**
+用户要求"必定能联系到"，设计见文档07 S-31（31.0–31.9）。要点摘要：
+1. **前提**：站内消息是主通道、Crisp 只是镜像工作台；`session_id` 视为**可失效缓存**，不能当事实。
+2. **失败分类**（最容易做歪的一条）：只有 `404/410/invalid session` 才重建；
+   `429` 退避、`401/403` 不重建只告警、`5xx/超时` 退避。**绝不把所有失败都当会话失效**，否则会把 Crisp 刷爆。
+3. **状态机**：`CrispMirrorSession` 增 `status(ACTIVE/STALE/REBUILDING/BROKEN)`、`last_ok_at`、
+   `last_verified_at`、`rebuild_count`、`last_error`；重建用 `select_for_update` 行锁 + `thread_key` 唯一约束。
+4. **自愈流程**：失效 → 60s 冷却内不重复重建 → `rebuild_count>=5` 熔断 10 分钟 → 删映射 → 建会话 →
+   PATCH meta（**用当前昵称**，顺带解决 S-30）→ 落库 → **只重发 1 次**。
+5. **定时对账**：每 5 分钟重试 24h 内 failed 消息；每 30 分钟校验 `last_verified_at>24h` 的会话存活
+   （404 → STALE），限速 ~1 req/s、单批 ≤100。
+6. **可控**：指标（成功率/自愈次数/BROKEN 数/错误 Top5）+ 告警（BROKEN>3、自愈失败率>5%）+
+   管理端「客服同步」页（查状态、单条/批量重建、立即重试）。
+7. **兜底**：Crisp 全挂时站内收发照常 + 前端提示"消息已保存" + 备用入口（邮箱/工单）+
+   管理端可直接读聊天记录 + `CRISP_MIRROR_ENABLED` 总开关。
+8. **性能约束（重要）**：镜像现在是 `transaction.on_commit` **同步**跑，自愈会多 3 次 HTTP（+300~800ms）。
+   **建议 P2 把镜像移出请求（线程/队列）**；若保留同步，自愈总超时 ≤2s，超时只标 STALE 交给对账重建。
+9. 分期：P0 失败分类+404 自愈+前端可见；P1 对账+熔断+管理端入口；P2 指标+兜底提示+镜像异步化。
+
+## 迭代文档07 全量实施（2026-12-02 01:3x，✅ 已提交，未部署）
+
+**任务**：按 `功能需求迭代文档07.md`（v2.0，45 条编号项：G4 + S28 + C13 + A4）全量开发。6 个并行 agent 分文件域实施，主会话做口径裁决、契约对齐、集成验证与提交。
+
+**commit（本次合计 7 个）**
+- `7911365` 后端A：三端搜索归一化 / 品类改名 / 语言落库 / 密码规则 / 忘记密码 / 开店手机号
+- `b1c77a0` 后端B：时间回 ISO / 库存下线 / 地址去地区码 / 钱包校验 / 商家回复可传图
+- `04b9914` S-09 后端：聊天 WebSocket 基建（默认关）
+- `62252fe` S-16：Crisp 标题箭头 → U+2192
+- `937560e` 购物端：品类/频道页净化 + 密码语言 loading + 时间格式
+- `067af02` 管理端：搜索提交口径 / 时间红条 / 一键下单 / 时区格式
+- `1ba7a09` 商家端：消息中心 9 项 + 钱包/活动/导航 15 项 + WS 客户端 + G-01
+
+### 1. 逐条落地（要点，细节看 commit message）
+
+**跨端 G**
+- G-01 时间：`docs/datetime-format.md` 是唯一口径。**后端只负责返回 ISO，前端只重排格式、不做时区换算**（后端给的是平台时区墙上时间；换算会让 +08 管理员整体偏移 8 小时、并让订单节点时间与就地编辑输入框对不上）。三端各一份 `datetime.js`（storefront/utils、merchant-web/src/folio、admin-web/src/lib），购物端加了「文档改了而实现没跟就红」的守护用例。
+- G-02 库存：不展示/不扣减/不拦截。下单与取消移除 `InventoryReservation` 与回补；购物车/直购/一键下单去库存闸门；PDP `inventory_display=null`、`is_purchasable` 只看 ACTIVE/UNAVAILABLE；表列全部保留。**代码里写了硬约束：白名单是唯一准入闸门，开放全量用户前必须先恢复库存校验 + 库存流水 + 超卖防护，限量秒杀本期不做。**
+- G-03 地址：`_shipping_snapshot` 不再拼两位国家码，买家详情新增 `_shipping_address_for_display`；用户自填国名保留（`London, United Kingdom` 不动）。
+- G-05/A-01 搜索：`merchant_ops/search_utils.build_title_search_q` 单一实现，管理端商品池/活动选品/一键下单选品/搜索文档/报价下拉 5 处复用；UUID 前缀分支未套归一化。实测 `iphone18 / iPhone 18 / iphone-18 / IPHONE  18` 命中 156 SPU 且集合一致，纯空格返回 None（= 无关键词）。
+
+**商家端 S**：S-01 退出登录彻底移除；S-02 保证金菜单改为**建导航时按准入过滤**（`navEntryVisible`），`hideDepositEntryWhenExempt` 已无任何 DOM 操作；S-03 发货弹窗只显「本单共 N 件」；S-05 空消息不渲染；S-06/S-14 头像 Logo/店铺头像；S-07 去服务时间；S-08 图片大图查看器（多图/ESC）；S-10 Enter 发送 + Shift+Enter 换行 + 组词不发送 + 去 placeholder；S-11 买家默认头像；S-12 骨架 + 固定图尺寸（连续进出 10 次 scrollHeight 恒 463）；S-15 头像 44/40px；S-17/S-18 封店提示改点击弹窗（后端硬拦 + 事务内加锁复检）；S-19 卡号 1-30 位纯数字；S-20 提现双 Tab；S-21 钱包白屏（8 处裸 `emptyState` 改 `window.emptyState`）；S-22 切模块重拉 + 旧响应丢弃；S-23 去掉商品 ID；S-24 回复可传图；S-25 顶栏三列 grid；S-26 返佣常驻卡 + 弹框复核；S-27 复制店铺 ID；S-28 品类下拉只列在售品类。
+**S-09**：后端 `channels/daphne/channels-redis` + `MerchantChatConsumer`；前端 `chat-ws.js` 状态机。见第 4 节上线前置。
+
+**购物端 C**：C-01 手机号纯数字 1-30；C-02 `last_locale` 落库（优先级 账号 > cookie > 默认 en）；C-03 地址去国家码；C-04 规格图回退 SPU 主图；C-05 品类页零推广区块，**真正混入源是 `/minihome` 频道运营楼层**，`utils/channelCategoryScope.js` 按类目子树过滤且 SSR 生效（10 个频道复测越界 0）；C-06 筛选 sticky 按真实 header 高度，<1024 折叠；C-07 根类目恢复 11 个；C-08 密码 8-30 不限字符 + 剔空格 + 小眼睛（三处共用）；C-09 登录 loading + 首屏骨架（SSR 仍输出真实商品）；C-10 改密后清会话跳登录；C-11 默认 en 不读浏览器语言；C-12 去掉清除筛选；另补「忘记密码」完整闭环（原页面不可达且无接口）。
+
+**管理端 A**：A-01 前端不再预处理关键字；A-02 新 `SearchInput` + `usePickerSearch`（以输入框当前值为准、回车同效、选中即查、连点去重）；A-03 收件人字段去字符白名单（60/255）；A-04 时间红条单条替换 + 3s 淡出 + 手动关闭 + 删「值未改动就保留提示」分支。
+
+### 2. 验证（真实执行）
+
+- 后端 `manage.py check`（含 `CHAT_WS_ENABLED=1`）→ 0 issue；`makemigrations --check --dry-run` → No changes detected。
+- `manage.py test accounts_buyers catalog orders cart checkout offers --keepdb --noinput` → **414 tests OK**（2m08s）。
+- 其它由 agent 实跑：`accounts_buyers` 146 / `orders` 41 / `cart+checkout+offers` 57 / `merchant_ops` 多文件 151+ / `test_chat_ws` 17 / `catalog.test_product_detail_api` 24 / `test_password_reset` 14。
+- 路由 resolve 实测：`buyer-password-reset-request` / `buyer-password-reset` / `buyer-locale` / `category-tree` 均可解析。
+- 数据抽检：`games-accessories` → `Gaming & Accessories` / `游戏与配件`；搜索四种写法归一化一致。
+- 购物端 `vitest run`（主会话独立跑）→ **530 passed / 75 files**。
+- 商家端 `vite build --outDir ../var/merchant_v07final` → exit 0，产物含 `chat-ws.js`/`joybuy-ui.js`；`eslint api.js chat-ws.js boot.js datetime.js vite.config.js` → 0 error（base-2 29 / base-3 89 为 HEAD 基线，零新增）。
+- 管理端 `vite build` exit 0、`eslint src` 0 error。
+- 商家端顶栏实测（1280/1440/1920）：品牌中心与 header 中心偏差 0.00px、`brand.right < topright.left`、右界不溢出；另跑 800~1600 共 11 个宽度与 5 个路由。
+- 按验证纪律**只做针对性验证**，未跑全量 e2e / 未跑 `npm run smoke`（本次未部署）。
+
+### 3. 坑（本轮新增，别再踩）
+
+1. **`npx` 在本机 Bash 会拉起 wsl.exe 被安全策略拦**（`PROGRAM BLOCKED ... wsl.exe`）。绕法：直接 `node <pkg>/bin/*.js`，例如 `node node_modules/vite/bin/vite.js build`、`node node_modules/vitest/vitest.mjs run`、`node node_modules/eslint/bin/eslint.js`。
+2. **共享测试库 `test_joybuy` 会被 `TransactionTestCase` 的 flush 清空**（`merchant` 表 0 行后所有 `setUp` 崩）。跑这类用例一律 `--noinput` 重建；`--keepdb` 只在纯 `TestCase` 时用。
+3. **WS 不能用 `/ws/merchant/chat`**：staff 会话 cookie 的 path 是 `/api/v1/`，放在 `/ws/` 下浏览器根本不带 cookie，只能被迫把 token 塞 query（文档明令禁止）。最终路径 `/api/v1/ws/merchant/chat`。
+4. **时间格式化不要用 `new Date()` 转本地时区**：会与节点时间就地编辑、以及 +08 管理员视角双重错位。见 `docs/datetime-format.md`。
+5. **folio 脚本整块 `no-undef: off` 是错解**：`eslint.config.js` 改为显式 `globals` 白名单（168 条），规则保持开启；以后缺符号就补名单。
+6. **`vite.config.js` 的 `copyFolioEngineScripts` 必须跟随实际 outDir 并包含运行时注入的脚本**（`joybuy-ui.js`、`chat-ws.js`）：漏拷不会构建失败，只会在线上 404 后静默降级，很难发现。
+7. **A-03 口径反复过一轮**（60/255 → 200 → 回 60/255）。结论：不为「不限字符集」这一条做列宽迁移；`orders/0012` 已回退删除，别再重建。
+8. **商家端 `base-3.js` 里同名函数有"设计稿旧版 + 覆盖版"两份**（如 `submitWithdraw` :41 与 :119），生效的是后者。改错位置会白改，先 grep 确认哪份最后赋值。
+
+### 4. 部署前置（不做会出事）
+
+1. **必须 `migrate`**：`accounts_buyers/0011`（last_locale）、`0012`（验证码 purpose）、`catalog/0027`（类目改名，幂等）。
+2. **库存已不扣减**：仅白名单用户可购买才安全。开放全量注册前必须恢复库存校验与超卖防护，否则会超卖。
+3. **S-09 上线顺序**：先改 Nginx（独立 `location /api/v1/ws/`、`proxy_http_version 1.1`、`Upgrade/Connection "upgrade"`、`proxy_read_timeout 3600s`，且不能被任何正则 location 吃掉）→ 起 `daphne -b 127.0.0.1 -p 8001 config.asgi:application` → 最后才 `CHAT_WS_ENABLED=1`。反序会出现浏览器 400/502 且比轮询更难查。多副本必须 `CHAT_WS_LAYER_BACKEND=redis`；回滚 = `CHAT_WS_ENABLED=0`（无迁移、无数据回滚）。详见 `docs/merchant-chat-ws.md`。
+4. **8000 dev server 是 `--noreload`**：本次新增路由/序列化必须重启才生效（本轮未重启，未做真机接口回放）。
+5. **部署后必须 `npm run smoke`**（AGENTS.md 硬性纪律），全绿才算部署完成。
+
+### 5. 未完成 / 已知遗留
+
+1. S-09：手机壳已注入 `chat-ws.js` 但**未实机验证**；未覆盖「25s 心跳/后台换挡」「多标签页各自渲染不重复」「多店铺切换后的订阅」「服务端未给 seq 时的排序」。
+2. S-09：停留在会话内收到 WS 消息只做本地清零未读，**未调服务端标记已读**；切走再经 REST 刷新可能把未读数收回。
+3. A-01：活动选品只统一了命中集合，**未加相关度排序**（该页是 `values().annotate()` 分组，加排序会牵动 group by）；一键下单**任务列表**的 `product_title__icontains` 未归一化（任务快照列，非选品搜索）。
+4. `test_admin_round2.NotificationApiTests` 2 例、`test_crisp_inbound` 3 例为 **HEAD 既有红**，本轮未修（前者仍按旧契约只传 `product_id`）。
+5. C-07：语言下拉仍只显示中/英（文档05 的 `VISIBLE_LOCALE_CODES` 约束），`?lang=fr` 时内容法语但选择器显示 English。
+6. 购物端 `storefront/tests/chat-scroll.test.js` 为更早会话留下的未跟踪文件，本轮**未纳入提交**（非本批产物）。
+7. G-04 除 en/zh 外的 ja/ko/de/fr/nl 是按语义补的（DC-06 只明确 en/zh），如需保守可只保留两语种。
