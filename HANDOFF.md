@@ -2,6 +2,32 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+## 0e4. 产线部署「时间展示统一平台时区」（2026-12-01 晚，✅ 已部署 + 冒烟全绿）
+
+> **背景**：用户要求「现在部署到产线，只部署时间统一的；迭代05、退货页等其他 agent 已部署完毕」。
+>
+> **部署判断（先查后动）**
+> - 产线 `/srv/joybuy` HEAD = **`b9eccaa`**，已包含时间统一提交 `dbd1aef`（18:41）+ `8220776`（19:00）——其他 agent 14:48 UTC 的 pull 已带上，**不需要再 pull**。
+> - 产线三端前端构建时间 10:13 UTC，**早于时间提交**（10:41/11:00 UTC）→ 实际缺的是前端产物。
+> - 本地 HEAD `6609aae` 比产线新；按「只部署时间统一」要求**未 pull、未 checkout**，只基于产线 `b9eccaa` 重建。
+> - `manage.py migrate --plan` = **No planned migration operations**，未跑 migrate。
+>
+> **执行（全部 exit 0）**
+> - storefront：`node storefront/node_modules/nuxt/bin/nuxt.mjs build storefront` → dist 14:51:56 UTC
+> - admin-web：`npx vite build --base=/admin18vm6u4b83sf/` → dist 14:52:07 UTC
+> - merchant-web：`npm run build` → dist 14:52:13 UTC
+> - `systemctl restart joybuy-api joybuy-storefront` → 两者 **active**（14:52:23/24 UTC）
+>
+> **验证（真实输出）**
+> - **时间忽略请求头**：`GET /api/v1/products/947910f2-.../reviews` 的 `reviewed_at`，带 `X-Client-Timezone: Asia/Shanghai`、`America/Los_Angeles`、不带头三组**逐字一致** = `2026-11-02T17:47:58.958805+00:00`（offset `+00:00`，GMT）。主代理独立复核同样一致。
+> - **前端产物干净**：`grep -rl "X-Client-Timezone" storefront/.output admin-web/dist merchant-web/dist` → **无输出**。
+> - **全站 200**：www / `/api/v1/categories` / `/c/home-living` / 支付页 / 退货页 / merchant 站 / admin 混淆路径；`journalctl joybuy-api` 近 2 分钟 `Internal Server Error` = **0**，storefront H3Error/500 = **0**。
+> - **冒烟门禁（按 AGENTS 新纪律在本次部署后执行）**：`npm run smoke` → **19 passed / 0 failed / 2 skipped（45.7s）**；**S09 退货页已转绿**（其他 agent 已部署）。skipped = `M04`/`A05`，原因 **未提供 `SMOKE_STAFF_*` / `SMOKE_ADMIN_*` 凭据**（按纪律记录，不算通过）。
+>
+> **回滚**：本次未改源码/未迁移；如需回滚，仅需把三端前端在旧提交上重建并 restart（无数据变更）。
+>
+> **待办**：有商家负责人买家账号/管理端账号时补跑 `SMOKE_STAFF_*`/`SMOKE_ADMIN_*` 深度用例；产线 HEAD 仍落后本地 `6609aae`（其他 agent 的后续提交未部署，按用户要求本次不动）。
+
 ## 0dv. Crisp 镜像诊断代跑（2026-12-01，用户转发另一 agent 的指令）
 
 - 产线 `git pull`：`abedea8 → b9eccaa`（ff-only，仅新增只读诊断命令 `crisp_mirror_status` + 测试，无运行时行为变化，**未重启服务**）。
