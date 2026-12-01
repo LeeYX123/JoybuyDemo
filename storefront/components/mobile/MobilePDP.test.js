@@ -161,18 +161,17 @@ describe('MobilePDP', () => {
     expect(wrapper.text()).not.toContain("Manufacturer's Warranty")
   })
 
-  // 商家轴保留（买家仍可按价格切商家），但条目只显示价格、不显示商家名。
-  it('keeps the merchant axis but never renders merchant names', () => {
+  // 2026-12-01（用户拍板）：PDP 不再展示任何商家归属——商家轴整块移除。
+  it('never renders the merchant axis or any merchant attribution', () => {
     const wrapper = mountPdp({
       merchants: [
         { public_id: 'offer-1', price: '18.0000', merchant: offer.merchant },
         { public_id: 'offer-2', price: '15.5000', merchant: { display_name: 'Seller B', slug: 'seller-b' } },
       ],
     })
-    const axis = wrapper.find('.m-pdp__axis--merchant')
-    expect(axis.exists()).toBe(true)
-    expect(axis.text()).not.toContain('GROTTOTINTOM')
-    expect(axis.text()).not.toContain('Seller B')
-    expect(axis.text()).toContain('15.50')
+    expect(wrapper.find('.m-pdp__axis--merchant').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('GROTTOTINTOM')
+    expect(wrapper.text()).not.toContain('Seller B')
+    expect(wrapper.text()).not.toContain('15.50')
   })
 })

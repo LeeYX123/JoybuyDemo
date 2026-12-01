@@ -18,7 +18,6 @@ import {
   memberLabel,
   merchantInDetail,
   merchantOfferForSku,
-  merchantOffers,
   offerMerchantId,
   preferredOfferId,
   resolveContextOffer,
@@ -275,13 +274,6 @@ const merchantUnavailableText = computed(() => {
     ? t('pdp.merchantUnavailableNamed', { name })
     : t('pdp.merchantUnavailable')
 })
-const skuMerchants = computed(() => merchantOffers(selectedSku.value))
-// 从商家店铺页进来（?offer=<offer>&from=merchant）时**不显示商家轴**：链接本身
-// 已经锁定该商家的 offer，再让买家切到别家会与「联系商家」上下文打架。URL 的
-// offer / from=merchant 语义不变（价格/库存/加购/联系商家仍按该 offer 走）；
-// 直达 PDP（无 from=merchant）仍展示多商家轴。桌面与手机共用这一份收口列表。
-const merchantAxisOffers = computed(() => (fromMerchant.value ? [] : skuMerchants.value))
-const hasMerchantAxis = computed(() => merchantAxisOffers.value.length > 1)
 const familyMemberList = computed(() => familyMembers(data.value))
 const hasFamilyAxis = computed(() => familyMemberList.value.length > 1)
 const familyAxisName = computed(
@@ -290,17 +282,6 @@ const familyAxisName = computed(
     String(data.value?.variant_family?.axis_hint || '').trim() ||
     t('detail.modelAxis'),
 )
-
-function selectMerchant(offerEntry) {
-  if (!offerEntry?.public_id || activeOfferId.value === offerEntry.public_id) return
-  activeOfferId.value = offerEntry.public_id
-  // 切商家 = 换商家上下文；写回 URL（可分享、刷新后仍是该商家），不触发 re-fetch。
-  activeMerchantId.value = offerMerchantId(offerEntry) || activeMerchantId.value
-  const query = { ...route.query, offer: offerEntry.public_id }
-  if (activeMerchantId.value) query.merchant = activeMerchantId.value
-  else delete query.merchant
-  void router.replace({ query })
-}
 
 /**
  * 用户显式选择「查看自营报价」：解除商家上下文（URL 去掉 merchant/offer/from），
@@ -922,7 +903,6 @@ useHead(() => ({ title: displayTitle.value || 'Product' }))
     :specification-tables="specificationTables"
     :family-members="familyMemberList"
     :family-axis-name="familyAxisName"
-    :merchants="merchantAxisOffers"
     :offer-notice="merchantUnavailable ? merchantUnavailableText : ''"
     :offer-notice-action="merchantUnavailable ? t('pdp.viewSelfOperated') : ''"
     :show-warranty="showWarranty"
@@ -931,7 +911,6 @@ useHead(() => ({ title: displayTitle.value || 'Product' }))
     @add-to-cart="onAddToCart"
     @buy-now="onBuyNow"
     @toggle-wishlist="toggle(publicId)"
-    @select-merchant="selectMerchant"
     @go-family-member="goToFamilyMember"
     @view-self-operated="viewSelfOperated"
   />
@@ -1225,28 +1204,10 @@ useHead(() => ({ title: displayTitle.value || 'Product' }))
               </div>
             </div>
 
-            <!-- 批次 DB（Q9/Q10）：商家轴。同一规格可能多个商家在售，切换只改
-                 价格/库存/加购 offer 与 URL，不重新拉整页数据。
-                 from=merchant 进来时整块不显示（merchantAxisOffers 为空）。
-                 2026-12-01（用户拍板）：条目不再显示商家名，只显示价格
-                 （多商家时按价格区分；归属一律不展示）。 -->
-            <div v-if="hasMerchantAxis" class="detail__axis detail__axis--merchant">
-              <h2 class="detail__axis-name">{{ t('detail.sellerAxis') }}</h2>
-              <div class="detail__axis-values">
-                <button
-                  v-for="entry in merchantAxisOffers"
-                  :key="entry.public_id"
-                  type="button"
-                  class="detail__variant detail__variant--merchant"
-                  :class="{ 'detail__variant--active': offer?.public_id === entry.public_id }"
-                  :data-offer-id="entry.public_id"
-                  :data-merchant-slug="entry.merchant?.slug || ''"
-                  @click="selectMerchant(entry)"
-                >
-                  <span class="detail__merchant-price">{{ formatDisplayPrice(entry.price) }}</span>
-                </button>
-              </div>
-            </div>
+            <!-- 2026-12-01（用户拍板）：PDP 不再展示任何商家归属信息——
+                 原「商家」多商家轴（含各商家价格）整块移除，页面只保留默认
+                 offer 的价格与购买入口；商家上下文（?offer/&from=merchant）
+                 的锁定与守卫逻辑不变，只是不再有切换入口。 -->
 
             <div class="detail__quantity">
               <span class="detail__quantity-label">{{ t('detail.quantity') }}</span>

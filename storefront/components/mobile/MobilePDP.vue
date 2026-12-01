@@ -2,7 +2,6 @@
 import { computed, ref, watch } from 'vue'
 
 import { useLocale } from '../../composables/useLocale'
-import { formatDisplayPrice } from '../../utils/display'
 
 // Mobile product detail (docs/20 §2): full-width square gallery with dot
 // indicators (static display, no swipe gestures), a 16px/700 two-line title
@@ -33,7 +32,6 @@ const props = defineProps({
   // 批次 DB（Q9/Q10）：族内兄弟商品（型号轴）与当前规格的商家 list。
   familyMembers: { type: Array, default: () => [] },
   familyAxisName: { type: String, default: '' },
-  merchants: { type: Array, default: () => [] },
   // 2026-12-01 归属修复：商家上下文下该商家不卖当前规格时的提示 + 显式回落入口。
   offerNotice: { type: String, default: '' },
   offerNoticeAction: { type: String, default: '' },
@@ -48,7 +46,6 @@ const emit = defineEmits([
   'add-to-cart',
   'buy-now',
   'toggle-wishlist',
-  'select-merchant',
   'go-family-member',
   'view-self-operated',
 ])
@@ -235,23 +232,8 @@ const addLabel = computed(() =>
           </div>
         </div>
 
-        <!-- 批次 DB：同一规格的多商家（切商家只改价格/库存/加购 offer）。
-             2026-12-01（用户拍板）：条目不再显示商家名，只显示价格。 -->
-        <div v-if="merchants.length > 1" class="m-pdp__axis m-pdp__axis--merchant">
-          <span class="m-pdp__axis-name">{{ t('detail.sellerAxis') }}</span>
-          <div class="m-pdp__axis-values">
-            <button
-              v-for="entry in merchants"
-              :key="entry.public_id"
-              type="button"
-              class="m-pdp__variant"
-              :class="{ 'm-pdp__variant--active': offer?.public_id === entry.public_id }"
-              @click="emit('select-merchant', entry)"
-            >
-              <span>{{ formatDisplayPrice(entry.price) }}</span>
-            </button>
-          </div>
-        </div>
+        <!-- 2026-12-01（用户拍板）：PDP 不再展示商家归属信息——原「商家」
+             多商家轴（含各商家价格）整块移除，购买入口只保留默认 offer。 -->
 
         <div class="m-pdp__quantity">
           <span class="m-pdp__quantity-label">{{ t('detail.quantity') }}</span>
