@@ -77,11 +77,13 @@ describe('MobilePDP', () => {
     await dots[1].trigger('click')
     expect(wrapper.find('.m-pdp__main-img').attributes('src')).toBe('/media/b.jpg')
 
-    // Info block: two-line title, promo badge, red price, seller row.
+    // Info block: two-line title, promo badge, red price. 2026-12-01（用户拍板）：
+    // 全站不展示商家名/自营归属——seller 行移除，payload 带商家名也不渲染。
     expect(wrapper.find('.m-pdp__title').text()).toBe('Test crew-neck tee')
     expect(wrapper.find('.m-pdp__promo').text()).toBe('70% off')
     expect(wrapper.find('.m-pdp__price').text()).toBe('18.00')
-    expect(wrapper.find('.m-pdp__seller').text()).toContain('GROTTOTINTOM')
+    expect(wrapper.find('.m-pdp__seller').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('GROTTOTINTOM')
 
     // Variant axis: pill buttons, the selected one marked active; clicking
     // emits select-variant with the axis name and raw value object.
@@ -100,7 +102,8 @@ describe('MobilePDP', () => {
     await wrapper.find('.m-pdp__stepper button:first-child').trigger('click')
     expect(wrapper.emitted()['change-quantity'][1]).toEqual([-1])
 
-    // Guarantee row: three items with the desktop detail.guarantee* copy.
+    // Guarantee row: three items with the desktop detail.guarantee* copy
+    // (whitelisted root categories keep 厂家保修; see showWarranty test below).
     const guarantees = wrapper.findAll('.m-pdp__guarantee')
     expect(guarantees).toHaveLength(3)
     expect(guarantees[0].text()).toContain('30 Days Free Returns')
@@ -145,5 +148,31 @@ describe('MobilePDP', () => {
     expect(state.attributes('role')).toBe('alert')
     expect(state.text()).toContain('This product has been delisted')
     expect(failed.find('.m-pdp__buybar').exists()).toBe(false)
+  })
+
+  // 2026-12-01（用户拍板）：「厂家保修1年」只对三个根品类（电子产品/计算机与
+  // 配件/游戏）显示；showWarranty=false（其它根品类）时整条隐藏。
+  it('hides the warranty guarantee entry when showWarranty is false', () => {
+    const wrapper = mountPdp({ showWarranty: false })
+    const guarantees = wrapper.findAll('.m-pdp__guarantee')
+    expect(guarantees).toHaveLength(2)
+    expect(guarantees[0].text()).toContain('30 Days Free Returns')
+    expect(guarantees[1].text()).toContain('24/7 Customer Support')
+    expect(wrapper.text()).not.toContain("Manufacturer's Warranty")
+  })
+
+  // 商家轴保留（买家仍可按价格切商家），但条目只显示价格、不显示商家名。
+  it('keeps the merchant axis but never renders merchant names', () => {
+    const wrapper = mountPdp({
+      merchants: [
+        { public_id: 'offer-1', price: '18.0000', merchant: offer.merchant },
+        { public_id: 'offer-2', price: '15.5000', merchant: { display_name: 'Seller B', slug: 'seller-b' } },
+      ],
+    })
+    const axis = wrapper.find('.m-pdp__axis--merchant')
+    expect(axis.exists()).toBe(true)
+    expect(axis.text()).not.toContain('GROTTOTINTOM')
+    expect(axis.text()).not.toContain('Seller B')
+    expect(axis.text()).toContain('15.50')
   })
 })

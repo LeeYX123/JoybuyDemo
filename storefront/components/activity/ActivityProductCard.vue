@@ -2,8 +2,8 @@
 // 活动页/店铺页商品卡（2026-11-25）。按真站实测规格复刻：
 // 卡宽 225（图 209 + 8px 内边距）、圆角 12、图圆角 8、标题 14/500 两行截断、
 // 价格 18/700 #E1251B。整卡可点进我们的商品详情页（/p/<public_id>）。
-// 2026-11-27（ADR-0003）：与列表卡同口径——评分行（黑星+数值|灰线|已售）、
-// 「Sold by Joybuy」自营行（18px 品牌图标）+ 行右端【+】加购按钮。
+// 与列表卡同口径——评分行（黑星+数值|灰线|已售）；2026-12-01（用户拍板）：
+// 「Sold by Joybuy」自营行移除（全站不展示归属标签），行内只保留【+】加购按钮。
 import { computed } from 'vue'
 
 import { useLocale } from '../../composables/useLocale'
@@ -68,16 +68,7 @@ const showSold = computed(() => Boolean(soldAmount.value))
       }}</span>
     </span>
     <span v-if="priceLabel(product)" class="activity-card__price">{{ priceLabel(product) }}</span>
-    <span class="activity-card__self-operated">
-      <span class="activity-card__self-operated-left">
-        <img
-          class="activity-card__self-operated-icon"
-          src="/images/icons/sold-by-joybuy.png"
-          alt=""
-          loading="lazy"
-        />
-        <span>{{ t('product.soldByJoybuy') }}</span>
-      </span>
+    <span class="activity-card__actions">
       <span class="activity-card__add" :aria-label="t('detail.addToCart')">
         <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
           <path d="M11 5h2v6h6v2h-6v6h-2v-6H5v-2h6V5Z" fill="currentColor" />
@@ -172,30 +163,13 @@ const showSold = computed(() => Boolean(soldAmount.value))
   color: #e1251b;
 }
 
-/* 自营行：18px 品牌图标 + 文本，行右端【+】加购（与列表卡同口径）。 */
-.activity-card__self-operated {
+/* 动作行（2026-12-01 自营徽标移除后只剩【+】加购按钮），沿用原行布局。 */
+.activity-card__actions {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-end;
   gap: 8px;
   margin-top: 2px;
-  color: #1a1a1a;
-  font-size: 14px;
-  font-weight: 500;
-}
-
-.activity-card__self-operated-left {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.activity-card__self-operated-icon {
-  width: 18px;
-  height: 18px;
-  object-fit: contain;
-  flex-shrink: 0;
 }
 
 .activity-card__add {

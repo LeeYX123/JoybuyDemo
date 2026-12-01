@@ -42,7 +42,6 @@ const T = computed(() => {
       plusPrice: 'Plus Price',
       payAfter: (amount) => `Pay ${amount} after promotion`,
       getBy: 'Get it by today',
-      soldBy: 'Sold by Joybuy',
     },
     bonus: {
       title: 'Member Bonus',
@@ -144,7 +143,6 @@ const T = computed(() => {
       plusPrice: 'Plus Price',
       payAfter: (amount) => `到手价：${amount}`,
       getBy: '今天送达',
-      soldBy: 'Joybuy 自营',
     },
     bonus: {
       title: '会员惊喜福利',
@@ -325,7 +323,6 @@ useHead({ title: () => 'Joybuy Plus' })
             <p class="plus-card__plus">{{ T.deals.plusPrice }}</p>
             <p class="plus-card__pay">{{ T.deals.payAfter(item.plusPrice) }}</p>
             <p class="plus-card__meta">{{ T.deals.getBy }}</p>
-            <p class="plus-card__meta">{{ T.deals.soldBy }}</p>
           </NuxtLink>
         </div>
       </section>

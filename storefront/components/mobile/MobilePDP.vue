@@ -37,6 +37,9 @@ const props = defineProps({
   // 2026-12-01 归属修复：商家上下文下该商家不卖当前规格时的提示 + 显式回落入口。
   offerNotice: { type: String, default: '' },
   offerNoticeAction: { type: String, default: '' },
+  // 2026-12-01：厂家保修条目按根品类白名单显示（utils/pdpGuarantee.js），
+  // 桌面/移动端共用页面解析出的 showWarranty。
+  showWarranty: { type: Boolean, default: true },
 })
 
 const emit = defineEmits([
@@ -99,11 +102,16 @@ function axisSelectedValue(axis) {
   return value === undefined || value === null ? '' : String(value)
 }
 
-const guaranteeItems = computed(() => [
-  { key: 'returns', label: t('detail.guaranteeReturns') },
-  { key: 'warranty', label: t('detail.guaranteeWarranty') },
-  { key: 'support', label: t('detail.guaranteeSupport') },
-])
+// 服务承诺行（docs/20 §2）：2026-12-01 起「厂家保修」按根品类白名单显示
+// （showWarranty 由页面按 utils/pdpGuarantee.js 解析后传入）。
+const guaranteeItems = computed(() => {
+  const items = [{ key: 'returns', label: t('detail.guaranteeReturns') }]
+  if (props.showWarranty) {
+    items.push({ key: 'warranty', label: t('detail.guaranteeWarranty') })
+  }
+  items.push({ key: 'support', label: t('detail.guaranteeSupport') })
+  return items
+})
 
 const detailsOpen = ref(false)
 const hasDetails = computed(
@@ -152,7 +160,8 @@ const addLabel = computed(() =>
         </div>
       </div>
 
-      <!-- Info block: title / promo badge / red price / seller row. -->
+      <!-- Info block: title / promo badge / red price (seller row removed
+           2026-12-01: no merchant attribution anywhere). -->
       <div class="m-pdp__info">
         <h1 class="m-pdp__title">{{ data?.title }}</h1>
         <span v-if="offer?.promotion_label" class="m-pdp__promo">{{ offer.promotion_label }}</span>
@@ -172,10 +181,8 @@ const addLabel = computed(() =>
             {{ offerNoticeAction }}
           </button>
         </p>
-        <p v-if="offer?.merchant?.display_name" class="m-pdp__seller">
-          <span>{{ t('pdp.sellerLabel') }}</span>
-          <span class="m-pdp__seller-name">{{ offer.merchant.display_name }}</span>
-        </p>
+        <!-- 2026-12-01（用户拍板）：全站不展示商家名/自营归属——原
+             「销售及配送方 + offer.merchant.display_name」行移除。 -->
       </div>
 
       <!-- Variant axes + quantity stepper (docs/20 §2). -->
@@ -228,7 +235,8 @@ const addLabel = computed(() =>
           </div>
         </div>
 
-        <!-- 批次 DB：同一规格的多商家（切商家只改价格/库存/加购 offer）。 -->
+        <!-- 批次 DB：同一规格的多商家（切商家只改价格/库存/加购 offer）。
+             2026-12-01（用户拍板）：条目不再显示商家名，只显示价格。 -->
         <div v-if="merchants.length > 1" class="m-pdp__axis m-pdp__axis--merchant">
           <span class="m-pdp__axis-name">{{ t('detail.sellerAxis') }}</span>
           <div class="m-pdp__axis-values">
@@ -240,10 +248,7 @@ const addLabel = computed(() =>
               :class="{ 'm-pdp__variant--active': offer?.public_id === entry.public_id }"
               @click="emit('select-merchant', entry)"
             >
-              <span
-                >{{ entry.merchant?.display_name || '' }} ·
-                {{ formatDisplayPrice(entry.price) }}</span
-              >
+              <span>{{ formatDisplayPrice(entry.price) }}</span>
             </button>
           </div>
         </div>
@@ -553,20 +558,6 @@ const addLabel = computed(() =>
   background: transparent;
   color: inherit;
   font: inherit;
-  font-weight: var(--font-weight-semibold);
-}
-
-.m-pdp__seller {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin: 10px 0 0;
-  color: #55565b;
-  font-size: 13px;
-}
-
-.m-pdp__seller-name {
-  color: #1a1a1a;
   font-weight: var(--font-weight-semibold);
 }
 

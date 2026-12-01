@@ -17,7 +17,6 @@ import {
   findOfferById,
   memberLabel,
   merchantInDetail,
-  merchantLabel,
   merchantOfferForSku,
   merchantOffers,
   offerMerchantId,
@@ -26,6 +25,7 @@ import {
   siblingTarget,
 } from '../../utils/variantFamily'
 import { resolveProductCategoryCrumbs } from '../../utils/pdpBreadcrumb'
+import { resolveProductRootSlug, warrantyEligible } from '../../utils/pdpGuarantee'
 import { ratingAverageLabel, soldCountLabel } from '../../utils/pdpDisplay'
 import {
   resolveGalleryArchive,
@@ -811,23 +811,35 @@ function onZoomMove(event) {
 // 服务承诺三项：真站为可展开 accordion（需求 22.1-3）。顺序按真站实测：
 // 30 天退货 → 24/7 客户支持 → 厂家保修；行高 54、16px/600，展开正文
 // 14px/20、行首无缩进，chevron 旋转 180°。
-const guaranteeItems = computed(() => [
-  {
-    key: 'returns',
-    label: t('detail.guaranteeReturns'),
-    detail: t('pdp.guaranteeReturnsDetail'),
-  },
-  {
-    key: 'support',
-    label: t('detail.guaranteeSupport'),
-    detail: t('pdp.guaranteeSupportDetail'),
-  },
-  {
-    key: 'warranty',
-    label: t('detail.guaranteeWarranty'),
-    detail: t('pdp.guaranteeWarrantyDetail'),
-  },
-])
+// 2026-12-01（用户拍板）：「厂家保修1年」只对三个根品类（电子产品 /
+// 计算机与配件 / 游戏）下的商品显示，其它品类整条隐藏；白名单见
+// utils/pdpGuarantee.js 的 WARRANTY_ROOT_SLUGS。
+const productRootSlug = computed(() =>
+  resolveProductRootSlug(data.value, categories.value),
+)
+const showWarranty = computed(() => warrantyEligible(productRootSlug.value))
+const guaranteeItems = computed(() => {
+  const items = [
+    {
+      key: 'returns',
+      label: t('detail.guaranteeReturns'),
+      detail: t('pdp.guaranteeReturnsDetail'),
+    },
+    {
+      key: 'support',
+      label: t('detail.guaranteeSupport'),
+      detail: t('pdp.guaranteeSupportDetail'),
+    },
+  ]
+  if (showWarranty.value) {
+    items.push({
+      key: 'warranty',
+      label: t('detail.guaranteeWarranty'),
+      detail: t('pdp.guaranteeWarrantyDetail'),
+    })
+  }
+  return items
+})
 
 const openGuarantee = ref('')
 
@@ -881,6 +893,7 @@ useHead(() => ({ title: displayTitle.value || 'Product' }))
     :merchants="merchantAxisOffers"
     :offer-notice="merchantUnavailable ? merchantUnavailableText : ''"
     :offer-notice-action="merchantUnavailable ? t('pdp.viewSelfOperated') : ''"
+    :show-warranty="showWarranty"
     @select-variant="selectVariant"
     @change-quantity="changeQuantity"
     @add-to-cart="onAddToCart"
@@ -1182,7 +1195,9 @@ useHead(() => ({ title: displayTitle.value || 'Product' }))
 
             <!-- 批次 DB（Q9/Q10）：商家轴。同一规格可能多个商家在售，切换只改
                  价格/库存/加购 offer 与 URL，不重新拉整页数据。
-                 from=merchant 进来时整块不显示（merchantAxisOffers 为空）。 -->
+                 from=merchant 进来时整块不显示（merchantAxisOffers 为空）。
+                 2026-12-01（用户拍板）：条目不再显示商家名，只显示价格
+                 （多商家时按价格区分；归属一律不展示）。 -->
             <div v-if="hasMerchantAxis" class="detail__axis detail__axis--merchant">
               <h2 class="detail__axis-name">{{ t('detail.sellerAxis') }}</h2>
               <div class="detail__axis-values">
@@ -1196,7 +1211,6 @@ useHead(() => ({ title: displayTitle.value || 'Product' }))
                   :data-merchant-slug="entry.merchant?.slug || ''"
                   @click="selectMerchant(entry)"
                 >
-                  <span class="detail__merchant-name">{{ merchantLabel(entry) }}</span>
                   <span class="detail__merchant-price">{{ formatDisplayPrice(entry.price) }}</span>
                 </button>
               </div>
@@ -1262,20 +1276,11 @@ useHead(() => ({ title: displayTitle.value || 'Product' }))
               </button>
             </div>
 
-            <!-- 需求 22.1-4：配送与服务承诺（位于 30 天退货上方），含销售及
-                 配送方 + Joybuy 图标（真站 24px/600 标题、16px/500 销售方行）。 -->
+            <!-- 需求 22.1-4：配送与服务承诺（位于 30 天退货上方）。2026-12-01
+                 （用户拍板）：「销售及配送方 Sold and shipped by Joybuy」归属
+                 行随全站去商家标签一并移除，只保留标题行。 -->
             <section class="detail__promise" data-testid="pdp-delivery-promise">
               <h2 class="detail__promise-title">{{ t('pdp.deliveryTitle') }}</h2>
-              <p class="detail__seller" data-testid="pdp-seller">
-                <span>{{ t('pdp.sellerLabel') }}</span>
-                <img
-                  class="detail__seller-logo"
-                  src="/images/news/logo.svg"
-                  alt="Joybuy"
-                  width="66"
-                  height="18"
-                />
-              </p>
             </section>
 
             <!-- 需求 22.1-3：三项服务承诺可点击展开；chevron 展开时旋转。 -->
@@ -2046,10 +2051,6 @@ useHead(() => ({ title: displayTitle.value || 'Product' }))
   padding: 6px var(--space-4);
 }
 
-.detail__merchant-name {
-  font-size: var(--font-size-sm);
-}
-
 .detail__merchant-price {
   color: var(--colour-muted);
   font-size: var(--font-size-xs);
@@ -2177,7 +2178,7 @@ useHead(() => ({ title: displayTitle.value || 'Product' }))
 }
 
 /* 需求 22.1-4 / 23.1-1：配送与服务承诺。真站 section padding 8px 0、标题
-   24px/600 line-height 48，销售方行 16px/500 line-height 22。
+   24px/600 line-height 48（销售方行 2026-12-01 随全站去商家标签移除）。
    横线按 23.1-1：只在【配送与服务承诺】顶部一条（真站独立分隔元素
    0.5px #E0E1E5 margin 12px 0；这里用等价的 1px border + 12px 上下留白，
    见 HANDOFF 0bp）。 */
@@ -2193,23 +2194,6 @@ useHead(() => ({ title: displayTitle.value || 'Product' }))
   font-weight: 600;
   line-height: 48px;
   color: #1a1a1a;
-}
-
-.detail__seller {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin: 0;
-  font-size: 16px;
-  font-weight: 500;
-  line-height: 22px;
-  color: #1a1a1a;
-}
-
-.detail__seller-logo {
-  display: block;
-  width: auto;
-  height: 18px;
 }
 
 /* 需求 22.1-3 / 23.1-1：服务承诺 accordion。真站行高 54、16px/600、右内边距

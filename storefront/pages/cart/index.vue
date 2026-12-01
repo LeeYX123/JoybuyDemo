@@ -167,10 +167,8 @@ function toggleAll() {
   selectedIds.value = allSelected.value ? new Set() : new Set(selectableIds.value)
 }
 
-// useLocale 的 t 不做插值，{name} 在页内替换（文案见 cart.fulfilledByMerchant）
-function fulfilledText(merchantName) {
-  return t('cart.fulfilledByMerchant').replace('{name}', merchantName)
-}
+// 2026-12-01（用户拍板）：全站不展示商家名/自营归属——购物车分组头不再显示
+// 店名与「Sold and fulfilled by {name}」行，只保留分组全选框。
 
 function lineTotal(item) {
   return formatMoney(Number(item.price) * item.quantity)
@@ -359,7 +357,7 @@ const mobileRows = computed(() =>
             </p>
 
             <!-- 批次 G：按商家分组白卡（后端 item.merchant 增量字段；组头 =
-                 组内全选 + 商家头像(有则显示) + 店名，单商家观感与批次 D 一致） -->
+                 组内全选，2026-12-01 起不再显示店名/自营归属与配送方文案） -->
             <div
               v-for="group in merchantGroups"
               :key="group.key"
@@ -372,25 +370,10 @@ const mobileRows = computed(() =>
                     :checked="isGroupAllSelected(group)"
                     :indeterminate.prop="isGroupIndeterminate(group)"
                     :disabled="groupSelectableIds(group).length === 0"
-                    :aria-label="`${t('cart.selectAll')} - ${group.merchant.merchant_name}`"
+                    :aria-label="t('cart.selectAll')"
                     @change="toggleGroup(group)"
                   />
                 </label>
-                <div class="cart-group__identity">
-                  <div class="cart-group__identity-row">
-                    <span v-if="group.merchant.merchant_avatar_url" class="cart-group__avatar">
-                      <img
-                        :src="group.merchant.merchant_avatar_url"
-                        :alt="group.merchant.merchant_name"
-                        loading="lazy"
-                      />
-                    </span>
-                    <span class="cart-group__store">{{ group.merchant.merchant_name }}</span>
-                  </div>
-                  <p class="cart-group__fulfilled">
-                    {{ fulfilledText(group.merchant.merchant_name) }}
-                  </p>
-                </div>
               </div>
 
               <ul class="cart-group__list">
@@ -645,53 +628,6 @@ const mobileRows = computed(() =>
   gap: 12px;
   min-height: 48px;
   padding: 16px 16px 0;
-}
-
-.cart-group__identity {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
-.cart-group__identity-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-/* 商家头像（批次 G：真站购物车懒加载 chunk 拿不到，按同站 token 近似：
-   24px 方块、radius 4、灰底占位；间距 8px 与 PDP storeTitleInfoFloor 一致） */
-.cart-group__avatar {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  flex-shrink: 0;
-  overflow: hidden;
-  border-radius: 4px;
-  background: #f5f6fa;
-}
-
-.cart-group__avatar img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-}
-
-.cart-group__store {
-  font-size: 16px;
-  font-weight: 600;
-  line-height: 22px;
-  color: #1a1a1a;
-}
-
-.cart-group__fulfilled {
-  font-size: 12px;
-  line-height: 16px;
-  color: #888b94;
 }
 
 .cart-group__list {

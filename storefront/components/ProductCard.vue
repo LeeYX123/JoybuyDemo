@@ -15,10 +15,10 @@ import { formatDisplayPrice, isDeliveryLabel, isPromoLabel } from '../utils/disp
 // clamped with an ellipsis, red price on the left with a 40px round add
 // button on the right. Bestseller mode (`rank` > 0) shows the positional
 // badge and hides the rating stars like the real floor; marketing labels
-// ADR-0003（2026-11-27）：自营徽标（Sold by Joybuy）默认渲染、评分行全卡
-// 显示、已售快照按真站样式展示；2026-11-03「营销标签一律不渲染」的旧口径
-// 仅对 discount/promo/delivery 标签继续生效。商家页通过 show-self-operated
-// 关闭徽标。An optional `viewed_count` on the product renders the real
+// 2026-12-01（用户拍板）：全站去掉【商家】【Joybuy自营】归属标签——自营徽标行
+// 整体移除，卡片底部只保留【+】加购按钮（ADR-0003 的徽标口径废止）。
+// 2026-11-03「营销标签一律不渲染」的旧口径仅对 discount/promo/delivery
+// 标签继续生效。An optional `viewed_count` on the product renders the real
 // floor's "viewed in 72 hours" line when data exists.
 const props = defineProps({
   product: {
@@ -46,12 +46,6 @@ const props = defineProps({
   // 首页/搜索/购物车卡片渲染结果不变；频道页楼层仍由页面 :deep() 隐藏，
   // 精选好物走该 prop。
   showBrand: {
-    type: Boolean,
-    default: true,
-  },
-  // 自营徽标（ADR-0003）：默认显示「Sold by Joybuy / Joybuy自营」；
-  // /merchants/ 商家店铺页不显示（用户 2026-11-27 口径），传 false 关闭。
-  showSelfOperated: {
     type: Boolean,
     default: true,
   },
@@ -129,14 +123,12 @@ const showRatingStars = computed(
   () => props.showRating && ratingValue.value > 0,
 )
 
-// 已售快照（SpuDetail.sale_amount，如 "1.5k+"/"60+"）与自营徽标（ADR-0003）。
+// 已售快照（SpuDetail.sale_amount，如 "1.5k+"/"60+"）。
 const soldAmount = computed(() => {
   const raw = props.product.sold_amount
   return typeof raw === 'string' && raw.trim() ? raw.trim() : ''
 })
 const showSold = computed(() => Boolean(soldAmount.value))
-// 自营徽标：全站默认显示；/merchants/ 商家页由调用方传 false 隐藏。
-const showSelfOperated = computed(() => props.showSelfOperated)
 
 const badge = computed(() => {
   // Marketing labels (新客福利/优惠x%/送达/满减/自营) never render (req 5-6);
@@ -280,16 +272,9 @@ onBeforeUnmount(() => {
         </p>
         <span v-if="badge" class="product-card__badge">{{ badge }}</span>
       </div>
-      <div v-if="showSelfOperated" class="product-card__self-operated">
-        <span class="product-card__self-operated-left">
-          <img
-            class="product-card__self-operated-icon"
-            src="/images/icons/sold-by-joybuy.png"
-            alt=""
-            loading="lazy"
-          />
-          <span>{{ t('product.soldByJoybuy') }}</span>
-        </span>
+      <!-- 2026-12-01：自营徽标行已按用户口径移除（全站不展示归属标签），
+           本行只保留【+】加购按钮（原自营行右端按钮，位置与交互不变）。 -->
+      <div class="product-card__actions">
         <button
           class="product-card__add"
           :class="{
@@ -488,31 +473,14 @@ onBeforeUnmount(() => {
   color: var(--colour-text, #1a1a1a);
 }
 
-/* 自营行（真站 marketingLabel 实测）：18px 品牌图标 + 14px/500 文本，
- * 【+】加购按钮移到本行右端（原在价格行右侧，2026-11-27 用户口径）。 */
-.product-card__self-operated {
+/* 卡片底部动作行（2026-12-01 自营徽标移除后只剩【+】加购按钮）：
+ * 沿用原自营行的布局（右对齐、上边距 4px），视觉位置不变。 */
+.product-card__actions {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-end;
   gap: var(--space-2);
   margin-top: 4px;
-  color: var(--colour-text, #1a1a1a);
-  font-size: 14px;
-  font-weight: var(--font-weight-medium, 500);
-}
-
-.product-card__self-operated-left {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.product-card__self-operated-icon {
-  width: 18px;
-  height: 18px;
-  object-fit: contain;
-  flex-shrink: 0;
 }
 
 .product-card__footer {
