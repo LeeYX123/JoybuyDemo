@@ -99,8 +99,6 @@ MESSAGE_TYPE_FILE = "file"
 IMAGE_PART_SUFFIX = ":img:"
 # 图片地址不可公网访问时的降级文案前缀（客服至少能看到「这条消息带图」）。
 IMAGE_DEGRADED_PREFIX = "[图片]"
-# 纯图片消息的列表预览兜底文字（见 mirror_message 内注释）。
-IMAGE_LIST_PREVIEW = "[图片]"
 # 生产环境媒体对外的站点根（本仓库 /media/ 由 https://www.joyfumi.com 提供）。
 # 可用 env ``CRISP_MEDIA_PUBLIC_BASE_URL`` 覆盖（如换 CDN/对象存储域名）。
 DEFAULT_PUBLIC_MEDIA_BASE = "https://www.joyfumi.com"
@@ -895,17 +893,6 @@ def mirror_message(
     message_id = str(message_id or "").strip() or uuid.uuid4().hex
     text = str(body or "").strip()
     image_urls = [str(url).strip() for url in (images or []) if str(url or "").strip()]
-
-    # 纯图片消息补一条文字兜底（2026-12-01 产线实测）：Crisp 收件箱列表的
-    # ``last_message`` 预览对纯 type=file 附件可能显示为空，运营看起来就像
-    # 「列表里没有这条消息」。先发一条占位文字，列表预览即可读；气泡里多一条
-    # 「[图片]」提示可接受。有文字时不需要兜底。
-    if not text and image_urls:
-        text = (
-            f"{IMAGE_LIST_PREVIEW} ×{len(image_urls)}"
-            if len(image_urls) > 1
-            else IMAGE_LIST_PREVIEW
-        )
 
     parts = _log_parts(message_id, text, image_urls)
     if not parts:

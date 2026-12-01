@@ -228,9 +228,7 @@ class CrispMirrorImageTests(TestCase):
         self.assertEqual(CrispMirrorLog.objects.filter(thread_key=self.thread_key).count(), 2)
 
     @override_settings(**CONFIGURED)
-    def test_pure_image_message_adds_preview_text_and_file_messages(self):
-        # 2026-12-01 产线实测：纯 type=file 消息在 Crisp 收件箱列表的预览可能为空，
-        # 运营看起来像「没有新消息」→ 纯图片消息补一条「[图片]」文字兜底。
+    def test_pure_image_message_sends_only_file_messages(self):
         message = SupportMessage.objects.create(
             conversation=self.conversation,
             sender=SupportMessage.Sender.MERCHANT,
@@ -242,17 +240,16 @@ class CrispMirrorImageTests(TestCase):
         self._send(message)
 
         payloads = self._message_payloads()
-        self.assertEqual(len(payloads), 2)
-        self.assertEqual(payloads[0]["type"], "text")
-        self.assertEqual(payloads[0]["content"], "[图片]")
-        self.assertEqual(payloads[1]["type"], "file")
+        self.assertEqual(len(payloads), 1)
+        self.assertEqual(payloads[0]["type"], "file")
+        # 纯图片消息不再额外发「[图片]」占位文本。
         self.assertEqual(
             list(
-                CrispMirrorLog.objects.filter(thread_key=self.thread_key)
-                .order_by("id")
-                .values_list("message_id", flat=True)
+                CrispMirrorLog.objects.filter(thread_key=self.thread_key).values_list(
+                    "message_id", flat=True
+                )
             ),
-            [str(message.pk), f"{message.pk}:img:0"],
+            [f"{message.pk}:img:0"],
         )
 
     @override_settings(**CONFIGURED)
@@ -317,12 +314,9 @@ class CrispMirrorImageTests(TestCase):
             self._send(message)
 
         payloads = self._message_payloads()
-        # 先是「[图片]」预览兜底（纯图片消息），再是降级文字。
-        self.assertEqual(len(payloads), 2)
+        self.assertEqual(len(payloads), 1)
         self.assertEqual(payloads[0]["type"], "text")
-        self.assertEqual(payloads[0]["content"], "[图片]")
-        self.assertEqual(payloads[1]["type"], "text")
-        self.assertEqual(payloads[1]["content"], "[图片] /media/chat/a.jpg")
+        self.assertEqual(payloads[0]["content"], "[图片] /media/chat/a.jpg")
 
     @override_settings(**CONFIGURED, APP_ENV="production")
     def test_production_defaults_relative_media_to_public_site(self):
