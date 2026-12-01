@@ -11915,3 +11915,16 @@ DC-04（品类页推荐区块去留）、DC-05（库存是否彻底不扣）、D
 **注意**
 - 上限只放宽"选择/提交"数量，不改变单张 10MB 与类型白名单；图片仍是逐张上传到本地 `/media`。
 - 商家端商品上架侧没有同类 20 张限制（只有聊天 9 张、好评回复 9 张），本次未动。
+
+### 2026-12-02 03:2x 追加：用户实测"仍提示最多 20 张"
+
+**现象**：改完上限（20→100）后，用户在商品池编辑页改品类再保存，仍报「单个区块最多 20 张图片。」（商品 `db53e156-b2ee-4a2b-bd24-8e2c40f21bb3`，区块图片 **29 张**）。
+
+**根因**：`8000` 的 dev server 是 `runserver 0.0.0.0:8000 --noreload` 启的，代码改了**不重启不生效**，进程里还是 `MAX_SECTION_IMAGES=20`。源码与全仓 grep 都只有一个产出点（`merchant_ops/views_catalog.py:2022`），不存在第二处硬编码。
+
+**处理**：`taskkill /PID 74584 /F` 后按原命令行重启（`../.venv/Scripts/python.exe manage.py runserver 0.0.0.0:8000 --noreload`，以后台任务常驻）。
+
+**验证（真实接口 + 回读库）**
+- 用 `admin@joybuy.test`（50 个平台权限）建管理端会话，`PATCH /api/v1/admin/products/db53e156-…`，body 为该商品**现有** `content_sections`（1 区块 / 29 张图）→ **200**。
+- 回读 DB：`SpuDetail.content_sections[0].images` 仍为 **29**，`content_source=manual`，未被截断。
+- 注意点：管理端接口只认 **`joybuy_admin_session`**（`/api/v1/merchant/` 才认 `joybuy_staff_session`）；用错 cookie 会 401 `STAFF_AUTH_REQUIRED`。另 `Client` 测试要传 `HTTP_HOST="127.0.0.1"`，否则 `DisallowedHost`。
