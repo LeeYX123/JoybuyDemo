@@ -287,18 +287,25 @@
     }
     language.addEventListener('click', () => {
       openOptionSheet(language, '选择语言', ['简体中文', 'English'], selectedLanguage, option => {
+        // 2026-12-01：原子切换（遮罩 → 重拉服务端文案 → 一次性替换 → 撤遮罩，失败回滚）。
+        const actions = window.__JOYPLAY_ACTIONS__;
+        if (actions && typeof actions.switchLanguage === 'function') {
+          Promise.resolve(actions.switchLanguage(option)).then(ok => {
+            if (!ok) return;
+            selectedLanguage = option;
+            try { window.localStorage.setItem(LANGUAGE_KEY, option); } catch { /* ignore */ }
+            syncLanguage();
+            toast(option === 'English' ? '已切换为 English' : '已切换为简体中文');
+          }).catch(() => { /* switchLanguage 内部已回滚并提示 */ });
+          return;
+        }
+        // 兜底（引擎未就绪）：保持旧行为。
         selectedLanguage = option;
         try { window.localStorage.setItem(LANGUAGE_KEY, option); } catch { /* ignore */ }
-        // 真正切换界面语言（i18n.js 由 boot.js 注入并挂在 window 上）。
         const i18n = window.__MERCHANT_I18N__;
         if (i18n && typeof i18n.setLang === 'function') i18n.setLang(option);
         syncLanguage();
         toast(option === 'English' ? '已切换为 English' : '已切换为简体中文');
-        // 商品名等数据由后端按 locale 返回：切语言后重拉数据并重渲染。
-        const actions = window.__JOYPLAY_ACTIONS__;
-        if (actions && typeof actions.reloadData === 'function') {
-          Promise.resolve(actions.reloadData()).catch(() => { /* 由页面兜底 */ });
-        }
       });
     });
     syncLanguage();

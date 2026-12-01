@@ -104,23 +104,40 @@ html.jy-viewer-open{overflow:hidden}
 /* 展开行：清掉 .orders-table 的省略号/裁切，明细用 .wallet-detail-list 的四列网格。 */
 .orders-table tr.order-list-detail td{overflow:visible;white-space:normal;text-overflow:clip;padding:12px 16px;background:#fafbfd}
 .orders-table tr.order-list-detail .wallet-detail-list li{grid-template-columns:minmax(0,1.6fr) minmax(0,1.2fr) 56px minmax(64px,auto)}
+/* 2026-12-01：商品名过长时不要折行、不要把行撑高 —— 单行省略号 + title 全名，
+   规格/数量/小计按网格固定列，名长名短都对齐。 */
+.orders-table tr.order-list-detail .wallet-detail-list b.order-detail-title{display:block;min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;line-height:1.6}
 /* 列表 items 是轻量版（只有 title + quantity）：商品名与「×数量」贴着排，
    不留空的规格/小计位，也不把数量甩到表格最右侧。 */
 .orders-table tr.order-list-detail .wallet-detail-list li.is-lite{display:flex;gap:12px;align-items:baseline;grid-template-columns:none}
-.orders-table tr.order-list-detail .wallet-detail-list li.is-lite span{color:#5d6572;white-space:nowrap}
+.orders-table tr.order-list-detail .wallet-detail-list li.is-lite b.order-detail-title{flex:1 1 auto;min-width:0}
+.orders-table tr.order-list-detail .wallet-detail-list li.is-lite span{color:#5d6572;white-space:nowrap;flex:0 0 auto}
 .orders-table tr.order-list-detail .wallet-detail-list .num{text-align:right;white-space:nowrap}
-/* 发货确认弹窗里的多商品明细行 */
-.order-ship-items{margin:8px 0 2px;display:grid;gap:4px;font-size:12.5px;color:#5d6572}
-.order-ship-items>div{display:flex;justify-content:space-between;gap:16px;min-width:0}
-.order-ship-items span{min-width:0;overflow-wrap:anywhere}
-.order-ship-items b{flex:0 0 auto;font-weight:600;color:#202632}
+/* 发货确认弹窗里的多商品明细行：左商品名单行省略号 + 右侧固定「规格 · ×数量」。 */
+.order-ship-items{margin:8px 0 2px;display:grid;gap:6px;font-size:12.5px;color:#5d6572;width:100%}
+.order-ship-items>div{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:16px;align-items:center;min-width:0}
+.order-ship-items span{min-width:0}
+.order-ship-items .ship-item-title{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.order-ship-items b{flex:0 0 auto;font-weight:600;color:#202632;white-space:nowrap}
+/* 弹窗宽度固定：长商品名不得把确认发货弹窗撑宽。 */
+#overlay .modal:has(.order-ship-items){width:min(460px,92vw);max-width:460px}
+#overlay .modal:has(.order-ship-items) .order-ship-items{max-width:100%}
 
 /* ---------------- 聊天发图（S2-12）---------------- */
 .chat-composer.drag-over{outline:2px dashed var(--red,#df2636);outline-offset:-4px;background:#fff8f9}
-.chat-attachment{display:flex;flex-wrap:wrap;gap:8px;padding:8px 0}
+/* 2026-12-01 用户实测：2 张图片分列左右两端、3 张平分整宽。
+   根因 = index.html 的 `.chat-composer > div{display:flex;justify-content:space-between}`
+   （特异性 0,1,1 > 本文件的 .chat-attachment 0,1,0）命中了待发附件容器。
+   这里用同级同特异性更高的写法收回：靠左排、固定 74×74、固定 gap、超出换行。 */
+.chat-composer > .chat-attachment,
+.chat-attachment{display:flex;flex-wrap:wrap;justify-content:flex-start;align-items:flex-start;gap:8px;padding:8px 0}
 .chat-attachment[hidden]{display:none}
-.chat-attachment .attachment{position:relative;width:74px;height:74px;border-radius:6px;overflow:hidden;border:1px solid var(--line,#eef0f3);background:#f6f7f9}
-.chat-attachment .attachment img{width:100%;height:100%;object-fit:cover}
+.chat-attachment .attachment{position:relative;flex:0 0 74px;width:74px;height:74px;border-radius:6px;overflow:hidden;border:1px solid var(--line,#eef0f3);background:#f6f7f9}
+.chat-attachment .attachment img{width:100%;height:100%;object-fit:cover;display:block}
+/* 手机壳旧样式把缩略图压到 52px（.merchant-chat .chat-attachment img），
+   与父级 74×74 方框对不上；这里显式拉回 100% 填充。 */
+.merchant-chat .chat-attachment .attachment img,
+.merchant-chat .chat-attachment img{width:100%;height:100%;object-fit:cover;display:block}
 .chat-attachment .attachment button{position:absolute;top:2px;right:2px;width:20px;height:20px;padding:0;border-radius:50%;border:0;background:rgba(20,24,30,.62);color:#fff;font-size:11px;line-height:1}
 .chat-attachment .attachment.is-busy::after{content:'上传中';position:absolute;inset:0;display:grid;place-items:center;background:rgba(255,255,255,.72);font-size:11px;color:#5d6572}
 .chat-attachment .attachment.is-failed{border-color:#f0b9c1}
@@ -194,3 +211,58 @@ html.jy-viewer-open{overflow:hidden}
 .topright-static-identity .avatar{width:26px;height:26px;flex:0 0 26px;font-size:12px;overflow:hidden}
 .topright-static-identity .topright-shop-name{max-width:34vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:#535d6b}
 @media (max-width:400px){.topright-static-identity .topright-shop-name{max-width:24vw}}
+
+/* ---------------------------------------------------------------------------
+ * 2026-12-01 用户实测（第四轮）
+ * 1) 侧栏徽标轮询更新时的轻微高亮；
+ * 2) 切 tab 重新拉数时的顶部细进度条（保留旧列表，不闪空）；
+ * 3) 切语言的全局 loading 遮罩（先遮罩再换语言，杜绝中英混排中间态）。
+ * ------------------------------------------------------------------------- */
+
+/* 徽标数字变化：轻微放大 + 底色闪一下，只作用于 badge 节点本身。 */
+.navbadge.is-bump{animation:jyBadgeBump .6s ease-out}
+@keyframes jyBadgeBump{
+  0%{transform:scale(1)}
+  30%{transform:scale(1.22);box-shadow:0 0 0 4px rgba(223,38,54,.18)}
+  100%{transform:scale(1);box-shadow:none}
+}
+@media (prefers-reduced-motion: reduce){
+  .navbadge.is-bump{animation:none}
+}
+
+/* 切 tab 刷新：顶部 2px 细进度条（不动列表 DOM）。 */
+html[data-page-loading="1"] #app{position:relative}
+html[data-page-loading="1"] #app::before{
+  content:"";position:fixed;top:0;left:0;right:0;height:2px;z-index:35;
+  background:linear-gradient(90deg,rgba(223,38,54,0) 0%,rgba(223,38,54,.85) 45%,rgba(223,38,54,0) 100%);
+  background-size:45% 100%;background-repeat:no-repeat;
+  animation:jyRouteLoading 1s linear infinite;
+}
+@keyframes jyRouteLoading{
+  0%{background-position:-45% 0}
+  100%{background-position:145% 0}
+}
+
+/* 全局 loading 遮罩：不透明，遮罩期间用户看不到任何半成品文案。 */
+.jy-global-loading{
+  position:fixed;inset:0;z-index:70;display:none;
+  align-items:center;justify-content:center;
+  background:rgba(247,248,250,.96);
+  backdrop-filter:blur(2px);
+}
+.jy-global-loading[data-active="1"]{display:flex}
+.jy-global-loading-box{
+  display:inline-flex;align-items:center;gap:12px;
+  padding:16px 22px;border-radius:12px;background:#fff;
+  border:1px solid var(--line,#eef0f3);box-shadow:0 12px 32px rgba(16,24,40,.10);
+  font-size:13.5px;color:#3d4655;
+}
+.jy-global-loading-spinner{
+  width:18px;height:18px;flex:0 0 18px;border-radius:50%;
+  border:2px solid #e3e7ee;border-top-color:var(--red,#df2636);
+  animation:jySpin .7s linear infinite;
+}
+@keyframes jySpin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion: reduce){
+  .jy-global-loading-spinner{animation:none}
+}

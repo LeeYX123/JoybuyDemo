@@ -146,6 +146,10 @@ const state = {
   categories: [],
   // 文档05：订单详情（GET /merchant/orders/<子单号>）按单缓存，页面切换不重复拉。
   orderDetails: {},
+  // 详情缓存写入时间（2026-12-01）：管理端推进物流节点后，商家端不能一直吃
+  // 老缓存（现场症状：管理端已到【网点】，商家端还显示【待出库】）。超过
+  // ORDER_DETAIL_TTL_MS 再次进入详情页就强制重拉，且切 tab 回到详情页必拉。
+  orderDetailFetchedAt: {},
   orderDetailLoading: {},
   orderDetailError: {},
   // 文档05：发货失败原因按订单暂存，重渲染后仍显示在按钮旁（不只靠 toast）。
@@ -1131,12 +1135,19 @@ function buildOrders(built) {
       price: unitPrice,
       cost: unitCost,
     })
-    const progress = o.status === 'PENDING' ? -1 : o.status === 'COMPLETED' ? 7 : num(o.progress)
+    // 进度节点与详情页同一函数、同一口径（后端 progress 优先）。
+    const step = progressIndexOf(o)
+    const progress = step == null
+      ? (o.status === 'PENDING' ? -1 : o.status === 'COMPLETED' ? 7 : num(o.progress))
+      : step
     const ord = [o.id, pIdx, fmtHM(o.created_at), unitPrice, '']
     // 列表行自带的商品明细（后端给了就直接用，没给由展开动作按需拉详情）。
     const rowItems = Array.isArray(o.items) ? orderItemsOf(o) : []
     ord.orderMeta = {
       progress,
+      // 列表行也带上 progress_update（后端有才给），列表/详情/手机壳读同一份。
+      progressUpdate: progressUpdateOf(o),
+      nodeLabels: Array.isArray(o.node_labels) ? o.node_labels.slice() : null,
       nodeTimes: (o.node_times || []).map((t) => fmtDT(t)),
       date: fmtDT(o.created_at),
       unitPrice,
@@ -1437,6 +1448,40 @@ function applyAfterDetail(index, detail) {
   }
 }
 
+// 订单进度节点下标：**一律以后端字段为准**（2026-12-01 用户实测：
+// 管理端把节点推进到【到达目的地网点】后商家端还停在【待出库】）。
+// 口径优先级：
+//   ① 后端 ``progress``（管理端推进写的就是 MerchantOrder.progress，两端同源）；
+//   ② ``progress_update.current.index``（管理端推进面板的当前节点，接口有才用）；
+//   ③ 两个字段都没有的旧接口才按 status 兜底（COMPLETED=7 / PENDING=-1 / 已发货=0）。
+// 绝不用 node_times 或 status 自行推导覆盖后端 progress —— 否则管理端改了进度，
+// 商家端会拿本地推导值把它盖回去（这正是本次「进度不一致」的现场）。
+function progressIndexOf(od) {
+  if (!od) return null
+  const raw = od.progress
+  if (raw !== null && raw !== undefined && raw !== '') {
+    const n = Number(raw)
+    if (Number.isFinite(n)) return Math.max(-1, Math.min(7, Math.round(n)))
+  }
+  const update = od.progress_update || null
+  const currentIndex = update && update.current ? Number(update.current.index) : NaN
+  if (Number.isFinite(currentIndex)) return Math.max(-1, Math.min(7, Math.round(currentIndex)))
+  const code = String(od.status || '').trim().toUpperCase()
+  if (code === 'COMPLETED') return 7
+  if (code === 'PENDING' || code === 'CANCELED' || code === 'CANCELLED') return -1
+  return code ? 0 : null
+}
+
+// 「当前节点 / 下一节点」展示用（progress_update 有就给，没有返回 null）。
+function progressUpdateOf(od) {
+  const update = od && od.progress_update
+  if (!update || typeof update !== 'object') return null
+  const pick = (node) => (node && Number.isFinite(Number(node.index))
+    ? { index: Number(node.index), label: String(node.label || '') }
+    : null)
+  return { current: pick(update.current), next: pick(update.next) }
+}
+
 function applyOrderDetail(od) {
   if (!od) return
   const ord = orders.find((x) => x[0] === od.id) // eslint-disable-line no-undef
@@ -1445,7 +1490,10 @@ function applyOrderDetail(od) {
   const totalQty = detailItems.reduce((sum, it) => sum + (num(it.quantity) || 1), 0)
   if (totalQty > 0) state.orderQty[od.id] = totalQty
   if (!ord || !ord.orderMeta) return
-  ord.orderMeta.progress = od.status === 'COMPLETED' ? 7 : od.status === 'PENDING' ? -1 : num(od.progress)
+  const step = progressIndexOf(od)
+  ord.orderMeta.progress = step == null ? num(ord.orderMeta.progress) : step
+  // progress_update 的当前节点文案（后端有就给）：详情页标题/列表共用同一口径。
+  ord.orderMeta.progressUpdate = progressUpdateOf(od)
   ord.orderMeta.nodeTimes = (od.node_times || []).map((t) => fmtDT(t))
   ord.orderMeta.settledAt = od.settled_at || ''
   // 文档05 S2-03/S2-04：详情页要完整收货地址、收货人姓名与逐行商品明细。
@@ -1560,9 +1608,15 @@ function orderItemsOf(od) {
   })
 }
 
+// 详情缓存的保鲜期：超过这个时间再次进详情页就重拉（物流节点由管理端推进，
+// 缓存不能当事实源）。
+const ORDER_DETAIL_TTL_MS = 20_000
+
 async function loadOrderDetail(orderId, { force = false } = {}) {
   if (!orderId) return null
-  if (!force && state.orderDetails[orderId]) {
+  const fetchAt = num(state.orderDetailFetchedAt[orderId])
+  const fresh = fetchAt > 0 && Date.now() - fetchAt < ORDER_DETAIL_TTL_MS
+  if (!force && state.orderDetails[orderId] && fresh) {
     // 缓存命中也要回填当前行：列表重建后 orderMeta 是新的空对象。
     applyOrderDetail(state.orderDetails[orderId])
     return state.orderDetails[orderId]
@@ -1574,6 +1628,7 @@ async function loadOrderDetail(orderId, { force = false } = {}) {
     const payload = await apiRequest(`/merchant/orders/${encodeURIComponent(orderId)}`)
     const od = payload.order || payload
     state.orderDetails[orderId] = od
+    state.orderDetailFetchedAt[orderId] = Date.now()
     applyOrderDetail(od)
     delete state.orderDetailError[orderId]
     return od
@@ -2147,6 +2202,10 @@ function overrideActions() {
       }
       if (conv) conv.messages.push(msg)
       else supportMessages.push(msg) // eslint-disable-line no-undef
+      // 发送成功才清空输入框（渲染层会恢复草稿，这里必须先清）。
+      if (el) el.value = ''
+      chatDraftText = ''
+      scrollChatToBottomNext()
       render() // eslint-disable-line no-undef
       document.getElementById('chatInput').focus()
       const h = document.getElementById('chatHistory')
@@ -2206,6 +2265,8 @@ function overrideActions() {
       if (isThread) state.threadLoadedFor = convId
       else state.convLoaded[convId] = true
       threadLoading = false
+      // 会话正文首帧到位后贴底（打开会话要停在最新消息）。
+      scrollChatToBottomNext()
       render() // eslint-disable-line no-undef
     }).catch(() => { threadLoading = false })
   }
@@ -2573,6 +2634,113 @@ function overrideActions() {
 //   店铺资料（S2-18 店铺信息栏 + 10MB 头像 + 三处同步）
 //   空态（S2-15）、弹窗（S2-14，见 joybuy-ui.js）
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// 消息中心：滚动定位 + 聊天草稿保护（2026-12-01 用户实测）
+//
+// 现象 1：会话内容长的时候，每次点开会话都停在最顶部，看不到最新消息。
+//   根因：静态稿每次 render 都整块重写 #app.innerHTML → #chatHistory 是新节点，
+//   scrollTop 归零；而详情/消息是异步懒加载后再次 render，所以「看到最新」
+//   必须由渲染层自己保证。
+// 现象 2：先输入文字再点【发送图片】上传，输入框文字被清空。
+//   根因同上：上传过程中任何一次 render（会话正文懒加载完成、角标刷新等）都会
+//   重建 textarea，用户输入只存在于旧 DOM 里，于是被清掉。
+// 处理：render 前后做一次「聊天区快照」——
+//   · 先记下滚动位置/是否贴底 + 输入框内容与光标；
+//   · 渲染后按规则恢复：首帧/切换会话/自己发送/原本贴底 → 贴底，否则恢复原位置；
+//   · 输入框内容原样写回（只有【发送】成功才显式清空）。
+// ---------------------------------------------------------------------------
+let chatForceBottom = true
+let chatUiMemo = { convKey: null, atBottom: true }
+// 聊天草稿的「影子副本」：输入即写（oninput），渲染后据此回填。
+// 这是 #7 的兜底 —— 任何一次 re-render（上传完成、会话正文到位、角标刷新）
+// 都不会再把用户已经敲进去的文字弄丢；只有【发送】成功才清空。
+let chatDraftText = ''
+
+window.jyChatDraftChange = (value) => {
+  chatDraftText = String(value == null ? '' : value)
+}
+
+function clearChatDraft() {
+  chatDraftText = ''
+  const input = document.getElementById('chatInput')
+  if (input) input.value = ''
+}
+
+// 选图/上传路径结束后把草稿按回输入框（**绝不反向清空**）。
+function pinChatDraft() {
+  const input = document.getElementById('chatInput')
+  if (!input) return
+  if (!input.value && chatDraftText) input.value = chatDraftText
+}
+
+function chatActiveKey() {
+  try {
+    return String(activeConversation) // eslint-disable-line no-undef
+  } catch {
+    return ''
+  }
+}
+
+function scrollChatToBottomNext() {
+  chatForceBottom = true
+}
+
+function captureChatUi() {
+  try {
+    if (current !== 9) return null // eslint-disable-line no-undef
+  } catch {
+    return null
+  }
+  const history = document.getElementById('chatHistory')
+  const input = document.getElementById('chatInput')
+  if (!history && !input) return null
+  const max = history ? Math.max(0, history.scrollHeight - history.clientHeight) : 0
+  const top = history ? history.scrollTop : 0
+  return {
+    convKey: chatActiveKey(),
+    top,
+    atBottom: !history || (max - top) <= 24,
+    // DOM 值优先；DOM 刚被重建（值为空）时用影子副本，避免中间态丢字。
+    value: input ? (input.value || chatDraftText) : chatDraftText,
+    start: input ? input.selectionStart : 0,
+    end: input ? input.selectionEnd : 0,
+    focused: Boolean(input && document.activeElement === input),
+    forceBottom: chatForceBottom,
+  }
+}
+
+function restoreChatUi(snap) {
+  if (!snap) return
+  const key = chatActiveKey()
+  const convChanged = chatUiMemo.convKey != null && key !== chatUiMemo.convKey
+  const input = document.getElementById('chatInput')
+  const history = document.getElementById('chatHistory')
+  // 输入框：内容与光标原样恢复（选图/上传/重渲染都不该动草稿）。
+  if (input) {
+    if (snap.value && input.value !== snap.value) {
+      input.value = snap.value
+      try { input.setSelectionRange(snap.start, snap.end) } catch { /* ignore */ }
+    }
+    if (!input.value && chatDraftText) input.value = chatDraftText
+    if (snap.value) chatDraftText = snap.value
+    if (snap.focused && document.activeElement !== input) {
+      try { input.focus({ preventScroll: true }) } catch { /* ignore */ }
+    }
+  }
+  if (history) {
+    const max = Math.max(0, history.scrollHeight - history.clientHeight)
+    const toBottom = snap.forceBottom || convChanged || snap.atBottom
+    history.scrollTop = toBottom ? max : Math.min(snap.top, max)
+    chatUiMemo = { convKey: key, atBottom: toBottom }
+  } else {
+    chatUiMemo = { convKey: key, atBottom: snap.atBottom }
+  }
+  chatForceBottom = false
+}
+
+// 会话切换（列表点开 / 客服中心置顶会话）与「发送图片」入口都走这里。
+window.jyScrollChatBottom = scrollChatToBottomNext
+
 function installDoc05() {
   // 桌面壳与手机壳共用同一套页面覆盖：手机壳（merchant-mobile.js）在 base 渲染后
   // 再做卡片化改造，这里的模板只要保持它依赖的选择器（.chat-shell / #chatInput /
@@ -2787,9 +2955,13 @@ function installDoc05() {
       const qtyN = num(item.quantity) || 1
       const spec = String(item.spec || '').trim()
       const amount = num(item.amount)
+      const name = String(item.title || '商品')
+      // 2026-12-01 用户实测：长商品名会把展开行撑成两行、行高跳动。
+      // 统一「单行省略号 + title 全名」，规格/数量列的位置由 CSS 网格固定，不随名字长短漂移。
+      const nameHtml = `<b class="order-detail-title" title="${esc(name)}">${esc(name)}</b>`
       // 契约里的列表 items 是轻量版（只有 title/quantity），没有单价与小计 —— 有才渲染。
-      if (!amount) return `<li class="is-lite"><b>${esc(item.title || '商品')}</b><span>× ${qtyN}</span></li>`
-      return `<li><b>${esc(item.title || '商品')}</b><span class="small">${esc(spec || '标准款')}</span><span>× ${qtyN}</span><span class="num">${money2(amount)}</span></li>`
+      if (!amount) return `<li class="is-lite">${nameHtml}<span>× ${qtyN}</span></li>`
+      return `<li>${nameHtml}<span class="small">${esc(spec || '标准款')}</span><span>× ${qtyN}</span><span class="num">${money2(amount)}</span></li>`
     }).join('')
     return `<tr class="wallet-detail-row order-list-detail"><td colspan="${colspan}"><ul class="wallet-detail-list">${rows}</ul></td></tr>`
   }
@@ -2855,8 +3027,16 @@ function installDoc05() {
     const cost = totalCost(o) // eslint-disable-line no-undef
     const items = orderItemsFor(o)
     const rule = `<div class="rule">商品数量：<b>${qty(o)}</b> 件${items.length > 1 ? `（${items.length} 个商品）` : ''}<br>本次发货扣款：<b class="red">${money(cost)}</b><br>扣款后钱包余额：${money(balance - cost)}</div>` // eslint-disable-line no-undef
+    // 2026-12-01 用户实测：多商品弹窗里长商品名会折行、把弹窗撑宽。
+    // 改成「左侧商品名单行省略号（title 给全名） + 右侧固定『规格 · ×数量』」。
     const lines = items.length > 1
-      ? `<div class="order-ship-items">${items.map((item) => `<div><span>${esc(item.title || '商品')}</span><b>× ${num(item.quantity) || 1}</b></div>`).join('')}</div>`
+      ? `<div class="order-ship-items">${items.map((item) => {
+        const name = String(item.title || '商品')
+        const spec = String(item.spec || '').trim() || '标准款'
+        const qtyN = num(item.quantity) || 1
+        return `<div><span class="ship-item-title" title="${esc(name)}">${esc(name)}</span>`
+          + `<b class="ship-item-spec">${esc(spec)}<span class="ship-item-qty"> · ×${qtyN}</span></b></div>`
+      }).join('')}</div>`
       : ''
     const body = `<p>订单 ${esc(o[0])}</p>${rule}${lines}`
     // 列表行拿不到明细时按需拉一次详情再开弹窗（只这一单，且只重试一次，避免死循环）。
@@ -3417,6 +3597,9 @@ function installDoc05() {
     host.hidden = !state.chatDrafts.length
     const button = document.getElementById('chatImageButton')
     if (button) button.disabled = state.chatDrafts.length >= CHAT_MAX_IMAGES
+    // 2026-12-01（P0）：上传/选图**绝不触碰**输入框内容；若渲染刚好把
+    // textarea 重建过（DOM 值为空），这里把草稿按回去，只加不减。
+    pinChatDraft()
   }
 
   function uploadChatDraft(draft) {
@@ -3523,7 +3706,7 @@ function installDoc05() {
     const rows = items.map(({ conv, index }) => {
       const last = conv.messages[conv.messages.length - 1]
       const preview = chatPreviewOf(last)
-      return `<button class="conversation ${index === activeConversation ? 'chosen' : ''}" onclick="activeConversation=${index};conversations[${index}].unread=0;persistV2();render()"><span class="user-avatar" style="background:${conv.color}">${esc(conv.initial)}</span><span class="conversation-text"><b>${esc(conv.name)}</b><small>${esc(preview)}</small></span>${unreadBadgeHtml(conv.unread)}</button>`
+      return `<button class="conversation ${index === activeConversation ? 'chosen' : ''}" onclick="jyScrollChatBottom();activeConversation=${index};conversations[${index}].unread=0;persistV2();render()"><span class="user-avatar" style="background:${conv.color}">${esc(conv.initial)}</span><span class="conversation-text"><b>${esc(conv.name)}</b><small>${esc(preview)}</small></span>${unreadBadgeHtml(conv.unread)}</button>`
     }).join('')
     // 平台客服会话置顶：未读红标 + 图片消息预览（crisp 客服回复的图）。
     let supportLast = null
@@ -3541,6 +3724,7 @@ function installDoc05() {
   window.openSupportConversation = function () {
     activeConversation = -1 // eslint-disable-line no-undef
     state.supportUnread = 0
+    scrollChatToBottomNext()
     render() // eslint-disable-line no-undef
   }
 
@@ -3563,7 +3747,7 @@ function installDoc05() {
       return `<div class="chat-message ${m[0] === 'me' ? 'mine' : ''}"><span class="chat-miniavatar">${m[0] === 'me' ? '商' : current.initial}</span><div><div class="bubble">${chatMessageHtml(m)}</div><time>${esc(m[2] || '')}</time></div></div>`
     }).join('')
     // S2-12：两个会话（平台客服 / 买家咨询）都提供【发送图片】，支持点击/拖拽/粘贴。
-    const composer = `<div class="chat-composer" id="chatComposer" ondragover="jyChatDragOver(event)" ondragleave="jyChatDragLeave(event)" ondrop="jyChatDrop(event)"><textarea id="chatInput" placeholder="输入回复内容…（Ctrl+Enter 发送）"${inputGuard()} onkeydown="if(event.ctrlKey&&event.key==='Enter'){event.preventDefault();sendChat()}" onpaste="handleChatPaste(event)"></textarea><div id="chatAttachment" class="chat-attachment" ${state.chatDrafts.length ? '' : 'hidden'}>${chatDraftHtml()}</div><div class="chat-attachment-controls"><input id="chatImageInput" type="file" accept="image/png,image/jpeg,image/webp" multiple onchange="selectChatImages(this)" hidden${inputGuard()}><button type="button" id="chatImageButton" onclick="document.getElementById('chatImageInput').click()">发送图片</button><span class="chat-attachment-count">${state.chatDrafts.length}/${CHAT_MAX_IMAGES}</span>${action('发送消息', 'sendChat()', true)}</div></div>` // eslint-disable-line no-undef
+    const composer = `<div class="chat-composer" id="chatComposer" ondragover="jyChatDragOver(event)" ondragleave="jyChatDragLeave(event)" ondrop="jyChatDrop(event)"><textarea id="chatInput" placeholder="输入回复内容…（Ctrl+Enter 发送）"${inputGuard()} oninput="jyChatDraftChange(this.value)" onkeydown="if(event.ctrlKey&&event.key==='Enter'){event.preventDefault();sendChat()}" onpaste="handleChatPaste(event)"></textarea><div id="chatAttachment" class="chat-attachment" ${state.chatDrafts.length ? '' : 'hidden'}>${chatDraftHtml()}</div><div class="chat-attachment-controls"><input id="chatImageInput" type="file" accept="image/png,image/jpeg,image/webp" multiple onchange="selectChatImages(this)" hidden${inputGuard()}><button type="button" id="chatImageButton" onclick="document.getElementById('chatImageInput').click()">发送图片</button><span class="chat-attachment-count">${state.chatDrafts.length}/${CHAT_MAX_IMAGES}</span>${action('发送消息', 'sendChat()', true)}</div></div>` // eslint-disable-line no-undef
     return head('消息中心', '') // eslint-disable-line no-undef
       + `<div class="chat-shell"><section class="conversation-pane"><div class="conversation-head"><b>会话列表</b><span class="small">${conversations.length + 1} 个会话</span></div>${chatConversationListHtml()}</section><section class="chat-pane"><div class="chat-title"><div><b>${esc(current.name)}</b><p class="small">${service ? '平台客服专属会话' : '商品咨询会话'}</p></div>${service ? '<span class="small">服务时间：09:00–21:00</span>' : ''}</div>${service ? '' : productBar}<div class="chat-history" id="chatHistory"><div class="chat-date">${service ? '平台客服专属沟通记录' : '用户会话记录'}</div>${messageHtml}</div>${composer}</section></div>` // eslint-disable-line no-undef
   }
@@ -3605,6 +3789,10 @@ function installDoc05() {
       if (conv) conv.messages.push(message)
       else supportMessages.push(message) // eslint-disable-line no-undef
       state.chatDrafts = []
+      // 只有【发送】成功后才清空输入框与待发图片；渲染阶段草稿由 captureChatUi 保护，
+      // 这里必须先清空（含影子副本），否则会被「草稿恢复」原样写回去。
+      clearChatDraft()
+      scrollChatToBottomNext()
       if (busy) toast('图片仍在上传，本条消息先发送了文字', 'info') // eslint-disable-line no-undef
       render() // eslint-disable-line no-undef
       const history = document.getElementById('chatHistory')
@@ -3636,6 +3824,14 @@ function installDoc05() {
     return false
   }
 
+  // 切 tab 重新拉数时只显示一条「细进度条」，旧列表留在原地（不闪空）。
+  function syncRouteLoadingBar() {
+    const on = pageIsLoading() ? '1' : '0'
+    if (document.documentElement.dataset.pageLoading !== on) {
+      document.documentElement.dataset.pageLoading = on
+    }
+  }
+
   function polishEmptyStates() {
     // 经营看板保留 0 值展示，不做空态替换。
     if (current === 0 || pageIsLoading()) return // eslint-disable-line no-undef
@@ -3658,12 +3854,11 @@ function installDoc05() {
   }
 
   // ---------- 左侧导航切页重新拉数（2026-12-01 用户实测：切 tab 后还是旧数据） ----------
-  // 规则（按需求 6 的口径实现）：
-  //   · 每次切换左侧导航都重新拉该页数据（订单/钱包/售后/消息/看板/店铺商品/商品池/保证金/活动/通知）；
+  // 规则（本轮用户拍板：取消"30s 内切回复用缓存"）：
+  //   · **每次切到不同 tab 都重新拉该页数据**（订单/钱包/售后/消息/看板/店铺商品/商品池/保证金/活动/通知）；
   //   · 同一页面内重复点当前 tab 不刷（下面 target === prev 直接返回）；
-  //   · 30s 内切回可复用缓存（NAV_CACHE_MS），避免来回点导致狂刷；
-  //   · 切换时不清空 items，只置 loading，页面不会闪空（loader 内部旧数据留在原地）。
-  const NAV_CACHE_MS = 30_000
+  //   · 刷新时不清空 items，只置 loading + 顶部细进度条，旧列表留在原地（不闪空）。
+  //   —— 「30s 缓存」会把管理端刚改过的订单时间/物流进度吞掉，已彻底移除。
 
   async function refreshRouteData(route) {
     if (route === 3) {
@@ -3775,20 +3970,23 @@ function installDoc05() {
     navGoInner(route)
     // 同一页面重复点当前 tab 不刷。
     if (!Number.isFinite(target) || target === Number(prev)) return
-    const last = num(state.pageLoadedAt[target])
-    if (last && Date.now() - last < NAV_CACHE_MS) return
+    // 进入消息中心：首帧贴底（打开会话要停在最新消息）。
+    if (target === 9) scrollChatToBottomNext()
     state.pageLoadedAt[target] = Date.now()
     Promise.resolve(refreshRouteData(target)).catch((error) => {
       console.warn('[folio] 切页刷新失败:', error && error.message)
     })
   }
-  // 首屏数据已由 bootEngine 的 fetchAll 拉过，记一次时间戳，避免首次切回来又刷。
+  // 首屏数据已由 bootEngine 的 fetchAll 拉过，记一次时间戳。
   state.pageLoadedAt[current] = Date.now() // eslint-disable-line no-undef
 
   // ---------- render 收尾：详情预取 / 品牌同步 / 空态统一 ----------
   const doc05InnerRender = render // eslint-disable-line no-undef
   render = function () { // eslint-disable-line no-undef
+    // 消息中心：先记快照，再渲染，最后恢复滚动位置与草稿（见 captureChatUi）。
+    const chatSnap = captureChatUi()
     doc05InnerRender()
+    restoreChatUi(chatSnap)
     if (current === 4) { // eslint-disable-line no-undef
       const o = orders[selected] // eslint-disable-line no-undef
       if (o && !state.orderDetails[o[0]] && !state.orderDetailLoading[o[0]] && !state.orderDetailError[o[0]]) {
@@ -3798,6 +3996,7 @@ function installDoc05() {
     syncBrandShopName()
     if (!desktop) syncMobileHeaderIdentity()
     polishEmptyStates()
+    syncRouteLoadingBar()
   }
 }
 
@@ -3812,6 +4011,195 @@ export async function logoutRequest() {
   } catch (error) {
     console.warn('[folio] 登出请求失败（忽略）:', error && error.message)
   }
+}
+
+// ---------------------------------------------------------------------------
+// 全局 loading 遮罩（切语言专用，2026-12-01）
+//
+// 用户实测：右上角从中文切英文时，页面文案先变英文、商品名过一会儿才变，
+// 露出「半中文半英文」的中间态。这里把切语言做成一个原子动作：
+//   ① 先盖一层不透明遮罩（此时页面还完全是旧语言）；
+//   ② 在遮罩后面切 i18n + 重新拉取所有含服务端文案的数据；
+//   ③ 拿到数据后一次性渲染，再撤掉遮罩；
+//   ④ 任一步失败 → 语言回滚到切换前 + 重拉原语言数据 + 提示。
+// ---------------------------------------------------------------------------
+function ensureGlobalLoading() {
+  let el = document.getElementById('jyGlobalLoading')
+  if (!el) {
+    el = document.createElement('div')
+    el.id = 'jyGlobalLoading'
+    el.className = 'jy-global-loading'
+    el.setAttribute('role', 'status')
+    el.setAttribute('aria-live', 'polite')
+    el.setAttribute('aria-hidden', 'true')
+    el.dataset.active = '0'
+    el.innerHTML = '<span class="jy-global-loading-box"><span class="jy-global-loading-spinner" aria-hidden="true"></span><span class="jy-global-loading-text"></span></span>'
+    document.body.appendChild(el)
+  }
+  return el
+}
+
+export function setGlobalLoading(active, text) {
+  const el = ensureGlobalLoading()
+  const label = el.querySelector('.jy-global-loading-text')
+  if (label && text != null) label.textContent = text
+  el.dataset.active = active ? '1' : '0'
+  el.setAttribute('aria-hidden', active ? 'false' : 'true')
+  document.documentElement.dataset.globalLoading = active ? '1' : '0'
+}
+
+// 让遮罩先上屏（两个 rAF 保证这一帧已经绘制），再开始切换。
+function nextPaint() {
+  return new Promise((resolve) => {
+    if (typeof requestAnimationFrame !== 'function') { setTimeout(resolve, 0); return }
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+  })
+}
+
+// 重拉「所有含服务端文案」的数据（商品名/售后/消息/钱包…），再整页重绘一次。
+async function reloadDataForLocale() {
+  await fetchAll()
+  // 详情/会话缓存里的文案也是服务端按 locale 返回的，必须失效重拉。
+  state.orderDetails = {}
+  state.orderDetailFetchedAt = {}
+  state.orderDetailError = {}
+  state.convLoaded = {}
+  state.threadLoadedFor = ''
+  state.reviewDetailLoaded = {}
+  populateGlobals()
+  rebuildProducts()
+  warmCatalogSpecCounts(state.catalogPage.items)
+  render() // eslint-disable-line no-undef
+}
+
+// 切语言（由 merchant-desktop.js / merchant-mobile.js 的语言菜单调用）。
+// 返回 true = 已切换成功；false = 失败并已回滚。
+export async function switchLanguage(option) {
+  const i18n = window.__MERCHANT_I18N__
+  if (!i18n || typeof i18n.setLang !== 'function') return false
+  const next = option === 'English' ? 'en' : 'zh'
+  const currentLang = typeof i18n.getLang === 'function' ? i18n.getLang() : 'zh'
+  if (currentLang === next) {
+    // 已经是目标语言：只需同步标签，不重拉数据。
+    i18n.setLang(option)
+    return true
+  }
+  const prevOption = currentLang === 'en' ? 'English' : '简体中文'
+  setGlobalLoading(true, next === 'en' ? 'Switching language…' : '正在切换语言…')
+  await nextPaint()
+  try {
+    // 遮罩已经盖住整页：这里改文案不会被用户看到中间态。
+    i18n.setLang(option)
+    await reloadDataForLocale()
+    if (typeof i18n.localize === 'function') i18n.localize(document.body)
+    setGlobalLoading(false)
+    return true
+  } catch (error) {
+    console.warn('[folio] 语言切换失败，回滚:', error && error.message)
+    try { i18n.setLang(prevOption) } catch { /* ignore */ }
+    try { await reloadDataForLocale() } catch { /* 回滚重拉失败时至少语言已还原 */ }
+    setGlobalLoading(false)
+    toast(next === 'en' ? 'Language switch failed, please try again.' : '语言切换失败，请稍后重试', 'danger') // eslint-disable-line no-undef
+    return false
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 侧栏徽标轮询（2026-12-01 用户实测：不点订单管理/不刷新，右侧数量一直不变）
+// 规则：
+//   · 页面可见时每 45s 拉一次计数（订单待发货数 + 未读会话数）；
+//   · document.hidden 时暂停，恢复可见立即拉一次；
+//   · 只改徽标文本（数字变化时轻微高亮），绝不整页重渲染 —— 不打断用户输入。
+// ---------------------------------------------------------------------------
+const NAV_POLL_MS = 45_000
+let navPollTimer = null
+let navPollBusy = false
+
+function navButtonOf(route) {
+  const nav = document.getElementById('nav')
+  if (!nav) return null
+  return nav.querySelector(`button[onclick="go(${route})"]`)
+}
+
+function paintNavBadge(route, value) {
+  const button = navButtonOf(route)
+  if (!button) return
+  const count = num(value)
+  const existing = button.querySelector('.navbadge')
+  if (count <= 0) {
+    if (existing) existing.remove()
+    return
+  }
+  const badge = existing || (() => {
+    const node = document.createElement('span')
+    node.className = 'navbadge'
+    button.appendChild(node)
+    return node
+  })()
+  const text = String(count)
+  if (badge.textContent === text) return
+  badge.textContent = text
+  // 轻微高亮：只动这一个节点的 class，不做整页重渲染。
+  badge.classList.remove('is-bump')
+  void badge.offsetWidth
+  badge.classList.add('is-bump')
+}
+
+function unreadTotalOf(conversationsPayload, threadsPayload) {
+  const items = (conversationsPayload && conversationsPayload.items) || []
+  const support = conversationsPayload && conversationsPayload.support_unread != null
+    ? num(conversationsPayload.support_unread)
+    : items.filter((c) => c.kind === 'PLATFORM_SUPPORT')
+      .reduce((sum, c) => sum + num(c.unread == null ? c.merchant_unread : c.unread), 0)
+  const buyers = items.filter((c) => c.kind !== 'PLATFORM_SUPPORT')
+    .reduce((sum, c) => sum + num(c.unread), 0)
+  const threads = ((threadsPayload && threadsPayload.items) || [])
+    .reduce((sum, t) => sum + num(t.merchant_unread == null ? t.unread : t.merchant_unread), 0)
+  return support + buyers + threads
+}
+
+export async function pollNavCounts() {
+  if (navPollBusy || document.hidden) return
+  navPollBusy = true
+  try {
+    // 注意：变量名不能叫 orders —— 那会遮蔽全局的订单数组（orders[selected]）。
+    const [ordersPayload, conversationsPayload, threadsPayload] = await Promise.all([
+      // 1 条足够：只需要 counts 聚合，不替换正在展示的列表。
+      safe(apiRequest('/merchant/orders?page=1&page_size=1'), null),
+      safe(apiRequest(`/merchant/conversations?${pageQuery(30)}`), null),
+      safe(apiRequest('/merchant/chats'), null),
+    ])
+    if (ordersPayload && ordersPayload.counts) {
+      state.ordersPage.counts = ordersPayload.counts
+      window.FolioData.counts.pending = num(ordersPayload.counts.PENDING)
+    }
+    paintNavBadge(3, (state.ordersPage.counts || {}).PENDING)
+    // 详情页：静默重拉当前单，物流节点由管理端推进 —— 商家端停留不刷新也不能看旧节点。
+    if (current === 4) { // eslint-disable-line no-undef
+      const o = orders[selected] // eslint-disable-line no-undef
+      if (o && o[0]) await loadOrderDetail(o[0], { force: true })
+    }
+    // 消息中心当前页自己维护未读（打开会话会清零），轮询时让位给页面。
+    if (conversationsPayload && current !== 9) { // eslint-disable-line no-undef
+      state.supportUnreadApi = conversationsPayload.support_unread == null
+        ? null
+        : num(conversationsPayload.support_unread)
+      paintNavBadge(9, unreadTotalOf(conversationsPayload, threadsPayload))
+    }
+  } catch (error) {
+    console.warn('[folio] 侧栏计数轮询失败（忽略）:', error && error.message)
+  } finally {
+    navPollBusy = false
+  }
+}
+
+export function startNavCountPolling() {
+  if (navPollTimer) return
+  navPollTimer = window.setInterval(() => { pollNavCounts() }, NAV_POLL_MS)
+  document.addEventListener('visibilitychange', () => {
+    // 恢复可见立即拉一次（隐藏期间 setInterval 也会被浏览器降频/暂停）。
+    if (!document.hidden) pollNavCounts()
+  })
 }
 
 export async function loadShops() {
@@ -3876,18 +4264,11 @@ export async function bootEngine(entryRoute) {
     },
     searchCatalog: (filters) => refreshCatalog(filters),
     searchListings: (filters) => refreshListings(filters),
-    // 商家端手动切语言后重拉数据：商品名/售后商品等由后端按 locale 返回，
-    // 只重绘 DOM 不够。列表会回到第 1 页（与整页刷新同口径）。
-    reloadData: async () => {
-      await fetchAll()
-      state.convLoaded = {}
-      state.threadLoadedFor = ''
-      state.reviewDetailLoaded = {}
-      populateGlobals()
-      rebuildProducts()
-      warmCatalogSpecCounts(state.catalogPage.items)
-      render() // eslint-disable-line no-undef
-    },
+    // 商家端手动切语言：**原子切换**（遮罩 → 重拉服务端文案 → 一次性替换 → 撤遮罩，
+    // 失败回滚）。壳脚本只需 await 结果，不要再自己调 setLang + reloadData。
+    switchLanguage: (option) => switchLanguage(option),
+    // 兼容旧入口：只重拉数据（不切语言）。
+    reloadData: async () => { await reloadDataForLocale() },
     switchShop: (id) => switchShop(id),
     // 登出：清 staff 会话后回商城（商家端没有登录页；再进商家端请从
     // 购物端【切换商家端】进入）。桌面/手机统一行为。
@@ -3910,6 +4291,8 @@ export async function bootEngine(entryRoute) {
   await fetchAll()
   populateGlobals()
   overrideActions()
+  // 侧栏徽标轮询（45s / 恢复可见立即一次）：只更新徽标文本，不整页重渲染。
+  startNavCountPolling()
   // 首屏商品池数据来自 fetchAll（不经过 loadCatalogPage），这里补一次卡片
   // 「N 个规格」徽标的兜底拉取；后端已下发规格数字段时是 no-op。
   warmCatalogSpecCounts(state.catalogPage.items)
