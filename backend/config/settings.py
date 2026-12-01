@@ -269,6 +269,23 @@ CRAWL_RAW_RETENTION_DAYS = int(os.getenv("CRAWL_RAW_RETENTION_DAYS", "30"))
 CRAWL_RAW_ROOT = Path(os.getenv("CRAWL_RAW_ROOT") or str(REPOSITORY_ROOT / "var" / "raw"))
 
 BUYER_SESSION_COOKIE_NAME = os.getenv("BUYER_SESSION_COOKIE_NAME", "joybuy_buyer_session")
+# ---------------------------------------------------------------------------
+# 会话过期策略（2026-12-01）：三端统一改成「滑动空闲过期」。
+#
+# 语义：任何一次带有效会话的请求都把会话续到「now + SESSION_IDLE_TTL_SECONDS」；
+# 连续 SESSION_IDLE_TTL_SECONDS 内没有任何请求才失效（需重新登录）。不做绝对上限，
+# 用户要求「一直在用就一直保持登录」。过期判定的唯一依据是 DB 里的 expires_at，
+# 由 accounts_buyers/accounts_staff 的 resolve_*_session 负责滑动续期。
+#
+# SESSION_COOKIE_LIFETIME_SECONDS 只是浏览器侧兜底：cookie 活得足够久（默认 400 天，
+# 也是浏览器对 Max-Age 的上限值），真正的 3 天闲置判定发生在后端 DB。
+# ---------------------------------------------------------------------------
+SESSION_IDLE_TTL_SECONDS = int(os.getenv("SESSION_IDLE_TTL_SECONDS", str(3 * 24 * 3600)))
+SESSION_COOKIE_LIFETIME_SECONDS = int(
+    os.getenv("SESSION_COOKIE_LIFETIME_SECONDS", str(400 * 24 * 3600))
+)
+# 已废弃（2026-12-01）：被 SESSION_IDLE_TTL_SECONDS 取代，仅保留定义兼容外部 env
+# 配置与历史文档引用，代码里不再作为会话过期依据。买家原为 14 天绝对过期。
 BUYER_SESSION_MAX_AGE_SECONDS = int(os.getenv("BUYER_SESSION_MAX_AGE_SECONDS", "1209600"))
 BUYER_SESSION_HMAC_KEY = os.getenv("BUYER_SESSION_HMAC_KEY", SECRET_KEY)
 VERIFICATION_CODE_HMAC_KEY = os.getenv("VERIFICATION_CODE_HMAC_KEY", SECRET_KEY)
@@ -300,6 +317,8 @@ STAFF_ADMIN_SESSION_COOKIE_NAME = os.getenv(
 # 所以作用域是整个 /api/v1/。历史值曾是 "/api/v1/admin/"，见 LEGACY 常量。
 STAFF_SESSION_COOKIE_PATH = os.getenv("STAFF_SESSION_COOKIE_PATH", "/api/v1/")
 STAFF_SESSION_COOKIE_LEGACY_PATHS = ("/api/v1/admin/",)
+# 已废弃（2026-12-01）：被 SESSION_IDLE_TTL_SECONDS 取代，仅保留定义兼容外部 env
+# 配置与历史文档引用，代码里不再作为会话过期依据。员工原为 8 小时绝对过期。
 STAFF_SESSION_MAX_AGE_SECONDS = int(os.getenv("STAFF_SESSION_MAX_AGE_SECONDS", "28800"))
 STAFF_SESSION_HMAC_KEY = os.getenv("STAFF_SESSION_HMAC_KEY", SECRET_KEY)
 STAFF_TOTP_ENCRYPTION_KEY = os.getenv("STAFF_TOTP_ENCRYPTION_KEY", SECRET_KEY)

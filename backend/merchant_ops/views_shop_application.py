@@ -444,7 +444,9 @@ class BuyerMerchantConsoleSessionView(BuyerCsrfAPIView):
                     "display_name": merchant.display_name,
                     "onboarding_status": merchant.onboarding_status,
                 },
-                "expires_in": int(settings.STAFF_SESSION_MAX_AGE_SECONDS),
+                # 会话已改为滑动空闲过期（2026-12-01）：这里给的是「多久无操作
+                # 才失效」的空闲窗口，不再是固定绝对存活时长。
+                "expires_in": int(settings.SESSION_IDLE_TTL_SECONDS),
             }
         )
         # 商家端在独立子域（merchant.joyfumi.com）：正式域名下把 cookie 域放宽到

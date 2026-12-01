@@ -19,6 +19,9 @@ from accounts_buyers.domain import (
 )
 from accounts_buyers.models import BuyerAccount, BuyerSession, VerificationCode
 
+# 滑动续期节流窗口：5 分钟内的重复请求不重复写库（沿用历史 last_seen_at 的节流值）。
+SESSION_RENEW_THROTTLE = timedelta(minutes=5)
+
 
 def _hmac_digest(secret: str, namespace: str, value: str) -> str:
     message = f"{namespace}:{value}".encode()
@@ -174,7 +177,8 @@ def create_buyer_session(
     session = BuyerSession.objects.create(
         account=account,
         token_digest=session_token_digest(token),
-        expires_at=now + timedelta(seconds=settings.BUYER_SESSION_MAX_AGE_SECONDS),
+        # 滑动空闲过期：先给一个完整的空闲窗口，之后每次活动都会被续期。
+        expires_at=now + timedelta(seconds=settings.SESSION_IDLE_TTL_SECONDS),
         last_seen_at=now,
         ip_address=ip_address,
         user_agent=user_agent[:512],
@@ -249,9 +253,27 @@ def resolve_buyer_session(token: str) -> BuyerSession | None:
         )
         .first()
     )
-    if session and session.last_seen_at < now - timedelta(minutes=5):
-        BuyerSession.objects.filter(pk=session.pk).update(last_seen_at=now)
+    if session is None:
+        return None
+    # 滑动空闲过期（2026-12-01）：活动即把会话续到 now + SESSION_IDLE_TTL_SECONDS，
+    # 连续「空闲窗口」内没有任何请求才失效。
+    # 两个条件任一命中就整条续满（不是增量叠加）：
+    #   1) 距上次活动已超过节流窗口（沿用历史上 last_seen_at 的 5 分钟节流）；
+    #   2) 剩余有效期明显短于一个完整空闲窗口 —— 兼容库里既有的 8h / 14d 绝对过期
+    #      老会话，第一次被访问就升级成 3 天滑窗口。
+    # 只对已经通过 `expires_at__gt=now` 过滤的会话续期，所以已过期会话不会被复活。
+    idle_ttl = timedelta(seconds=settings.SESSION_IDLE_TTL_SECONDS)
+    if (
+        session.last_seen_at < now - SESSION_RENEW_THROTTLE
+        or session.expires_at < now + idle_ttl - SESSION_RENEW_THROTTLE
+    ):
+        new_expires_at = now + idle_ttl
+        # 一条 SQL 同时更新两列：避免「读-改-写」在并发下互相覆盖。
+        BuyerSession.objects.filter(pk=session.pk).update(
+            last_seen_at=now, expires_at=new_expires_at
+        )
         session.last_seen_at = now
+        session.expires_at = new_expires_at
     return session
 
 
@@ -272,7 +294,9 @@ def set_buyer_session_cookie(response, token: str) -> None:
     response.set_cookie(
         key=settings.BUYER_SESSION_COOKIE_NAME,
         value=token,
-        max_age=settings.BUYER_SESSION_MAX_AGE_SECONDS,
+        # 浏览器侧只负责「别把 cookie 弄丢」；真正的 3 天闲置过期由 DB 的
+        # expires_at 判定（见 resolve_buyer_session 的滑动续期）。
+        max_age=settings.SESSION_COOKIE_LIFETIME_SECONDS,
         httponly=True,
         secure=settings.SESSION_COOKIE_SECURE,
         samesite="Lax",

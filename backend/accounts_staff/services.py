@@ -16,6 +16,9 @@ from django.utils import timezone
 from accounts_staff.domain import TotpInvalid, TotpNotEnrolled, TotpReplay
 from accounts_staff.models import StaffAccount, StaffSession, StaffTotpDevice
 
+# 滑动续期节流窗口：5 分钟内的重复请求不重复写库（沿用历史 last_seen_at 的节流值）。
+SESSION_RENEW_THROTTLE = timedelta(minutes=5)
+
 
 def _hmac_digest(secret: str, namespace: str, value: str) -> str:
     message = f"{namespace}:{value}".encode()
@@ -123,7 +126,8 @@ def create_staff_session(
     session = StaffSession.objects.create(
         staff=staff,
         token_digest=session_token_digest(token),
-        expires_at=now + timedelta(seconds=settings.STAFF_SESSION_MAX_AGE_SECONDS),
+        # 滑动空闲过期：先给一个完整的空闲窗口，之后每次活动都会被续期。
+        expires_at=now + timedelta(seconds=settings.SESSION_IDLE_TTL_SECONDS),
         last_seen_at=now,
         totp_verified_at=now if totp_verified else None,
         ip_address=ip_address,
@@ -144,9 +148,24 @@ def resolve_staff_session(token: str) -> StaffSession | None:
         )
         .first()
     )
-    if session and session.last_seen_at < now - timedelta(minutes=5):
-        StaffSession.objects.filter(pk=session.pk).update(last_seen_at=now)
+    if session is None:
+        return None
+    # 滑动空闲过期（2026-12-01）：与管理端 / 购物端同一口径（3 天闲置过期）。
+    # 条件见 accounts_buyers.services.resolve_buyer_session 的注释：
+    # 距上次活动超过节流窗口，或剩余有效期明显短于一个完整空闲窗口（兼容老会话）。
+    # 只续期已经通过 `expires_at__gt=now` 过滤的会话，已过期会话不会被复活。
+    idle_ttl = timedelta(seconds=settings.SESSION_IDLE_TTL_SECONDS)
+    if (
+        session.last_seen_at < now - SESSION_RENEW_THROTTLE
+        or session.expires_at < now + idle_ttl - SESSION_RENEW_THROTTLE
+    ):
+        new_expires_at = now + idle_ttl
+        # 一条 SQL 同时更新两列：避免「读-改-写」在并发下互相覆盖。
+        StaffSession.objects.filter(pk=session.pk).update(
+            last_seen_at=now, expires_at=new_expires_at
+        )
         session.last_seen_at = now
+        session.expires_at = new_expires_at
     return session
 
 
@@ -160,7 +179,9 @@ def set_staff_session_cookie(response, token: str, domain: str | None = None) ->
     response.set_cookie(
         key=settings.STAFF_SESSION_COOKIE_NAME,
         value=token,
-        max_age=settings.STAFF_SESSION_MAX_AGE_SECONDS,
+        # 浏览器侧只负责「别把 cookie 弄丢」；真正的 3 天闲置过期由 DB 判定
+        # （见 resolve_staff_session 的滑动续期）。
+        max_age=settings.SESSION_COOKIE_LIFETIME_SECONDS,
         httponly=True,
         secure=settings.SESSION_COOKIE_SECURE,
         samesite="Lax",
@@ -179,7 +200,7 @@ def set_admin_session_cookie(response, token: str) -> None:
     response.set_cookie(
         key=settings.STAFF_ADMIN_SESSION_COOKIE_NAME,
         value=token,
-        max_age=settings.STAFF_SESSION_MAX_AGE_SECONDS,
+        max_age=settings.SESSION_COOKIE_LIFETIME_SECONDS,
         httponly=True,
         secure=settings.SESSION_COOKIE_SECURE,
         samesite="Lax",

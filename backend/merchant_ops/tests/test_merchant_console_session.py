@@ -11,12 +11,15 @@
 
 import json
 
+from django.conf import settings
 from django.test import TestCase, override_settings
+from django.utils import timezone
 
 from accounts_buyers.models import BuyerAccount
 from accounts_buyers.services import create_buyer_session
 from accounts_staff.models import PlatformRole, StaffAccount, StaffRoleAssignment, StaffSession
 from accounts_staff.services import create_staff_session
+from media.models import MediaAsset
 from merchants.models import Merchant, MerchantApplication, MerchantMembership, MerchantRole
 
 BUYER_PASSWORD = "Buyer#2026pass"
@@ -30,6 +33,36 @@ class MerchantConsoleSessionTests(TestCase):
         )
         cls.admin.set_password("Admin#2026pass")
         cls.admin.save()
+        # 入驻申请要求 logo / 证件照是站内真实 MediaAsset（见 views_shop_application.
+        # _validated_media_url），这里造两条最小资产供提交用。
+        now = timezone.now()
+        cls.logo_asset = MediaAsset.objects.create(
+            sha256="c" * 64,
+            kind=MediaAsset.Kind.MERCHANT,
+            relative_path="shop/console-logo.png",
+            first_seen_at=now,
+            last_seen_at=now,
+        )
+        cls.id_asset = MediaAsset.objects.create(
+            sha256="d" * 64,
+            kind=MediaAsset.Kind.MERCHANT,
+            relative_path="shop/console-id.png",
+            first_seen_at=now,
+            last_seen_at=now,
+        )
+
+    def _application_payload(self, shop_name):
+        """当前入驻表单的必填项（2026-12-01 版本），不是旧版只填店名。"""
+
+        return {
+            "user_name": "控制台测试用户",
+            "shop_name": shop_name,
+            "phone": "13800138000",
+            "residential_address": "上海市浦东新区测试路 1 号",
+            "id_document_type": "ID_CARD",
+            "logo_image_url": f"{settings.MEDIA_URL.rstrip('/')}/{self.logo_asset.relative_path}",
+            "id_document_image_url": f"{settings.MEDIA_URL.rstrip('/')}/{self.id_asset.relative_path}",
+        }
 
     def setUp(self):
         self.client.cookies.clear()
@@ -65,7 +98,9 @@ class MerchantConsoleSessionTests(TestCase):
 
     def _submit(self, buyer, shop_name="控制台测试店"):
         self._login_buyer(buyer)
-        return self._post_json("/api/v1/account/merchant-application", {"shop_name": shop_name})
+        return self._post_json(
+            "/api/v1/account/merchant-application", self._application_payload(shop_name)
+        )
 
     def _approve(self, buyer):
         self._login_admin()
@@ -150,7 +185,11 @@ class MerchantConsoleSessionTests(TestCase):
         self.assertEqual(payload["url"], "http://localhost:5174/")
         self.assertEqual(payload["staff"]["email"], buyer.email)
         self.assertEqual(payload["merchant"]["id"], str(merchant.public_id))
-        self.assertEqual(payload["expires_in"], 28800)
+        # 会话过期策略已改为「滑动空闲过期」（2026-12-01）：expires_in 表示
+        # 「多久无操作才失效」，即 SESSION_IDLE_TTL_SECONDS（3 天），不再是旧的
+        # 8 小时绝对存活时长（STAFF_SESSION_MAX_AGE_SECONDS 已废弃）。
+        self.assertEqual(payload["expires_in"], settings.SESSION_IDLE_TTL_SECONDS)
+        self.assertEqual(payload["expires_in"], 3 * 24 * 3600)
 
         cookie = response.cookies.get("joybuy_staff_session")
         self.assertIsNotNone(cookie)
