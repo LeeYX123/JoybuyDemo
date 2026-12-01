@@ -20,7 +20,8 @@
 
 * **只读**：本文件不写 ``read_at`` / ``buyer_unread`` / ``last_seen``，也不触发 Crisp
   同步，调多少次都不改变任何行；
-* **不做 N+1**：商家侧用 ``Sum`` 一次聚合，客服侧按唯一键 ``buyer`` / ``guest_id`` 取一行；
+* **不做 N+1**：商家侧用 ``Sum`` 一次聚合，客服侧按 ``buyer`` / ``guest_id`` 的
+  并集取 ≤2 行再聚合（fix6 2026-12-01 口径修正：游客建的线程在买家登录后仍计入）；
 * **游客**：只按 ``guest_id`` 找自己的客服线程（``buyer`` 为空），商家会话需要登录
   才能发起，游客恒为 0；拿不到身份的匿名请求返回全 0 而不是 401——入口轮询失败时
   前端只会静默保留上次数字，返回 0 更省事（也不会在页面上弹错）。
@@ -29,7 +30,7 @@
 会让"打开会话后红标立刻归 0"延迟可见，并让测试互相串味。
 """
 
-from django.db.models import Sum
+from django.db.models import Q, Sum
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -47,10 +48,6 @@ def _guest_id(request) -> str:
     return str(raw or "").strip()[:GUEST_ID_MAX]
 
 
-def _support_unread(thread) -> int:
-    return int(getattr(thread, "buyer_unread", 0) or 0)
-
-
 class BuyerChatUnreadView(APIView):
     """两个聊天入口的未读数聚合（只读、免 CSRF、游客可用）。"""
 
@@ -61,22 +58,38 @@ class BuyerChatUnreadView(APIView):
 
     def get(self, request):
         buyer = getattr(request, "buyer_account", None)
+        guest_id = _guest_id(request)
 
         support_unread = 0
         support_thread_id = None
         merchant_unread = 0
         merchant_thread_id = None
 
+        # fix6（2026-12-01 问题 3）未读口径修正：客服线程按「登录买家 **或**
+        # 请求携带的 X-Guest-Id」取并集。此前只按 buyer 找，导致「游客身份建的
+        # 会话（buyer=null、guest_id 有值）在用户登录后轮询恒为 0」——前端
+        # SupportChatLauncher 一直带 X-Guest-Id，接口却忽略它，口径矛盾。
+        # 两者同时命中（登录买家还带着旧 guest 头）时把两条线程的 buyer_unread
+        # 相加（≤2 行），thread_id 取最近活跃的那条；仍严格只读。
+        support_q = Q()
         if buyer is not None:
-            thread = (
-                SupportChatThread.objects.filter(buyer=buyer)
-                .only("public_id", "buyer_unread")
+            support_q |= Q(buyer=buyer)
+        if guest_id:
+            support_q |= Q(guest_id=guest_id)
+        if support_q:
+            threads = SupportChatThread.objects.filter(support_q).only(
+                "public_id", "buyer_unread", "last_message_at"
+            )
+            total = threads.aggregate(total=Sum("buyer_unread"))["total"]
+            support_unread = int(total or 0)
+            latest = (
+                threads.order_by("-last_message_at", "-pk")
+                .values_list("public_id", flat=True)
                 .first()
             )
-            if thread is not None:
-                support_unread = _support_unread(thread)
-                support_thread_id = str(thread.public_id)
+            support_thread_id = str(latest) if latest else None
 
+        if buyer is not None:
             threads = MerchantChatThread.objects.filter(buyer=buyer)
             total = threads.aggregate(total=Sum("buyer_unread"))["total"]
             merchant_unread = int(total or 0)
@@ -86,17 +99,6 @@ class BuyerChatUnreadView(APIView):
                 .first()
             )
             merchant_thread_id = str(latest_id) if latest_id else None
-        else:
-            guest_id = _guest_id(request)
-            if guest_id:
-                thread = (
-                    SupportChatThread.objects.filter(buyer__isnull=True, guest_id=guest_id)
-                    .only("public_id", "buyer_unread")
-                    .first()
-                )
-                if thread is not None:
-                    support_unread = _support_unread(thread)
-                    support_thread_id = str(thread.public_id)
 
         return Response(
             {

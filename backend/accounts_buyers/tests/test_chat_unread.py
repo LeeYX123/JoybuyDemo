@@ -189,15 +189,53 @@ class GuestChatUnreadTests(ChatUnreadTestBase):
         self.assertEqual(body["support_unread"], 0)
         self.assertIsNone(body["support_thread_id"])
 
-    def test_logged_in_buyer_ignores_guest_header(self):
+    def test_logged_in_buyer_with_guest_header_counts_both_threads(self):
+        """fix6（2026-12-01 问题 3）口径修正：登录买家带 X-Guest-Id 时两边都查。
+
+        前端轮询永远带 X-Guest-Id（guestId 持久化），旧口径「登录就忽略 guest 头」
+        导致游客期建的会话（buyer=null）在登录后未读恒 0——红标丢失。新口径取
+        ``buyer=当前买家 OR guest_id=请求头`` 的并集，两侧 buyer_unread 相加。
+        """
         self._login()
-        guest_thread = self._support_thread(guest_id="guest-should-be-ignored")
-        SupportChatThread.objects.filter(pk=guest_thread.pk).update(buyer_unread=7)
+        buyer_thread = self._support_thread(buyer=self.buyer)
+        SupportChatThread.objects.filter(pk=buyer_thread.pk).update(buyer_unread=2)
+        guest_thread = self._support_thread(guest_id="guest-from-before-login")
+        SupportChatThread.objects.filter(pk=guest_thread.pk).update(buyer_unread=5)
 
-        body = self.get_unread(HTTP_X_GUEST_ID="guest-should-be-ignored").json()
+        body = self.get_unread(HTTP_X_GUEST_ID="guest-from-before-login").json()
 
-        self.assertEqual(body["support_unread"], 0)
-        self.assertIsNone(body["support_thread_id"])
+        self.assertEqual(body["support_unread"], 7)
+        # thread_id 取最近活跃的一条（两条都有 last_message_at 时按最近排）。
+        self.assertIn(
+            body["support_thread_id"],
+            {str(buyer_thread.public_id), str(guest_thread.public_id)},
+        )
+
+    def test_logged_in_buyer_without_guest_header_still_sees_buyer_thread(self):
+        self._login()
+        buyer_thread = self._support_thread(buyer=self.buyer)
+        SupportChatThread.objects.filter(pk=buyer_thread.pk).update(buyer_unread=2)
+        guest_thread = self._support_thread(guest_id="guest-not-in-request")
+        SupportChatThread.objects.filter(pk=guest_thread.pk).update(buyer_unread=5)
+
+        body = self.get_unread().json()
+
+        self.assertEqual(body["support_unread"], 2)
+        self.assertEqual(body["support_thread_id"], str(buyer_thread.public_id))
+
+    def test_guest_thread_still_visible_after_same_guest_logs_in(self):
+        """验收场景：游客建线程 → 未读 1；同一游客登录后（带同一 guest 头）轮询
+        → 仍能看到 1（游客会话不并入账号，但未读不能因此消失）。"""
+        guest_thread = self._support_thread(guest_id="guest-continue-1")
+        SupportChatThread.objects.filter(pk=guest_thread.pk).update(buyer_unread=1)
+
+        guest_body = self.get_unread(HTTP_X_GUEST_ID="guest-continue-1").json()
+        self.assertEqual(guest_body["support_unread"], 1)
+
+        self._login()
+        logged_in_body = self.get_unread(HTTP_X_GUEST_ID="guest-continue-1").json()
+        self.assertEqual(logged_in_body["support_unread"], 1)
+        self.assertEqual(logged_in_body["support_thread_id"], str(guest_thread.public_id))
 
 
 class ChatUnreadCsrfTests(ChatUnreadTestBase):

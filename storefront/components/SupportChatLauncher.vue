@@ -90,6 +90,24 @@ const listEl = ref(null)
 const closeButton = ref(null)
 const inputEl = ref(null)
 
+// fix6（2026-12-01 问题 1）：会话应停在最新一条（贴底）。
+// 「贴底」是用户意图状态：距底 60px 内视为贴底（图片异步加载会撑高内容，容差
+// 放宽避免误判）；用户上翻即脱离贴底，之后轮询到新消息不再强行拉回底部。
+const listPinned = ref(true)
+const PIN_BOTTOM_TOLERANCE_PX = 60
+
+function onListScroll() {
+  const el = listEl.value
+  if (!el) return
+  listPinned.value = el.scrollHeight - el.scrollTop - el.clientHeight <= PIN_BOTTOM_TOLERANCE_PX
+}
+
+// C2-06：消息气泡里的图片没有固定占位高，异步加载完成后会撑高消息区——
+// 若原本贴底则再贴底一次（用户已上翻时不强拉）。
+function onMessageImageLoad() {
+  scrollToBottom()
+}
+
 let pollTimer = null
 let pollInFlight = false
 
@@ -303,13 +321,19 @@ async function init() {
     markSupportRead()
     syncCursor()
     startPolling()
-    await scrollToBottom()
-    await nextTick()
-    inputEl.value?.focus?.()
+    listPinned.value = true
   } catch {
     loadError.value = true
   } finally {
+    // 问题 1 根因：会话列表在 v-else 里，loading 翻 false 之前 listEl 不存在，
+    // 在这里贴底是空操作（打开会话一直停在顶部）。滚动/聚焦必须等 loading
+    // 翻 false、列表真正渲染之后。
     loading.value = false
+    if (threadId.value && !loadError.value && !authRequired.value) {
+      await scrollToBottom({ force: true })
+      await nextTick()
+      inputEl.value?.focus?.()
+    }
   }
 }
 
@@ -380,7 +404,8 @@ async function sendText(rawBody, imageUrls = []) {
     failed: false,
   }
   messages.value.push(optimistic)
-  await scrollToBottom()
+  // 问题 1：用户主动发送 → 永远滚到底部（不看贴底状态）。
+  await scrollToBottom({ force: true })
   try {
     await deliver(optimistic)
   } finally {
@@ -449,9 +474,13 @@ function stopPolling() {
   }
 }
 
-async function scrollToBottom() {
+async function scrollToBottom({ force = false } = {}) {
   await nextTick()
-  if (listEl.value) listEl.value.scrollTop = listEl.value.scrollHeight
+  const el = listEl.value
+  if (!el) return
+  // 问题 1：默认只在「原本贴底」时贴底；打开面板/主动发送用 force 强制到底。
+  if (!force && !listPinned.value) return
+  el.scrollTop = el.scrollHeight
 }
 
 function formatTime(value) {
@@ -545,6 +574,7 @@ watch(open, async (isOpen) => {
   threadId.value = ''
   messages.value = []
   cursor.value = ''
+  listPinned.value = true
   loading.value = false
   loadError.value = false
   authRequired.value = false
@@ -688,6 +718,7 @@ onBeforeUnmount(() => {
               role="log"
               aria-live="polite"
               :aria-label="t('support.messagesAria')"
+              @scroll.passive="onListScroll"
             >
               <div class="support-chat__welcome" data-testid="support-chat-welcome">
                 <span class="support-chat__welcome-avatar" aria-hidden="true">
@@ -742,7 +773,13 @@ onBeforeUnmount(() => {
                       :aria-label="t('media.imageLabel')"
                       @click="openImages(message.imageUrls, imageIndex)"
                     >
-                      <img class="support-chat__image" :src="url" :alt="t('media.imageLabel')" loading="lazy" />
+                      <img
+                        class="support-chat__image"
+                        :src="url"
+                        :alt="t('media.imageLabel')"
+                        loading="lazy"
+                        @load="onMessageImageLoad"
+                      />
                     </button>
                   </div>
                   <p v-if="message.body" class="support-chat__text">{{ message.body }}</p>

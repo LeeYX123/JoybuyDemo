@@ -342,6 +342,38 @@ const displayTitle = computed(() => variantTitleText(variantArchive.value, data.
 // 全局默认商家。直达 /p/<id>（无 from=merchant）一律不显示。
 const chatOpen = ref(false)
 const chatBlocked = ref(false)
+
+// fix6（2026-12-01 问题 2 加固）：任何原因的整页刷新（vite full-reload、dev 代理
+// 闪断后手动刷新等）都不应把打开着的聊天框「闪掉」。chatOpen 持久化到
+// sessionStorage（tab 级）：挂载时恢复、离开页面时清除——只对「刷新发生在同一
+// PDP」生效，不会跨页面/跨标签残留。加载图片只影响消息气泡区域，面板本身
+// 不因消息/图片加载而卸载或关闭。
+const CHAT_OPEN_STORAGE_KEY = 'joybuy-pdp-chat-open'
+
+watch(chatOpen, (value) => {
+  try {
+    if (value) sessionStorage.setItem(CHAT_OPEN_STORAGE_KEY, '1')
+    else sessionStorage.removeItem(CHAT_OPEN_STORAGE_KEY)
+  } catch {
+    // 隐私模式/禁用存储：退化为内存态（刷新后聊天框关闭，可接受）。
+  }
+})
+
+onMounted(() => {
+  try {
+    if (sessionStorage.getItem(CHAT_OPEN_STORAGE_KEY) === '1') chatOpen.value = true
+  } catch {
+    // ignore
+  }
+})
+
+onBeforeUnmount(() => {
+  try {
+    sessionStorage.removeItem(CHAT_OPEN_STORAGE_KEY)
+  } catch {
+    // ignore
+  }
+})
 const contactMerchant = computed(
   () => requestedOffer.value?.merchant || merchantContext.value || null,
 )

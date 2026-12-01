@@ -109,6 +109,24 @@ const listEl = ref(null)
 const closeButton = ref(null)
 const inputEl = ref(null)
 
+// fix6（2026-12-01 问题 1）：会话应停在最新一条（贴底）。
+// 「贴底」是用户意图状态：距底 60px 内视为贴底（图片异步加载会撑高内容，容差
+// 放宽避免误判）；用户上翻即脱离贴底，之后轮询到新消息不再强行拉回底部。
+const listPinned = ref(true)
+const PIN_BOTTOM_TOLERANCE_PX = 60
+
+function onListScroll() {
+  const el = listEl.value
+  if (!el) return
+  listPinned.value = el.scrollHeight - el.scrollTop - el.clientHeight <= PIN_BOTTOM_TOLERANCE_PX
+}
+
+// C2-06：消息气泡里的图片没有固定占位高，异步加载完成后会撑高消息区——
+// 若原本贴底则再贴底一次（用户已上翻时不强拉）。
+function onMessageImageLoad() {
+  scrollToBottom()
+}
+
 let pollTimer = null
 let pollInFlight = false
 let previousActiveElement = null
@@ -315,7 +333,9 @@ async function init() {
     clearedAt.value = readClearedAt(clearStorageKey())
     clearNotice.value = ''
     startPolling()
-    await scrollToBottom()
+    // 问题 1：打开会话直接停在最新一条（贴底），图片 onload 后还会再贴一次。
+    listPinned.value = true
+    await scrollToBottom({ force: true })
     await nextTick()
     if (!blocked.value && !authRequired.value) inputEl.value?.focus?.()
   } catch {
@@ -396,7 +416,8 @@ async function send() {
   messages.value.push(optimistic)
   draft.value = ''
   upload.clear()
-  await scrollToBottom()
+  // 问题 1：用户主动发送 → 永远滚到底部（不看贴底状态）。
+  await scrollToBottom({ force: true })
   try {
     await deliver(optimistic)
   } finally {
@@ -449,9 +470,13 @@ function stopPolling() {
   }
 }
 
-async function scrollToBottom() {
+async function scrollToBottom({ force = false } = {}) {
   await nextTick()
-  if (listEl.value) listEl.value.scrollTop = listEl.value.scrollHeight
+  const el = listEl.value
+  if (!el) return
+  // 问题 1：默认只在「原本贴底」时贴底；打开会话/主动发送用 force 强制到底。
+  if (!force && !listPinned.value) return
+  el.scrollTop = el.scrollHeight
 }
 
 function formatTime(value) {
@@ -556,6 +581,7 @@ watch(
     restoreFocus()
     threadId.value = ''
     messages.value = []
+    listPinned.value = true
     loading.value = false
     loadError.value = false
     blocked.value = false
@@ -712,6 +738,7 @@ onBeforeUnmount(() => {
           role="log"
           aria-live="polite"
           :aria-label="t('chat.messagesAria')"
+          @scroll.passive="onListScroll"
         >
           <p v-if="loading" class="merchant-chat__status" role="status">
             {{ t('chat.loading') }}
@@ -766,7 +793,13 @@ onBeforeUnmount(() => {
                     :aria-label="t('media.imageLabel')"
                     @click="openImages(message.imageUrls, imageIndex)"
                   >
-                    <img class="merchant-chat__image" :src="url" :alt="t('media.imageLabel')" loading="lazy" />
+                    <img
+                      class="merchant-chat__image"
+                      :src="url"
+                      :alt="t('media.imageLabel')"
+                      loading="lazy"
+                      @load="onMessageImageLoad"
+                    />
                   </button>
                 </div>
                 <p v-if="message.body" class="merchant-chat__text">{{ message.body }}</p>
