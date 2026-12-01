@@ -11128,3 +11128,12 @@ print('TOKEN='+t)"
 3. **品类治理**：`护理辅具与日常辅助`(mobility-daily-living-aids)、`摩托骑行装备`(motorcycle-riding-gear) 标记 HIDDEN + 商品平台下架。命令 `hide_category_products`（dry-run 默认/--apply/--restore 幂等+审计）；**生产部署必须跑 `--apply`**（dev 已执行：11 SPU/22 SKU/27 offer/11 文档）。类目树/楼层/搜索/推荐接口层过滤，管理端商品池仍可见。
 4. **品类页混入其它品类商品（反复出现）**：根因=爬虫按菜单节点挂类目（真站列表页混入楼层/推荐位商品）+ 重导「已有类目不覆盖」→ 错误永久粘住。新命令 `align_local_category_to_product_category --apply`：7157 个 SPU 重指（备份 var/local_category_align_20261201/，review_needed.csv 1190 行待人工补映射）；建档/补类目改为优先源站 product_category 口径；games 469 条 0 跨类目，回归测试锁死。
 5. 验证：storefront 全量 67 文件/468 测试 OK；catalog 新增 12 例 OK；SSR 实测 games 页 0 混入、0 商家标签；隐藏品类树不可见、页面空态。8000 已重启。
+
+## 定价规格级化 + 三端体验修复（2026-12-01 17:5x，✅ 已提交 e01f13a/3dcaf37/428e301，未部署）
+
+1. **定价管线规格级化（P0）**：商家上架/改价每 SKU `current_price=list_price=规格基价`（自营 ACTIVE → 最低 ACTIVE → spu.retail_price），成本=基价×(1−折扣) 逐规格；`reprice_listed_offers` 逐 SKU。修复「商家上架后所有规格同价」。命令 `reprice_offers_per_spec`（dry-run 默认/--apply/--spu/幂等/自动备份）；**dev 已 apply（19,890 条 offer）**，生产部署需执行；备份 backend/var/reprice_per_spec_20261201/。订单成本快照不重算（拍板）。商家商品列表/详情 payload 新增 `sku_price/sku_cost`（代表规格），旧字段保留；商家端与购物端 PDP 均已分规格显示（iPad SPU merchant-3 实测 1499/1699/1899/2099/2299/2599）。
+2. **Crisp operator 消息补未读**：bm 商家消息 / merchant 平台消息发送成功后 `PATCH /unread`（from=user）；铃声只对访客来信触发是 Crisp 产品行为，API 上限=未读角标。开关 `CRISP_MARK_UNREAD_ON_OPERATOR_MESSAGE` 默认开。
+3. **商家端**：英文态「等 N 件」等 10 类拼接中文词条化（PATTERNS+PHRASES）；明细/弹窗商品名 35 字截断；消息中心进入骨架防闪动；发送锁定（上传中/投递中禁用，单图 30s/POST 15s 超时提示，草稿保留可重试）；**切 tab 重置页码/筛选再重拉**（钱包第 2 页问题即此）；价格接线 sku_price/sku_cost。
+4. **购物端**：两处客服面板贴底（含图片 onload 后再贴底、上翻不拉回）；PDP 聊天框打开状态 sessionStorage 持久化（dev 热重载整页刷新不再关面板）；**未读口径改「买家 ∪ X-Guest-Id」并集**（游客建的客服线程登录后也能看到红标），仍严格只读。
+5. 验证：pricing 15 例 + crisp 62 例 + unread 11 例 OK；merchant_ops 全量无新增失败且修复 6 个既有失败（fixture merchant_category）；storefront 全量 68 文件/475 测试 OK；真机 Playwright：客服红标 2→打开贴底→归 0、面板刷新恢复、多图 17 张渲染。
+6. 风险：reprice 改了 622 条报价 >50%（多为旧管线错价，如 4899 充电宝对齐 24.19）；个别不满意可用备份 JSON 回滚单行。
