@@ -2,6 +2,30 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+## 0dv. Crisp 镜像诊断代跑（2026-12-01，用户转发另一 agent 的指令）
+
+- 产线 `git pull`：`abedea8 → b9eccaa`（ff-only，仅新增只读诊断命令 `crisp_mirror_status` + 测试，无运行时行为变化，**未重启服务**）。
+- 已跑 `manage.py crisp_mirror_status --merchant JYMGQMWOWYVK3`，完整输出存 `var/crisp_diag_20261201/crisp_diag_JYMGQMWOWYVK3.txt`（服务器 `/tmp/` 同名）。
+- **结论**：Crisp 已配置（api_token, tier=website）；会话 `merchant:JYMGQMWOWYVK3` → `session_1d4d767f-8094-4556-90c9-789276137b40`，state=PROCESSING；**投递记录 10/10 全部 `sent`，0 failed/skipped**；商家最近 6 条中 #58/#60/#63 为纯图片消息（只投 type=file、无 text 兜底）；#59 PLATFORM 入站消息 source=crisp `no_log`（入站不走镜像，属正常）。→ **镜像链路正常**，问题指向 Crisp Inbox 展示/筛选或纯图片消息列表预览不可见（正是指令方预判的情形 1 + 纯图片嫌疑）。
+- 后续修复（纯图片 text 兜底）由提出指令的 agent 承接，本会话只代跑诊断与交接。
+
+## 0dt. 产线部署 `6bd642d`（Crisp 开场语改官方客服英文问候）+ 首次按新纪律跑 `npm run smoke`（2026-12-01）
+
+> - **产线 HEAD = `81df406`**（`6bd642d` Crisp 文案 + `81df406` HANDOFF；pull 前服务器 `abedea8`，**远端引用过期**导致看似分叉——`git fetch` 后为 `7 0`（无本地独有提交），`pull --ff-only` 正常快进）。**零迁移**（`migrate --plan` = 无计划操作，无 catalog 0023/0024/0025）；**后端有改动 → `restart joybuy-api`**，active、2 分钟内无 traceback；**前端无改动未重建**；nginx 零改动；health / www / merchant / m / admin 全 200。
+> - **文案常量确认（服务器侧，未构造真实 Crisp 会话）**：
+>   * `grep -n "SESSION_OPENING_MESSAGE" backend/merchant_ops/crisp_mirror.py` → 定义在第 126 行，用于建会话消息（第 563 行 `"content": SESSION_OPENING_MESSAGE`）；
+>   * `python -c "from merchant_ops import crisp_mirror; print(...)"` → **`'Hello, this is Joybuy official customer service. How can we help you today?'`**。
+>   * **限制**：真实 Crisp Inbox 的显示**未在产线构造新会话验证**（避免污染客服 Inbox）；下次真实会话自然产生即可复核。
+> - **`npm run smoke`（AGENTS.md 新增硬性门禁，首次执行）**：
+>   * 环境：`SMOKE_WWW_URL=https://www.joyfumi.com`、`SMOKE_MERCHANT_URL=https://merchant.joyfumi.com`、`SMOKE_ADMIN_URL=https://www.joyfumi.com/admin18vm6u4b83sf/`；**14 个匿名用例 + 2 个凭据用例**。
+>   * **第 1 次运行：20 passed / 1 failed（exit 1）** —— 失败用例 `M04 authenticated merchant endpoints return expected JSON`，`SMOKE_STAFF_EMAIL=chiq@joybuy.test` 时在 `POST https://www.joyfumi.com/api/v1/auth/buyer/login` 返回 **401**（证据目录 `var/smoke-results/merchant.smoke-merchant-sm-7e38b-expected-JSON-requires-env--chromium/`）。**根因是用例语义**：M04 要求「商家 owner 的**买家**身份」（用例注释：owner staff 与买家同密码，走真实 console 入口），而 `chiq@joybuy.test` 是管理员直建的 staff，**没有对应 BuyerAccount** → 401。**不是本次部署的回归**（其余 20 条全绿、全站 200）。
+>   * **第 2 次运行（改用有 APPROVED 店铺申请的买家 `123456789@joybuy.com` / `123456789`）：21 passed / 0 failed，exit 0**（A05 管理端登录 → 商品池页；M04 买家登录 → console-session → `/merchant/{overview,listings,orders,wallet}` 结构断言全过）。
+>   * 凭据使用：`SMOKE_ADMIN_EMAIL=admin@joybuy.test` / `Admin@123456`（A05）；`SMOKE_STAFF_EMAIL=123456789@joybuy.com` / `123456789`（M04）。**`SMOKE_STAFF_*` 必须是「买家 + 已 APPROVED 店铺」账号**（chiq 这类纯 staff 不适用）。
+>   * 报告：`var/smoke-report/`（HTML）、失败截图仅第 1 次 run 产生于 `var/smoke-results/`。
+> - **回滚**：`git revert 6bd642d` + `systemctl restart joybuy-api`（仅常量，无迁移、无数据变更）。
+> - **遗留**：①真实 Crisp Inbox 文案未实测（未造会话）；②`docs/smoke-tests.md` 建议补充「M04 需买家+APPROVED 账号」的凭据说明（当前只写 `SMOKE_STAFF_EMAIL`，易踩 chiq 这类 staff 账号）。
+
+
 ## 0e3. Crisp 会话开场语改为官方客服英文问候（2026-12-01，✅ 已提交 `6bd642d`，**未部署**）
 
 > **需求（用户原话）**：「这个文案改成：您好，这里是Joybuy官方客服，请问有什么事情可以帮助到您。翻译成英文替换掉」。
