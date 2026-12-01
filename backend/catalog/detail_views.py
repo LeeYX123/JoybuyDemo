@@ -3,13 +3,17 @@ import uuid
 
 from django.db import OperationalError, ProgrammingError
 from django.http import JsonResponse
-from offers.market_services import offer_market_chain, resolve_market_context
-from offers.models import Offer
-from reviews.models import Review
 
 from catalog.localization_services import localized_specification, resolve_product_content
 from catalog.models import Sku, Spu, SpuDetailTranslation
+
+# PDP 面包屑的本地类目名称走与类目树/搜索同一套本地化取法（translations →
+# name_<lang> → name 回退），不另造一套。
+from catalog.search_views import serialize_category
 from merchants.services import SELF_OPERATED_MERCHANT_ID
+from offers.market_services import offer_market_chain, resolve_market_context
+from offers.models import Offer
+from reviews.models import Review
 
 logger = logging.getLogger(__name__)
 
@@ -437,14 +441,13 @@ def _variant_archive_payload(spu, sku_public_id, locale):
     if sku_public_id is None:
         return None
 
-    from media.models import MediaAsset
-    from media.views import asset_urls
-
     from catalog.models import SpuVariantArchive
     from catalog.variant_archive_services import (
         pick_title,
         rating_snapshot_payload,
     )
+    from media.models import MediaAsset
+    from media.views import asset_urls
 
     archive = (
         SpuVariantArchive.objects.filter(
@@ -509,6 +512,8 @@ def _active_spu_detail_queryset(public_id):
         .select_related(
             "brand",
             "local_category",
+            # 2026-12-02：PDP 面包屑优先走 Spu.local_category 父链（最多两级）。
+            "local_category__parent",
             "product_category",
             "product_category__parent",
             "product_category__local_category",
@@ -517,6 +522,9 @@ def _active_spu_detail_queryset(public_id):
         )
         .prefetch_related(
             "translations",
+            # serialize_category 读 translations 取本地化名称，预取避免逐级查询。
+            "local_category__translations",
+            "local_category__parent__translations",
             "market_contents__locale",
             "market_contents__market",
             "videos__video",
@@ -683,6 +691,7 @@ def product_detail(request, public_id):
 
     gallery = []
     from django.contrib.contenttypes.models import ContentType
+
     from media.models import MediaUsage
 
     spu_usages = MediaUsage.objects.filter(
@@ -693,22 +702,42 @@ def product_detail(request, public_id):
 
         gallery.append(asset_urls(usage.asset))
 
-    # 面包屑每级增量返回 ``local_slug``（2026-11-23 批次 A）：来源是
-    # ``ProductCategory.local_category`` 的回填映射。前端优先用它拼落地页，
-    # 解决「配件」按名称全局匹配误落到 fashion-accessories 的问题；没有映射
-    # 时返回 null，前端按「父级 + 名称」回退。
+    # 面包屑每级返回 ``local_slug``（2026-11-23 批次 A）：前端优先用它拼落地页
+    # （L1 → /minihome/<channel_code>、L2 → /c/<slug>），解决「配件」按名称全局
+    # 匹配误落到 fashion-accessories 的问题。
+    #
+    # 2026-12-02 修复：**优先用商品自身的 ``Spu.local_category`` 父链**。管理端
+    # 商品池改类目只写 ``Spu.local_category``（共享的源类目节点/映射不可能按单
+    # 商品改），旧实现读 ``Spu.product_category``（源站爬取类目 + ProductCategory
+    # → LocalCategory 映射），导致管理端改完类目 PDP 面包屑仍停在源站类目。
+    # 本地类目树最多两级，按「父 → 自身」倒序输出，``depth`` 0=根、1=子。
+    # 只有 ``local_category`` 为空（517 个历史 ACTIVE 商品）时才回退源类目映射，
+    # 避免这些商品面包屑退化成空。
     category_breadcrumb = []
-    node = spu.product_category
-    while node is not None and len(category_breadcrumb) < 2:
-        category_breadcrumb.append(
-            {
-                "id": node.source_id,
-                "name": node.name,
-                "depth": node.depth,
-                "local_slug": node.local_category.slug if node.local_category_id else None,
-            }
-        )
-        node = node.parent
+    if spu.local_category_id:
+        node = spu.local_category
+        while node is not None and len(category_breadcrumb) < 2:
+            category_breadcrumb.append(
+                {
+                    "id": str(node.public_id),
+                    "name": serialize_category(node, locale)["name"],
+                    "depth": node.depth,
+                    "local_slug": node.slug,
+                }
+            )
+            node = node.parent
+    else:
+        node = spu.product_category
+        while node is not None and len(category_breadcrumb) < 2:
+            category_breadcrumb.append(
+                {
+                    "id": node.source_id,
+                    "name": node.name,
+                    "depth": node.depth,
+                    "local_slug": node.local_category.slug if node.local_category_id else None,
+                }
+            )
+            node = node.parent
     category_breadcrumb.reverse()
 
     detail = getattr(spu, "detail", None)

@@ -1,15 +1,6 @@
 from django.test import TestCase, TransactionTestCase
 from django.urls import reverse
 from django.utils import timezone
-from merchants.models import Merchant
-from merchants.services import (
-    IMPORT_FALLBACK_NAME,
-    IMPORT_FALLBACK_SLUG,
-    get_import_fallback_merchant,
-)
-from offers.models import Currency, Locale, Market, Offer
-from offers.services import import_offer_from_source
-from reviews.services import upsert_source_review
 
 from catalog.models import (
     ProductCategory,
@@ -20,6 +11,15 @@ from catalog.models import (
 )
 from catalog.product_services import get_or_create_sku_from_source, get_or_create_spu_from_source
 from catalog.search_services import rebuild_search_document
+from merchants.models import Merchant
+from merchants.services import (
+    IMPORT_FALLBACK_NAME,
+    IMPORT_FALLBACK_SLUG,
+    get_import_fallback_merchant,
+)
+from offers.models import Currency, Locale, Market, Offer
+from offers.services import import_offer_from_source
+from reviews.services import upsert_source_review
 
 
 class ProductDetailApiTests(TestCase):
@@ -165,6 +165,7 @@ class ProductDetailApiTests(TestCase):
         self.assertEqual(summary["distribution"], {"5": 1})
 
     def test_detail_returns_two_level_product_category_breadcrumb(self):
+        """无 Spu.local_category 时回退源类目链（2026-12-02 新口径的兜底路径）。"""
         catalog, _ = SourceCatalog.objects.get_or_create(
             source_system="joybuy",
             defaults={"display_name": "Joybuy"},
@@ -204,7 +205,7 @@ class ProductDetailApiTests(TestCase):
 
         配件类商品：源站「电子产品 > 配件」映射到 electronics /
         electronics-accessories，前端据此生成链接，不再按名称全局误配到
-        fashion-accessories。
+        fashion-accessories。仅在 ``Spu.local_category`` 为空时走这条回退。
         """
 
         electronics = self._local_category("electronics", depth=0, path="/electronics/")
@@ -239,7 +240,7 @@ class ProductDetailApiTests(TestCase):
         )
 
     def test_breadcrumb_local_slug_is_null_when_child_unmapped(self):
-        """只映射了一级时，二级仍返回 null，前端回退到父级 + 名称匹配。"""
+        """只映射了一级时，二级仍返回 null，前端回退到父级 + 名称匹配（兜底路径）。"""
 
         home = self._local_category("home-living", depth=0, path="/home-living/")
         root, leaf = self._product_category_pair(local_root=home, local_leaf=None)
@@ -251,11 +252,114 @@ class ProductDetailApiTests(TestCase):
         self.assertEqual([item["local_slug"] for item in crumb], ["home-living", None])
         self.assertEqual([item["id"] for item in crumb], [root.source_id, leaf.source_id])
 
-    def _local_category(self, slug, *, depth, path, parent=None):
+    def test_breadcrumb_prefers_spu_local_category_over_product_category(self):
+        """2026-12-02：管理端只写 Spu.local_category，面包屑必须以它为准。
+
+        源类目链映射到别的本地类目（home-living）时，只要商品自身有
+        ``local_category``，面包屑就完全取本地类目的父链，源类目不再参与。
+        """
+
+        electronics = self._local_category(
+            "electronics", depth=0, path="/electronics/", name="Electronics"
+        )
+        accessories = self._local_category(
+            "electronics-accessories",
+            depth=1,
+            path="/electronics/electronics-accessories/",
+            parent=electronics,
+            name="Electronics Accessories",
+        )
+        # 源类目故意映射到另一个本地类目，验证冲突时以 local_category 为准。
+        home = self._local_category("home-living", depth=0, path="/home-living/")
+        self._product_category_pair(local_root=home, local_leaf=None)
+        Spu.objects.filter(pk=self.spu.pk).update(local_category=accessories)
+
+        data = self.client.get(
+            reverse("product-detail", kwargs={"public_id": self.spu.public_id})
+        ).json()
+
+        self.assertEqual(
+            data["category_breadcrumb"],
+            [
+                {
+                    "id": str(electronics.public_id),
+                    "name": "Electronics",
+                    "depth": 0,
+                    "local_slug": "electronics",
+                },
+                {
+                    "id": str(accessories.public_id),
+                    "name": "Electronics Accessories",
+                    "depth": 1,
+                    "local_slug": "electronics-accessories",
+                },
+            ],
+        )
+
+    def test_breadcrumb_falls_back_to_product_category_when_local_category_empty(self):
+        """``Spu.local_category`` 为空时保留旧的源类目 + 映射逻辑，不能退化成空。"""
+
+        electronics = self._local_category("electronics", depth=0, path="/electronics/")
+        self._local_category(
+            "electronics-accessories",
+            depth=1,
+            path="/electronics/electronics-accessories/",
+            parent=electronics,
+        )
+        root, leaf = self._product_category_pair(local_root=electronics, local_leaf=None)
+        Spu.objects.filter(pk=self.spu.pk).update(local_category=None)
+
+        crumb = self.client.get(
+            reverse("product-detail", kwargs={"public_id": self.spu.public_id})
+        ).json()["category_breadcrumb"]
+
+        self.assertEqual(
+            crumb,
+            [
+                {"id": root.source_id, "name": root.name, "depth": 0, "local_slug": "electronics"},
+                {"id": leaf.source_id, "name": leaf.name, "depth": 1, "local_slug": None},
+            ],
+        )
+
+    def test_breadcrumb_local_category_names_follow_requested_locale(self):
+        """本地类目面包屑名称随请求语言切换（zh/en），根与子级都取本地化列。"""
+
+        electronics = self._local_category(
+            "electronics",
+            depth=0,
+            path="/electronics/",
+            name="Electronics",
+            name_en="Electronics",
+            name_zh="电子产品",
+        )
+        accessories = self._local_category(
+            "electronics-accessories",
+            depth=1,
+            path="/electronics/electronics-accessories/",
+            parent=electronics,
+            name="Electronics Accessories",
+            name_en="Electronics Accessories",
+            name_zh="电子配件",
+        )
+        Spu.objects.filter(pk=self.spu.pk).update(local_category=accessories)
+        url = reverse("product-detail", kwargs={"public_id": self.spu.public_id})
+
+        zh_names = [
+            item["name"] for item in self.client.get(url, {"locale": "zh-CN"}).json()["category_breadcrumb"]
+        ]
+        en_names = [
+            item["name"] for item in self.client.get(url, {"locale": "en-GB"}).json()["category_breadcrumb"]
+        ]
+        self.assertEqual(zh_names, ["电子产品", "电子配件"])
+        self.assertEqual(en_names, ["Electronics", "Electronics Accessories"])
+
+    def _local_category(self, slug, *, depth, path, parent=None, name=None, name_en="", name_zh=""):
         from catalog.models import LocalCategory
 
         return LocalCategory.objects.create(
-            name=slug,
+            name=name or slug,
+            name_en=name_en,
+            name_zh=name_zh,
             slug=slug,
             depth=depth,
             path=path,
