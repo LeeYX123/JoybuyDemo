@@ -230,8 +230,11 @@ class CrispMirrorServiceTests(TestCase):
 
         self.assertEqual(opening_call.args[0], "/website/website-123/conversation/session-abc/message")
         self.assertEqual(opening_call.args[1]["from"], "user")
-        self.assertEqual(opening_call.args[1]["content"], "Conversation started")
-        # 开场消息时间早于正式消息，Inbox 预览才不会被 "Conversation started" 盖住。
+        # 断言常量而不是硬编码串：以后改开场语文案不用再改测试。
+        self.assertEqual(
+            opening_call.args[1]["content"], crisp_mirror.SESSION_OPENING_MESSAGE
+        )
+        # 开场消息时间早于正式消息，Inbox 预览才不会被开场语盖住。
         self.assertLess(
             opening_call.args[1]["timestamp"], message_call.args[1]["timestamp"]
         )

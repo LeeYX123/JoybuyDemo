@@ -139,7 +139,7 @@ class CrispMirrorImageTests(TestCase):
         self.thread_key = crisp_mirror.thread_key_for_conversation(self.conversation)
 
     def _message_payloads(self):
-        """真实消息体（排除新建会话时自动发的那条 ``Conversation started`` 开场语）。"""
+        """真实消息体（排除新建会话时自动发的那条开场语 ``SESSION_OPENING_MESSAGE``）。"""
 
         return [
             payload

@@ -122,7 +122,10 @@ _LOCAL_HOST_SUFFIXES = (".local", ".localhost", ".internal")
 _PRIVATE_HOST_RE = re.compile(r"^(10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.)")
 
 # 新会话的第一条 from=user 消息：Crisp 收到它才会把会话推进 Inbox。
-SESSION_OPENING_MESSAGE = "Conversation started"
+# 文案为官方客服英文问候（2026-12-01 按用户要求替换原来的 "Conversation started"）。
+SESSION_OPENING_MESSAGE = (
+    "Hello, this is Joybuy official customer service. How can we help you today?"
+)
 # 平台（系统客服）消息在气泡上显示的昵称；可在 settings/env 用 CRISP_PLATFORM_NICKNAME 覆盖。
 DEFAULT_PLATFORM_NICKNAME = "Joybuy 客服"
 # Crisp meta nickname 长度未实测，按调研建议本地截断，避免超长被拒。
@@ -517,7 +520,8 @@ def ensure_session(
     """取（或首次创建）线程对应的 Crisp 会话 id。
 
     首次创建顺序：``POST /conversation`` → 落库映射 → ``PATCH .../meta``（会话昵称/
-    邮箱/结构化数据/标签）→ 发一条 ``from=user`` 的「Conversation started」。先落库
+    邮箱/结构化数据/标签）→ 发一条 ``from=user`` 的官方客服问候
+    （``SESSION_OPENING_MESSAGE``）。先落库
     再发首消息，避免首消息失败后重试又建一个会话。``occurred_at`` 用于把开场消息时间
     排在正式消息之前（Inbox 列表取最新一条做预览）。
 
