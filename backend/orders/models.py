@@ -245,6 +245,8 @@ class AutoOrderTask(models.Model):
     payment_method = models.CharField(max_length=32, blank=True, default="BALANCE")
     # 迭代04 M01：收件人手填快照（不写 Address 表、不进买家地址簿）。
     # 任务执行时原样组装成 place_order 的 address_snapshot。
+    # A-03（2026-12-02 拍板）：不再限制字符集，只校验非空 + 长度上限；
+    # 上限沿用既有列宽（姓名 60 / 地址 255），不做加宽。
     recipient_name = models.CharField(max_length=60, blank=True, default="")
     recipient_address = models.CharField(max_length=255, blank=True, default="")
     trigger_at = models.DateTimeField(db_index=True)

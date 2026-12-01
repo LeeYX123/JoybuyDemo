@@ -81,9 +81,11 @@ class AdminOrderDetailExtraFieldsTests(Ops05TestBase):
             self.assertIn(key, address)
         self.assertEqual(address["full_name"], "张三")
         self.assertEqual(address["postcode"], "SW1A 1AA")
-        self.assertEqual(address["country_code"], "GB")
-        # 单行地址：跳过空段，非空段用 ", " 连接。
-        self.assertEqual(detail["recipient_address"], "1 Test Street, London, SW1A 1AA, GB")
+        # G-03（2026-12-02 拍板）：系统生成的两位国家码不再对外展示——键保留，
+        # 值置空串；用户自己写的国家名不受影响。
+        self.assertEqual(address["country_code"], "")
+        # 单行地址：跳过空段，非空段用 ", " 连接（无 ", GB" 尾巴）。
+        self.assertEqual(detail["recipient_address"], "1 Test Street, London, SW1A 1AA")
         self.assertEqual(detail["recipient_name"], "张三")
         # 老字段不动（前端不再展示，但不能删）。
         self.assertIn("recipient_region", detail)

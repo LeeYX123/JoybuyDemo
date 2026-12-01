@@ -11,6 +11,7 @@ from accounts_staff.permissions import StaffRbacPermission
 from audit.services import record_audit
 from catalog.models import Spu
 from merchant_ops.api_utils import OpsAPIView, iso, money_str, paginate, require
+from merchant_ops.reply_images import validated_reply_images
 from merchants.models import Merchant
 from notifications.models import MerchantNotification, MerchantNotificationReply
 from offers.models import Offer
@@ -270,44 +271,10 @@ class AdminNotificationsView(OpsAPIView):
         )
 
 
-def _validated_reply_images(raw) -> list[str]:
-    """回复图片：URL 数组（最多 9 张）。
-
-    只接受站内 ``/media/...`` 或 http(s) URL；明确拒绝 Base64（``data:``），
-    图片本体走上传接口，不进消息文本（X2-06 6.4-1）。
-    """
-
-    if raw in (None, ""):
-        return []
-    if not isinstance(raw, list):
-        raise StaffApiError(
-            business_code="IMAGES_INVALID", message="回复图片必须是 URL 数组。", status_code=400
-        )
-    if len(raw) > 9:
-        raise StaffApiError(
-            business_code="IMAGES_TOO_MANY", message="单条回复最多 9 张图片。", status_code=400
-        )
-    images = []
-    for entry in raw:
-        url = str(entry or "").strip()
-        if not url:
-            continue
-        if url.lower().startswith("data:"):
-            raise StaffApiError(
-                business_code="IMAGES_INVALID",
-                message="图片请走上传接口，不能直接提交 Base64。",
-                status_code=400,
-            )
-        if not (url.startswith("/") or url.lower().startswith(("http://", "https://"))):
-            raise StaffApiError(
-                business_code="IMAGES_INVALID", message="图片地址格式不正确。", status_code=400
-            )
-        if len(url) > 2000:
-            raise StaffApiError(
-                business_code="IMAGES_INVALID", message="图片地址过长。", status_code=400
-            )
-        images.append(url)
-    return images
+# S-24（迭代文档07，2026-12-02）：回复图片校验抽到
+# ``merchant_ops.reply_images.validated_reply_images``，商家端回复接口复用同一份；
+# 这里保留旧名字以免既有调用点/单测失效。
+_validated_reply_images = validated_reply_images
 
 
 class AdminNotificationDetailView(OpsAPIView):

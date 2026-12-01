@@ -167,6 +167,14 @@ class Offer(models.Model):
 
     @property
     def display_inventory(self) -> str:
+        """库存展示串（「N」/「999+」）。
+
+        G-02（2026-12-02 拍板，DC-05）：**三端一律不展示库存**，任何面向用户的
+        序列化都不要再读这个属性（购物车/直购快照的 ``inventory_display`` 已
+        统一置 ``None``）。属性本身保留，仅因为后台/脚本可能还在读；数据列
+        ``local_inventory`` 保留不删，但下单链路已不再读写它。
+        """
+
         return "999+" if self.local_inventory >= 999 else str(self.local_inventory)
 
 

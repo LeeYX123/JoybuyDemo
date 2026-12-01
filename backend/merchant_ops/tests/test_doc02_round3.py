@@ -515,6 +515,40 @@ class AutoOrderRecipientTests(AutoOrderBase):
         self.assertEqual(response.json()["error"]["code"], "RECIPIENT_ADDRESS_REQUIRED")
         self.assertFalse(AutoOrderTask.objects.exists())
 
+    def test_create_accepts_any_recipient_characters(self):
+        """A-03（2026-12-02 拍板）：姓名/地址不限字符集——纯符号/纯数字都能提交。"""
+
+        for name, address in (
+            ("---", "###"),
+            ("***", "***"),
+            ("12345", "67890"),
+            ("!!!@@@", "···"),
+        ):
+            response = self._create(recipient_name=name, recipient_address=address)
+            self.assertEqual(response.status_code, 201, (name, address, response.content))
+            task = AutoOrderTask.objects.order_by("-pk").first()
+            self.assertEqual(task.recipient_name, name)
+            self.assertEqual(task.recipient_address, address)
+            AutoOrderTask.objects.all().delete()
+
+    def test_create_recipient_length_uses_existing_limits(self):
+        """A-03：字符集放开，但长度沿用既有上限（姓名 60 / 地址 255）。"""
+
+        ok = self._create(recipient_name="名" * 60, recipient_address="址" * 255)
+        self.assertEqual(ok.status_code, 201, ok.content)
+
+        too_long = self._create(recipient_name="名" * 61)
+        self.assertEqual(too_long.status_code, 400)
+        self.assertEqual(too_long.json()["error"]["code"], "RECIPIENT_NAME_INVALID")
+        self.assertIn("60", too_long.json()["error"]["message"])
+
+        too_long_address = self._create(recipient_address="址" * 256)
+        self.assertEqual(too_long_address.status_code, 400)
+        self.assertEqual(
+            too_long_address.json()["error"]["code"], "RECIPIENT_ADDRESS_INVALID"
+        )
+        self.assertIn("255", too_long_address.json()["error"]["message"])
+
     def test_detail_payload_echoes_recipient_snapshot(self):
         self._create(recipient_name="李四", recipient_address="北京市朝阳区建国路 8 号")
         task = AutoOrderTask.objects.get()
@@ -593,7 +627,9 @@ class AutoOrderMultiItemTests(AutoOrderBase):
             sorted([(("颜色", "黑"),), (("颜色", "白"),)]),
         )
 
-    def test_inventory_shortage_blocks_entire_task(self):
+    def test_inventory_shortage_does_not_block_task(self):
+        """G-02（2026-12-02 拍板）：库存不拦截——库存 1 也能下 2 件，任务照常创建。"""
+
         offer_low = self._make_offer(
             signature="low-stock", spec={"颜色": "灰"}, title="缺货商品", inventory=1
         )
@@ -603,13 +639,11 @@ class AutoOrderMultiItemTests(AutoOrderBase):
                 {"offer_id": str(offer_low.public_id), "quantity": 2},
             ]
         )
-        self.assertEqual(response.status_code, 400, response.content)
-        error = response.json()["error"]
-        self.assertEqual(error["code"], "OFFER_INVALID")
-        self.assertIn("库存不足", error["message"])
-        self.assertIn("缺货商品", error["message"])
-        self.assertFalse(AutoOrderTask.objects.exists())
-        self.assertFalse(Order.objects.exists())
+        self.assertEqual(response.status_code, 201, response.content)
+        self.assertTrue(AutoOrderTask.objects.exists())
+        offer_low.refresh_from_db()
+        # 库存不再被扣减（下单/任务触发都不动它）。
+        self.assertEqual(offer_low.local_inventory, 1)
 
     def test_cross_merchant_items_rejected(self):
         other_shop = Merchant.objects.create(

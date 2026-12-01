@@ -12,7 +12,6 @@
 - 任一检查失败 → 任务置 FAILED 并记录原因（管理端可见"提醒"），不再自动重试。
 """
 
-import re
 from datetime import timedelta
 from decimal import Decimal
 
@@ -26,8 +25,10 @@ DEFAULT_PAYMENT_METHOD = "BALANCE"
 
 RECIPIENT_NAME_MAX = 60
 RECIPIENT_ADDRESS_MAX = 255
-# 收件人姓名/地址允许的字符：中英文、数字、空格与 -,./#()（迭代04 M01 规则 3）。
-RECIPIENT_VALUE_PATTERN = re.compile(r"^[A-Za-z0-9\u3400-\u4dbf\u4e00-\u9fff\s\-.,/#()]+$")
+# A-03（2026-12-02 拍板）：收件人姓名/地址**不再限制字符集**——原来是中英文、
+# 数字、空格与 -,./#() 的白名单，导致 `---`/`###`/纯符号被拒。现在只校验
+# 「去首尾空格后非空 + 长度上限」。长度沿用既有上限（姓名 60 / 地址 255，
+# 与 ``AutoOrderTask`` 列宽一致），不做加宽。
 
 DEFAULT_ADDRESS_COUNTRY = "GB"
 
@@ -86,7 +87,12 @@ def _offer_label(offer, index: int) -> str:
 
 
 def validate_recipient_snapshot(name, address) -> tuple[str, str]:
-    """收件人快照校验（迭代04 M01）：去首尾空格后必填，长度与字符白名单。"""
+    """收件人快照校验（迭代04 M01 / A-03 2026-12-02）：只做「非空 + 长度上限」。
+
+    A-03 拍板：**不限制字符集**（原白名单已删）——`---`、`###`、纯数字、纯符号
+    都能提交；只校验去首尾空格后非空，以及既有长度上限（姓名 60 / 地址 255，
+    与 ``AutoOrderTask`` 列宽一致）。
+    """
 
     name = str(name or "").strip()
     address = str(address or "").strip()
@@ -96,19 +102,11 @@ def validate_recipient_snapshot(name, address) -> tuple[str, str]:
         raise AutoOrderError(
             "RECIPIENT_NAME_INVALID", f"收件人姓名不能超过 {RECIPIENT_NAME_MAX} 个字符。"
         )
-    if not RECIPIENT_VALUE_PATTERN.match(name):
-        raise AutoOrderError(
-            "RECIPIENT_NAME_INVALID", "收件人姓名只能包含中英文、数字、空格与 -,./#()。"
-        )
     if not address:
         raise AutoOrderError("RECIPIENT_ADDRESS_REQUIRED", "请填写收件人地址。")
     if len(address) > RECIPIENT_ADDRESS_MAX:
         raise AutoOrderError(
             "RECIPIENT_ADDRESS_INVALID", f"收件人地址不能超过 {RECIPIENT_ADDRESS_MAX} 个字符。"
-        )
-    if not RECIPIENT_VALUE_PATTERN.match(address):
-        raise AutoOrderError(
-            "RECIPIENT_ADDRESS_INVALID", "收件人地址只能包含中英文、数字、空格与 -,./#()。"
         )
     return name, address
 
@@ -116,19 +114,19 @@ def validate_recipient_snapshot(name, address) -> tuple[str, str]:
 def validate_task_offer(offer, quantity=None) -> str:
     """规格（offer）有效性校验：创建与触发时都要做（doc02 拍板 4）。
 
-    ``quantity`` 传入时同时校验库存是否够本行数量（迭代04 M02 规则 5）。
+    G-02（2026-12-02 拍板，DC-05）：库存**不拦截**——不再因
+    ``local_inventory`` 为 0 或不足而判失败（原「所选规格已无库存」/
+    「库存不足（剩余 N，需要 M）」两条已移除）。``quantity`` 参数保留仅为
+    调用方兼容。恢复库存闸门前必须先补超卖防护（见
+    ``orders/order_services.py`` 模块注释）。
     """
 
     from offers.models import Offer
 
     if offer is None or offer.status != Offer.Status.ACTIVE:
         return "所选规格已失效（商品或规格已下架）"
-    if offer.local_inventory < 1:
-        return "所选规格已无库存"
     if offer.source_availability == Offer.SourceAvailability.UNAVAILABLE:
         return "所选规格已不可售"
-    if quantity is not None and offer.local_inventory < quantity:
-        return f"库存不足（剩余 {offer.local_inventory}，需要 {quantity}）"
     return ""
 
 

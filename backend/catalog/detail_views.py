@@ -35,11 +35,18 @@ def _offer_payload(offer: Offer, *, requested_market, price_source_market) -> di
         "currency": offer.currency.code,
         "display_currency_symbol": requested_market.display_currency_symbol,
         "price_source_market": price_source_market.code,
-        "inventory_display": offer.display_inventory,
+        # G-02（迭代文档07，2026-12-02 拍板 DC-05）：**库存不展示、不扣减、不拦截**。
+        # 键位保留（值为 null）以免砸前端契约，但不再下发「仅剩 N 件 / 999+」这类
+        # 库存串；`offer.display_inventory` 与 `local_inventory` 列都保留不删，等
+        # 恢复库存闸门（开放全量用户前必须补超卖防护）时直接切回来即可。
+        "inventory_display": None,
         "source_availability": offer.source_availability,
+        # 购买资格同样不看库存：白名单（`purchase_whitelisted`）是当前唯一准入
+        # 闸门，价格/规格有效性由 offer 状态与来源可售性决定。历史上这里还有
+        # `local_inventory > 0`，会让缺货商品在 PDP 变成「不可购买」——属于 G-02
+        # 禁止的「拦截」，已移除。
         "is_purchasable": (
             offer.status == Offer.Status.ACTIVE
-            and offer.local_inventory > 0
             and offer.source_availability != Offer.SourceAvailability.UNAVAILABLE
         ),
         "merchant": _offer_merchant_payload(offer),

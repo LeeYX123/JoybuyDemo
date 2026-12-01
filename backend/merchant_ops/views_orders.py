@@ -107,15 +107,19 @@ def _node_error(code: str, message: str, *, field: str, node_index=None, node_la
 
 
 def _fmt_time(value) -> str:
-    """报错文案里的时间：「2026-11-30 20:00」（平台时区，``settings.TIME_ZONE``）。
+    """报错文案里夹带的时刻：**ISO 8601 / UTC 原始值**（如 ``2026-11-30T20:00:00+00:00``）。
 
-    2026-12-01 用户口径：全平台统一平台时区，错误文案与页面展示同一时区，
-    不再按请求头 ``X-Client-Timezone`` 转换。
+    G-01（2026-12-02 拍板，见 ``docs/datetime-format.md``）：后端不得再输出
+    ``strftime("%Y-%m-%d %H:%M")`` 一类预格式化字符串，格式化统一交给前端按
+    界面语言处理；这里即使只是一句错误文案，也返回原始时刻，前端若要把文案
+    里的时刻本地化，直接按同一规则解析即可。
     """
 
     if value is None:
         return ""
-    return timezone.localtime(value).strftime("%Y-%m-%d %H:%M")
+    if timezone.is_naive(value):
+        value = timezone.make_aware(value)
+    return value.astimezone(UTC).isoformat()
 
 
 def _node_values(order: MerchantOrder) -> list:

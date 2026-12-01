@@ -59,11 +59,14 @@ def serialize_direct_purchase(offer: Offer, quantity: int, *, market=None, local
 
     与 ``serialize_cart`` 同形（items/subtotal/currency/needs_attention），
     但不读写购物车：快照行只有一个 offer，行级 ``is_valid`` / ``issue`` /
-    ``needs_attention`` 判定与购物车行完全同口径（offer 非 ACTIVE / 无库存 /
-    UNAVAILABLE → SKU_NOT_AVAILABLE；quantity 超 local_inventory →
-    INSUFFICIENT_STOCK 并钳到库存）。额外带 ``total``（小计 + 运费）供
+    ``needs_attention`` 判定与购物车行完全同口径（offer 非 ACTIVE /
+    UNAVAILABLE → SKU_NOT_AVAILABLE）。额外带 ``total``（小计 + 运费）供
     结账页展示；余额支付只记录 payment_method，不校验余额、不扣款
     （2026-11-28 拍板），直购与购物车两条路径同口径。
+
+    G-02（2026-12-02 拍板，DC-05）：库存**不展示、不拦截**——
+    ``inventory_display`` 固定 ``None``（字段名保留兼容前端），数量不再按
+    ``local_inventory`` 钳制/报 ``INSUFFICIENT_STOCK``。
 
     ``market``/``locale``：结账页请求上下文，行标题与购物车同源本地化
     （2026-11-28 修复中文站仍显示英文商品名）；不传的调用方（订单快照）
@@ -80,11 +83,11 @@ def serialize_direct_purchase(offer: Offer, quantity: int, *, market=None, local
         "quantity": quantity,
         "price": str(offer.current_price),
         "currency": offer.currency.code,
-        "inventory_display": offer.display_inventory,
+        # G-02：库存不展示（字段名保留、值置 None），与购物车行同口径。
+        "inventory_display": None,
         "merchant": merchant_entry(offer),
         "is_valid": (
             offer.status == Offer.Status.ACTIVE
-            and offer.local_inventory > 0
             and offer.source_availability != Offer.SourceAvailability.UNAVAILABLE
         ),
         "issue": None,
@@ -92,10 +95,6 @@ def serialize_direct_purchase(offer: Offer, quantity: int, *, market=None, local
     changed = False
     if not entry["is_valid"]:
         entry["issue"] = "SKU_NOT_AVAILABLE"
-        changed = True
-    elif entry["quantity"] > offer.local_inventory:
-        entry["issue"] = "INSUFFICIENT_STOCK"
-        entry["quantity"] = offer.local_inventory
         changed = True
 
     if entry["is_valid"]:

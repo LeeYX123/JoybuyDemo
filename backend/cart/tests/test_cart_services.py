@@ -92,7 +92,7 @@ class CartServiceTests(CartTestBase):
         )
         self.assertEqual(cart.status, Cart.Status.OPEN)
 
-    def test_unavailable_offers_and_stock_are_rejected(self):
+    def test_unavailable_offers_rejected_but_stock_does_not_block(self):
         Offer.objects.filter(pk=self.offer.pk).update(status=Offer.Status.DRAFT)
         with self.assertRaises(CartError) as raised:
             add_item(
@@ -100,12 +100,9 @@ class CartServiceTests(CartTestBase):
             )
         self.assertEqual(raised.exception.code, "SKU_NOT_AVAILABLE")
 
+        # G-02（2026-12-02 拍板）：库存不拦加购——local_inventory=1 也能加 2 件。
         Offer.objects.filter(pk=self.offer.pk).update(status=Offer.Status.ACTIVE, local_inventory=1)
-        with self.assertRaises(CartError) as raised:
-            add_item(
-                self.anonymous_context(), offer_public_id=str(self.offer.public_id), quantity=2
-            )
-        self.assertEqual(raised.exception.code, "INSUFFICIENT_STOCK")
+        add_item(self.anonymous_context(), offer_public_id=str(self.offer.public_id), quantity=2)
 
     def test_update_and_remove_items(self):
         context = self.anonymous_context(token="tok-update")

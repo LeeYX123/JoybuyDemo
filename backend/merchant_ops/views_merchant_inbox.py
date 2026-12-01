@@ -16,6 +16,7 @@ from merchant_ops.crisp_mirror import queue_support_message_mirror
 from merchant_ops.localization import request_locale, title_map_by_public_id
 from merchant_ops.merchant_context import MerchantAPIView
 from merchant_ops.models import SupportConversation, SupportMessage
+from merchant_ops.reply_images import validated_reply_images
 from merchant_ops.views_merchant_chat import _validated_image_urls
 from merchant_ops.views_support import _spu_title
 from notifications.models import MerchantNotification, MerchantNotificationReply
@@ -272,6 +273,8 @@ def _notification_payload(
                 "role": reply.role,
                 "author": reply.author_label,
                 "content": reply.content,
+                # S-24：商家/平台回复的图片（URL 数组），与平台侧回复同结构。
+                "images": list(reply.images or []),
                 "created_at": iso(reply.created_at),
             }
             for reply in record.replies.all()
@@ -353,8 +356,14 @@ class MerchantNotificationReplyView(MerchantAPIView):
 
     def post(self, request, public_id):
         record = _resolve_notification(request, public_id)
-        content = str((request.data or {}).get("content") or "").strip()
-        if not content:
+        payload = request.data or {}
+        content = str(payload.get("content") or "").strip()
+        # S-24（迭代文档07，2026-12-02）：商家回复支持图片，与平台侧同一份校验
+        # （``merchant_ops.reply_images.validated_reply_images``：≤9 张、站内 /
+        # http(s) URL、拒绝 data: Base64）。``images`` 可缺省；纯图片回复也允许，
+        # 与平台回复接口的「文字或图片至少一个」口径一致。
+        images = validated_reply_images(payload.get("images"))
+        if not content and not images:
             raise StaffApiError(
                 business_code="REPLY_EMPTY", message="回复内容不能为空。", status_code=400
             )
@@ -367,6 +376,7 @@ class MerchantNotificationReplyView(MerchantAPIView):
             role=MerchantNotificationReply.Role.MERCHANT,
             author_label=request.merchant.display_name,
             content=content,
+            images=images,
         )
         return Response(
             {
@@ -375,6 +385,8 @@ class MerchantNotificationReplyView(MerchantAPIView):
                     "role": reply.role,
                     "author": reply.author_label,
                     "content": reply.content,
+                    # A2-08 同结构：文字与图片同一条消息。
+                    "images": list(reply.images or []),
                     "created_at": iso(reply.created_at),
                 }
             },

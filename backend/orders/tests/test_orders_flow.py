@@ -152,7 +152,9 @@ class OrderPlacementTests(CheckoutOrderTestBase):
         self.assertEqual(response.json()["error"]["code"], "ADDRESS_UNSUPPORTED")
         self.assertFalse(Order.objects.exists())
 
-    def test_order_creation_decrements_inventory_with_ledger(self):
+    def test_order_creation_does_not_touch_inventory(self):
+        """G-02（2026-12-02 拍板）：下单**不扣库存**、不写 reservation / 流水。"""
+
         order = self.place(quantity=2)
         self.assertEqual(order.status, Order.Status.PENDING_PAYMENT)
         self.assertEqual(str(order.total), "50.0000")
@@ -162,31 +164,33 @@ class OrderPlacementTests(CheckoutOrderTestBase):
         self.assertEqual(len(order.items.all()), 1)
         self.assertEqual(str(order.items.get().unit_price), "25.0000")
         self.offer.refresh_from_db()
-        self.assertEqual(self.offer.local_inventory, 9997)
-        reservation = InventoryReservation.objects.get(order=order)
-        self.assertEqual(reservation.quantity, 2)
-        self.assertFalse(reservation.released)
-        ledger = InventoryLedger.objects.get(
-            idempotency_key=f"order-reserve:{order.public_id}:{self.offer.public_id}"
+        self.assertEqual(self.offer.local_inventory, 9999)
+        self.assertFalse(InventoryReservation.objects.filter(order=order).exists())
+        self.assertFalse(
+            InventoryLedger.objects.filter(
+                idempotency_key=f"order-reserve:{order.public_id}:{self.offer.public_id}"
+            ).exists()
         )
-        self.assertEqual(ledger.reason, InventoryLedger.Reason.RESERVATION)
 
         # Cart checked out and closed.
         self.assertEqual(Cart.objects.get(account=self.account).status, Cart.Status.CHECKED_OUT)
 
-    def test_insufficient_stock_at_place_time_raises_without_state_change(self):
+    def test_zero_inventory_does_not_block_place_order(self):
+        """G-02：库存为 0 也能下单（白名单是唯一闸门，库存不拦截）。"""
+
         snapshot = self.add_to_cart(quantity=1)
         Offer.objects.filter(pk=self.offer.pk).update(local_inventory=0)
         self.offer.refresh_from_db()
-        with self.assertRaises(Exception) as raised:
-            place_order(
-                account=self.account,
-                cart_snapshot=snapshot,
-                address_snapshot={"public_id": str(self.address.public_id)},
-            )
-        self.assertEqual(raised.exception.code, "INSUFFICIENT_STOCK")
-        self.assertFalse(Order.objects.exists())
+        order = place_order(
+            account=self.account,
+            cart_snapshot=snapshot,
+            address_snapshot={"public_id": str(self.address.public_id)},
+        )
+        self.assertEqual(order.status, Order.Status.PENDING_PAYMENT)
+        self.assertTrue(Order.objects.filter(pk=order.pk).exists())
         self.assertEqual(InventoryReservation.objects.count(), 0)
+        self.offer.refresh_from_db()
+        self.assertEqual(self.offer.local_inventory, 0)
 
     def test_payment_attempt_returns_region_unsupported(self):
         order = self.place()
@@ -198,14 +202,16 @@ class OrderPlacementTests(CheckoutOrderTestBase):
         order.refresh_from_db()
         self.assertEqual(order.status, Order.Status.PENDING_PAYMENT)
 
-    def test_cancel_releases_inventory_once_and_is_idempotent(self):
+    def test_cancel_does_not_restock_and_is_idempotent(self):
+        """G-02：取消不回补库存（下单就没扣），只做一次状态流转。"""
+
         order = self.place(quantity=3)
         self.assertTrue(cancel_order(order, reason="PAYMENT_WINDOW_EXPIRED"))
         self.offer.refresh_from_db()
         self.assertEqual(self.offer.local_inventory, 9999)
-        self.assertTrue(InventoryReservation.objects.get(order=order).released)
+        self.assertFalse(InventoryReservation.objects.filter(order=order).exists())
 
-        # Second cancel is a no-op: no double release.
+        # Second cancel is a no-op.
         self.assertFalse(cancel_order(order, reason="PAYMENT_WINDOW_EXPIRED"))
         self.offer.refresh_from_db()
         self.assertEqual(self.offer.local_inventory, 9999)
@@ -213,7 +219,7 @@ class OrderPlacementTests(CheckoutOrderTestBase):
             InventoryLedger.objects.filter(
                 idempotency_key=f"order-release:{order.public_id}:{self.offer.public_id}"
             ).count(),
-            1,
+            0,
         )
 
     def test_expired_sweep_cancels_and_releases_only_expired_orders(self):

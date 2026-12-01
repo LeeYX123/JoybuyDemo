@@ -1146,10 +1146,13 @@ def request_withdrawal(
     chain: dict | None = None,
     actor=None,
 ) -> MerchantWithdrawal:
-    """创建提现申请：校验店铺状态 → 校验密码 → 占用可用余额 → 待审核。
+    """创建提现申请：校验店铺状态 → 校验银行卡号 → 校验密码 → 占用可用余额 → 待审核。
 
-    05 A2-02：商家处于封店状态时拒绝申请（后端强校验，不能只靠前端禁用按钮）；
+    05 A2-02 / S-18：商家处于封店状态（``onboarding_status=SUSPENDED``）时拒绝
+    申请（后端强校验，不能只靠前端禁用按钮；入口处 + 事务内加锁后各核一次）；
     封店前已提交的提现不受影响（其审核 / 转账 / 打回流程照常走完）。
+
+    S-19（2026-12-02）：银行卡号只要求「纯数字 + 1–30 位」，提交前去掉空格。
     """
 
     # 先按原始输入判断小数位：money() 会先把金额量化到 4 位，
@@ -1174,9 +1177,25 @@ def request_withdrawal(
     value = money(parsed)
 
     if method == MerchantWithdrawal.Method.BANK:
-        # 迭代02 拍板：除金额外所有字段不做校验——银行卡号、银行名称、
-        # 支行编号等填什么是什么，不做格式校验，只原样存档。
-        bank = bank or {}
+        # S-19（2026-12-02 拍板）：银行卡号只校验「纯数字 + 长度 1–30」。
+        # 提交前**去掉所有空格**（含全角空格与分组空格），用户可任意分组输入；
+        # 原「必须 16–19 位 / 空格分组」一类限制一律去掉（此前前端写死 12–22 位）。
+        # 其余字段（银行名称、姓名、支行名称、支行编号）沿用迭代02 口径：
+        # 不做格式校验，原样存档。
+        bank = dict(bank or {})
+        account = str(bank.get("account") or "")
+        account = account.replace(" ", "").replace("\u3000", "").replace("\t", "").strip()
+        if not account:
+            raise MerchantOpsError("WITHDRAWAL_BANK_ACCOUNT_REQUIRED", "请填写银行卡号。")
+        if not (account.isascii() and account.isdigit()):
+            raise MerchantOpsError(
+                "WITHDRAWAL_BANK_ACCOUNT_INVALID", "银行卡号只能包含数字，请勿输入字母或符号。"
+            )
+        if len(account) > 30:
+            raise MerchantOpsError(
+                "WITHDRAWAL_BANK_ACCOUNT_INVALID", "银行卡号最多 30 位数字。"
+            )
+        bank["account"] = account
         chain = {}
     elif method == MerchantWithdrawal.Method.CHAIN:
         # 链上转账同样不校验 BTC/ETH 地址格式，字段原样存档。
@@ -1191,6 +1210,14 @@ def request_withdrawal(
 
     with transaction.atomic():
         locked = _lock_merchant(merchant.pk)
+        # S-18（2026-12-02）：封店商家不得提现——除了函数入口那次判断，
+        # 事务内用**加锁后的最新状态**再核一次，堵住「前端放开按钮 + 审核期间
+        # 被封店」的时间差，避免资金漏洞（后端强校验，不依赖前端置灰）。
+        if locked.onboarding_status == Merchant.OnboardingStatus.SUSPENDED:
+            raise MerchantOpsError(
+                "MERCHANT_SUSPENDED",
+                "您当前店铺状态是已封店，无法提现！",
+            )
         if value > locked.wallet_balance:
             raise MerchantOpsError("INSUFFICIENT_WALLET_BALANCE", "提现金额超过可用余额。")
         withdrawal = MerchantWithdrawal.objects.create(

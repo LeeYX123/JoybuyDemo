@@ -13,7 +13,6 @@
 from decimal import Decimal
 
 from django.db.models import Prefetch, Q
-from django.utils import timezone
 from rest_framework.response import Response
 
 from accounts_staff.api_exceptions import StaffApiError
@@ -99,17 +98,25 @@ def _shipping_snapshot(order: Order) -> dict:
 
     一键下单等历史/异常单可能整块为空：这里一律返回**固定键集合**，
     缺的填空串，前端不需要判空也不会 500。
+
+    G-03（2026-12-02 拍板）：地址里**不再拼系统生成的两位国家码**。
+    ``country_code`` 是系统字段（不是用户输入），这里置空串——前端按
+    「``country_code``/``country`` 有值才拼」的写法（三端一致），空串即不展示；
+    用户自己写进 ``line1``/``city`` 的国家名（如 ``London, United Kingdom``）
+    原样保留。数据库里的快照、``MerchantOrder.recipient_region``
+    （分单路由用）都不动。
     """
 
     raw = order.shipping_address if isinstance(order.shipping_address, dict) else {}
     snapshot = {key: str(raw.get(key) or "").strip() for key in ADDRESS_KEYS}
+    # ``country_code`` 只用于分单/对账，不进展示文本（见上）。
+    snapshot["country_code"] = ""
     lines = [
         snapshot["line1"],
         snapshot["line2"],
         snapshot["city"],
         snapshot["county"],
         snapshot["postcode"],
-        snapshot["country_code"],
     ]
     return {
         "recipient_name": snapshot["full_name"],
@@ -388,7 +395,10 @@ class MerchantOrdersExportView(MerchantAPIView):
                 money_str(order.cost_total),
                 money_str(order.items_total - order.cost_total),
                 order.payment_method,
-                timezone.localtime(order.created_at).strftime("%Y-%m-%d %H:%M"),
+                # G-01（2026-12-02 拍板，见 ``docs/datetime-format.md``）：导出同样
+                # 只给 ISO 8601 / UTC 原始值，不再 ``strftime`` 成
+                # 「YYYY-MM-DD HH:mm」（与管理端订单导出口径一致）。
+                iso(order.created_at),
             ]
             for order in orders
         ]

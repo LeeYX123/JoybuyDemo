@@ -90,7 +90,8 @@ class ProductDetailApiTests(TestCase):
         self.assertEqual(len(data["skus"]), 2)
         first_offer = data["skus"][0]["offer"]
         self.assertEqual(first_offer["price"], "19.9900")
-        self.assertEqual(first_offer["inventory_display"], "999+")
+        # G-02（迭代文档07，2026-12-02）：库存不展示——键保留、值置 null。
+        self.assertIsNone(first_offer["inventory_display"])
         self.assertTrue(first_offer["is_purchasable"])
         self.assertEqual(data["review_summary"]["count"], 2)
         self.assertIn(data["review_summary"]["average"], {"4.50", "4.5"})
@@ -286,7 +287,14 @@ class ProductDetailApiTests(TestCase):
         Spu.objects.filter(pk=self.spu.pk).update(product_category=leaf)
         return root, leaf
 
-    def test_inventory_display_thresholds_and_unpurchasable_states(self):
+    def test_inventory_is_neither_displayed_nor_blocking(self):
+        """G-02（迭代文档07，2026-12-02 拍板 DC-05）：不展示、不拦截。
+
+        库存 500 与库存 0 的规格在详情接口里表现一致：`inventory_display` 一律
+        null（键保留），`is_purchasable` 只看 offer 状态与来源可售性，不再因
+        `local_inventory == 0` 变成不可购买。
+        """
+
         _, offer_low = self.make_sku("sku-low", "10.00", inventory=500)
         self.make_sku("sku-out", "12.00", inventory=0, colour="White")
 
@@ -295,10 +303,11 @@ class ProductDetailApiTests(TestCase):
         )
         data = response.json()
         by_price = {sku["offer"]["price"]: sku["offer"] for sku in data["skus"]}
-        self.assertEqual(by_price["10.0000"]["inventory_display"], "500")
+        self.assertIsNone(by_price["10.0000"]["inventory_display"])
+        self.assertIsNone(by_price["12.0000"]["inventory_display"])
         self.assertTrue(by_price["10.0000"]["is_purchasable"])
-        self.assertEqual(by_price["12.0000"]["inventory_display"], "0")
-        self.assertFalse(by_price["12.0000"]["is_purchasable"])
+        # 库存 0 也照样可购买（白名单才是唯一准入闸门）。
+        self.assertTrue(by_price["12.0000"]["is_purchasable"])
         del offer_low
 
     def test_draft_and_inactive_offers_are_hidden(self):

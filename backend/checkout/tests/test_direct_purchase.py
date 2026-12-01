@@ -167,15 +167,24 @@ class DirectQuoteTests(DirectPurchaseTestBase):
         ).json()
         self.assertEqual(data["error"]["code"], "CART_INVALID")
 
-    def test_direct_quote_quantity_over_inventory_flags_attention(self):
-        data = self.quote(
+    def test_direct_quote_ignores_inventory(self):
+        """G-02（2026-12-02 拍板）：库存不拦截、不钳制数量（5 件库存也能买 6 件）。"""
+
+        response = self.quote(
             {
                 "address_public_id": str(self.address.public_id),
                 "offer_public_id": str(self.offer.public_id),
                 "quantity": 6,
             }
-        ).json()
-        self.assertEqual(data["error"]["code"], "CART_INVALID")
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        data = response.json()
+        item = data["items"][0]
+        self.assertEqual(item["quantity"], 6)
+        self.assertIsNone(item["issue"])
+        self.assertTrue(item["is_valid"])
+        self.assertIsNone(item["inventory_display"])
+        self.assertEqual(data["subtotal"], "180.0000")
 
     def test_direct_quote_requires_signin(self):
         response = self.quote(
@@ -296,12 +305,14 @@ class DirectPlaceOrderTests(DirectPurchaseTestBase):
         self.assertEqual(cart.items.count(), 1)
         self.assertEqual(cart.items.get().offer_id, other_offer.pk)
 
-    def test_direct_place_order_insufficient_stock_rejected(self):
-        with self.assertRaises(OrderError) as raised:
-            self._place(quantity=6)
-        # 快照预检先于事务锁行：与购物车路径同口径返回 CART_INVALID（needs_attention）。
-        self.assertEqual(raised.exception.code, "CART_INVALID")
-        self.assertFalse(Order.objects.exists())
+    def test_direct_place_order_ignores_inventory(self):
+        """G-02（2026-12-02 拍板）：库存不拦截下单——5 件库存也能下 6 件。"""
+
+        order = self._place(quantity=6)
+        self.assertEqual(order.status, Order.Status.PAID)
+        self.assertEqual(order.items.get().quantity, 6)
+        self.offer.refresh_from_db()
+        self.assertEqual(self.offer.local_inventory, 5)
 
     def test_direct_place_order_inactive_offer_rejected(self):
         Offer.objects.filter(pk=self.offer.pk).update(status=Offer.Status.INACTIVE)

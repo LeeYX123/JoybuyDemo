@@ -437,7 +437,9 @@ class MerchantWalletExportView(MerchantAPIView):
         rows = [
             [
                 str(entry.public_id),
-                timezone.localtime(entry.occurred_at).strftime("%Y-%m-%d %H:%M"),
+                # G-01（2026-12-02 拍板，见 ``docs/datetime-format.md``）：导出只给
+                # ISO 8601 / UTC 原始值，不再 ``strftime`` 成「YYYY-MM-DD HH:mm」。
+                iso(entry.occurred_at),
                 entry.get_kind_display(),
                 money_str(entry.amount),
                 money_str(entry.balance_before),

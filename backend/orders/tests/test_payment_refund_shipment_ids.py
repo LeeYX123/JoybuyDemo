@@ -337,7 +337,11 @@ class AdminRefundApiTests(TestCase):
         token, _session = create_staff_session(
             staff=staff, ip_address="127.0.0.1", user_agent="test", totp_verified=True
         )
-        self.client.cookies["joybuy_staff_session"] = token
+        # 管理端会话用专用 cookie（9abd1cf 起 `/api/v1/admin/*` 只认
+        # ``STAFF_ADMIN_SESSION_COOKIE_NAME``，商家端 cookie 不再被接受）。
+        from django.conf import settings
+
+        self.client.cookies[settings.STAFF_ADMIN_SESSION_COOKIE_NAME] = token
 
     def test_create_refund_returns_jyr_and_shows_in_lists(self):
         response = self.client.post(

@@ -929,6 +929,79 @@ class WalletTests(MerchantModuleTestBase):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.json()["error"]["code"], "WITHDRAWAL_AMOUNT_PRECISION")
 
+    def test_withdrawal_bank_account_accepts_1_to_30_digits(self):
+        """S-19（2026-12-02）：纯数字 1–30 位即可，空格任意分组都会去掉。"""
+
+        self.top_up("500.00")
+        self.post(
+            "/api/v1/merchant/wallet/password",
+            {"new_password": "123456", "confirm_password": "123456"},
+        )
+        # 1 位数字能过
+        one = self.post(
+            "/api/v1/merchant/wallet/withdrawals",
+            {
+                "method": "BANK",
+                "amount": "10.00",
+                "wallet_password": "123456",
+                "bank": {"name": "中国银行", "account": "1", "holder": "张三"},
+            },
+        )
+        self.assertEqual(one.status_code, 201, one.content)
+        self.assertEqual(one.json()["withdrawal"]["bank"]["account"], "1")
+
+        # 30 位数字（带分组空格）能过，空格被去掉后原样存档
+        account30 = " ".join(["1234567890"] * 3)
+        full = self.post(
+            "/api/v1/merchant/wallet/withdrawals",
+            {
+                "method": "BANK",
+                "amount": "10.00",
+                "wallet_password": "123456",
+                "bank": {"name": "中国银行", "account": account30, "holder": "张三"},
+            },
+        )
+        self.assertEqual(full.status_code, 201, full.content)
+        self.assertEqual(full.json()["withdrawal"]["bank"]["account"], "1234567890" * 3)
+
+    def test_withdrawal_bank_account_rejects_31_digits_and_letters(self):
+        """S-19：31 位或含字母被拒，提示针对性（不是笼统的「格式不正确」）。"""
+
+        self.top_up("500.00")
+        self.post(
+            "/api/v1/merchant/wallet/password",
+            {"new_password": "123456", "confirm_password": "123456"},
+        )
+        too_long = self.post(
+            "/api/v1/merchant/wallet/withdrawals",
+            {
+                "method": "BANK",
+                "amount": "10.00",
+                "wallet_password": "123456",
+                "bank": {"name": "中国银行", "account": "1" * 31, "holder": "张三"},
+            },
+        )
+        self.assertEqual(too_long.status_code, 400)
+        self.assertEqual(
+            too_long.json()["error"]["code"], "WITHDRAWAL_BANK_ACCOUNT_INVALID"
+        )
+        self.assertIn("30", too_long.json()["error"]["message"])
+
+        letters = self.post(
+            "/api/v1/merchant/wallet/withdrawals",
+            {
+                "method": "BANK",
+                "amount": "10.00",
+                "wallet_password": "123456",
+                "bank": {"name": "中国银行", "account": "6222abcd", "holder": "张三"},
+            },
+        )
+        self.assertEqual(letters.status_code, 400)
+        self.assertEqual(
+            letters.json()["error"]["code"], "WITHDRAWAL_BANK_ACCOUNT_INVALID"
+        )
+        self.assertIn("数字", letters.json()["error"]["message"])
+
     def test_ledger_only_shows_own_entries(self):
         self.top_up("100.00")
         record_wallet_entry(
@@ -1140,6 +1213,50 @@ class InboxTests(MerchantModuleTestBase):
         )
         self.assertEqual(ok.status_code, 201, ok.content)
         self.assertEqual(record.replies.count(), 1)
+
+    def test_reply_accepts_images_and_echoes_them(self):
+        """S-24（迭代文档07）：商家回复可带图片，与平台侧同一份校验。"""
+
+        record = MerchantNotification.objects.create(
+            merchant=self.shop, title="好评通知", content="买家给了 5 星"
+        )
+        url = f"/api/v1/merchant/notifications/{record.public_id}/replies"
+
+        # 无图：仍可回复（images 缺省）。
+        no_image = self.post(url, {"content": "无图回复"})
+        self.assertEqual(no_image.status_code, 201, no_image.content)
+        self.assertEqual(no_image.json()["reply"]["images"], [])
+
+        # 1 图：写入回复记录并在详情里回显。
+        one_image = self.post(
+            url, {"content": "带图回复", "images": ["/media/reviews/2026/12/a.webp"]}
+        )
+        self.assertEqual(one_image.status_code, 201, one_image.content)
+        self.assertEqual(one_image.json()["reply"]["images"], ["/media/reviews/2026/12/a.webp"])
+        reply = MerchantNotificationReply.objects.get(pk=one_image.json()["reply"]["id"])
+        self.assertEqual(reply.images, ["/media/reviews/2026/12/a.webp"])
+        detail = self.get(f"/api/v1/merchant/notifications/{record.public_id}")
+        self.assertEqual(detail.status_code, 200, detail.content)
+        images_by_content = {
+            row["content"]: row["images"] for row in detail.json()["notification"]["replies"]
+        }
+        self.assertEqual(images_by_content["带图回复"], ["/media/reviews/2026/12/a.webp"])
+        self.assertEqual(images_by_content["无图回复"], [])
+
+        # 10 张被拒。
+        too_many = self.post(url, {"content": "太多图", "images": [f"/media/a{i}.webp" for i in range(10)]})
+        self.assertEqual(too_many.status_code, 400)
+        self.assertEqual(too_many.json()["error"]["code"], "IMAGES_TOO_MANY")
+        # 非法 URL（既不是站内路径也不是 http(s)）被拒。
+        bad_url = self.post(url, {"content": "坏地址", "images": ["javascript:alert(1)"]})
+        self.assertEqual(bad_url.status_code, 400)
+        self.assertEqual(bad_url.json()["error"]["code"], "IMAGES_INVALID")
+        # Base64 直传被拒。
+        base64_image = self.post(url, {"content": "base64", "images": ["data:image/png;base64,AAA"]})
+        self.assertEqual(base64_image.status_code, 400)
+        self.assertEqual(base64_image.json()["error"]["code"], "IMAGES_INVALID")
+        # 被拒的请求不落库。
+        self.assertEqual(record.replies.count(), 2)
 
     def test_mark_all_read_only_touches_own(self):
         MerchantNotification.objects.create(merchant=self.shop, title="A", content="")

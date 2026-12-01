@@ -14,6 +14,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from catalog.models import SourceCategorySnapshot, SourceCategoryTreeVersion
+from common.platform_time import iso_platform
 from crawler_control.domain import (
     CrawlAccountStateInvalid,
     CrawlJobParamsInvalid,
@@ -386,7 +387,12 @@ def _account_unusable_reason(account) -> str:
         return f"账号状态为 {account.status}"
     if _account_in_risk_cooldown(account):
         until = _risk_cooldown_until(account)
-        stamp = timezone.localtime(until).strftime("%m-%d %H:%M") if until else "稍后"
+        # G-01（迭代文档07，2026-12-02）：展示层不再返回预格式化的时间串。
+        # 这里原来用 ``strftime("%m-%d %H:%M")``，改成带 offset 的 ISO 原始值
+        # （平台时区，GMT +00:00 / BST +01:00），格式化交给前端。
+        stamp = iso_platform(until) if until else None
+        if stamp is None:
+            return f"处于风控冷却期（{account.risk_reason or '命中风控页'}，稍后可再用）"
         return f"处于风控冷却期（{account.risk_reason or '命中风控页'}，{stamp} 后可再用）"
     if account.session_status != CrawlerAccount.SessionStatus.VALID:
         return f"会话状态为 {account.session_status}"

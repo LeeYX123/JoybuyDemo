@@ -29,6 +29,23 @@ def _local_iso(value) -> str | None:
     return iso_platform(value)
 
 
+def _shipping_address_for_display(snapshot) -> dict:
+    """收货地址的**展示副本**：去掉系统生成的两位国家码（G-03，2026-12-02）。
+
+    ``country_code``（如 ``GB``/``UK``）是下单时系统补的字段，不是用户输入，
+    三端订单详情都不再展示；键保留、值置空串，前端「有值才拼」即可。
+    用户自己写进 ``line1``/``city`` 的国家名（``London, United Kingdom``）
+    原样保留。**只看不改**：订单库里的 ``shipping_address`` 快照不动。
+    """
+
+    if not isinstance(snapshot, dict):
+        return {}
+    display = dict(snapshot)
+    if "country_code" in display:
+        display["country_code"] = ""
+    return display
+
+
 def _error(request, exc_or_code, message=None, status=400):
     # 领域异常（OrderError / cart.services.CartError）都带 code+message。
     if hasattr(exc_or_code, "code") and hasattr(exc_or_code, "message"):
@@ -263,7 +280,10 @@ def order_detail(request, public_id):
                 order,
                 _order_gallery_images(item.spu_public_id for item in order.items.all()),
             ),
-            "shipping_address": order.shipping_address,
+            # G-03（2026-12-02 拍板）：详情地址不展示系统生成的两位国家码。
+            # 这里只把展示口径里的 ``country_code`` 置空（键保留，前端不判空），
+            # 用户自己写进 line1/city 的国家名原样保留；库里快照不动。
+            "shipping_address": _shipping_address_for_display(order.shipping_address),
             "payment_expires_at": _local_iso(order.payment_expires_at),
             "canceled_at": _local_iso(order.canceled_at),
             "cancel_reason": order.cancel_reason,

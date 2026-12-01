@@ -79,10 +79,12 @@ def get_or_create_cart(context) -> Cart:
 
 
 def _validate_offer(offer) -> None:
+    # G-02（2026-12-02 拍板，DC-05）：库存**不拦截**加购——白名单是唯一准入
+    # 闸门，``offer.local_inventory < 1`` 不再是不可购买条件。若将来开放全量
+    # 用户，先恢复库存校验并补超卖防护（见 ``orders/order_services.py`` 模块注释）。
     if (
         offer is None
         or offer.status != Offer.Status.ACTIVE
-        or offer.local_inventory < 1
         or offer.source_availability == Offer.SourceAvailability.UNAVAILABLE
     ):
         raise CartItemInvalid("SKU_NOT_AVAILABLE", "This SKU is not available to buy.")
@@ -97,8 +99,11 @@ def _offer_for_spu(spu_public_id: str, market, *, lock: bool = False) -> Offer:
     缺失（补齐脚本跑完后应不存在）才回退到市场链上的最低价 Offer，并记
     warning——不静默把订单变成商家单。
 
-    沿请求市场的 offer 市场链（``market`` → 回退市场）取「ACTIVE + 有库存」；
+    沿请求市场的 offer 市场链（``market`` → 回退市场）取「ACTIVE + 可售」；
     链上没有可购买 Offer 时抛既有的 ``SKU_NOT_AVAILABLE``。
+
+    G-02（2026-12-02 拍板）：**不再按库存过滤**（原
+    ``local_inventory__gte=1`` 已移除）——库存为 0 的商品同样可加购/下单。
     """
 
     from catalog.models import Spu
@@ -115,7 +120,6 @@ def _offer_for_spu(spu_public_id: str, market, *, lock: bool = False) -> Offer:
             sku__spu=spu,
             market=candidate_market,
             status=Offer.Status.ACTIVE,
-            local_inventory__gte=1,
         )
         if lock:
             queryset = queryset.select_for_update()
@@ -152,7 +156,8 @@ def add_item(
     """加购：``offer_public_id``（原路径）或 ``spu_public_id``（卡片【+】）二选一。
 
     SPU 路径先解析成当前市场的最低价可购买 Offer，之后与 offer 路径走完全
-    同一条逻辑（白名单、匿名购物车、库存、重复行合并数量）。
+    同一条逻辑（白名单、匿名购物车、重复行合并数量；库存不再参与校验，见
+    G-02）。
     """
 
     if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity < 1:
@@ -178,8 +183,7 @@ def add_item(
         else:
             raise CartItemInvalid("SKU_NOT_AVAILABLE", "This SKU is not available to buy.")
         _validate_offer(offer)
-        if quantity > offer.local_inventory:
-            raise CartItemInvalid("INSUFFICIENT_STOCK", "Not enough stock for this quantity.")
+        # G-02（2026-12-02 拍板）：不按库存拦数量，只保留单件 99 件上限。
 
         cart = get_or_create_cart(context)
         item, created = CartItem.objects.get_or_create(
@@ -191,8 +195,6 @@ def add_item(
             new_quantity = item.quantity + quantity
             if new_quantity > 99:
                 raise CartItemInvalid("QUANTITY_LIMIT", "Quantity cannot exceed 99 per item.")
-            if new_quantity > offer.local_inventory:
-                raise CartItemInvalid("INSUFFICIENT_STOCK", "Not enough stock for this quantity.")
             item.quantity = new_quantity
             item.updated_at = timezone.now()
             item.save(update_fields=["quantity", "updated_at"])
@@ -214,8 +216,7 @@ def update_item(context, *, item_public_id: str, quantity: int) -> Cart:
         )
         if item is None:
             raise CartItemInvalid(message="This cart item no longer exists.")
-        if quantity > item.offer.local_inventory:
-            raise CartItemInvalid("INSUFFICIENT_STOCK", "Not enough stock for this quantity.")
+        # G-02（2026-12-02 拍板）：改数量不再受库存限制（库存不拦截）。
         item.quantity = quantity
         item.updated_at = timezone.now()
         item.save(update_fields=["quantity", "updated_at"])
@@ -365,19 +366,17 @@ def serialize_cart(
             "quantity": item.quantity,
             "price": str(offer.current_price),
             "currency": offer.currency.code,
-            "inventory_display": offer.display_inventory,
+            # G-02（2026-12-02 拍板，DC-05）：库存**不展示**。字段名保留以兼容
+            # 现有前端（删字段会让老页面取不到而报错），值固定 ``None``；
+            # 前端按「有值才渲染」即可，全站不再出现「仅剩 N 件」。
+            "inventory_display": None,
             "merchant": merchant_entry(offer),
             "is_valid": offer.status == Offer.Status.ACTIVE
-            and offer.local_inventory > 0
             and offer.source_availability != Offer.SourceAvailability.UNAVAILABLE,
             "issue": None,
         }
         if not entry["is_valid"]:
             entry["issue"] = "SKU_NOT_AVAILABLE"
-            changed = True
-        elif item.quantity > offer.local_inventory:
-            entry["issue"] = "INSUFFICIENT_STOCK"
-            entry["quantity"] = offer.local_inventory
             changed = True
         if entry["is_valid"]:
             line_total = offer.current_price * entry["quantity"]
@@ -411,7 +410,8 @@ def merge_anonymous_cart(context) -> dict:
         buyer_cart, _ = Cart.objects.get_or_create(account=context.account, status=Cart.Status.OPEN)
         merged = 0
         for item in anonymous.items.select_for_update().select_related("offer"):
-            if item.offer.status != Offer.Status.ACTIVE or item.offer.local_inventory < 1:
+            # G-02（2026-12-02 拍板）：合并匿名车只看「是否在售」，不看库存。
+            if item.offer.status != Offer.Status.ACTIVE:
                 continue
             target, created = CartItem.objects.get_or_create(
                 cart=buyer_cart,

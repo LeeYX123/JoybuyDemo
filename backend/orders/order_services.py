@@ -1,9 +1,17 @@
 """Order placement and timeout cancellation (WP-29).
 
 Creation happens in one transaction: lock and re-read offers, validate,
-create the order + item snapshots, decrement inventory with a RESERVATION
-ledger entry, and set the 60-minute payment window. Cancellation is
-idempotent: only the first pass releases stock.
+create the order + item snapshots, and set the 60-minute payment window.
+
+G-02（2026-12-02 拍板，DC-05）：**库存不展示、不扣减、不拦截**。
+下单/支付/发货全链路不再扣减 ``Offer.local_inventory``，也不写
+``InventoryLedger``；取消/退款同样不回补（因为没扣）。**拍板依据**：当前仅
+白名单用户可购买，白名单是唯一准入闸门，库存不再是闸门，不存在超卖场景。
+
+**后人勿改**：若将来开放给全量用户，必须先恢复库存校验，并同时补
+「库存流水 + 回滚逻辑 + 超卖防护」；限量/秒杀类玩法本期不做。
+库存字段与 ``InventoryReservation`` / ``InventoryLedger`` 表**保留不删**
+（数据列保留，仅停止读写），历史行仍可审计。
 """
 
 from datetime import timedelta
@@ -13,7 +21,6 @@ from django.db import transaction
 from django.utils import timezone
 
 from offers.models import Offer
-from offers.services import adjust_offer_inventory
 from orders.models import Order
 
 PAYMENT_WINDOW_MINUTES = int(getattr(settings, "ORDER_PAYMENT_WINDOW_MINUTES", "60"))
@@ -47,19 +54,22 @@ def place_order(
 
     立即购买（2026-11-28）：带 ``offer_public_id`` 时走独立直购上下文——
     不读购物车、不写 cart 行，把单个 offer 构造成与购物车同形的快照后走
-    同一条校验/下单管线（白名单、支付权限、库存闸门全部生效；余额只记录
-    支付方式，不校验、不扣款——2026-11-28 拍板）；
-    事务内仍对该 offer 做 select_for_update 库存复核。不带时行为与从前
-    完全一致（购物车快照路径）。
+    同一条校验/下单管线（白名单、支付权限闸门全部生效；余额只记录
+    支付方式，不校验、不扣款——2026-11-28 拍板）；事务内仍对该 offer 做
+    select_for_update 复核「是否仍可售」，但**不再复核/扣减库存**（G-02）。
+    不带时行为与从前完全一致（购物车快照路径）。
 
     结算勾选（2026-12-01）：``cart_item_ids`` 非空表示只下单购物车里的这些
     条目——快照必须与之一致（否则 ``CART_ITEM_INVALID``），下单成功后**只移除
     已下单的条目**，未勾选的留在购物车（购物车保持 OPEN）。不传则维持旧口径
     （整车下单、整张 OPEN 购物车置 CHECKED_OUT）。
 
-    Raises OrderError (CART_INVALID / CART_ITEM_INVALID / INSUFFICIENT_STOCK /
+    Raises OrderError (CART_INVALID / CART_ITEM_INVALID / SKU_NOT_AVAILABLE /
     NOT_WHITELISTED / PAYMENT_DISABLED / PAYMENT_METHOD_INVALID) without
     touching any state when validation fails.
+
+    G-02：库存不再是下单闸门（``INSUFFICIENT_STOCK`` 不再从这里抛出），
+    只剩「是否仍在售」（offer 非 ACTIVE / 来源不可售）这一条商品可用性校验。
     """
 
     from cart.models import MAX_QTY_PER_ITEM, Cart, CartItem
@@ -156,13 +166,15 @@ def place_order(
                 .filter(public_id=entry["offer_public_id"])
                 .first()
             )
+            # G-02（2026-12-02 拍板）：只校验「是否仍可售」，**不校验库存**
+            # （``offer.local_inventory < quantity`` 已移除）——白名单是唯一
+            # 准入闸门，库存不再拦单。恢复库存闸门前先补超卖防护，见模块注释。
             if (
                 offer is None
                 or offer.status != Offer.Status.ACTIVE
-                or offer.local_inventory < entry["quantity"]
                 or offer.source_availability == Offer.SourceAvailability.UNAVAILABLE
             ):
-                raise OrderError("INSUFFICIENT_STOCK", "An item in your cart just sold out.")
+                raise OrderError("SKU_NOT_AVAILABLE", "An item in your cart is no longer available.")
             item_specs.append((entry, offer))
 
         from decimal import Decimal
@@ -198,7 +210,9 @@ def place_order(
             record_payment_for_order(order)
 
         # 2026-11-28：余额支付不再扣款/写流水，仅记录 payment_method。
-        from orders.models import InventoryReservation
+        # G-02（2026-12-02 拍板）：不再写 ``InventoryReservation``、不再扣
+        # ``local_inventory``、不再写 ``InventoryLedger``——库存不扣也不回补。
+        # 表与字段保留不删（数据列保留、停止读写），历史行仍可审计。
 
         # 按商家聚合：商家子单承接发货、进度与回款（WP-42 下单拆单）。
         merchant_orders = {}
@@ -230,17 +244,6 @@ def place_order(
                 unit_price=offer.current_price,
                 unit_cost=unit_cost,
                 currency=offer.currency.code,
-            )
-            InventoryReservation.objects.create(
-                order=order, offer=offer, quantity=quantity
-            )
-            adjust_offer_inventory(
-                offer=offer,
-                quantity_delta=-quantity,
-                reason="RESERVATION",
-                idempotency_key=f"order-reserve:{order.public_id}:{offer.public_id}",
-                reference_type="order",
-                reference_id=str(order.public_id),
             )
         for merchant_order in merchant_orders.values():
             merchant_order.save(update_fields=["items_total", "cost_total", "updated_at"])
@@ -281,7 +284,12 @@ def place_order(
 
 
 def cancel_order(order, *, reason: str) -> bool:
-    """Idempotent cancel: releases reservations exactly once."""
+    """Idempotent cancel; the status transition happens exactly once.
+
+    G-02（2026-12-02 拍板）：取消**不回补库存**——下单时就没有扣过，没有
+    可回补的东西。历史订单遗留的 ``InventoryReservation`` 行仍留在库里
+    （审计用），但不再写 ``RELEASE`` 流水，避免出现「凭空加库存」。
+    """
 
     from orders.models import Order
 
@@ -293,20 +301,6 @@ def cancel_order(order, *, reason: str) -> bool:
         order.canceled_at = timezone.now()
         order.cancel_reason = reason[:100]
         order.save(update_fields=["status", "canceled_at", "cancel_reason", "updated_at"])
-
-        for reservation in order.reservations.select_for_update():
-            if reservation.released:
-                continue
-            adjust_offer_inventory(
-                offer=reservation.offer,
-                quantity_delta=reservation.quantity,
-                reason="RELEASE",
-                idempotency_key=f"order-release:{order.public_id}:{reservation.offer.public_id}",
-                reference_type="order",
-                reference_id=str(order.public_id),
-            )
-            reservation.released = True
-            reservation.save(update_fields=["released"])
         return True
 
 
