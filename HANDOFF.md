@@ -2,6 +2,57 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+## 0du. 翻译数据 dev→prod 同步（2026-12-01）
+
+### 我们在做什么
+将本地 dev MySQL（`joybuy-dev-mysql-1`，唯一最新真源）的三张商品翻译表（`spu_translation`、`spu_detail_translation`、`sku_specification_translation`）按业务 `public_id` 与 `locale.code` 幂等同步至产线 DO 托管 MySQL（停留在 2026-11-24 旧快照），解决产线「本地有中文、服务器英文」及 `ja/ko/de` 翻译缺口。全程严格遵守红线：**零代码变更、只写这三张翻译表、不建 SPU/SKU/Locale、不 rebuild 搜索文档、不重启服务**。
+
+### 前置核实与缺口诊断（导出时刻快照）
+- DDL 核对：dev 与 prod 四张表（`spu_translation`、`spu_detail_translation`、`sku_specification_translation`、`locale`）及 `sku.public_id`（`char(32)` 32 位 hex 无连字符）建表结构完全一致；抽样 3 个带规格翻译的 dev `sku.public_id` 在 prod 精确命中。
+- **关键发现（未越权改表，留待后续拍板）**：prod `locale` 表仅 11 行（`id 1..11`，无 `ja-JP`/`ko-KR`），且 prod `market_locale` 表 GB 市场仅 `en-GB`/`zh-CN`（无 `de-DE/fr-FR/nl-NL/ja-JP/ko-KR`；dev 是在 2026-11-28 用纯数据脚本 `backend/var/locale_ja_ko_20261128/seed_ja_ko.py` 登记的）。
+
+| 表 | 唯一键 | dev 导出 | prod 同步前 | 同步后 prod | 净增 | 跳过 |
+|---|---|---:|---:|---:|---:|---|
+| `spu_translation` | `(spu_id, locale)` | 68,032 | 31,442 | **67,108** | +35,666 | 924（missing_spu，332 个 SPU） |
+| `spu_detail_translation` | `(spu_id, language_code)` | 41,027 | 6,357 | **40,435** | +34,078 | 592（missing_spu，296 个 SPU） |
+| `sku_specification_translation` | `(sku_id, locale_id)` | 46,275 | 5,459 | **23,884** | +18,425 | 222（missing_sku，111 SKU）+ 22,169（missing_locale：`ja-JP` 20,524 + `ko-KR` 1,645） |
+
+### 已经完成了什么（备份、导出、导入与结果）
+1. **产线写前备份（已读回验证可读）**：`/srv/backups/translations_backup_20261201/`（目录 `700`、文件 `600`）
+   - `spu_translation.jsonl`：31,442 行，9,099,123 B（id `1..35404`）
+   - `spu_detail_translation.jsonl`：6,357 行，38,244,469 B（id `152..13691`，全列含 `specification_tables`/`specifications`/`spec_options`/`quality_flags`）
+   - `sku_specification_translation.jsonl`：5,459 行，1,495,798 B（id `1..8560`）
+   - `locale_snapshot.json`：11 行，1,987 B
+2. **dev 导出与传输**：本地 `var/translations_sync_20261201/`（UTF-8 JSONL + gzip）并 `scp` 至产线 `/tmp/translations_sync_20261201/`，三包 SHA256 校验 100% 一致：
+   - `spu_translation.jsonl(.gz)`：68,032 行，raw 16,433,565 B / gz 4,690,779 B（`90486616c335688c...`）
+   - `spu_detail_translation.jsonl(.gz)`：41,027 行，raw 271,307,469 B / gz 88,300,085 B（`8581f038349dad05...`）
+   - `sku_specification_translation.jsonl(.gz)`：46,275 行，raw 10,995,113 B / gz 1,378,888 B（`d94d5ebc26174a67...`）
+3. **产线幂等导入**：脚本 `/srv/joybuy/var/translations_sync_20261201/sync_translations.py`（默认 `DRY_RUN`，显式 `APPLY=1` 才写库；按唯一键存在则 dev 覆盖更新、不存在则插入；500 行 / 4 MB 分批 + `transaction.atomic`）：
+   - 先跑 `DRY_RUN`（9.1s）核算与预期完全吻合；再跑 `APPLY=1`（84.5s）成功写入 **88,169 inserted + 43,258 updated = 131,427 行**（报告 `sync_report_apply_run1.json`）：
+     - `spu_translation`：`zh-CN` +12,746 / upd 5,455 / skip 296（同步后 18,201）；`ja-JP` +17,598 / upd 0 / skip 296（17,598）；`ko-KR` +2,964 / upd 0（2,964）；`de-BE/DE/LU` 各 +781 / upd 918（各 1,699）；`en-GB` +15 / upd 22,958 / skip 332（22,973）；`fr-*/nl-*` 各 upd 55。
+     - `spu_detail_translation`：`zh` +12,748 / upd 5,381 / skip 296（18,129）；`ja` +17,596 / upd 0 / skip 296（17,596）；`ko` +2,953 / upd 0（2,953）；`de` +781 / upd 866（1,647）；`fr`/`nl` 各 upd 55。
+     - `sku_specification_translation`：`zh-CN` +17,553 / upd 2,430 / skip_sku 111（19,983）；`de-BE/DE/LU` 各 +284 / upd 605（各 889）；`fr-BE/FR/LU` 与 `nl-BE/NL` 各 +4 / upd 211（各 215）；`lb-LU` upd 159；`ja-JP` skip_sku 111 + skip_locale 20,524；`ko-KR` skip_locale 1,645。
+4. **跳过清单与 292 SPU 缺口的关系**：`/srv/joybuy/var/translations_sync_20261201/skipped_missing_on_prod.jsonl`（共 23,907 行）：
+   - 实体缺失：1,738 行（`spu_translation` 924 行/332 SPU、`spu_detail_translation` 592 行/296 SPU、`sku_specification_translation` 222 行/111 SKU），包含已知未同步至产线的活动页 SPU 缺口（已验证 `e6c123da4f1f43649d74d0647827997f` 在清单中；其中 296 个 SPU 有 `zh/ja` 译文，另有 36 个仅 `en-GB`）。
+   - 语言表缺失：22,169 行（`sku_specification_translation` 的 `ja-JP` 20,524 + `ko-KR` 1,645），因 prod `locale` 表未登记 `ja-JP`/`ko-KR` 而按外键与红线安全跳过。
+5. **针对性验证（按验证纪律仅做了针对性验证，全部通过）**：
+   - **全量分语言行数对账**：三张表全部语言 `prod_actual == dev_exported - skipped`，`ALL_RECONCILED = True`。
+   - **幂等重跑验证**：二次执行 `APPLY=1`（108.4s，`sync_report_apply_run2_idempotent.json`）三张表均 **`inserted = 0`**，`updated = 67,108 / 40,435 / 23,884`。
+   - **SPU 24132（`614824a0-ff27-4c71-add9-61b1a64bdb02`）`zh-CN` 端到端实证**：DB 已写入 `zh-CN`（206 B / 94 chars）与 `ja-JP`（240 B / 108 chars）及对应详情；服务器侧 curl `https://www.joyfumi.com/p/614824a0-ff27-4c71-add9-61b1a64bdb02`（`-H "Cookie: joybuy-locale=zh-CN"`）HTTP 200（173,671 B，存证 `/srv/joybuy/var/translations_sync_20261201/pdp_24132_zh.html`），`<title>` 与正文含完整中文标题「Double A 商业领域多功能打印复印用A4纸张…」；API `GET /api/v1/products/614824a0-ff27-4c71-add9-61b1a64bdb02?market=GB&locale=zh-CN`（存证 `api_24132_zh.json`）返回 `content_locale=zh-CN`、中文标题及中文详情 `content_sections[0].title="产品描述"`。
+   - **新增 `zh-CN` SKU 规格翻译 API 实证**：抽检新入库 SPU `51ffffc8-f86d-42e6-bd09-39a2dbf50667`（`?market=GB&locale=zh-CN`），返回中文标题及中文规格 `{'颜色/色彩': '黑色墨水'}`。
+   - **`ja-JP` 抽验实证**：DB 层 `spu_translation(locale='ja-JP')` 17,598 行与 `spu_detail_translation(language_code='ja')` 17,596 行 UTF-8 日文完整（如 SPU 4 `898aef58-b70e-4e65-9e5b-4361b7e00c55` 标题 `C&Sトイレットペーパー…`、AI 摘要标题 `ユーザーレビューからAIが要約したもの`）。**但在线上 API/SSR 请求 `?market=GB&locale=ja-JP` 时，因 prod `market_locale` 表 GB 市场未注册 `ja-JP`，`resolve_market_context` 静默回落为 `requested_locale=en-GB, content_locale=en-GB`**（存证 `api_4_ja.json` / `pdp_4_ja.html`）。
+   - **服务活性**：`joybuy-api`、`joybuy-storefront` 均保持 `active`，启动时间戳仍为 `2026-12-01 10:14:41 UTC`（全程未重启）。
+6. **顺手对账（只读，未同步）**：`attribute_definition_translation`、`attribute_option_translation`、`local_category_translation` 三张表在 dev 与 prod **均为空表（0 vs 0）**，无缺口。
+
+### 当前卡在哪里 / 下一步计划
+- **`zh-CN`（标题 + 详情 + 规格）已在产线全面生效**；`de-*` / `en-GB` 增量已同步生效；`ja-JP` / `ko-KR` 的标题与详情已安全落库。
+- **待拍板下一步（让日韩与 GB 多语彻底生效）**：在产线执行类似 dev 的 `backend/var/locale_ja_ko_20261128/seed_ja_ko.py`（补齐 `locale` 表的 `ja-JP`/`ko-KR` 及 `market_locale` 表 GB 市场的 `de-DE/fr-FR/nl-NL/ja-JP/ko-KR`），然后直接重跑幂等脚本 `APPLY=1 /srv/joybuy/venv/bin/python /srv/joybuy/var/translations_sync_20261201/sync_translations.py`（数据包仍在 `/tmp/translations_sync_20261201/`），即可一键补齐剩余 **22,169 条**日韩 `sku_specification_translation` 并让购物端 GB 日/韩/德/法/荷语言切换即时命中译文。
+- 另有 332 个 dev 独有 SPU（含已知 292 活动页商品缺口）待商品主数据同步后再补翻。
+
+### 回滚方式与踩坑提醒
+- **回滚要点**：备份位于 `/srv/backups/translations_backup_20261201/`（`spu_translation.jsonl`、`spu_detail_translation.jsonl`、`sku_specification_translation.jsonl`）。如需还原到同步前快照：在事务内先删除各表 `id > 备份最大 id` 的新增行（`spu_translation.id > 35404`、`spu_detail_translation.id > 13691`、`sku_specification_translation.id > 8560`），再按备份 JSONL 的 `id` 批量回写覆盖原有行（含原 `created_at`/`updated_at`）。
+- **踩坑提醒**：① `spu_detail_translation` 除了 `content_sections/ai_summary/ai_summary_title`，还包含 `NOT NULL` 的 `source_locale/source_hash/origin` 以及非空规格翻译 JSON 列 `specification_tables/specifications/spec_options/quality_flags`，导入导出必须全列携带；② 购物端 PDP 路由要求带连字符 UUID（`/p/614824a0-ff27-4c71-add9-61b1a64bdb02`），无连字符 32hex 路径不会命中产品详情渲染；③ DO MySQL 8.4 `max_allowed_packet=64MB`，大 JSON 表需按字节上限（如 4 MB）分批提交。
+
 ## 0dt. 产线部署 abedea8（迭代05+修复批+滑动会话+PDP 移商家模块+商家端 i18n+类目名补丁；2026-12-01）
 
 ### 我们在做什么
