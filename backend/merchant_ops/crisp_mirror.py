@@ -20,6 +20,11 @@
   Crisp 侧也能据此去重；
 - 未配置 token → 返回 ``skipped`` 且不发任何 HTTP（只写一条日志，便于排查）；
 - 任何 HTTP 失败都不抛给主流程，写 ``CrispMirrorLog`` 后由后续重试/命令补发。
+- 迭代07 S-31：Crisp 侧会话可能被删除/合并 → ``CrispMirrorSession`` 记录状态机，
+  仅 404/410（或 400 + 明确文案）判为「会话失效」并自愈重建 1 次（冷却 60s、
+  10min 内 5 次熔断、整段 ≤2s）；429/401/403/5xx 只记错误，绝不重建。
+- 迭代07 S-30：买家改名后 ``refresh_titles_for_buyer`` 用 ``force`` 补写会话
+  meta 标题（``bp:`` / ``bm:`` 两类线程），单条失败不影响改名本身。
 """
 
 import base64
@@ -33,11 +38,12 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit
 
 from django.conf import settings
-from django.db import transaction
+from django.db import connection, transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from merchant_ops.models import (
@@ -161,7 +167,86 @@ SCENARIO_MERCHANT_PLATFORM = "商家咨询平台"
 
 
 class CrispRequestError(RuntimeError):
-    """Crisp REST 调用失败（网络错误、非 2xx、响应无法解析）。"""
+    """Crisp REST 调用失败（网络错误、非 2xx、响应无法解析）。
+
+    ``status`` 是 HTTP 状态码（网络错误/超时时为 ``None``）——S-31 的失败分类
+    （会话失效 / 限流 / 凭据 / 远端故障）必须先拿到码，不能只靠异常文案。
+    """
+
+    def __init__(self, message: str = "", status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+# ---------------------------------------------------------------------------
+# S-31 P0：失败分类 + 会话失效自愈
+#
+# 只有「会话在 Crisp 侧真的不存在」才允许重建（重建会产生一条新会话，Inbox 里
+# 很显眼）；限流 / 凭据 / 远端故障一律**不重建**，否则一次 429 或 401 就会把
+# 所有线程的会话都刷成新会话。判定集中在 ``is_session_invalid``。
+# ---------------------------------------------------------------------------
+# 会话已不存在：404/410 是权威信号；Crisp 偶尔用 400 + 明确文案表达同一件事，
+# 所以 400 才允许看 body，其它 4xx（401/403/429/422…）绝不算失效。
+SESSION_INVALID_STATUSES = frozenset({404, 410})
+SESSION_INVALID_BODY_MARKERS = (
+    "not_found",
+    "the route does not exist",
+    "invalid session",
+    "session not found",
+    "conversation not found",
+)
+
+# 自愈状态（与 ``CrispMirrorSession.Status`` 取值一致，这里只做本地常量便于读）。
+SESSION_STATUS_ACTIVE = "active"
+SESSION_STATUS_STALE = "stale"
+SESSION_STATUS_REBUILDING = "rebuilding"
+SESSION_STATUS_BROKEN = "broken"
+# 同一线程 60s 内只重建一次（防抖）；10min 内最多 5 次，超过即熔断。
+REBUILD_COOLDOWN_SECONDS = 60
+REBUILD_BREAKER_COUNT = 5
+REBUILD_BREAKER_WINDOW_SECONDS = 600
+# 自愈整段（建会话 + PATCH meta + 重发）的总预算：超过就置 STALE 交给 P1 对账，
+# 绝不在请求线程里无限等。
+REBUILD_TOTAL_TIMEOUT_SECONDS = 2.0
+# 等别的请求重建完成时的轮询间隔。
+REBUILD_WAIT_INTERVAL_SECONDS = 0.02
+# ``REBUILDING`` 超过这个时长还没写回（进程崩溃/被杀）就允许别的请求接手，
+# 避免一行卡在「重建中」让该线程永久失败。
+REBUILDING_STALE_SECONDS = 30
+
+
+def _coerce_status(resp_status) -> int:
+    try:
+        return int(resp_status)
+    except (TypeError, ValueError):
+        return 0
+
+
+def is_session_invalid(resp_status, body_text: str = "") -> bool:
+    """Crisp 的这次失败是否代表「会话已不存在」（唯一允许重建的情形）。
+
+    - ``404`` / ``410`` → 失效；
+    - ``401`` / ``403``（凭据）/ ``429``（限流）→ 明确不是失效，即便文案里
+      出现 not_found 也不能重建；
+    - 其它 5xx / 超时（status=0）→ 远端故障，不是失效；
+    - ``400`` 且 body 明确说会话/路由不存在 → 失效（Crisp 少数路由的文案口径）；
+      其它 4xx（400 无标记、422 等）→ 不是失效。
+    """
+
+    status = _coerce_status(resp_status)
+    if status in SESSION_INVALID_STATUSES:
+        return True
+    if status != 400:
+        return False
+    text = str(body_text or "").lower()
+    return any(marker in text for marker in SESSION_INVALID_BODY_MARKERS)
+
+
+def _error_summary(exc: CrispRequestError, limit: int = 300) -> str:
+    """异常 → 落库的短摘要（单行、截断）。"""
+
+    text = str(exc or "").replace("\n", " ").strip()
+    return text[:limit]
 
 
 def crisp_config() -> dict:
@@ -253,7 +338,10 @@ def _http_request(
             raw = response.read()
     except urllib.error.HTTPError as exc:
         # 把 Crisp 返回的错误体摘要带进异常：排查 401/403 时必须看到 reason。
-        raise CrispRequestError(f"{method} {path} -> HTTP {exc.code}{_error_detail(exc)}") from exc
+        # S-31：同时带上状态码，供 ``is_session_invalid`` 做失败分类。
+        raise CrispRequestError(
+            f"{method} {path} -> HTTP {exc.code}{_error_detail(exc)}", status=exc.code
+        ) from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise CrispRequestError(f"{method} {path} -> {exc}") from exc
 
@@ -265,12 +353,12 @@ def _http_request(
         raise CrispRequestError(f"{method} {path} -> invalid JSON response") from exc
 
 
-def _http_post(path: str, payload: dict | None) -> dict:
-    return _http_request("POST", path, payload)
+def _http_post(path: str, payload: dict | None, timeout: float | None = None) -> dict:
+    return _http_request("POST", path, payload, timeout=timeout)
 
 
-def _http_patch(path: str, payload: dict | None) -> dict:
-    return _http_request("PATCH", path, payload)
+def _http_patch(path: str, payload: dict | None, timeout: float | None = None) -> dict:
+    return _http_request("PATCH", path, payload, timeout=timeout)
 
 
 def _http_get(path: str, payload: dict | None = None) -> dict:
@@ -337,12 +425,16 @@ def patch_conversation_meta(
     email: str = "",
     data: dict | None = None,
     segments: list[str] | None = None,
+    timeout: float | None = None,
 ) -> bool:
     """给 Crisp 会话补 ``nickname``/``email``/``data``/``segments``。
 
     只把**有值**的键放进请求体（空字符串/空 dict/空列表一律不带，避免把 Crisp
     已存的值清空）。``data`` 是结构化元数据（场景 + 双方 public_id），``segments``
     是 Inbox 标签；实测两者都会被原样保存。
+
+    ``timeout`` 只给自愈路径用（整段 ≤2s 预算）：此时**不重试**，单次超时即失败。
+    常规路径传 ``None``，沿用「1 次同步 + 1 次重试」。
 
     失败只记 warning、返回 False，绝不影响后续发消息（Inbox 仍能用，只是缺元数据）。
     """
@@ -364,7 +456,10 @@ def patch_conversation_meta(
         return False
 
     try:
-        _patch_with_retry(_conversation_meta_path(session_id), body)
+        if timeout is None:
+            _patch_with_retry(_conversation_meta_path(session_id), body)
+        else:
+            _http_patch(_conversation_meta_path(session_id), body, timeout=timeout)
     except CrispRequestError as exc:
         logger.warning(
             "crisp conversation meta patch failed",
@@ -474,6 +569,7 @@ def _backfill_conversation_meta(
     email: str = "",
     data: dict | None = None,
     segments: list[str] | None = None,
+    force: bool = False,
 ) -> bool:
     """历史会话 meta 缺内容时补写（幂等）：先 GET，只补缺的部分再 PATCH。
 
@@ -481,9 +577,14 @@ def _backfill_conversation_meta(
     时也补一次（老会话都在这一批里）。结果缓存到本进程的 ``_META_READY``（语义 =
     nickname + data + segments 都已就绪）：无缺项或补写成功后不再重复读。
     GET/PATCH 失败都不抛出（只 warning），下次发消息时再试。
+
+    ``force=True``（迭代07 S-30 方案 B：买家改名后刷新标题）：忽略「标题已存在」
+    的短路，并且**清掉本进程缓存**，保证这次一定 GET + PATCH 覆盖旧昵称。
     """
 
-    if session_id in _META_READY:
+    if force:
+        _META_READY.discard(session_id)
+    elif session_id in _META_READY:
         return False
     wants_nickname = bool((nickname or "").strip())
     wants_data = bool(data)
@@ -494,7 +595,7 @@ def _backfill_conversation_meta(
         return False
 
     body: dict = {}
-    if wants_nickname and not (meta.get("nickname") or "").strip():
+    if wants_nickname and (force or not (meta.get("nickname") or "").strip()):
         body["nickname"] = nickname
         if (email or "").strip():
             body["email"] = email
@@ -569,6 +670,326 @@ def ensure_session(
     if nickname:
         opening["user"] = {"type": "website", "nickname": nickname}
     _post_with_retry(_conversation_path(session_id), opening)
+    return session_id
+
+
+# ---------------------------------------------------------------------------
+# S-31 P0：会话状态机 + 404 自愈
+#
+# 发送路径（``_send_message_to_session``）：
+#   1. 先按映射里的 session_id 发；
+#   2. 失败后由 ``is_session_invalid`` 分类 —— 只有真正的「会话不存在」才自愈，
+#      429 / 401 / 403 / 5xx / 超时只记 ``last_error``，绝不重建；
+#   3. 重建前做冷却（60s）与熔断（10min 内 5 次）判断；
+#   4. 重建过程用「条件 UPDATE 抢占 REBUILDING」做互斥（``select_for_update``
+#      在支持的库上再用一层行锁），10 条并发消息只会有 1 条真正建会话；
+#   5. 抢不到重建权的请求等它写回新 session_id 后直接用新会话发送；
+#   6. 建会话 + PATCH meta + 重发共用一个 ≤2s 的 deadline，超时置 STALE 交给
+#      P1 对账（消息本身已落站内库，``crisp_status=failed``）。
+# ---------------------------------------------------------------------------
+
+
+def _remaining(deadline: float) -> float:
+    return deadline - time.monotonic()
+
+
+def _session_row(thread_key: str) -> CrispMirrorSession | None:
+    return CrispMirrorSession.objects.filter(thread_key=thread_key).first()
+
+
+def _record_session_ok(thread_key: str) -> None:
+    """发送成功：ACTIVE + last_ok_at，清掉旧错误。"""
+
+    CrispMirrorSession.objects.filter(thread_key=thread_key).update(
+        status=SESSION_STATUS_ACTIVE,
+        last_ok_at=timezone.now(),
+        last_error="",
+        updated_at=timezone.now(),
+    )
+
+
+def _record_session_error(thread_key: str, message: str, status: str | None = None) -> None:
+    """非「会话失效」的失败：只记摘要（不重建、不改 session_id）。"""
+
+    values = {"last_error": (message or "")[:2000], "updated_at": timezone.now()}
+    if status:
+        values["status"] = status
+    CrispMirrorSession.objects.filter(thread_key=thread_key).update(**values)
+
+
+def _claim_rebuild(
+    thread_key: str, failed_session_id: str, deadline: float
+) -> tuple[CrispMirrorSession | None, str]:
+    """抢占「重建会话」的权利，返回 ``(session, action)``。
+
+    ``action``：
+    - ``claimed``：本次负责重建（该行已置 REBUILDING）；
+    - ``fresh``：别的请求已经重建完（``session_id`` 已变），直接用新会话发送；
+    - ``cooldown`` / ``broken``：冷却 / 熔断，拒绝重建；
+    - ``waiting``：别的请求正在重建但等到 deadline，交给 P1 对账；
+    - ``missing``：没有映射行（非本线程，无从重建）。
+    """
+
+    last_seen: CrispMirrorSession | None = None
+    while True:
+        with transaction.atomic():
+            queryset = CrispMirrorSession.objects.all()
+            # SQLite 不支持 SELECT ... FOR UPDATE（会抛 NotSupportedError），
+            # 生产 MySQL 上仍用行锁把并发请求挡住。
+            if connection.features.has_select_for_update:
+                queryset = queryset.select_for_update()
+            session = queryset.filter(thread_key=thread_key).first()
+            if session is None:
+                return None, "missing"
+            last_seen = session
+            if session.session_id != failed_session_id:
+                return session, "fresh"
+            now = timezone.now()
+            rebuilding = session.status == SESSION_STATUS_REBUILDING
+            # 重建中的行只有「明显卡死」才允许接手（正常重建 ≤2s 就写回）。
+            stale_rebuilding = bool(
+                rebuilding
+                and session.updated_at
+                and now - session.updated_at > timedelta(seconds=REBUILDING_STALE_SECONDS)
+            )
+            if not rebuilding or stale_rebuilding:
+                if session.rebuild_at and now - session.rebuild_at < timedelta(
+                    seconds=REBUILD_COOLDOWN_SECONDS
+                ):
+                    return session, "cooldown"
+                if (
+                    session.rebuild_count >= REBUILD_BREAKER_COUNT
+                    and session.rebuild_at
+                    and now - session.rebuild_at
+                    < timedelta(seconds=REBUILD_BREAKER_WINDOW_SECONDS)
+                ):
+                    session.status = SESSION_STATUS_BROKEN
+                    session.last_error = "rebuild circuit open"
+                    session.save(update_fields=["status", "last_error", "updated_at"])
+                    logger.error(
+                        "crisp session rebuild circuit open",
+                        extra={
+                            "event": "crisp_session_rebuild_open",
+                            "thread_key": thread_key,
+                            "session_id": session.session_id,
+                            "rebuild_count": session.rebuild_count,
+                        },
+                    )
+                    return session, "broken"
+                # 条件 UPDATE 即「抢占」：谁把行从非 REBUILDING 改成 REBUILDING
+                # 谁负责重建；返回 0 说明别人已经抢走。
+                claimable = CrispMirrorSession.objects.filter(
+                    pk=session.pk,
+                    session_id=failed_session_id,
+                )
+                if stale_rebuilding:
+                    # 接手卡死的 REBUILDING：用 updated_at 旧值做 CAS，只有一个请求能抢到。
+                    claimable = claimable.filter(
+                        status=SESSION_STATUS_REBUILDING,
+                        updated_at__lt=now - timedelta(seconds=REBUILDING_STALE_SECONDS),
+                    )
+                else:
+                    claimable = claimable.exclude(status=SESSION_STATUS_REBUILDING)
+                claimed = claimable.update(status=SESSION_STATUS_REBUILDING, updated_at=now)
+                if claimed:
+                    session.status = SESSION_STATUS_REBUILDING
+                    return session, "claimed"
+        if _remaining(deadline) <= 0:
+            return last_seen, "waiting"
+        time.sleep(REBUILD_WAIT_INTERVAL_SECONDS)
+
+
+def _create_replacement_session(
+    thread_key: str,
+    session: CrispMirrorSession,
+    nickname: str,
+    email: str,
+    data: dict | None,
+    segments: list[str] | None,
+    deadline: float,
+) -> str:
+    """建新会话 → PATCH meta（当前昵称）→ 写回映射；返回新 session_id。"""
+
+    remaining = _remaining(deadline)
+    if remaining <= 0:
+        raise CrispRequestError("rebuild budget exhausted", status=None)
+    response = _http_post(
+        f"/website/{crisp_config()['website_id']}/conversation", None, timeout=remaining
+    )
+    new_session_id = _extract_session_id(response)
+    if not new_session_id:
+        raise CrispRequestError("create conversation returned no session_id")
+
+    remaining = _remaining(deadline)
+    if remaining > 0:
+        # 重建时也用**当前**昵称：顺带覆盖 S-30 的「改名后标题不刷新」场景。
+        patch_conversation_meta(
+            new_session_id,
+            nickname=nickname,
+            email=email,
+            data=data,
+            segments=segments,
+            timeout=remaining,
+        )
+    # 新会话必须有 from=user 的首条消息才会进 Inbox；预算不够就跳过（消息本身
+    # 仍会发出，只是会话可能停在未进 Inbox 的状态，P1 对账可补）。
+    remaining = _remaining(deadline)
+    if remaining > 0 and nickname:
+        opening = {
+            "type": MESSAGE_TYPE_TEXT,
+            "from": SENDER_USER,
+            "origin": "chat",
+            "content": SESSION_OPENING_MESSAGE,
+            "timestamp": int(timezone.now().timestamp() * 1000) - 1000,
+            "user": {"type": "website", "nickname": nickname},
+        }
+        try:
+            _http_post(_conversation_path(new_session_id), opening, timeout=remaining)
+        except CrispRequestError as exc:
+            logger.warning(
+                "crisp rebuilt session opening message failed",
+                extra={"event": "crisp_session_opening_failed", "thread_key": thread_key},
+            )
+            logger.debug("crisp rebuilt opening error: %s", exc)
+
+    old_session_id = session.session_id
+    session.session_id = new_session_id
+    session.status = SESSION_STATUS_ACTIVE
+    session.rebuild_count = session.rebuild_count + 1
+    session.rebuild_at = timezone.now()
+    session.last_error = ""
+    session.save(
+        update_fields=[
+            "session_id",
+            "status",
+            "rebuild_count",
+            "rebuild_at",
+            "last_error",
+            "updated_at",
+        ]
+    )
+    _META_READY.discard(old_session_id)
+    # meta 已 PATCH 过（成功与否都以「本次已尝试」为准，失败下次发消息会重试）。
+    logger.warning(
+        "crisp session recreated",
+        extra={
+            "event": "crisp_session_recreated",
+            "thread_key": thread_key,
+            "old_session_id": old_session_id,
+            "new_session_id": new_session_id,
+            "rebuild_count": session.rebuild_count,
+        },
+    )
+    return new_session_id
+
+
+def _rebuild_and_resend(
+    thread_key: str,
+    failed_session_id: str,
+    payload: dict,
+    original_error: CrispRequestError,
+    nickname: str,
+    email: str,
+    data: dict | None,
+    segments: list[str] | None,
+) -> str:
+    """会话失效自愈：重建一次并**只重发一次**；失败抛 CrispRequestError。"""
+
+    deadline = time.monotonic() + REBUILD_TOTAL_TIMEOUT_SECONDS
+    session, action = _claim_rebuild(thread_key, failed_session_id, deadline)
+
+    if action == "fresh" and session is not None:
+        # 别的请求刚重建完：直接用新会话发送（不再重建、不再递归自愈）。
+        try:
+            _http_post(
+                _conversation_path(session.session_id),
+                payload,
+                timeout=max(_remaining(deadline), 0.1),
+            )
+        except CrispRequestError as exc:
+            _record_session_error(thread_key, _error_summary(exc))
+            raise
+        _record_session_ok(thread_key)
+        return session.session_id
+
+    if action == "claimed" and session is not None:
+        try:
+            new_session_id = _create_replacement_session(
+                thread_key, session, nickname, email, data, segments, deadline
+            )
+        except CrispRequestError as exc:
+            # 重建半途失败：把 REBUILDING 落回 STALE，别让后续请求一直等锁。
+            _record_session_error(thread_key, _error_summary(exc), status=SESSION_STATUS_STALE)
+            if _remaining(deadline) <= 0:
+                logger.warning(
+                    "crisp session rebuild timed out, marked stale",
+                    extra={"event": "crisp_session_rebuild_timeout", "thread_key": thread_key},
+                )
+            raise
+        try:
+            _http_post(
+                _conversation_path(new_session_id), payload, timeout=max(_remaining(deadline), 0.1)
+            )
+        except CrispRequestError as exc:
+            _record_session_error(thread_key, _error_summary(exc), status=SESSION_STATUS_STALE)
+            raise
+        _record_session_ok(thread_key)
+        return new_session_id
+
+    if action in {"cooldown", "broken", "waiting", "missing"}:
+        summary = f"session invalid, rebuild skipped ({action}): {_error_summary(original_error)}"
+        # 熔断态要保留 BROKEN（别被下面的 STALE 覆盖），其余拒绝重建的情形置 STALE。
+        _record_session_error(
+            thread_key,
+            summary,
+            status=None if action == "broken" else SESSION_STATUS_STALE,
+        )
+        raise CrispRequestError(summary, status=original_error.status) from original_error
+
+    # 理论上不可达；保守按失败处理（绝不静默丢消息）。
+    raise original_error
+
+
+def _send_message_to_session(
+    thread_key: str, session_id: str, payload: dict, meta: dict
+) -> str:
+    """把一条消息发到指定会话；会话失效时自愈并重发一次。返回最终 session_id。"""
+
+    try:
+        _post_with_retry(_conversation_path(session_id), payload)
+    except CrispRequestError as exc:
+        if not is_session_invalid(exc.status, str(exc)):
+            _record_session_error(thread_key, _error_summary(exc))
+            if exc.status in {401, 403}:
+                logger.error(
+                    "crisp credentials rejected",
+                    extra={
+                        "event": "crisp_credentials_rejected",
+                        "thread_key": thread_key,
+                        "status": exc.status,
+                    },
+                )
+            raise
+        logger.warning(
+            "crisp session invalid, rebuilding",
+            extra={
+                "event": "crisp_session_invalid",
+                "thread_key": thread_key,
+                "session_id": session_id,
+                "status": exc.status,
+            },
+        )
+        return _rebuild_and_resend(
+            thread_key,
+            session_id,
+            payload,
+            exc,
+            nickname=meta.get("nickname", ""),
+            email=meta.get("email", ""),
+            data=meta.get("data"),
+            segments=meta.get("segments"),
+        )
+    _record_session_ok(thread_key)
     return session_id
 
 
@@ -954,18 +1375,27 @@ def mirror_message(
                     log_message_id,
                 )
 
+        # 会话 meta 的当前值：首次建会话用一次；自愈重建时也用它 PATCH 新会话
+        # （S-30：改名后的标题因此能在重建路径里一并刷新）。
+        session_meta = {
+            "nickname": session_nickname or _opening_nickname(sender_kind, sender_name),
+            "email": session_email,
+            "data": session_data,
+            "segments": session_segments,
+        }
         try:
             if not session_id:
                 session_id = ensure_session(
                     thread_key,
                     # 开场 from=user 消息的访客名（同时作为 meta 昵称的兜底）。
-                    nickname=(session_nickname or _opening_nickname(sender_kind, sender_name)),
+                    nickname=session_meta["nickname"],
                     occurred_at=occurred_at,
                     email=session_email,
                     data=session_data,
                     segments=session_segments,
                 )
-            _post_with_retry(_conversation_path(session_id), payload)
+            # S-31 P0：失败分类 + 会话失效自愈（只有真 404 才重建，重发 1 次）。
+            session_id = _send_message_to_session(thread_key, session_id, payload, session_meta)
         except CrispRequestError as exc:
             message = str(exc)
             _mark(log, CrispMirrorLog.Status.FAILED, message, bump_attempts=True)
@@ -1429,3 +1859,98 @@ def queue_support_chat_mirror(message: SupportChatMessage) -> None:
             )
 
     transaction.on_commit(_run)
+
+
+# ---------------------------------------------------------------------------
+# S-30 方案 B：买家改名后刷新 Crisp 会话标题
+#
+# 会话标题（meta nickname）是「🟢 买家昵称 → 右侧」三段式，买家在购物端改名后
+# 旧标题会一直挂着旧名字（``_backfill_conversation_meta`` 只在标题为空时补写）。
+# 改名接口在 ``transaction.on_commit`` 里调 ``refresh_titles_for_buyer``：按
+# ``bp:<buyer_id>`` 与 ``bm:<buyer_id>:`` 两个前缀找到该买家的所有镜像会话，逐条
+# 重算标题并 PATCH；单条失败只 warning，绝不回滚改名。
+# 右侧（``Merchant.public_id`` / 「JoyBuy客服」）与标题格式完全沿用现有约定。
+# ---------------------------------------------------------------------------
+
+
+def title_for_buyer_thread(thread_key: str, buyer_name: str) -> str:
+    """按线程键重算标题（右侧不动）：``bp:`` → 平台；``bm:`` → 商家 public_id。"""
+
+    key = str(thread_key or "").strip()
+    name = (buyer_name or "").strip()
+    if key.startswith(f"{META_THREAD_BUYER_PLATFORM}:"):
+        return build_session_title(
+            name,
+            META_TITLE_PLATFORM_NAME,
+            left_role=META_TITLE_ROLE_BUYER,
+            right_role=META_TITLE_ROLE_PLATFORM,
+        )
+    if key.startswith(f"{META_THREAD_BUYER_MERCHANT}:"):
+        parts = key.split(":", 2)
+        merchant_id = parts[2].strip() if len(parts) > 2 else ""
+        return build_session_title(
+            name,
+            merchant_id or META_TITLE_MERCHANT_FALLBACK,
+            left_role=META_TITLE_ROLE_BUYER,
+            right_role=META_TITLE_ROLE_MERCHANT,
+        )
+    return ""
+
+
+def refresh_titles_for_buyer(buyer) -> dict:
+    """买家改名后刷新其全部 Crisp 会话标题（``bp:`` 与 ``bm:``）。
+
+    逐条 ``force`` 补写 meta（绕过「标题已存在」判断与进程内 ``_META_READY``
+    缓存）；单条异常/失败只 warning 并计入 ``failed``，不影响其他会话，也不把
+    异常抛回调用方（改名接口的 on_commit 钩子依赖这一点）。
+
+    返回 ``{"total": n, "updated": n, "failed": n}``，便于测试与排查。
+    """
+
+    stats = {"total": 0, "updated": 0, "failed": 0}
+    buyer_id = public_id_of(buyer)
+    if not buyer_id:
+        return stats
+    buyer_name = merchant_chat_buyer_name(buyer)
+    email = str(getattr(buyer, "email", "") or "").strip()
+    sessions = {
+        row.thread_key: row
+        for row in CrispMirrorSession.objects.filter(
+            Q(thread_key=f"{META_THREAD_BUYER_PLATFORM}:{buyer_id}")
+            | Q(thread_key__startswith=f"{META_THREAD_BUYER_MERCHANT}:{buyer_id}:")
+        )
+    }
+    for thread_key, session in sessions.items():
+        stats["total"] += 1
+        title = title_for_buyer_thread(thread_key, buyer_name)
+        if not title:
+            stats["failed"] += 1
+            continue
+        try:
+            ok = _backfill_conversation_meta(
+                session.session_id, title, email, force=True
+            )
+        except Exception:  # noqa: BLE001 - 单条失败不影响其他会话与改名结果
+            logger.warning(
+                "crisp title refresh crashed",
+                extra={
+                    "event": "crisp_title_refresh_crashed",
+                    "thread_key": thread_key,
+                    "session_id": session.session_id,
+                },
+            )
+            stats["failed"] += 1
+            continue
+        if ok:
+            stats["updated"] += 1
+        else:
+            stats["failed"] += 1
+            logger.warning(
+                "crisp title refresh failed",
+                extra={
+                    "event": "crisp_title_refresh_failed",
+                    "thread_key": thread_key,
+                    "session_id": session.session_id,
+                },
+            )
+    return stats

@@ -92,6 +92,35 @@ def _ensure_display_name(account: BuyerAccount) -> str:
     return ensure_display_name(account)
 
 
+# 迭代07 S-30：同一买家 X 秒内最多刷新一次 Crisp 会话标题（防止改名被刷爆 Crisp API）。
+CRISP_TITLE_REFRESH_WINDOW_SECONDS = 60
+
+
+def _queue_crisp_title_refresh(account: BuyerAccount) -> None:
+    """改名后刷新该买家的 Crisp 会话标题（``transaction.on_commit``，失败只 warning）。
+
+    改名本身必须成功：钩子里任何异常（含未配置 Crisp、网络失败、频控异常）都被
+    吞掉并记 warning，绝不回滚 ``display_name``。限频用现有 ``cache`` 频控设施，
+    同一买家 ``CRISP_TITLE_REFRESH_WINDOW_SECONDS`` 内只真正刷新一次。
+    """
+
+    account_pk = account.pk
+
+    def _run() -> None:
+        try:
+            key = rate_limit_key("crisp-title-refresh", str(account_pk))
+            if increment_rate_limit(key, CRISP_TITLE_REFRESH_WINDOW_SECONDS) > 1:
+                return
+            # 延迟导入：accounts_buyers 是底层模块，避免与其他 app 的导入顺序耦合。
+            from merchant_ops.crisp_mirror import refresh_titles_for_buyer
+
+            refresh_titles_for_buyer(account)
+        except Exception:  # noqa: BLE001 - 钩子异常绝不影响改名结果
+            logger.warning("crisp title refresh hook failed", exc_info=True)
+
+    transaction.on_commit(_run)
+
+
 def _account_payload(account: BuyerAccount) -> dict:
     return {
         "id": str(account.public_id),
@@ -679,6 +708,8 @@ class BuyerDisplayNameView(BuyerCsrfAPIView):
 
         account.display_name = name
         account.save(update_fields=["display_name", "updated_at"])
+        # 迭代07 S-30 方案 B：Crisp Inbox 会话标题里的买家昵称跟着改（提交后异步补写）。
+        _queue_crisp_title_refresh(account)
         return Response({"account": _account_payload(account)})
 
 

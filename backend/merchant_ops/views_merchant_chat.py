@@ -265,6 +265,9 @@ def _message_payload(message: MerchantChatMessage) -> dict:
         "image_urls": urls,
         "created_at": iso(message.created_at),
         "read_at": iso(message.read_at),
+        # 迭代07 S-31 A4：镜像失败时前端要能显示「发送失败 + 重试」气泡；
+        # 空值（从未尝试/未配置）与 failed 都原样下发，前端只看 failed。
+        "crisp_status": message.crisp_status or "",
     }
 
 

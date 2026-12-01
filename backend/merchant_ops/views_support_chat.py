@@ -124,6 +124,8 @@ def message_payload(message: SupportChatMessage) -> dict:
         "image_urls": urls,
         "created_at": iso(message.created_at),
         "read_at": iso(message.read_at),
+        # 迭代07 S-31 A4：镜像失败（含会话自愈失败）时前端显示「发送失败 + 重试」。
+        "crisp_status": message.crisp_status or "",
     }
 
 

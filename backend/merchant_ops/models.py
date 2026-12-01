@@ -854,10 +854,32 @@ class CrispMirrorSession(models.Model):
 
     Crisp 建会话接口没有幂等键、也不允许自定义 session_id，重试会产生重复会话，
     因此必须把首次创建结果落库：同一 ``thread_key`` 的所有消息复用同一个 session。
+
+    迭代07 S-31（P0 会话失效自愈）：Crisp 侧会话可能被删除/合并导致 404，单靠
+    ``session_id`` 无法判断映射是否还有效，因此这里记录会话状态机：
+    ``ACTIVE`` 正常、``STALE`` 待核对（自愈超时，等 P1 对账）、``REBUILDING``
+    正在重建（并发的其他请求等它）、``BROKEN`` 连续重建失败已熔断。
+    冷却（``rebuild_at``）与熔断（``rebuild_count``）时间戳都落库，多进程一致。
     """
+
+    class Status(models.TextChoices):
+        ACTIVE = "active", "正常"
+        STALE = "stale", "待核对"
+        REBUILDING = "rebuilding", "重建中"
+        BROKEN = "broken", "已熔断"
 
     thread_key = models.CharField(max_length=120, unique=True)
     session_id = models.CharField(max_length=64)
+    # S-31：会话状态（默认 ACTIVE，历史数据迁移后同样是 ACTIVE）。
+    status = models.CharField(
+        max_length=16, choices=Status.choices, default=Status.ACTIVE, db_index=True
+    )
+    last_ok_at = models.DateTimeField(null=True, blank=True)
+    # P1 对账用（本期只建字段不写入，避免上线前误判）。
+    last_verified_at = models.DateTimeField(null=True, blank=True)
+    rebuild_count = models.PositiveIntegerField(default=0)
+    last_error = models.TextField(blank=True, default="")
+    rebuild_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
