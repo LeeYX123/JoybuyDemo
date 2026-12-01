@@ -9,6 +9,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from common.errors import not_found
+from common.platform_time import iso_platform
 
 
 @api_view(["GET"])
@@ -59,7 +60,7 @@ class HealthView(APIView):
             {
                 "status": "ok" if healthy else "degraded",
                 "checks": checks,
-                "timestamp": timezone.now().isoformat(),
+                "timestamp": iso_platform(timezone.now()),
                 "request_id": getattr(request, "request_id", None),
             },
             status=200 if healthy else 503,

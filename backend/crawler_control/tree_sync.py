@@ -18,6 +18,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from catalog.models import SourceCategory, SourceCategorySnapshot, SourceCategoryTreeVersion
+from common.platform_time import iso_platform
 from crawler_control.domain import CrawlJobParamsInvalid
 
 
@@ -323,10 +324,8 @@ def tree_to_payload(tree_version: SourceCategoryTreeVersion) -> dict:
             roots.append(by_pk[snapshot.pk])
     return {
         "version_key": tree_version.version_key,
-        "captured_at": tree_version.captured_at.isoformat(),
-        "published_at": tree_version.published_at.isoformat()
-        if tree_version.published_at
-        else None,
+        "captured_at": iso_platform(tree_version.captured_at),
+        "published_at": iso_platform(tree_version.published_at),
         "categories": roots,
     }
 

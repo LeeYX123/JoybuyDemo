@@ -18,6 +18,7 @@
 
 from django.db import transaction
 
+from common.platform_time import iso_platform
 from content.models import ActivityPage, ChannelCardSetting, ChannelPageCard
 
 MAX_SORT_ORDER = 9999
@@ -221,8 +222,8 @@ def serialize_card(card: ChannelPageCard) -> dict:
         "sort_order": card.sort_order,
         "is_active": card.is_active,
         "layout": card.layout,
-        "created_at": card.created_at.isoformat(),
-        "updated_at": card.updated_at.isoformat(),
+        "created_at": iso_platform(card.created_at),
+        "updated_at": iso_platform(card.updated_at),
     }
 
 

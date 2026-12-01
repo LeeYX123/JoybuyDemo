@@ -14,6 +14,7 @@ from decimal import Decimal
 from django.db import transaction
 from django.db.models import Min
 
+from common.platform_time import iso_platform
 from content.models import ActivityPage, ActivitySection, ActivitySectionProduct
 
 
@@ -527,6 +528,6 @@ def serialize_page(
         "background_color": page.background_color,
         "enabled": page.enabled,
         "sort_order": page.sort_order,
-        "updated_at": page.updated_at.isoformat() if page.updated_at else None,
+        "updated_at": iso_platform(page.updated_at),
         "sections": sections,
     }

@@ -11,6 +11,7 @@ from cart.services import (
     resolve_cart_context,
     serialize_cart,
 )
+from common.platform_time import iso_platform
 from orders.models import Order
 from orders.order_services import OrderError, attempt_payment, cancel_order, place_order
 
@@ -25,9 +26,7 @@ def _local_iso(value) -> str | None:
 
     if not value:
         return None
-    from django.utils import timezone as dj_tz
-
-    return dj_tz.localtime(value).isoformat()
+    return iso_platform(value)
 
 
 def _error(request, exc_or_code, message=None, status=400):

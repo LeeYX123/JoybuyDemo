@@ -9,7 +9,7 @@
 
 from __future__ import annotations
 
-from django.utils import timezone
+from common.platform_time import iso_platform
 
 
 def _default_iso(value) -> str | None:
@@ -17,7 +17,7 @@ def _default_iso(value) -> str | None:
 
     if not value:
         return None
-    return timezone.localtime(value).isoformat()
+    return iso_platform(value)
 
 
 def payment_payload(payment, *, iso_fn=_default_iso) -> dict:

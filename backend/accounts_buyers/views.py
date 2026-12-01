@@ -45,6 +45,7 @@ from accounts_buyers.services import (
     revoke_buyer_session,
     set_buyer_session_cookie,
 )
+from common.platform_time import iso_platform
 from common.session_broadcast import created_at_ms, set_logout_at_cookie
 from merchants.models import MerchantApplication
 
@@ -146,7 +147,7 @@ class VerificationCodeView(BuyerCsrfAPIView):
 
         payload = {
             "status": "accepted",
-            "expires_at": record.expires_at.isoformat(),
+            "expires_at": iso_platform(record.expires_at),
         }
         if settings.VERIFICATION_CODE_TEST_MODE:
             payload["test_code"] = code

@@ -20,6 +20,7 @@ from catalog.override_services import (
     propose_local_override,
     review_local_override,
 )
+from common.platform_time import iso_platform
 from merchant_ops.api_utils import money_str, paginate
 from offers.services import adjust_offer_inventory
 
@@ -409,18 +410,12 @@ class AdminCrawlerAccountsView(StaffCsrfAPIView):
                 "account_group": account.account_group,
                 "status": account.status,
                 "session_status": account.session_status,
-                "session_updated_at": account.session_updated_at.isoformat()
-                if account.session_updated_at
-                else None,
-                "last_verified_at": account.last_verified_at.isoformat()
-                if account.last_verified_at
-                else None,
-                "risk_flagged_at": account.risk_flagged_at.isoformat()
-                if account.risk_flagged_at
-                else None,
+                "session_updated_at": iso_platform(account.session_updated_at),
+                "last_verified_at": iso_platform(account.last_verified_at),
+                "risk_flagged_at": iso_platform(account.risk_flagged_at),
                 "risk_reason": account.risk_reason,
                 "note": account.note,
-                "updated_at": account.updated_at.isoformat(),
+                "updated_at": iso_platform(account.updated_at),
             }
             for account in accounts_all.order_by("-created_at")[offset : offset + page_size]
         ]
@@ -801,7 +796,7 @@ class AdminCrawlJobsView(StaffCsrfAPIView):
                     "review_target": job.review_target,
                     "account_group": job.account_group,
                     "account_label": job.account.label if job.account else "",
-                    "created_at": job.created_at.isoformat(),
+                    "created_at": iso_platform(job.created_at),
                 }
             )
         return Response(
@@ -835,6 +830,7 @@ class AdminCrawlJobsView(StaffCsrfAPIView):
                     status_code=400,
                 )
             from catalog.models import SourceCatalog
+            from crawler_control.models import CrawlerAccount
             from crawler_control.services import create_page_crawl_job
 
             market = Market.objects.filter(code="GB", is_active=True).first()
@@ -1071,8 +1067,8 @@ class AdminCrawlJobDetailView(StaffCsrfAPIView):
                 "downloaded_count": run.downloaded_count,
                 "succeeded_count": run.succeeded_count,
                 "failed_count": run.failed_count,
-                "started_at": run.started_at.isoformat() if run.started_at else None,
-                "finished_at": run.finished_at.isoformat() if run.finished_at else None,
+                "started_at": iso_platform(run.started_at),
+                "finished_at": iso_platform(run.finished_at),
                 "account_label": run.account.label if run.account else "",
             }
             for run in job.runs.select_related("account").order_by("-created_at")[:10]
@@ -1086,7 +1082,7 @@ class AdminCrawlJobDetailView(StaffCsrfAPIView):
                     "code": event.code,
                     "message": event.message,
                     "source_url": event.source_url,
-                    "created_at": event.created_at.isoformat(),
+                    "created_at": iso_platform(event.created_at),
                 }
                 for event in latest_run.events.order_by("-created_at")[:200]
             ]
@@ -1259,7 +1255,7 @@ class AdminBuyersView(StaffCsrfAPIView):
                 "phone": account.phone_e164,
                 "status": account.status,
                 "purchase_whitelisted": account.purchase_whitelisted,
-                "created_at": account.created_at.isoformat(),
+                "created_at": iso_platform(account.created_at),
             }
             for account in queryset[:50]
         ]
@@ -1323,7 +1319,7 @@ class AdminOrdersView(StaffCsrfAPIView):
                 "status": order.status,
                 "total": str(order.total),
                 "currency": order.currency.code,
-                "created_at": order.created_at.isoformat(),
+                "created_at": iso_platform(order.created_at),
                 "item_count": order.items.count(),
             }
             for order in queryset[:50]

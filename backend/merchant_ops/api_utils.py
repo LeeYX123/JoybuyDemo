@@ -1,12 +1,11 @@
 """管理端接口共用工具：错误映射、分页、字段格式化。"""
 
-from datetime import date, datetime
+from datetime import date
 from decimal import Decimal, InvalidOperation
-
-from django.utils import timezone
 
 from accounts_staff.api_exceptions import StaffApiError
 from accounts_staff.views import StaffCsrfAPIView
+from common.platform_time import iso_platform
 from merchant_ops.services import MerchantOpsError
 from merchants.services import MerchantAdminError
 
@@ -52,13 +51,12 @@ def iso(value) -> str | None:
     2026-12-01 用户口径：全平台统一平台时区展示，请求头 ``X-Client-Timezone``
     不再参与换算（商家端 / 管理端共用本函数）。数据库仍存 UTC，这里只做
     ``timezone.localtime``，输出带 offset 的 ISO（GMT 为 +00:00，BST 为 +01:00）。
+
+    实现已收敛到 :func:`common.platform_time.iso_platform`，保留本函数仅为
+    历史调用点兼容。
     """
 
-    if not value:
-        return None
-    if isinstance(value, datetime):
-        return timezone.localtime(value).isoformat()
-    return value.isoformat()
+    return iso_platform(value)
 
 
 def date_str(value) -> str | None:

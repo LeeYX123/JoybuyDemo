@@ -2,6 +2,7 @@ from django.db.models import Avg, Count
 from django.http import JsonResponse
 
 from catalog.models import Spu
+from common.platform_time import iso_platform
 from media.views import asset_urls
 from reviews.models import Review, ReviewMedia
 
@@ -81,9 +82,7 @@ def product_reviews(request, public_id):
                 "display_name": display_name or "Verified buyer",
                 "variant_text": review.variant_text,
                 "likes_count": review.likes_count,
-                "reviewed_at": (
-                    review.source_reviewed_at.isoformat() if review.source_reviewed_at else None
-                ),
+                "reviewed_at": iso_platform(review.source_reviewed_at),
                 "media": media_items,
             }
         )

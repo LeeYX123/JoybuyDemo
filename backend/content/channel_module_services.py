@@ -10,6 +10,7 @@ from decimal import Decimal
 
 from django.db import transaction
 
+from common.platform_time import iso_platform
 from content.models import ChannelModule, ChannelModuleProduct
 
 MAX_TITLE_LENGTH = 120
@@ -394,7 +395,7 @@ def serialize_admin_module(module: ChannelModule) -> dict:
             }
             for item in module.items.select_related("spu").prefetch_related("spu__translations")
         ],
-        "updated_at": module.updated_at.isoformat(),
+        "updated_at": iso_platform(module.updated_at),
     }
 
 

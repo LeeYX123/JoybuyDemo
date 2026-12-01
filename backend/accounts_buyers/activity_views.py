@@ -5,6 +5,7 @@ from django.utils import timezone
 
 from accounts_buyers.models import Favourite, RecentlyViewed
 from catalog.models import ProductSearchDocument, Spu
+from common.platform_time import iso_platform
 from offers.models import Market
 
 PAGE_SIZE = 12
@@ -69,10 +70,10 @@ def _serialize_cards(rows):
                 ),
                 "rating_count": document.rating_count if document else 0,
                 "sold_amount": (detail.sale_amount or None) if detail else None,
-                "added_at": (
-                    row.created_at.isoformat()
+                "added_at": iso_platform(
+                    row.created_at
                     if getattr(row, "created_at", None)
-                    else row.viewed_at.isoformat()
+                    else row.viewed_at
                 ),
             }
         )
@@ -172,7 +173,7 @@ def recently_viewed(request):
         rows = list(queryset[offset : offset + PAGE_SIZE])
         cards = _serialize_cards(rows)
         for card, row in zip(cards, rows):
-            card["viewed_at"] = row.viewed_at.isoformat()
+            card["viewed_at"] = iso_platform(row.viewed_at)
         return JsonResponse(
             {
                 "page": page,
@@ -257,7 +258,7 @@ def wallet(request):
                     "amount": str(row.amount),
                     "balance_after": str(row.balance_after),
                     "note": row.note,
-                    "occurred_at": row.occurred_at.isoformat(),
+                    "occurred_at": iso_platform(row.occurred_at),
                 }
                 for row in rows
             ],

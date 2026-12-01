@@ -17,6 +17,7 @@ from rest_framework.response import Response
 from accounts_staff.api_exceptions import StaffApiError
 from catalog.detail_views import _spec_options_payload
 from catalog.models import Sku, Spu, SpuTranslation
+from common.platform_time import iso_platform
 from merchant_ops.api_utils import money_str, paginate, require
 from merchant_ops.listing_services import list_spu_for_merchant
 from merchant_ops.localization import pick_title, request_locale
@@ -79,8 +80,8 @@ def _listing_payload(offer: Offer, *, image: str = "", locale: str | None = None
         "cost": money_str(offer.cost_price) if offer.cost_price is not None else None,
         "price": money_str(offer.current_price),
         "status": offer.status,
-        "listed_at": offer.listed_at.isoformat() if offer.listed_at else None,
-        "removed_at": offer.removed_at.isoformat() if offer.removed_at else None,
+        "listed_at": iso_platform(offer.listed_at),
+        "removed_at": iso_platform(offer.removed_at),
         "removed_by_platform": offer.removed_by_platform,
         "activity": spu.is_activity,
     }
@@ -216,7 +217,7 @@ def _variant_payload(offer: Offer) -> dict:
         "cost": money_str(offer.cost_price) if offer.cost_price is not None else None,
         "status": variant_status,
         "removed_by_platform": offer.removed_by_platform,
-        "listed_at": offer.listed_at.isoformat() if offer.listed_at else None,
+        "listed_at": iso_platform(offer.listed_at),
     }
 
 
@@ -310,7 +311,7 @@ def _spu_listing_payload(request) -> dict:
                 "cost_min": money_str(row["cost_min"]) if row["cost_min"] is not None else None,
                 "cost_max": money_str(row["cost_max"]) if row["cost_max"] is not None else None,
                 "status": listing_status,
-                "listed_at": row["first_listed_at"].isoformat() if row["first_listed_at"] else None,
+                "listed_at": iso_platform(row["first_listed_at"]),
                 "representative_offer_id": str(representative.public_id)
                 if representative is not None
                 else None,

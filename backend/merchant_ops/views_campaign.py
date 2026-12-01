@@ -10,6 +10,7 @@ from rest_framework.response import Response
 from accounts_staff.api_exceptions import StaffApiError
 from accounts_staff.permissions import StaffRbacPermission
 from audit.services import record_audit
+from common.platform_time import iso_platform
 from content.campaign_services import (
     SECTION_LIMITS,
     CampaignCardError,
@@ -58,8 +59,8 @@ def _payload(card: HomeCampaignCard) -> dict:
         "href": card.href,
         "sort_order": card.sort_order,
         "enabled": card.enabled,
-        "created_at": card.created_at.isoformat(),
-        "updated_at": card.updated_at.isoformat(),
+        "created_at": iso_platform(card.created_at),
+        "updated_at": iso_platform(card.updated_at),
     }
 
 

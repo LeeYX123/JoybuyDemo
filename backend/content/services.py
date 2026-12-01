@@ -3,6 +3,7 @@
 from django.db import transaction
 from django.utils import timezone
 
+from common.platform_time import iso_platform
 from content.domain import CmsPageStateInvalid
 from content.models import CmsModule, CmsPage
 from content.schemas import validate_module_payload
@@ -70,7 +71,7 @@ def serialize_page(page: CmsPage) -> dict:
             "key": page.page_key,
             "version": page.version,
             "title": page.title,
-            "published_at": page.published_at.isoformat() if page.published_at else None,
+            "published_at": iso_platform(page.published_at),
         },
         "modules": [
             {

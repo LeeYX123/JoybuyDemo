@@ -9,6 +9,7 @@ import re
 
 from django.db import transaction
 
+from common.platform_time import iso_platform
 from content.models import ChannelBanner
 
 # 13.8 链接规则：以 http(s)://、//、www. 开头按外链原样使用（不改写），
@@ -107,8 +108,8 @@ def serialize_banner(banner: ChannelBanner) -> dict:
         "href": banner.href,
         "sort_order": banner.sort_order,
         "enabled": banner.enabled,
-        "created_at": banner.created_at.isoformat(),
-        "updated_at": banner.updated_at.isoformat(),
+        "created_at": iso_platform(banner.created_at),
+        "updated_at": iso_platform(banner.updated_at),
     }
 
 

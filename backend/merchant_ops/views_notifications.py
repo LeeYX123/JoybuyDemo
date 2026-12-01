@@ -551,5 +551,5 @@ def _product_snapshot(spu: Spu) -> dict:
         "price": money_str(offer.current_price) if offer else None,
         "cost": money_str(offer.cost_price) if offer and offer.cost_price else None,
         "image": (spu.image_urls or [None])[0],
-        "snapshot_at": timezone.now().isoformat(),
+        "snapshot_at": iso(timezone.now()),
     }
