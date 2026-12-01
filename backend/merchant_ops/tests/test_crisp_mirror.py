@@ -647,7 +647,7 @@ class CrispMetaTitleTests(TestCase):
     def test_build_title_uses_role_emoji_arrow(self):
         title = crisp_mirror.build_session_title("小明", self.MERCHANT_ID)
 
-        self.assertEqual(title, "🟢 小明 ➡️ 🟠 JYM0012345678")
+        self.assertEqual(title, "🟢 小明 → 🟠 JYM0012345678")
         self.assertNotIn(" · ", title)
         self.assertNotIn("-->", title)
         self.assertEqual(title.count(crisp_mirror.META_TITLE_ARROW), 1)
@@ -659,7 +659,7 @@ class CrispMetaTitleTests(TestCase):
         )
 
         self.assertEqual(
-            crisp_mirror.merchant_chat_meta_nickname(thread), "🟢 小明 ➡️ 🟠 JYM0012345678"
+            crisp_mirror.merchant_chat_meta_nickname(thread), "🟢 小明 → 🟠 JYM0012345678"
         )
 
     def test_merchant_chat_title_uses_id_not_store_name(self):
@@ -679,14 +679,14 @@ class CrispMetaTitleTests(TestCase):
             merchant=SimpleNamespace(display_name="会话测试店", public_id="  "),
         )
 
-        self.assertEqual(crisp_mirror.merchant_chat_meta_nickname(thread), "🟢 小明 ➡️ 🟠 商家")
+        self.assertEqual(crisp_mirror.merchant_chat_meta_nickname(thread), "🟢 小明 → 🟠 商家")
 
     def test_support_chat_title_appends_platform_name(self):
         thread = SimpleNamespace(buyer=SimpleNamespace(display_name="小明", email=""))
 
         title = crisp_mirror.support_chat_meta_nickname(thread)
 
-        self.assertEqual(title, "🟢 小明 ➡️ JoyBuy客服")
+        self.assertEqual(title, "🟢 小明 → JoyBuy客服")
         # 平台侧在标题里**不带 emoji**，且与消息气泡昵称是独立口径。
         self.assertTrue(title.endswith(f"{crisp_mirror.META_TITLE_ARROW} JoyBuy客服"))
         self.assertNotEqual(crisp_mirror.META_TITLE_PLATFORM_NAME, crisp_mirror.platform_nickname())
@@ -699,7 +699,7 @@ class CrispMetaTitleTests(TestCase):
             right_role=crisp_mirror.META_TITLE_ROLE_PLATFORM,
         )
 
-        self.assertEqual(title, "🟠 JYM0012345678 ➡️ JoyBuy客服")
+        self.assertEqual(title, "🟠 JYM0012345678 → JoyBuy客服")
 
     def test_long_merchant_id_truncates_id_not_platform_suffix(self):
         title = crisp_mirror.build_session_title(
@@ -711,9 +711,9 @@ class CrispMetaTitleTests(TestCase):
 
         self.assertEqual(len(title), crisp_mirror.META_NICKNAME_MAX_LENGTH)
         self.assertTrue(title.endswith(f" {crisp_mirror.META_TITLE_ARROW} JoyBuy客服"))
-        # emoji 与箭头的变体选择符/不变选择符完整：只截名字，不切固定部分。
+        # 只截名字，不切固定部分；箭头 2026-12-02 起改为 U+2192（单码位），故不再含变体选择符。
         self.assertTrue(title.startswith(f"{crisp_mirror.META_EMOJI_MERCHANT} "))
-        self.assertEqual(title.count("\ufe0f"), 1)
+        self.assertEqual(title.count("\ufe0f"), 0)
 
     def test_long_buyer_name_keeps_right_emoji_and_arrow(self):
         thread = SimpleNamespace(
@@ -726,9 +726,9 @@ class CrispMetaTitleTests(TestCase):
         self.assertEqual(len(title), crisp_mirror.META_NICKNAME_MAX_LENGTH)
         self.assertTrue(title.endswith(f" {crisp_mirror.META_TITLE_ARROW} 🟠 {self.MERCHANT_ID}"))
         self.assertTrue(title.startswith(f"{crisp_mirror.META_EMOJI_BUYER} "))
-        # 箭头是 U+27A1 + U+FE0F 两个码位，截断后仍完整出现（不残留孤立 U+27A1）。
+        # 箭头为 U+2192（单码位），截断后仍完整出现且只出现一次。
         self.assertEqual(title.count(crisp_mirror.META_TITLE_ARROW), 1)
-        self.assertEqual(title.count("\ufe0f"), 1)
+        self.assertEqual(title.count("\ufe0f"), 0)
 
     def test_long_buyer_name_bp_keeps_platform_suffix(self):
         thread = SimpleNamespace(buyer=SimpleNamespace(display_name="买" * 60, email=""))
@@ -746,7 +746,7 @@ class CrispMetaTitleTests(TestCase):
         self.assertEqual(
             title,
             f"{crisp_mirror.META_EMOJI_BUYER} 小 {crisp_mirror.META_TITLE_ARROW} "
-            f"{crisp_mirror.META_EMOJI_MERCHANT} " + "店" * 31,
+            f"{crisp_mirror.META_EMOJI_MERCHANT} " + "店" * 32,
         )
 
     @override_settings(**CONFIGURED)
@@ -916,7 +916,7 @@ class CrispMetaDataTests(TestCase):
                 "首条消息",
                 None,
                 "701",
-                session_nickname="🟠 JYMSAHELWJBZT ➡️ JoyBuy客服",
+                session_nickname="🟠 JYMSAHELWJBZT → JoyBuy客服",
                 session_data=self.DATA,
                 session_segments=self.SEGMENTS,
             )
@@ -925,7 +925,7 @@ class CrispMetaDataTests(TestCase):
         self.assertEqual(
             self.patch_http.call_args.args[1],
             {
-                "nickname": "🟠 JYMSAHELWJBZT ➡️ JoyBuy客服",
+                "nickname": "🟠 JYMSAHELWJBZT → JoyBuy客服",
                 "data": self.DATA,
                 "segments": self.SEGMENTS,
             },
@@ -937,7 +937,7 @@ class CrispMetaDataTests(TestCase):
         """老会话：nickname 已对但没有 data → 只补 data/segments，不动标题。"""
 
         CrispMirrorSession.objects.create(thread_key=self.thread_key, session_id="session-old")
-        self.get_http.return_value = {"data": {"nickname": "🟠 JYMSAHELWJBZT ➡️ JoyBuy客服"}}
+        self.get_http.return_value = {"data": {"nickname": "🟠 JYMSAHELWJBZT → JoyBuy客服"}}
         with mock.patch.object(crisp_mirror, "_http_post", return_value={}) as http:
             result = mirror_message(
                 self.thread_key,
@@ -946,7 +946,7 @@ class CrispMetaDataTests(TestCase):
                 "历史会话补 data",
                 None,
                 "702",
-                session_nickname="🟠 JYMSAHELWJBZT ➡️ JoyBuy客服",
+                session_nickname="🟠 JYMSAHELWJBZT → JoyBuy客服",
                 session_data=self.DATA,
                 session_segments=self.SEGMENTS,
             )
@@ -1128,14 +1128,14 @@ class CrispMirrorEndpointTests(TestCase):
         # 批次 AA（Q8）：merchant: 线程里商家是访客身份（from=user），不再是 operator。
         self.assertEqual(final_body["from"], "user")
         self.assertEqual(final_body["user"], {"type": "website", "nickname": "接口镜像店"})
-        # 线程的访客是商家 → 会话 meta 标题 = 「🟠 商家ID ➡️ JoyBuy客服」（2026-11-29 口径）；
+        # 线程的访客是商家 → 会话 meta 标题 = 「🟠 商家ID → JoyBuy客服」（2026-11-29 口径）；
         # 结构化元数据同时写入（merchant: 线程没有买家 → buyer_id 留空）+ 场景标签。
         self.patch_http.assert_called_once()
         _meta_path, meta_body = self.patch_http.call_args.args
         self.assertEqual(
             meta_body,
             {
-                "nickname": f"🟠 {self.merchant.public_id} ➡️ JoyBuy客服",
+                "nickname": f"🟠 {self.merchant.public_id} → JoyBuy客服",
                 "data": {
                     "thread": "merchant",
                     "scenario": "商家咨询平台",

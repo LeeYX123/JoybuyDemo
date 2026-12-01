@@ -5,7 +5,7 @@
 里以统一会话工作。设计约束（见 ``var/crisp_integration_research_20261122/research.md``）：
 
 - ``from=operator`` 无法指定操作者身份，且**客服端 Inbox 不认消息级 ``user.nickname``**
-  （只影响访客端 chatbox）→ 客服侧区分靠**会话 meta nickname**（``🟢 买家 ➡️ 🟠 商家ID``
+  （只影响访客端 chatbox）→ 客服侧区分靠**会话 meta nickname**（``🟢 买家 → 🟠 商家ID``
   一类的三段式标题）；消息正文保持干净，不用 ``[商家]``/``[平台]`` 前缀；消息
   ``user.nickname`` 仍传（chatbox 加分项）；
 - 会话 ``PATCH .../meta`` 补 ``nickname``/``email``，Inbox 列表不再显示 anonymous；
@@ -130,17 +130,19 @@ SESSION_OPENING_MESSAGE = (
 DEFAULT_PLATFORM_NICKNAME = "Joybuy 客服"
 # Crisp meta nickname 长度未实测，按调研建议本地截断，避免超长被拒。
 META_NICKNAME_MAX_LENGTH = 40
-# 2026-11-29：Inbox 会话标题改为带角色 emoji 的「左 ➡️ 右」，三个场景都保留双方
-# 身份：买家在左用 🟢、商家在左（merchant: 线程）用 🟠，中间 `` ➡️ ``（前后各一空格）。
+# 2026-11-29：Inbox 会话标题改为带角色 emoji 的「左 → 右」，三个场景都保留双方
+# 身份：买家在左用 🟢、商家在左（merchant: 线程）用 🟠，中间 `` → ``（前后各一空格）。
 # 平台侧在**标题**里固定写「JoyBuy客服」（注意大小写、且**不加 emoji**）——它与消息
 # 气泡上的 ``CRISP_PLATFORM_NICKNAME``（默认「Joybuy 客服」）是两个口径，不要合并/复用。
-# 注意 ``➡️`` 是 U+27A1 + U+FE0F 两个码位，``len()`` 算 2；截断只动名字，emoji/箭头
-# 属于固定部分，永远完整保留。
+# 注意箭头：2026-12-02 起由 ``➡️``（U+27A1 + U+FE0F 两个码位、且作为 emoji 变体渲染时
+# 占宽明显大于一个字符，Crisp Inbox 列表里会被显示成 ``>`` 并挤压后文）改为 ``→``
+# （U+2192，单码位，``len()`` 算 1）。改后 40 字上限下左侧名字多出 1 字空间；
+# 截断只动名字，emoji/箭头属于固定部分，永远完整保留。
 META_EMOJI_BUYER = "🟢"
 META_EMOJI_MERCHANT = "🟠"
-META_TITLE_ARROW = "➡️"
+META_TITLE_ARROW = "→"
 META_TITLE_PLATFORM_NAME = "JoyBuy客服"
-# 名牌缺失时的退化名：避免出现「🟢  ➡️ JoyBuy客服」这种空头标题。
+# 名牌缺失时的退化名：避免出现「🟢  → JoyBuy客服」这种空头标题。
 META_TITLE_BUYER_FALLBACK = "买家"
 META_TITLE_MERCHANT_FALLBACK = "商家"
 # 标题里「左右两侧分别是谁」：决定 emoji 前缀。平台侧无 emoji。
@@ -1028,7 +1030,7 @@ def thread_key_for_conversation(conversation: SupportConversation) -> str:
 
 
 def merchant_platform_meta_nickname(merchant) -> str:
-    """``merchant:`` 线程的 Inbox 会话标题：``🟠 {商家ID} ➡️ JoyBuy客服``。
+    """``merchant:`` 线程的 Inbox 会话标题：``🟠 {商家ID} → JoyBuy客服``。
 
     商家侧用 ``Merchant.public_id``（不展示店名），取不到 ID 时退化「商家」；
     平台侧固定「JoyBuy客服」且不带 emoji。
@@ -1142,7 +1144,7 @@ def queue_support_message_mirror(message: SupportMessage) -> None:
         "images": list(message.images or []),
         "occurred_at": message.created_at,
         "message_id": str(message.pk),
-        # 这条线程的「访客」是商家：会话 meta 标题 = 「🟠 商家ID ➡️ JoyBuy客服」
+        # 这条线程的「访客」是商家：会话 meta 标题 = 「🟠 商家ID → JoyBuy客服」
         # （2026-11-29 口径：商家显示 public_id，不展示店名），Inbox 列表不再 anonymous。
         "session_nickname": merchant_platform_meta_nickname(conversation.merchant),
         # 结构化元数据：该线程没有买家，buyer_id 留空；场景打 Inbox 标签。
@@ -1217,13 +1219,13 @@ def build_session_title(
     left_role: str = META_TITLE_ROLE_BUYER,
     right_role: str = META_TITLE_ROLE_MERCHANT,
 ) -> str:
-    """拼 Crisp Inbox 会话标题：``{左emoji} 左名 ➡️ {右emoji} 右名``。
+    """拼 Crisp Inbox 会话标题：``{左emoji} 左名 → {右emoji} 右名``。
 
-    例：``🟢 小明 ➡️ 🟠 JYMWMRIH9DQQJ`` / ``🟢 小明 ➡️ JoyBuy客服`` /
-    ``🟠 JYMWMRIH9DQQJ ➡️ JoyBuy客服``（平台侧无 emoji；商家侧显示 public_id）。
+    例：``🟢 小明 → 🟠 JYMWMRIH9DQQJ`` / ``🟢 小明 → JoyBuy客服`` /
+    ``🟠 JYMWMRIH9DQQJ → JoyBuy客服``（平台侧无 emoji；商家侧显示 public_id）。
     角色前缀与箭头是**固定部分**，
     超长（``META_NICKNAME_MAX_LENGTH`` = 40）时**优先截左侧名字**，右侧角色名与两侧
-    emoji/箭头完整保留——否则会出现「JYMWMRIH9DQQJ ➡️ JoyBuy客」这种半截后缀。只有
+    emoji/箭头完整保留——否则会出现「JYMWMRIH9DQQJ → JoyBuy客」这种半截后缀。只有
     右侧自身就超过 40 字时才截右侧名字（其 emoji 前缀仍保留），左侧保留 1 字。
     """
 
@@ -1253,7 +1255,7 @@ def build_session_title(
 
 
 def merchant_chat_meta_nickname(thread) -> str:
-    """Inbox 会话标题：``🟢 {买家昵称} ➡️ 🟠 {商家ID}``。
+    """Inbox 会话标题：``🟢 {买家昵称} → 🟠 {商家ID}``。
 
     客服端 Inbox 的 operator 气泡只显示席位账号（不认 ``user.nickname``），所以把
     「哪位买家 + 哪家店」放进会话 meta nickname，客服靠列表标题区分。商家侧用
@@ -1357,7 +1359,7 @@ def support_chat_peer_name(thread) -> str:
 
 
 def support_chat_meta_nickname(thread) -> str:
-    """Inbox 会话标题 = ``🟢 {买家昵称} ➡️ JoyBuy客服``（客服端只认 meta nickname）。
+    """Inbox 会话标题 = ``🟢 {买家昵称} → JoyBuy客服``（客服端只认 meta nickname）。
 
     买家 ↔ 平台没有「店名」维度，右侧固定写平台客服名「JoyBuy客服」（不带 emoji）；
     客服回复时标题也不变（仍以买家名开头）。
