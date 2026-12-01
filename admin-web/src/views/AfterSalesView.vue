@@ -9,6 +9,7 @@ import ImageLightbox from '@/components/ImageLightbox.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import { adminWrite } from '@/composables/useAdminApi'
 import { apiRequest } from '@/lib/api'
+import { formatDisplayTime } from '@/lib/timeDisplay'
 
 const TABS = [
   { key: '', label: '全部售后' },
@@ -102,9 +103,9 @@ async function submitDecide() {
   }
 }
 
+// G-01：时间显示统一走 lib/datetime（locale = 当前界面语言），解析失败原样透传。
 function formatTime(value) {
-  if (!value) return '—'
-  return value.replace('T', ' ').slice(0, 16)
+  return formatDisplayTime(value)
 }
 
 function goPage(page) {

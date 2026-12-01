@@ -66,11 +66,30 @@ const parentCategories = computed(() =>
 
 // 2026-11-28 可搜索下拉框：筛选改为选商品（名称/UUID 均可搜，服务端分页搜索）。
 // 商品池 2 万+，禁止全量拉取。
+// A-01/G-05：关键字原样上送，去空格归一化由后端统一处理，前端不预加工（不 trim 成"无关键词"
+// 的替代处理、也不 diy compact）。
 function fetchProductFilterOptions(q, page) {
   const params = new URLSearchParams({ page: String(page) })
-  if (q.trim()) params.set('q', q.trim())
+  if (q) params.set('q', q)
   // 池接口现在一行一个规格：选择器按 SPU 去重（否则同商品重复出项）。
   return apiRequest(`/products?${params.toString()}`).then(uniqueSpuOptions)
+}
+
+// A-02：点【查询】一律以输入框当前值（草稿）发请求，下拉候选不拦截提交；
+// 选中候选时由 AppPicker 的 change 事件立刻查询（不需要再点一次）。
+const productPicker = ref(null)
+const searching = ref(false)
+
+async function submitSearch() {
+  if (searching.value) return
+  searching.value = true
+  const typed = productPicker.value?.getQuery()
+  state.q = typeof typed === 'string' ? typed : state.q
+  try {
+    await load(true)
+  } finally {
+    searching.value = false
+  }
 }
 
 const detail = ref(null)
@@ -214,7 +233,8 @@ async function load(resetPage = false) {
     const params = new URLSearchParams({ page: String(state.page) })
     if (state.status) params.set('status', state.status)
     if (state.category) params.set('category', state.category)
-    if (state.q.trim()) params.set('q', state.q.trim())
+    // A-01：原样上送（空串不上送 = 无关键词），归一化交给后端。
+    if (state.q) params.set('q', state.q)
     const payload = await apiRequest(`/products?${params}`)
     state.items = payload.items
     state.meta = payload
@@ -526,6 +546,8 @@ function resetFilters() {
   state.q = ''
   state.category = ''
   state.status = ''
+  // 下拉框里的关键字草稿一并清空，否则下一次点【查询】会把它又提交上来。
+  productPicker.value?.reset()
   load(true)
 }
 
@@ -582,11 +604,14 @@ onMounted(() => {
       </div>
 
       <div class="toolbar">
+        <!-- A-02：候选只是候选——【查询】读输入框当前值，选中候选则立即查询。 -->
         <AppPicker
+          ref="productPicker"
           v-model="state.q"
           :fetcher="fetchProductFilterOptions"
           placeholder="选择商品（名称 / 商品编号搜索）"
           :option-meta="(option) => (option.price ? formatUsd(option.price) : '')"
+          @submit="submitSearch"
           @change="load(true)"
         />
         <select v-model="state.category" @change="load(true)">
@@ -596,7 +621,9 @@ onMounted(() => {
             {{ item.name_zh || item.name_en || item.name }}
           </option>
         </select>
-        <button type="button" class="btn" @click="load(true)">查询</button>
+        <button type="button" class="btn" :disabled="searching || state.loading" @click="submitSearch">
+          {{ searching || state.loading ? '查询中…' : '查询' }}
+        </button>
         <button type="button" class="btn" @click="resetFilters">重置</button>
       </div>
 

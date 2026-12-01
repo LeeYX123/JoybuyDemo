@@ -10,6 +10,7 @@ import EmptyState from '@/components/EmptyState.vue'
 import ImageLightbox from '@/components/ImageLightbox.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import { adminWrite } from '@/composables/useAdminApi'
+import { usePickerSearch } from '@/composables/usePickerSearch'
 import { refreshMerchantApplicationBadge } from '@/composables/useMerchantApplicationBadge'
 import { apiRequest } from '@/lib/api'
 import { validateDiscountRates } from '@/lib/discountRate'
@@ -82,7 +83,8 @@ async function load(resetPage = false) {
   try {
     const params = new URLSearchParams({ page: String(state.page) })
     if (state.tab) params.set('status', state.tab)
-    if (state.q.trim()) params.set('q', state.q.trim())
+    // A-01：关键字原样上送（归一化由后端统一处理）。
+    if (state.q) params.set('q', state.q)
     if (state.discountOnly) params.set('discount', 'missing')
     const payload = await apiRequest(`/merchants?${params}`)
     state.items = payload.items
@@ -296,7 +298,7 @@ async function submitCreate() {
 function exportCsv() {
   const params = new URLSearchParams()
   if (state.tab) params.set('status', state.tab)
-  if (state.q.trim()) params.set('q', state.q.trim())
+  if (state.q) params.set('q', state.q)
   window.open(`/api/v1/admin/merchants/export?${params}`, '_blank')
 }
 
@@ -354,8 +356,19 @@ function resetFilters() {
   state.q = ''
   state.tab = ''
   state.discountOnly = false
+  merchantPicker.value?.reset()
   load(true)
 }
+
+// A-02：点【查询】一律以输入框当前值为准；选中候选由 change 立即查询；连点只发一次。
+const merchantPicker = ref(null)
+const { searching, submit: submitSearch } = usePickerSearch({
+  readTyped: () => merchantPicker.value?.getQuery(),
+  applyTyped: (text) => {
+    state.q = text
+  },
+  run: () => load(true),
+})
 
 function toggleDiscountOnly() {
   state.discountOnly = !state.discountOnly
@@ -568,12 +581,16 @@ onMounted(() => {
 
       <div class="toolbar">
         <AppPicker
+          ref="merchantPicker"
           v-model="state.q"
           :fetcher="fetchMerchantFilterOptions"
           placeholder="选择店铺（名称 / 编号搜索）"
+          @submit="submitSearch"
           @change="load(true)"
         />
-        <button type="button" class="btn" @click="load(true)">查询</button>
+        <button type="button" class="btn" :disabled="searching || state.loading" @click="submitSearch">
+          {{ searching || state.loading ? '查询中…' : '查询' }}
+        </button>
         <button type="button" class="btn" @click="resetFilters">重置</button>
         <!-- 文档 04 M05：存量未补录折扣的商家可筛选（NULL / ≤ 0）。 -->
         <button

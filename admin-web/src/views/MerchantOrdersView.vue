@@ -14,15 +14,17 @@ import AppModal from '@/components/AppModal.vue'
 import AppPager from '@/components/AppPager.vue'
 import AppToast from '@/components/AppToast.vue'
 import EmptyState from '@/components/EmptyState.vue'
+import SearchInput from '@/components/SearchInput.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import { adminWrite } from '@/composables/useAdminApi'
 import { useToast } from '@/composables/useToast'
+import { isRegionCode, stripRegionCode } from '@/lib/address'
 import { apiRequest } from '@/lib/api'
 import { formatUsd } from '@/lib/money'
+import { formatDisplayTime } from '@/lib/timeDisplay'
 import {
   buildLegacyTimePatch,
   buildTimePatch,
-  formatNodeTime,
   hasStagedChanges,
   ONLY_COMPLETED_HINT,
   ONLY_SHIPPED_HINT,
@@ -68,9 +70,12 @@ function threeState(row) {
 
 // 收货地址整串（详情）：优先后端 shipping_address 结构化字段，其次历史
 // recipient_address 字符串；都没有显示「未填写」——不再用 recipient_region 冒充。
+// G-03：系统拼接在国家/地区后面的两位码（`, GB` / `UK`）一律不展示，
+// 用户自己写的国家名（`London, United Kingdom`）原样保留。
 function shippingAddressText(row) {
   const address = row?.shipping_address
   if (address && typeof address === 'object') {
+    const country = address.country_code || address.country
     const parts = [
       address.full_name || address.name || address.recipient_name,
       address.phone || address.phone_e164,
@@ -78,14 +83,15 @@ function shippingAddressText(row) {
       [address.city, address.county || address.district, address.postcode]
         .filter(Boolean)
         .join(' '),
-      address.country_code || address.country,
+      // 两位码是系统拼接值，直接不参与拼接；国名保留。
+      isRegionCode(country) ? '' : country,
     ].filter((part) => typeof part === 'string' && part.trim())
-    if (parts.length) return parts.join('，')
+    if (parts.length) return stripRegionCode(parts.join('，'))
   } else if (typeof address === 'string' && address.trim()) {
-    return address.trim()
+    return stripRegionCode(address)
   }
   const legacy = row?.recipient_address
-  if (typeof legacy === 'string' && legacy.trim()) return legacy.trim()
+  if (typeof legacy === 'string' && legacy.trim()) return stripRegionCode(legacy)
   return ''
 }
 
@@ -259,7 +265,8 @@ async function load(resetPage = false) {
   try {
     const params = new URLSearchParams({ page: String(state.page) })
     if (state.status) params.set('status', state.status)
-    if (state.q.trim()) params.set('q', state.q.trim())
+    // A-01：关键字原样上送（去空格归一化由后端统一处理），空串即无关键词。
+    if (state.q) params.set('q', state.q)
     if (state.start) params.set('start', state.start)
     if (state.end) params.set('end', state.end)
     const payload = await apiRequest(`/merchant-orders?${params}`)
@@ -269,6 +276,19 @@ async function load(resetPage = false) {
     state.error = error.message
   } finally {
     state.loading = false
+  }
+}
+
+// A-02：点【查询】/回车一律以输入框当前值发请求；连点只发一次（按钮同时置灰）。
+const searching = ref(false)
+
+async function submitSearch() {
+  if (searching.value) return
+  searching.value = true
+  try {
+    await load(true)
+  } finally {
+    searching.value = false
   }
 }
 
@@ -328,13 +348,14 @@ function applyDetail(order) {
   ruleMessageTemplate.value = fields?.rule?.message_template || ''
   editingKey.value = ''
   editingValue.value = ''
-  errorNodeCode.value = ''
+  // 切换订单 / 保存成功后重填详情：上一单的提示必须一起清掉（A-04 第 2/4 条）。
+  clearTimeError()
 }
 
 async function loadDetail(row) {
   detailLoading.value = true
   actionError.value = ''
-  timeError.value = ''
+  clearTimeError()
   try {
     const payload = await apiRequest(`/merchant-orders/${row.id}`)
     applyDetail(payload.order)
@@ -355,10 +376,9 @@ function closeDetail() {
   detail.value = null
   detailLoading.value = false
   actionError.value = ''
-  timeError.value = ''
+  clearTimeError()
   editingKey.value = ''
   editingValue.value = ''
-  errorNodeCode.value = ''
   timeState.nodes = []
   timeState.created = ''
   timeState.baselineCreated = ''
@@ -381,34 +401,63 @@ function startEditNode(node) {
   if (!node.editable) return
   editingKey.value = node.code
   editingValue.value = node.value
-  timeError.value = ''
-  errorNodeCode.value = ''
+  clearTimeError()
 }
 
 function startEditCreated() {
   if (!canEditCreated.value) return
   editingKey.value = 'created_at'
   editingValue.value = timeState.created
-  timeError.value = ''
-  errorNodeCode.value = ''
+  clearTimeError()
 }
 
 function cancelEdit() {
   editingKey.value = ''
   editingValue.value = ''
+  // A-04 第 2 条：点【取消】/收起选择器即清空提示。
+  clearTimeError()
+}
+
+// ---- A-04：时间错误提示的生命周期 -------------------------------------------
+// 规则（需求 07 A-04）：
+//   1. 文案由 validateNodeEdit 给出具体对比对象（如「…（待发货 2026-12-01 17:06）」）；
+//   2. 可消失：重新提交 / 点【取消】/ 3 秒后自动淡出，另带手动关闭 ×；
+//   3. 不再「值未改动就保留提示」——该分支同样清空；
+//   4. 同一时刻只允许一条：连续触发是替换，不是叠加；
+//   5. 只走页内红条（可持久可见），不再同时弹同一句话的 toast。
+const TIME_ERROR_FADE_MS = 3000
+let timeErrorTimer = null
+
+function clearTimeError() {
+  if (timeErrorTimer) {
+    clearTimeout(timeErrorTimer)
+    timeErrorTimer = null
+  }
   timeError.value = ''
+  errorNodeCode.value = ''
+}
+
+function showTimeError(message, code) {
+  clearTimeError()
+  timeError.value = message
+  errorNodeCode.value = code || ''
+  timeErrorTimer = setTimeout(() => {
+    timeErrorTimer = null
+    timeError.value = ''
+    errorNodeCode.value = ''
+  }, TIME_ERROR_FADE_MS)
 }
 
 function reject(value, code) {
-  timeError.value = value
-  errorNodeCode.value = code || ''
-  notify(value, 'warn')
+  showTimeError(value, code)
 }
 
 function commitEdit() {
   const key = editingKey.value
   if (!key) return
   const value = toInputValue(editingValue.value)
+  // 每次重新提交（无论成功失败）都是新的一轮：先清掉上一条提示（A-04 第 2/4 条）。
+  clearTimeError()
   if (!value) {
     // 清空输入等于放弃本次改动（节点时间不允许被抹掉）。
     cancelEdit()
@@ -416,7 +465,7 @@ function commitEdit() {
   }
   if (key === 'created_at') {
     if (value === timeState.created) {
-      // 没改动（例如刚被拦回原值）：只收起选择器，保留已有的错误提示。
+      // 没改动（例如刚被拦回原值）：收起选择器并清空提示，不再保留旧红条（A-04 第 3 条）。
       editingKey.value = ''
       editingValue.value = ''
       return
@@ -435,8 +484,6 @@ function commitEdit() {
     timeState.created = value
     editingKey.value = ''
     editingValue.value = ''
-    timeError.value = ''
-    errorNodeCode.value = ''
     return
   }
   const node = timeState.nodes.find((item) => item.code === key)
@@ -461,8 +508,6 @@ function commitEdit() {
   node.value = value
   editingKey.value = ''
   editingValue.value = ''
-  timeError.value = ''
-  errorNodeCode.value = ''
 }
 
 function isStaged(node) {
@@ -523,7 +568,7 @@ async function submitStagedChanges() {
     return false
   }
   busy.value = true
-  timeError.value = ''
+  clearTimeError()
   const path = `/merchant-orders/${detail.value.id}`
   const legacy = buildLegacyTimePatch({
     created: timeState.created,
@@ -732,12 +777,13 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('beforeunload', handleBeforeUnload)
   document.removeEventListener('keydown', handleKeydown)
+  if (timeErrorTimer) clearTimeout(timeErrorTimer)
 })
 
 function exportCsv() {
   const params = new URLSearchParams()
   if (state.status) params.set('status', state.status)
-  if (state.q.trim()) params.set('q', state.q.trim())
+  if (state.q) params.set('q', state.q)
   if (state.start) params.set('start', state.start)
   if (state.end) params.set('end', state.end)
   window.open(`/api/v1/admin/merchant-orders/export?${params}`, '_blank')
@@ -814,16 +860,16 @@ function formatPaymentMethod(value) {
       </div>
 
       <div class="toolbar">
-        <input
+        <!-- A-02：输入框草稿与已提交值分离，【查询】/回车一律读输入框当前值。 -->
+        <SearchInput
           v-model="state.q"
-          type="search"
           placeholder="子单号 / 订单号 / 商家 / 商品"
-          @keyup.enter="load(true)"
+          :loading="searching || state.loading"
+          @search="submitSearch"
         />
         <input v-model="state.start" type="date" aria-label="下单开始日期" />
         <span class="cell-sub">至</span>
         <input v-model="state.end" type="date" aria-label="下单结束日期" />
-        <button type="button" class="btn" @click="load(true)">查询</button>
         <button type="button" class="btn" @click="resetFilters">重置</button>
       </div>
 
@@ -866,7 +912,7 @@ function formatPaymentMethod(value) {
                 {{ row.progress >= 0 ? NODE_LABELS[row.progress] : '未发货' }}
                 <span v-if="row.settled" class="cell-sub">已回款</span>
               </td>
-              <td>{{ formatNodeTime(row.created_at) }}</td>
+              <td>{{ formatDisplayTime(row.created_at) }}</td>
               <td>
                 <div class="row-actions">
                   <button type="button" class="btn btn--sm" @click="openDetail(row)">详情</button>
@@ -907,7 +953,20 @@ function formatPaymentMethod(value) {
       <p v-if="detailLoading" class="inline-loading">加载中…</p>
       <template v-if="detail">
         <p v-if="actionError" class="notice notice--error">{{ actionError }}</p>
-        <p v-if="timeError" class="notice notice--error">{{ timeError }}</p>
+        <!-- A-04：同一时刻只有一条时间错误提示；可手动关闭，3 秒后自动淡出。 -->
+        <Transition name="time-error-fade">
+          <div v-if="timeError" class="notice notice--error time-error" role="alert">
+            <span class="time-error__text">{{ timeError }}</span>
+            <button
+              type="button"
+              class="time-error__close"
+              aria-label="关闭时间提示"
+              @click="clearTimeError"
+            >
+              ×
+            </button>
+          </div>
+        </Transition>
 
         <div class="stat-row">
           <div class="stat-card">
@@ -972,7 +1031,7 @@ function formatPaymentMethod(value) {
                   <button type="button" class="btn btn--sm" @click="cancelEdit">取消</button>
                 </template>
                 <span v-else class="mono" :class="{ 'time-staged': stagedCreated }">
-                  {{ formatNodeTime(timeState.created) }}
+                  {{ formatDisplayTime(timeState.created) }}
                 </span>
                 <span v-if="stagedCreated" class="time-badge">未保存</span>
                 <button
@@ -990,7 +1049,7 @@ function formatPaymentMethod(value) {
           </div>
           <div>
             <dt>发货时间</dt>
-            <dd>{{ formatNodeTime(detail.shipped_at) }}</dd>
+            <dd>{{ formatDisplayTime(detail.shipped_at) }}</dd>
           </div>
         </dl>
 
@@ -1094,7 +1153,7 @@ function formatPaymentMethod(value) {
               :class="{ 'time-staged': isStaged(node) }"
               :title="node.editable ? '' : node.disabledReason"
             >
-              {{ formatNodeTime(node.value) }}
+              {{ formatDisplayTime(node.value) }}
             </div>
           </li>
         </ol>
@@ -1199,6 +1258,36 @@ function formatPaymentMethod(value) {
 </template>
 
 <style scoped>
+/* A-04：时间错误提示条（可手动关闭 + 自动淡出），同一时刻只渲染一条。 */
+.time-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.time-error__text {
+  flex: 1;
+}
+
+.time-error__close {
+  flex: none;
+  padding: 0 2px;
+  border: 0;
+  background: none;
+  color: var(--colour-error, #d63b3b);
+  font-size: 15px;
+  line-height: 1.2;
+  cursor: pointer;
+}
+
+.time-error-fade-leave-active {
+  transition: opacity 0.3s ease;
+}
+
+.time-error-fade-leave-to {
+  opacity: 0;
+}
+
 /* 就地编辑时间的行内布局（列表窄屏会换行，不撑破详情栅格）。 */
 .time-line {
   display: flex;

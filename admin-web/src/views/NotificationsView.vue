@@ -11,6 +11,7 @@ import AppPager from '@/components/AppPager.vue'
 import { adminWrite } from '@/composables/useAdminApi'
 import { useStaffAuth } from '@/composables/useStaffAuth'
 import { apiRequest } from '@/lib/api'
+import { formatDisplayTime } from '@/lib/timeDisplay'
 
 // ┄┄ 聊天图片输入区（X2-06 6.2 / A2-08）：本页自包含，不依赖 src/lib 的归属文件 ┄┄
 const CHAT_API_BASE = import.meta.env.VITE_API_BASE_URL || '/api/v1/admin'
@@ -445,8 +446,9 @@ async function submitCompose() {
   }
 }
 
+// G-01：时间显示统一走 lib/datetime（locale = 当前界面语言），解析失败原样透传。
 function formatTime(value) {
-  return value ? value.replace('T', ' ').slice(0, 16) : '—'
+  return formatDisplayTime(value)
 }
 
 function selectTab(key) {

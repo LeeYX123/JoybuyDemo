@@ -35,9 +35,12 @@ const props = defineProps({
   inputId: { type: String, default: '' },
 })
 
-const emit = defineEmits(['update:modelValue', 'change'])
+const emit = defineEmits(['update:modelValue', 'change', 'submit'])
 
 const query = ref('')
+// 需求 07 A-02：输入中的关键字必须能被外部「查询」按钮读到——下拉候选只是候选，
+// 不得拦截提交。query 会在关闭下拉时被清空（受控输入的显示态），所以另存一份 lastTyped。
+const lastTyped = ref('')
 const open = ref(false)
 const options = ref([])
 const loading = ref(false)
@@ -46,6 +49,9 @@ const error = ref('')
 const page = ref(1)
 const hasNext = ref(false)
 const activeIndex = ref(-1)
+// 用户是否用 ↑↓ 主动移动过高亮项：只有这时回车才是「选中候选」，
+// 否则回车 = 按输入框当前值查询（与点【查询】一致，A-02 第 2 条）。
+const navigated = ref(false)
 const inputEl = ref(null)
 const rootEl = ref(null)
 const popEl = ref(null)
@@ -113,7 +119,8 @@ function scheduleSearch() {
 
 async function search(targetPage) {
   const token = ++searchToken
-  const term = query.value.trim()
+  // 关键字原样交给 fetcher（A-01/G-05：去空格等归一化由后端统一做，前端不预加工）。
+  const term = query.value
   if (targetPage === 1) loading.value = true
   else loadingMore.value = true
   error.value = ''
@@ -146,12 +153,15 @@ async function search(targetPage) {
 async function openDropdown() {
   if (props.disabled || open.value) return
   open.value = true
-  query.value = ''
+  navigated.value = false
+  // 重新打开时把上次输入的关键字放回输入框：显示值与「查询会提交的值」保持一致。
+  query.value = lastTyped.value
   positionPop()
   await nextTick()
   inputEl.value?.focus()
   positionPop()
-  // 每次打开都重新拉第一页：上一次的关键字结果不能残留。
+  // 每次打开都重新拉第一页（不复用上一次的候选列表）；有关键字时按关键字重拉，
+  // 保证「输入框里看到的」和「候选列表的结果」始终一致。
   search(1)
 }
 
@@ -175,6 +185,8 @@ function toggleOpen(event) {
 function select(option) {
   const id = props.optionId(option)
   rememberOptions([option])
+  // 已选中实体：关键字作废，避免之后点【查询】又把旧关键字当成条件提交。
+  lastTyped.value = ''
   if (props.multiple) {
     const current = Array.isArray(props.modelValue) ? props.modelValue.map(String) : []
     const next = current.includes(id) ? current.filter((item) => item !== id) : current.concat(id)
@@ -199,6 +211,7 @@ function clearValue() {
   emit('update:modelValue', props.multiple ? [] : '')
   emit('change', null)
   query.value = ''
+  lastTyped.value = ''
   options.value = []
   hasNext.value = false
   inputEl.value?.focus()
@@ -207,12 +220,22 @@ function clearValue() {
 function onInput(event) {
   // 输入框是受控的（:value=displayText），必须把 DOM 值同步回 query 再防抖搜索。
   query.value = event.target.value
+  lastTyped.value = query.value
+  navigated.value = false
   if (!open.value) open.value = true
   scheduleSearch()
 }
 
+// 按输入框当前关键字提交：收起下拉并抛出 submit，由调用方以该值（原样，不预加工）发请求。
+function submitTyped() {
+  const value = lastTyped.value
+  closeDropdown()
+  emit('submit', value)
+}
+
 function moveActive(delta) {
   if (!options.value.length) return
+  navigated.value = true
   const next = activeIndex.value + delta
   if (next < 0) {
     activeIndex.value = options.value.length - 1
@@ -237,10 +260,15 @@ function onKeydown(event) {
     event.preventDefault()
     if (open.value) moveActive(-1)
   } else if (event.key === 'Enter') {
-    if (!open.value) return
     event.preventDefault()
     const option = options.value[activeIndex.value]
-    if (option) select(option)
+    if (open.value && navigated.value && option) {
+      // 用户用 ↑↓ 主动选过候选：回车 = 选中它，回填输入框并按该项立即查询（A-02 第 3 条）。
+      select(option)
+      return
+    }
+    // 其余情况：回车 = 按输入框当前值查询（与点【查询】一致）。
+    submitTyped()
   } else if (event.key === 'Escape') {
     if (open.value) {
       event.preventDefault()
@@ -316,7 +344,22 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', schedulePosition)
 })
 
-defineExpose({ closeDropdown })
+defineExpose({
+  closeDropdown,
+  // 输入框当前关键字（未选择时的草稿值）：外部【查询】按钮用它发请求（A-02 第 1 条）。
+  getQuery: () => lastTyped.value,
+  // 与点【查询】等价：收起下拉并抛出 submit。
+  submit: submitTyped,
+  // 外部重置筛选时调用：关键字、候选、高亮一起清空，避免旧关键字被再次提交。
+  reset() {
+    lastTyped.value = ''
+    query.value = ''
+    options.value = []
+    hasNext.value = false
+    navigated.value = false
+    closeDropdown()
+  },
+})
 </script>
 
 <template>

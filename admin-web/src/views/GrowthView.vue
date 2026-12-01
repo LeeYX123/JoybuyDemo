@@ -6,6 +6,7 @@ import AppModal from '@/components/AppModal.vue'
 import AppPager from '@/components/AppPager.vue'
 import AppPicker from '@/components/AppPicker.vue'
 import { adminWrite } from '@/composables/useAdminApi'
+import { usePickerSearch } from '@/composables/usePickerSearch'
 import { apiRequest } from '@/lib/api'
 
 const state = reactive({
@@ -39,7 +40,8 @@ async function load(resetPage = false) {
   state.error = ''
   try {
     const params = new URLSearchParams({ page: String(state.page) })
-    if (state.q.trim()) params.set('q', state.q.trim())
+    // A-01：关键字原样上送（归一化由后端统一处理）。
+    if (state.q) params.set('q', state.q)
     const payload = await apiRequest(`/growth?${params}`)
     state.items = payload.items
     state.meta = payload
@@ -108,8 +110,19 @@ function actionLabel(action) {
 
 function resetFilters() {
   state.q = ''
+  merchantPicker.value?.reset()
   load(true)
 }
+
+// A-02：点【查询】一律以输入框当前值为准；选中候选由 change 立即查询；连点只发一次。
+const merchantPicker = ref(null)
+const { searching, submit: submitSearch } = usePickerSearch({
+  readTyped: () => merchantPicker.value?.getQuery(),
+  applyTyped: (text) => {
+    state.q = text
+  },
+  run: () => load(true),
+})
 
 function goPage(page) {
   state.page = page
@@ -140,13 +153,17 @@ onMounted(() => {
     <div class="panel">
       <div class="toolbar">
         <AppPicker
+          ref="merchantPicker"
           v-model="state.q"
           :fetcher="fetchGrowthMerchantOptions"
           placeholder="选择商家（名称 / 编号搜索）"
           :option-meta="(option) => `关注 ${option.followers}`"
+          @submit="submitSearch"
           @change="load(true)"
         />
-        <button type="button" class="btn" @click="load(true)">查询</button>
+        <button type="button" class="btn" :disabled="searching || state.loading" @click="submitSearch">
+          {{ searching || state.loading ? '查询中…' : '查询' }}
+        </button>
         <button type="button" class="btn" @click="resetFilters">重置</button>
       </div>
 

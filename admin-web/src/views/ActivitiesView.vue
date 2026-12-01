@@ -10,6 +10,7 @@ import ImageUploader from '@/components/ImageUploader.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import { adminWrite } from '@/composables/useAdminApi'
 import { apiRequest } from '@/lib/api'
+import { formatDisplayTime } from '@/lib/timeDisplay'
 
 // A2-17：活动图改上传（存 Spaces，禁止第三方外链）。提示尺寸以商家端平台活动中心
 // 列表实际取图规格为准——商家端卡片图是 width=150 / height=100（3:2），
@@ -226,9 +227,9 @@ async function payCommission(row) {
   }
 }
 
+// G-01：时间显示统一走 lib/datetime（locale = 当前界面语言），解析失败原样透传。
 function formatTime(value) {
-  if (!value) return '—'
-  return value.replace('T', ' ').slice(0, 16)
+  return formatDisplayTime(value)
 }
 
 // A2-17：替换活动图——先清空再唤起选图（ImageUploader 单图模式下有图时隐藏上传按钮）。

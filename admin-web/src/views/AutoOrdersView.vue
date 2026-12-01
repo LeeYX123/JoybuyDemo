@@ -7,9 +7,11 @@ import AppPager from '@/components/AppPager.vue'
 import AppPicker from '@/components/AppPicker.vue'
 import EmptyState from '@/components/EmptyState.vue'
 import ImageLightbox from '@/components/ImageLightbox.vue'
+import SearchInput from '@/components/SearchInput.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import { adminWrite } from '@/composables/useAdminApi'
 import { apiRequest } from '@/lib/api'
+import { formatDisplayTime } from '@/lib/timeDisplay'
 
 // 一键下单（迭代02，整节新增）：向导式创建自动化下单任务。
 // 白名单用户 → 商家 → 商品 → 规格 → 数量 → 触发时间（按电脑/服务器时间到点执行）。
@@ -30,10 +32,12 @@ const STEP_LABELS = ['选择买家', '选择商家', '选择商品', '收件人�
 
 // 迭代04 M02：数量上限与购物车单件上限一致（cart.models.MAX_QTY_PER_ITEM）。
 const MAX_QTY_PER_ITEM = 99
-// 迭代04 M01：收件人字段长度与字符白名单（与后端校验同口径）。
+// 迭代04 M01 / 需求 07 A-03：收件人字段只校验「去空格后非空」+ 长度上限，
+// 不再限制字符集（中英文/数字/符号/任意字符均可，如 `---`、`###`、纯数字）。
+// 长度上限与后端保持一致：姓名 60（Order.recipient_name max_length=60）、地址 255
+// （RECIPIENT_ADDRESS_MAX）——前端放宽会被后端 400 拦住。
 const RECIPIENT_NAME_MAX = 60
 const RECIPIENT_ADDRESS_MAX = 255
-const RECIPIENT_VALUE_PATTERN = /^[A-Za-z0-9\u3400-\u4dbf\u4e00-\u9fff\s\-.,/#()]+$/
 
 // 2026-11-29：一键下单不再固定余额支付，可选购物端支付页支持的支付方式。
 // 12 项 = 余额支付 + Google Pay / PayPal / Klarna + 银行卡 8 品牌，
@@ -135,7 +139,8 @@ function productParams() {
     page: String(productState.page),
     page_size: String(PRODUCT_PAGE_SIZE),
   })
-  if (productState.q.trim()) params.set('q', productState.q.trim())
+  // A-01：关键字原样上送（归一化由后端统一处理），空串即无关键词。
+  if (productState.q) params.set('q', productState.q)
   return params
 }
 
@@ -161,13 +166,8 @@ async function loadWizardProducts(resetPage = false) {
   }
 }
 
-let productSearchTimer = null
-function onProductSearchInput() {
-  if (productSearchTimer) clearTimeout(productSearchTimer)
-  productSearchTimer = setTimeout(() => {
-    loadWizardProducts(true)
-  }, 300)
-}
+// A-02：商品搜索框已换成 <SearchInput>（内部自带 300ms 防抖 + 回车立即查询），
+// 不再需要页面自己的输入防抖定时器。
 
 function goProductPage(page) {
   productState.page = page
@@ -295,21 +295,16 @@ function onRecipientInput(field, max, event) {
 }
 
 function validateRecipient() {
+  // A-03：只判「去空格后非空」与长度；不校验字符集、不要求含中英文或数字。
   const name = wizard.recipientName.trim()
   const address = wizard.recipientAddress.trim()
   if (!name) return '请填写收件人姓名。'
   if (name.length > RECIPIENT_NAME_MAX) {
     return `收件人姓名不能超过 ${RECIPIENT_NAME_MAX} 个字符。`
   }
-  if (!RECIPIENT_VALUE_PATTERN.test(name)) {
-    return '收件人姓名只能包含中英文、数字、空格与 -,./#()。'
-  }
   if (!address) return '请填写收件人地址。'
   if (address.length > RECIPIENT_ADDRESS_MAX) {
     return `收件人地址不能超过 ${RECIPIENT_ADDRESS_MAX} 个字符。`
-  }
-  if (!RECIPIENT_VALUE_PATTERN.test(address)) {
-    return '收件人地址只能包含中英文、数字、空格与 -,./#()。'
   }
   return ''
 }
@@ -359,7 +354,8 @@ async function load(resetPage = false) {
   try {
     const params = new URLSearchParams({ page: String(state.page) })
     if (state.status && state.status !== 'ALL') params.set('status', state.status)
-    if (state.q.trim()) params.set('q', state.q.trim())
+    // A-01：关键字原样上送（归一化由后端统一处理），空串即无关键词。
+    if (state.q) params.set('q', state.q)
     const payload = await apiRequest(`/auto-orders?${params}`)
     state.items = sortByCreatedDesc(payload.items)
     state.meta = payload
@@ -376,8 +372,17 @@ function selectStatus(key) {
   load(true)
 }
 
-function search() {
-  load(true)
+// A-02：点【查询】/回车一律以输入框当前值发请求；连点只发一次（按钮同时置灰）。
+const searching = ref(false)
+
+async function search() {
+  if (searching.value) return
+  searching.value = true
+  try {
+    await load(true)
+  } finally {
+    searching.value = false
+  }
 }
 
 function goPage(page) {
@@ -561,8 +566,9 @@ async function confirmCancel() {
   }
 }
 
+// G-01：时间显示统一走 lib/datetime（locale = 当前界面语言），解析失败原样透传。
 function formatTime(value) {
-  return value ? value.replace('T', ' ').slice(0, 16) : '—'
+  return formatDisplayTime(value)
 }
 
 // A2-03 / X2-01：任务列表只展示子订单编号（父订单号不对外展示）。
@@ -663,13 +669,13 @@ onMounted(load)
             {{ tab.label }}
           </button>
         </div>
-        <input
+        <!-- A-02：草稿与已提交值分离；回车/点【查询】都读输入框当前值。 -->
+        <SearchInput
           v-model="state.q"
-          type="search"
           placeholder="商品 / 买家 / 商家"
-          @keyup.enter="search"
+          :loading="searching || state.loading"
+          @search="search"
         />
-        <button type="button" class="btn" @click="search">查询</button>
       </div>
 
       <p v-if="state.loading" class="inline-loading">加载中…</p>
@@ -882,12 +888,15 @@ onMounted(load)
               <label class="wizard-field__label" for="wizard-product"
                 >商品（{{ wizard.merchant?.name }}）</label
               >
-              <input
-                id="wizard-product"
+              <!-- A-02：边输边搜（300ms 防抖），回车立即查询；草稿与已提交值分离。 -->
+              <SearchInput
                 v-model="productState.q"
-                type="search"
+                input-id="wizard-product"
                 placeholder="输入商品名称或商品编号搜索"
-                @input="onProductSearchInput"
+                :debounce="300"
+                :loading="productState.loading"
+                :show-button="false"
+                @search="loadWizardProducts(true)"
               />
               <p class="field__hint">
                 下方为该商家已上架的可售商品（已下架不展示）；点卡片选中，共
@@ -1057,8 +1066,7 @@ onMounted(load)
                 @input="onRecipientInput('recipientName', RECIPIENT_NAME_MAX, $event)"
               />
               <p class="field__hint">
-                {{ wizard.recipientName.length }}/{{ RECIPIENT_NAME_MAX }} · 仅中英文、数字、空格与
-                -,./#()
+                {{ wizard.recipientName.length }}/{{ RECIPIENT_NAME_MAX }} · 必填，字符不限
               </p>
             </div>
             <div class="wizard-field">
@@ -1071,8 +1079,7 @@ onMounted(load)
                 @input="onRecipientInput('recipientAddress', RECIPIENT_ADDRESS_MAX, $event)"
               />
               <p class="field__hint">
-                {{ wizard.recipientAddress.length }}/{{ RECIPIENT_ADDRESS_MAX }} ·
-                仅中英文、数字、空格与 -,./#()
+                {{ wizard.recipientAddress.length }}/{{ RECIPIENT_ADDRESS_MAX }} · 必填，字符不限
               </p>
               <p v-if="recipientNotice" class="notice notice--error">{{ recipientNotice }}</p>
               <p class="field__hint">收件人只在任务执行下单时写入订单快照，不写入买家地址簿。</p>

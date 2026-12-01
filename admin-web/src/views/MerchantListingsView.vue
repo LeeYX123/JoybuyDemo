@@ -8,6 +8,7 @@ import AppPicker from '@/components/AppPicker.vue'
 import AppToast from '@/components/AppToast.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import { adminWrite } from '@/composables/useAdminApi'
+import { usePickerSearch } from '@/composables/usePickerSearch'
 import { useToast } from '@/composables/useToast'
 import { apiRequest } from '@/lib/api'
 import { uniqueSpuOptions } from '@/lib/productOptions'
@@ -75,8 +76,9 @@ async function load(resetPage = false) {
     // group=spu：服务端分页的聚合行（dev 约 2.2 万行，150ms），不要在前端全量拉。
     const params = new URLSearchParams({ page: String(state.page), group: 'spu' })
     if (state.status) params.set('status', state.status)
-    if (state.merchantQuery.trim()) params.set('merchant', state.merchantQuery.trim())
-    if (state.productQuery.trim()) params.set('product', state.productQuery.trim())
+    // A-01：关键字原样上送（归一化由后端统一处理）。
+    if (state.merchantQuery) params.set('merchant', state.merchantQuery)
+    if (state.productQuery) params.set('product', state.productQuery)
     const payload = await apiRequest(`/merchant-listings?${params}`)
     state.items = payload.items
     state.meta = payload
@@ -190,8 +192,25 @@ function resetFilters() {
   state.merchantQuery = ''
   state.productQuery = ''
   state.status = ''
+  merchantPicker.value?.reset()
+  productPicker.value?.reset()
   load(true)
 }
+
+// A-02：两个下拉的「当前输入」都参与提交——点【查询】不会因为只输入没选候选而丢条件。
+const merchantPicker = ref(null)
+const productPicker = ref(null)
+const { searching, submit: submitSearch } = usePickerSearch({
+  readTyped: () => ({
+    merchant: merchantPicker.value?.getQuery(),
+    product: productPicker.value?.getQuery(),
+  }),
+  applyTyped: ({ merchant, product }) => {
+    if (typeof merchant === 'string') state.merchantQuery = merchant
+    if (typeof product === 'string') state.productQuery = product
+  },
+  run: () => load(true),
+})
 
 onMounted(load)
 </script>
@@ -224,19 +243,25 @@ onMounted(load)
 
       <div class="toolbar">
         <AppPicker
+          ref="merchantPicker"
           v-model="state.merchantQuery"
           :fetcher="fetchListingMerchantOptions"
           placeholder="选择商家（名称 / 编号搜索）"
+          @submit="submitSearch"
           @change="load(true)"
         />
         <AppPicker
+          ref="productPicker"
           v-model="state.productQuery"
           :fetcher="fetchListingProductOptions"
           placeholder="选择商品（名称 / 商品编号搜索）"
           :option-meta="(option) => (option.price ? `$ ${option.price}` : '')"
+          @submit="submitSearch"
           @change="load(true)"
         />
-        <button type="button" class="btn" @click="load(true)">查询</button>
+        <button type="button" class="btn" :disabled="searching || state.loading" @click="submitSearch">
+          {{ searching || state.loading ? '查询中…' : '查询' }}
+        </button>
         <button type="button" class="btn" @click="resetFilters">重置</button>
       </div>
 

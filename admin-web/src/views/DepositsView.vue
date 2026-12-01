@@ -8,8 +8,10 @@ import AppPicker from '@/components/AppPicker.vue'
 import EmptyState from '@/components/EmptyState.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import { adminWrite } from '@/composables/useAdminApi'
+import { usePickerSearch } from '@/composables/usePickerSearch'
 import { apiRequest } from '@/lib/api'
 import { formatUsd } from '@/lib/money'
+import { formatDisplayTime } from '@/lib/timeDisplay'
 
 const state = reactive({
   q: '',
@@ -41,7 +43,8 @@ async function load(resetPage = false) {
   state.error = ''
   try {
     const params = new URLSearchParams({ page: String(state.page) })
-    if (state.q.trim()) params.set('q', state.q.trim())
+    // A-01：关键字原样上送（归一化由后端统一处理）。
+    if (state.q) params.set('q', state.q)
     const payload = await apiRequest(`/deposits?${params}`)
     state.items = payload.items
     state.meta = payload
@@ -90,9 +93,9 @@ async function openEntries(row) {
   }
 }
 
+// G-01：时间显示统一走 lib/datetime（locale = 当前界面语言），解析失败原样透传。
 function formatTime(value) {
-  if (!value) return '—'
-  return value.replace('T', ' ').slice(0, 16)
+  return formatDisplayTime(value)
 }
 
 function goPage(page) {
@@ -102,8 +105,20 @@ function goPage(page) {
 
 function resetFilters() {
   state.q = ''
+  merchantPicker.value?.reset()
   load(true)
 }
+
+// A-02：点【查询】一律以输入框当前值为准发请求（下拉候选不拦截提交）；
+// 选中候选时由 change 立即查询；查询期间按钮置灰，连点只发一次。
+const merchantPicker = ref(null)
+const { searching, submit: submitSearch } = usePickerSearch({
+  readTyped: () => merchantPicker.value?.getQuery(),
+  applyTyped: (text) => {
+    state.q = text
+  },
+  run: () => load(true),
+})
 
 // X2-03：无数据 / 筛选无结果 / 加载失败三态分开；加载中不显示空态。
 const emptyVariant = computed(() => {
@@ -129,13 +144,17 @@ onMounted(load)
     <div class="panel">
       <div class="toolbar">
         <AppPicker
+          ref="merchantPicker"
           v-model="state.q"
           :fetcher="fetchDepositMerchantOptions"
           placeholder="选择商家（名称 / 编号搜索）"
           :option-meta="(option) => `保证金 ${formatUsd(option.balance)}`"
+          @submit="submitSearch"
           @change="load(true)"
         />
-        <button type="button" class="btn" @click="load(true)">查询</button>
+        <button type="button" class="btn" :disabled="searching || state.loading" @click="submitSearch">
+          {{ searching || state.loading ? '查询中…' : '查询' }}
+        </button>
         <button type="button" class="btn" @click="resetFilters">重置</button>
       </div>
 

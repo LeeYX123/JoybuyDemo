@@ -7,6 +7,7 @@ import AppPager from '@/components/AppPager.vue'
 import AppPicker from '@/components/AppPicker.vue'
 import EmptyState from '@/components/EmptyState.vue'
 import { adminWrite } from '@/composables/useAdminApi'
+import { usePickerSearch } from '@/composables/usePickerSearch'
 import { useStaffAuth } from '@/composables/useStaffAuth'
 import { apiRequest } from '@/lib/api'
 
@@ -77,7 +78,8 @@ async function load(resetPage = false) {
     const params = new URLSearchParams({ page: String(state.page) })
     if (state.whitelisted) params.set('whitelisted', state.whitelisted)
     if (state.status) params.set('status', state.status)
-    if (state.q.trim()) params.set('q', state.q.trim())
+    // A-01：关键字原样上送（归一化由后端统一处理）。
+    if (state.q) params.set('q', state.q)
     const payload = await apiRequest(`/buyers/accounts?${params}`)
     state.items = payload.items
     state.meta = payload
@@ -281,10 +283,21 @@ function formatTime(value) {
 
 function resetFilters() {
   state.q = ''
+  buyerPicker.value?.reset()
   state.whitelisted = ''
   state.status = ''
   load(true)
 }
+
+// A-02：点【查询】一律以输入框当前值为准；选中候选由 change 立即查询；连点只发一次。
+const buyerPicker = ref(null)
+const { searching, submit: submitSearch } = usePickerSearch({
+  readTyped: () => buyerPicker.value?.getQuery(),
+  applyTyped: (text) => {
+    state.q = text
+  },
+  run: () => load(true),
+})
 
 const buyerHasFilters = computed(() => Boolean(state.q.trim() || state.whitelisted || state.status))
 
@@ -313,9 +326,11 @@ onMounted(load)
     <div class="panel">
       <div class="toolbar">
         <AppPicker
+          ref="buyerPicker"
           v-model="state.q"
           :fetcher="fetchBuyerFilterOptions"
           placeholder="选择用户（用户名 / 邮箱 / 手机号 / 编号）"
+          @submit="submitSearch"
           @change="load(true)"
         />
         <select v-model="state.whitelisted" @change="load(true)">
@@ -328,7 +343,9 @@ onMounted(load)
           <option value="ACTIVE">启用</option>
           <option value="DISABLED">停用</option>
         </select>
-        <button type="button" class="btn" @click="load(true)">查询</button>
+        <button type="button" class="btn" :disabled="searching || state.loading" @click="submitSearch">
+          {{ searching || state.loading ? '查询中…' : '查询' }}
+        </button>
         <button type="button" class="btn" @click="resetFilters">重置</button>
       </div>
 

@@ -64,7 +64,8 @@ async function load(resetPage = false) {
       page_size: '10',
       activity: state.view === 'activity' ? '1' : '',
     })
-    if (state.q.trim()) params.set('q', state.q.trim())
+    // A-01：关键字原样上送（去空格归一化由后端统一处理）；空串即无关键词。
+    if (state.q) params.set('q', state.q)
     if (state.view !== 'activity') params.delete('activity')
     const payload = await apiRequest(`/products?${params}`)
     state.items = payload.items
@@ -81,8 +82,32 @@ function switchView(view) {
   load(true)
 }
 
+// A-02：点【查询】/回车一律以输入框当前值发请求；连点只发一次。
+const productPicker = ref(null)
+const searching = ref(false)
+
+// useTyped=true：以输入框草稿为筛选值（点【查询】/回车/清空）；
+// useTyped=false：值来自下拉选中项（AppPicker 已回填 modelValue），不能再被草稿覆盖。
+async function runSearch(useTyped = true) {
+  if (searching.value) return
+  searching.value = true
+  try {
+    if (useTyped) {
+      const typed = productPicker.value?.getQuery()
+      if (typeof typed === 'string') state.q = typed
+    }
+    await load(true)
+  } finally {
+    searching.value = false
+  }
+}
+
 function search() {
-  load(true)
+  return runSearch(true)
+}
+
+function searchPicked() {
+  return runSearch(false)
 }
 
 // 2026-11-28 可搜索下拉框：筛选改为选商品（名称/UUID 均可搜，服务端分页搜索）。
@@ -90,7 +115,7 @@ function search() {
 function fetchActivityProductOptions(q, page) {
   const params = new URLSearchParams({ page: String(page) })
   if (state.view === 'activity') params.set('activity', '1')
-  if (q.trim()) params.set('q', q.trim())
+  if (q) params.set('q', q)
   return apiRequest(`/products?${params.toString()}`)
 }
 
@@ -184,14 +209,19 @@ onMounted(() => load())
       <div class="toolbar">
         <h2 class="section-title" style="margin: 0">{{ columns }}</h2>
         <div class="toolbar__search">
+          <!-- A-02：候选只是候选——【查询】读输入框当前值，选中候选则立即查询。 -->
           <AppPicker
+            ref="productPicker"
             v-model="state.q"
             :fetcher="fetchActivityProductOptions"
             placeholder="选择商品（名称 / 商品编号搜索）"
             :option-meta="(option) => (option.price ? `$ ${option.price}` : '')"
-            @change="search"
+            @submit="search"
+            @change="searchPicked"
           />
-          <button type="button" class="btn" @click="search">查询</button>
+          <button type="button" class="btn" :disabled="searching || state.loading" @click="search">
+            {{ searching || state.loading ? '查询中…' : '查询' }}
+          </button>
         </div>
       </div>
 
