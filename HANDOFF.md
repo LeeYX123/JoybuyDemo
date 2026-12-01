@@ -11141,3 +11141,64 @@ print('TOKEN='+t)"
 ### 补充拍板（2026-12-01 16:0x，用户明确）
 - **PDP「商家」多商家模块整块移除**（桌面 + 移动端，含标题与各商家价格列表）——上一轮只隐藏商家名保留模块，被用户驳回。页面只保留默认 offer 的价格与购买入口；商家上下文锁定/守卫/「该商家暂无此规格」提示/【联系商家】保留。commit `3c8329e`。SSR 验证：detail__axis--merchant 0 处、页面文本无「商家/Sold by/Joybuy自营」。
 - **归属信息展示口径（最终）**：全站任何页面不得出现商家名、自营/商家徽标、商家价格列表；唯一例外=商家端自身页面。
+
+---
+
+## 商家端多语言（i18n）+ 类目名清理 · 交接（2026-12-01，司南会话）
+
+> 代码改动已随并行会话提交 026631b 入库（`locale-en.js` / `i18n.js` / `api.js` / `base-3.js`）。
+> 本节记录**改了什么、怎么验的、部署要注意什么**，供新会话接手。
+
+### 1. 做了什么
+
+| 文件 | 改动 |
+|------|------|
+| `merchant-web/src/folio/locale-en.js` | `PHRASES` 780 → 967、`PATTERNS` 82 → 103（补词 + 组合文案正则） |
+| `merchant-web/src/folio/i18n.js` | ①`<option>` 翻译前把中文原值钉进 `value`（否则英文态切品类无效）②去掉 30ms 防抖改**同步** localize（消除"闪中文"） |
+| `merchant-web/src/folio/api.js` | 两处图片校验 `2MB → 10MB`（售后凭证、店铺头像），提示文案同步 |
+| `merchant-web/src/folio/base-3.js` | 头像提示"最大2MB"→"最大10MB"（2 处） |
+
+数据侧：`local_category.name_zh/ko/de/fr/nl` 有 18 条"假翻译"（直接抄英文）已修正，脚本 `scripts/i18n/fix_category_names.py`（幂等，`--dry-run` 可预演）。
+
+### 2. 怎么验的（针对性验证）
+
+- `node --input-type=module` 导入 `locale-en.js`：无语法错误，`translateZh` 抽查通过
+- `npx eslint merchant-web/src/folio/{i18n.js,locale-en.js}` → 0 问题
+- `npx vite build --outDir ../var/<临时目录>` → 成功（**默认 dist 会被本机沙箱 safe-delete 拦，见坑 2**）
+- Playwright + 系统 Chrome 实机（注入 `joybuy_staff_session` 后直连 5174）：
+  - 10 个页面中文残留 46 → **40**（剩余全是店铺名 `测试商家`、`[demo]` 数据、聊天正文）
+  - 提现处理明细弹窗：**0 残留**
+  - 活动弹窗：`Ongoing campaign · Always active`
+  - 品类切换：商品数 **8 → 2**（修复前 8 → 8）
+- 类目接口：`/api/v1/categories` + `joybuy-locale=zh-CN` 返回「机器人 / 无人机系统 / VR和模拟设备 / 网络设备」
+
+### 3. 怎么进商家端（别再试登录表单）
+
+5174 未登录会跳 3000。正确做法：
+```bash
+cd backend && ../.venv/Scripts/python.exe manage.py shell -c "
+from accounts_staff.services import create_staff_session
+from accounts_staff.models import StaffAccount
+s=StaffAccount.objects.get(email='123456@joybuy.com')
+t,_=create_staff_session(staff=s, ip_address='127.0.0.1', user_agent='verify', totp_verified=True)
+print('TOKEN='+t)"
+```
+Playwright 注入 `joybuy_staff_session`（`path=/api/v1/`）+ `localStorage['joybuy.merchant.locale']='en'` + `document.cookie='joybuy-locale=en-GB'`。
+脚本：`scripts/i18n/`（见 README）。
+
+### 4. 坑（绝对不要再踩）
+
+1. **不要对 `merchant-web/src/folio/{locale-en,api,base-3}.js` 跑 `prettier --write`**：HEAD 版本本来就不符合 prettier（设计稿副本单行巨长），格式化会产生数千行无关 diff。
+2. `vite build` 默认输出 `dist/` 在本机会被沙箱 safe-delete 拦截（`prepare-out-dir` 清理失败）；用 `--outDir ../var/<临时>` 绕过。**服务器上无此问题**。
+3. **提取器曾整类漏扫**：原文案多写成 `` `<b>处理过程</b>` ``，首版提取器把含标签的片段当代码噪声丢弃 → 漏 340 条。已改为按 `<[^>]*>` 切段取纯文本。
+4. **组合文案（`标签 · 数据`）必须用正则**：`商品详情 · X`、`限时活动 · X`、`活动精选 · X`、`常驻活动 · X`、`转账失败，原因：X`、`近一周累计 N 笔`、`共 N 件商品`、`订单回款 <单号>` 等，单词条永远命不中。
+5. **翻译表单控件文本会改 value**：`<option>` 无 value 时 value=文本，翻译即改 value → 筛选恒失败。已在引擎内钉 value。
+6. **"闪一下"是翻译时机问题**：任何异步/防抖都会先绘制中文；现已同步。
+7. **`var/` 被 .gitignore 忽略**（`var/*`）：脚本与证据不会自动入库，因此把可复用脚本放到了 `scripts/i18n/`。
+
+### 5. 未完成 / 待办
+
+- 购物端商品详情混合语言：`SpuDetail.content_sections[1]` 源数据本身是中文（spu 3054 等），且 `spu_detail_translation` 无 `en` 行（管道无 en 目标）→ 英文页回退源数据。影响 271/23235 条，清单 `var/category_names_20261201/detail_cjk_spus.csv`。属翻译任务，需先按文档06 L-01 加 en 目标。
+- 类目名 4 条 `status=HIDDEN`（squash-cordial/cider/biscuits/vapes）已改库但接口不下发，放开显示时需复核。
+- 同形词保留未改（de: Smart Home/Laptops/Gaming、fr: Biscuits/Drones、nl: Drones/Water/Laptops/Gaming/Consoles、ko: DIY）。
+- 购物端/管理端尚未做同等的实机语言巡检（脚本目前只覆盖商家端）。
