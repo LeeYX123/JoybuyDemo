@@ -127,12 +127,31 @@ class SetPasswordTests(SetPasswordTestBase):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.json()["error"]["code"], "PASSWORD_MISMATCH")
 
-    def test_rejects_password_without_digit_or_letter(self):
-        no_digit = self.set_password(
-            {"new_password": "abcdefgh!", "confirm_password": "abcdefgh!"}
+    def test_accepts_any_charset_and_strips_spaces(self):
+        """C-08（迭代文档07）：不限字符集，空格视为误触被剔除。"""
+
+        # 纯数字、纯特殊字符、含空格（剔除后 8 位）都放行。
+        for password in ("12345678", "!!!!!!!!", "abc 12345", "ab c 123 45"):
+            response = self.set_password(
+                {"new_password": password, "confirm_password": password}
+            )
+            self.assertEqual(response.status_code, 200, password)
+            # 空格被剔除后入库：用「去空格后的明文」能登录，用原文不能。
+            self.account.refresh_from_db()
+            self.assertTrue(self.account.check_password(password.replace(" ", "")))
+            self.account.password = make_password(None)
+            self.account.save(update_fields=["password"])
+
+    def test_rejects_over_thirty(self):
+        """C-08：上限 30（原 64）。"""
+
+        too_long = "a" * 31
+        response = self.set_password(
+            {"new_password": too_long, "confirm_password": too_long}
         )
-        self.assertEqual(no_digit.status_code, 400)
-        self.assertEqual(no_digit.json()["error"]["code"], "PASSWORD_WEAK")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["error"]["code"], "PASSWORD_TOO_LONG")
+        self.assertEqual(response.json()["error"]["message"], "密码不能超过 30 位。")
 
     def test_rejects_password_equal_to_account(self):
         response = self.set_password(

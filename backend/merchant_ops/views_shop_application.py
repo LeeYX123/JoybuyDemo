@@ -38,14 +38,17 @@ MAX_SHOP_NAME_LENGTH = 60
 MAX_USER_NAME_LENGTH = 60
 MAX_ADDRESS_LENGTH = 255
 
-# 手机号宽松校验：去掉空格 / 横线 / 括号后，必须是「可选 + 国家码 + 6~20 位数字」
-# （覆盖 +447700900123 与 07700900123 两种写法，正则口径在测试里固化）。
-PHONE_PATTERN = re.compile(r"^\+?\d{6,20}$")
-PHONE_SEPARATORS = re.compile(r"[\s\-()]")
+# C-01（迭代文档07，2026-12-02）：开店手机号规则收窄为「必填、仅数字、1–30 位」。
+# 不再吞掉内部横线/括号，也不再校验国家码与号段——只去首尾空格后按纯数字判断。
+# 前端提示按三种失败原因分别给出（空 / 含非数字 / 超长）。
+PHONE_DIGITS_PATTERN = re.compile(r"^[0-9]+$")
+PHONE_MAX_LENGTH = 30
 
 
 def _clean_phone(raw: str) -> str:
-    return PHONE_SEPARATORS.sub("", raw or "")
+    """只去首尾空白；内部字符保持原样交给下面的「仅数字」校验。"""
+
+    return str(raw or "").strip()
 
 
 def _validated_media_url(raw: str, *, field: str) -> str:
@@ -161,17 +164,24 @@ class BuyerMerchantApplicationView(BuyerCsrfAPIView):
                 status_code=400,
             )
 
-        phone = _clean_phone(str(payload.get("phone") or "").strip())
+        phone = _clean_phone(payload.get("phone"))
         if not phone:
             raise BuyerApiError(
                 business_code="PHONE_REQUIRED",
                 message="请填写手机号码。",
                 status_code=400,
             )
-        if len(phone) > 32 or not PHONE_PATTERN.match(phone):
+        # C-01：仅数字（不校验国家码与号段），超长与非法字符分别给针对性提示。
+        if not PHONE_DIGITS_PATTERN.match(phone):
             raise BuyerApiError(
                 business_code="PHONE_INVALID",
-                message="手机号码格式不正确。",
+                message="手机号码只能包含数字（不需要国家码、空格、横线或括号）。",
+                status_code=400,
+            )
+        if len(phone) > PHONE_MAX_LENGTH:
+            raise BuyerApiError(
+                business_code="PHONE_TOO_LONG",
+                message=f"手机号码不能超过 {PHONE_MAX_LENGTH} 位。",
                 status_code=400,
             )
 

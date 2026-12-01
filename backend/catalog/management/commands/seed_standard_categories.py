@@ -154,8 +154,11 @@ STANDARD_CATEGORIES = [
     ),
     (
         "games-accessories",
-        "Gaming",
-        "游戏",
+        # G-04（迭代文档07，2026-12-02）：中文「游戏与配件」，英文同步
+        # ``Gaming & Accessories``（DC-06）；与迁移 0027 的取值保持一致，
+        # 重跑本命令不会把名字改回旧口径。
+        "Gaming & Accessories",
+        "游戏与配件",
         [
             ("consoles", "Consoles", "游戏机"),
         ],

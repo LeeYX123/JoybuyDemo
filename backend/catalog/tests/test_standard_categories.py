@@ -70,7 +70,8 @@ class SeedStandardCategoriesTests(TestCase):
             "health-wellness": ("Health & Wellness", "健康保健"),
             "pet-supplies": ("Pets", "宠物"),
             "baby-toddler": ("Toys, Baby and Kids", "母婴童玩"),
-            "games-accessories": ("Gaming", "游戏"),
+            # G-04（迭代文档07）：游戏 → 游戏与配件，英文同步 Gaming & Accessories。
+            "games-accessories": ("Gaming & Accessories", "游戏与配件"),
         }
         for slug, (name_en, name_zh) in expected.items():
             root = LocalCategory.objects.get(slug=slug)
@@ -155,28 +156,22 @@ class CategoryTreeApiTests(TestCase):
         self.assertIn("name_zh", home["children"][0])
         self.assertEqual(home["children"][0]["slug"], "kitchen-essentials")
 
-    def test_category_tree_marks_nav_hidden_roots(self):
-        """顶部导航隐藏两个一级：只打 visible_in_nav=False，类目本身保留。
+    def test_category_tree_shows_all_eleven_roots_in_nav(self):
+        """C-07（迭代文档07，2026-12-02）：导航下拉要包含全部 11 个一级品类。
 
-        品类树/频道直链/列表页必须继续可用，所以断言只涉及导航标志，不影响
-        status 与 children。
+        历史上 computers-accessories / clothing-accessories 被
+        ``NAV_HIDDEN_ROOT_SLUGS`` 挡在导航外（只剩 9 个），2026-12-02 起导航
+        恢复全量；隐藏口径仍保留给频道页卡片与首页品类发现楼层。
         """
 
         call_command("seed_standard_categories")
         response = self.client.get(reverse("category-tree"))
         self.assertEqual(response.status_code, 200)
         roots = {root["slug"]: root for root in response.json()["categories"]}
-        self.assertFalse(roots["computers-accessories"]["visible_in_nav"])
-        self.assertFalse(roots["clothing-accessories"]["visible_in_nav"])
+        self.assertEqual(len(roots), 11)
         for slug in STANDARD_ROOT_SLUGS:
-            if slug in {"computers-accessories", "clothing-accessories"}:
-                continue
             self.assertTrue(roots[slug]["visible_in_nav"], slug)
-        # 隐藏只作用于导航：类目仍 ACTIVE 且二级照常返回。
-        self.assertEqual(
-            LocalCategory.objects.get(slug="clothing-accessories").status,
-            LocalCategory.Status.ACTIVE,
-        )
+        self.assertTrue(roots["computers-accessories"]["children"])
         self.assertTrue(roots["clothing-accessories"]["children"])
 
     @staticmethod

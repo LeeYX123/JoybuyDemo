@@ -27,6 +27,8 @@ from accounts_buyers.normalization import normalize_identifier
 from accounts_buyers.password_policy import PasswordPolicyError, validate_new_password
 from accounts_buyers.serializers import (
     BuyerLoginSerializer,
+    BuyerPasswordResetRequestSerializer,
+    BuyerPasswordResetSerializer,
     BuyerRegisterSerializer,
     VerificationCodeRequestSerializer,
 )
@@ -52,6 +54,10 @@ from merchants.models import MerchantApplication
 logger = logging.getLogger(__name__)
 
 DUMMY_PASSWORD_HASH = make_password(None)
+
+# C-02（迭代文档07）：购物端支持的语言短码。与 storefront 的 i18n 语言列表
+# 一致（en/zh/fr/de/nl/ja/ko），落库只存这一个字段。
+BUYER_LOCALES = ("en", "zh", "fr", "de", "nl", "ja", "ko")
 
 
 def _client_ip(request) -> str | None:
@@ -104,6 +110,9 @@ def _account_payload(account: BuyerAccount) -> dict:
         # 余额仅作为支付方式记录，下单不校验、不扣款（2026-11-28 拍板）；
         # 这里只把真实余额透出给购物端结账页展示（与商家钱包是两套独立账户）。
         "balance": str(account.balance),
+        # C-02（迭代文档07）：账号语言偏好（短码，空串 = 从未选择）。
+        # 前端优先级：last_locale > cookie > 默认 en；后端只存与下发。
+        "last_locale": account.last_locale or "",
         # 需求 12.2：申请店铺状态 + 已开通店铺 id（无申请时均为 None）。
         **_merchant_application_brief(account),
     }
@@ -287,6 +296,142 @@ class BuyerEmailRegisterView(BuyerCsrfAPIView):
         response = Response({"account": _account_payload(account)}, status=201)
         set_buyer_session_cookie(response, token)
         return response
+
+
+class BuyerPasswordResetRequestView(BuyerCsrfAPIView):
+    """POST /api/v1/auth/buyer/password/reset/request：忘记密码第一步（C-08）。
+
+    迭代文档07 C-08 要求购物端「重置密码」可用；本接口向账号邮箱发 6 位验证码，
+    复用注册那条发码通道、限流窗口与有效期（``VERIFICATION_CODE_*``）。
+
+    **防账号枚举**：邮箱不存在时同样返回 **200** 且不写任何记录、不发信；响应体
+    两种情况完全一致（只有 ``status``），前端统一提示「若该邮箱已注册，验证码
+    已发送」。测试模式（``VERIFICATION_CODE_TEST_MODE``）下额外回 ``test_code``
+    方便单测，生产环境该开关被 settings 强制关闭。
+
+    状态码取 200（不是注册发码接口的 202）：契约由 team-lead 2026-12-02 定为
+    200，且前端按 2xx 处理，两者兼容。
+    """
+
+    def post(self, request):
+        serializer = BuyerPasswordResetRequestSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        email = serializer.validated_data["email"]
+
+        # 限流与注册同一口径：先限流再判存在性，避免「限流只在存在时有反应」
+        # 成为另一种探测信号。
+        limit_key = rate_limit_key(
+            "verification-send",
+            email,
+            _client_ip(request) or "unknown",
+        )
+        count = increment_rate_limit(limit_key, settings.VERIFICATION_CODE_SEND_WINDOW_SECONDS)
+        if count > settings.VERIFICATION_CODE_SEND_LIMIT:
+            raise BuyerApiError(
+                business_code="VERIFICATION_CODE_RATE_LIMITED",
+                message="Too many verification codes were requested. Try again later.",
+                status_code=429,
+            )
+
+        account = BuyerAccount.objects.filter(email=email).first()
+        if account is None:
+            return Response({"status": "accepted"}, status=200)
+
+        code, record = issue_verification_code(
+            channel=VerificationCode.Channel.EMAIL,
+            target=email,
+            purpose=VerificationCode.Purpose.PASSWORD_RESET,
+        )
+        try:
+            deliver_verification_code(
+                channel=VerificationCode.Channel.EMAIL, target=email, code=code
+            )
+        except VerificationDeliveryUnavailable as exc:
+            raise BuyerApiError(
+                business_code="VERIFICATION_DELIVERY_UNAVAILABLE",
+                message="This verification channel is not configured.",
+                status_code=503,
+            ) from exc
+
+        payload = {"status": "accepted"}
+        if settings.VERIFICATION_CODE_TEST_MODE:
+            payload["test_code"] = code
+            payload["expires_at"] = iso_platform(record.expires_at)
+        return Response(payload, status=200)
+
+
+class BuyerPasswordResetView(BuyerCsrfAPIView):
+    """POST /api/v1/auth/buyer/password/reset：忘记密码第二步（C-08）。
+
+    校验 ``PASSWORD_RESET`` 验证码 → 按 C-08 口径校验新密码 → **吊销该账号全部
+    买家会话**（与改密同一口径：所有设备立即失效，含当前浏览器）→ 落新密码。
+    验证码一次性（消费成功即置 ``consumed_at``），失败不消耗。
+
+    顺序说明：先校验密码、后消费验证码，避免「密码不合规白烧掉一次码」；
+    密码校验需要账号实体（判断「不得与账号相同」），所以先取账号，
+    账号不存在时按验证码无效返回，不区分「无此邮箱」与「码不对」。
+    """
+
+    def post(self, request):
+        serializer = BuyerPasswordResetSerializer(data=request.data or {})
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        email = data["email"]
+        account = BuyerAccount.objects.filter(email=email).first()
+        if account is None:
+            raise BuyerApiError(
+                business_code="VERIFICATION_CODE_INVALID",
+                message="The verification code is invalid.",
+                status_code=400,
+            )
+
+        try:
+            new_password = validate_new_password(
+                data.get("new_password"),
+                confirm=data.get("confirm_password"),
+                account=account,
+            )
+        except PasswordPolicyError as exc:
+            raise BuyerApiError(
+                business_code=exc.code, message=exc.message, status_code=exc.status_code
+            ) from exc
+
+        try:
+            consume_verification_code(
+                channel=VerificationCode.Channel.EMAIL,
+                target=email,
+                purpose=VerificationCode.Purpose.PASSWORD_RESET,
+                code=data["code"],
+            )
+        except VerificationCodeExpired as exc:
+            raise BuyerApiError(
+                business_code="VERIFICATION_CODE_EXPIRED",
+                message="The verification code has expired.",
+                status_code=400,
+            ) from exc
+        except VerificationCodeLocked as exc:
+            raise BuyerApiError(
+                business_code="VERIFICATION_CODE_LOCKED",
+                message="Too many incorrect verification attempts.",
+                status_code=429,
+            ) from exc
+        except VerificationCodeInvalid as exc:
+            raise BuyerApiError(
+                business_code="VERIFICATION_CODE_INVALID",
+                message="The verification code is invalid.",
+                status_code=400,
+            ) from exc
+
+        with transaction.atomic():
+            locked = BuyerAccount.objects.select_for_update().get(pk=account.pk)
+            locked.set_password(new_password)
+            locked.save(update_fields=["password", "updated_at"])
+            # 重置密码 = 换凭证：所有已登录设备立即失效（0d0u 口径）。
+            revoked = locked.sessions.filter(revoked_at__isnull=True).update(
+                revoked_at=timezone.now()
+            )
+
+        return Response({"status": "password_reset", "revoked_sessions": revoked})
 
 
 class BuyerLoginView(BuyerCsrfAPIView):
@@ -535,6 +680,41 @@ class BuyerDisplayNameView(BuyerCsrfAPIView):
         account.display_name = name
         account.save(update_fields=["display_name", "updated_at"])
         return Response({"account": _account_payload(account)})
+
+
+class BuyerLocaleView(BuyerCsrfAPIView):
+    """POST /api/v1/account/locale：切换语言时把偏好写进账号（C-02）。
+
+    规则（迭代文档07 DC-08）：
+
+    * 已登录：``{locale}`` 必须在 :data:`BUYER_LOCALES` 白名单内，写入
+      ``BuyerAccount.last_locale``；同一账号所有设备共用一份偏好。
+    * **未登录**：返回 200 但不写库（游客的语言只存 cookie/localStorage，
+      前端本就在本地处理），返回 ``authenticated=false``。这样前端可以无脑
+      每次切换都调一次，不需要先判断登录态。
+
+    后端只负责存储与下发（登录/会话接口回传 ``last_locale``），跳转由前端按
+    「账号字段 > cookie > 默认 en」的优先级决定。
+    """
+
+    def post(self, request):
+        payload = request.data or {}
+        raw = payload.get("locale")
+        locale = str(raw or "").strip().lower()
+        if locale not in BUYER_LOCALES:
+            raise BuyerApiError(
+                business_code="LOCALE_INVALID",
+                message="不支持的语言。",
+                status_code=400,
+            )
+        account = getattr(request, "buyer_account", None)
+        if account is None:
+            # 未登录：只确认前端传的码合法，不落库（也没有账号可落）。
+            return Response({"authenticated": False, "last_locale": locale})
+        if account.last_locale != locale:
+            account.last_locale = locale
+            account.save(update_fields=["last_locale", "updated_at"])
+        return Response({"authenticated": True, "last_locale": locale})
 
 
 class BuyerSessionView(BuyerCsrfAPIView):

@@ -18,6 +18,7 @@ from accounts_staff.api_exceptions import StaffApiError
 from accounts_staff.permissions import StaffRbacPermission
 from audit.services import record_audit
 from merchant_ops.api_utils import OpsAPIView, iso, money_str, paginate
+from merchant_ops.search_utils import build_title_search_q, title_search_rank
 from orders.auto_order_services import (
     AutoOrderError,
     cancel_auto_order_task,
@@ -395,7 +396,7 @@ class AdminAutoOrderOptionsView(OpsAPIView):
     view_permissions = ["orders.view"]
 
     def get(self, request):
-        from catalog.models import Spu, SpuTranslation
+        from catalog.models import Spu
         from merchants.models import Merchant
         from offers.models import Offer
 
@@ -423,12 +424,15 @@ class AdminAutoOrderOptionsView(OpsAPIView):
         if query:
             # 标题走子查询避免 JOIN 重复行（与 /admin/products 同一做法）；
             # 商品 SPU UUID 整号/部分号也能搜。
-            condition = Q(
-                pk__in=SpuTranslation.objects.filter(title__icontains=query).values("spu_id")
-            )
+            # A-01 / G-05（2026-12-02）：标题匹配复用 search_utils 归一化
+            # （iphone18 / iPhone 18 / iPhone-18 同一批结果）+ 相关度排序。
+            condition = build_title_search_q(query)
             condition |= Q(public_id__icontains=query)
-            queryset = queryset.filter(condition)
-        rows, meta = paginate(queryset.order_by("-created_at", "-pk"), request)
+            queryset = queryset.filter(condition).annotate(
+                _search_rank=title_search_rank(query)
+            )
+        ordering = ("_search_rank", "-created_at", "-pk") if query else ("-created_at", "-pk")
+        rows, meta = paginate(queryset.order_by(*ordering), request)
 
         page_spu_ids = [row.pk for row in rows]
         page_offers = (

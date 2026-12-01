@@ -51,6 +51,7 @@ from merchant_ops.api_utils import (
     require,
 )
 from merchant_ops.localization import pick_title
+from merchant_ops.search_utils import build_title_search_q, title_search_rank
 from merchants.services import SELF_OPERATED_MERCHANT_ID
 from offers.models import Offer
 
@@ -486,19 +487,27 @@ class _PoolRowQueryset:
     只实现 ``paginate()`` 用到的 ``count()`` 与切片。计数分别对两个来源做
     ``COUNT``，避免 MySQL 先把 3.7 万行 UNION 结果整体物化再数
     （dev 实测 90ms → 30ms）；取页时才走 UNION + ORDER BY + LIMIT。
+
+    ``ordered_by_search`` 为真（带关键词）时 UNION 两侧都多带一列
+    ``row_search_rank``（A-01 相关度：整词/前缀 > 子串 > 仅归一化命中），
+    排序时优先它——同一个 SPU 的所有行共享同一档，块状分组不受影响。
     """
 
-    def __init__(self, sku_rows, orphan_rows, union):
+    def __init__(self, sku_rows, orphan_rows, union, *, ordered_by_search: bool = False):
         self._sku_rows = sku_rows
         self._orphan_rows = orphan_rows
         self._union = union
+        self._ordered_by_search = ordered_by_search
 
     def count(self):
         return self._sku_rows.count() + self._orphan_rows.count()
 
     def __getitem__(self, key):
         # row_no_category: 0=有主类目、1=未分类 → 未分类整体排到最后（M10）。
-        return list(self._union.order_by("row_no_category", "-row_spu_pk", "row_sku_pk")[key])
+        ordering = ["row_no_category", "-row_spu_pk", "row_sku_pk"]
+        if self._ordered_by_search:
+            ordering.insert(0, "row_search_rank")
+        return list(self._union.order_by(*ordering)[key])
 
 
 class AdminProductPoolView(OpsAPIView):
@@ -549,18 +558,18 @@ class AdminProductPoolView(OpsAPIView):
         ``sku_level=True`` 时 queryset 是 ``Sku``（字段要经 ``spu__``）；否则是
         ``Spu``。两种查询都只用于 UNION 的身份列，筛选逻辑保持与旧版完全一致：
         标题走子查询（避免 JOIN + DISTINCT 的 filesort）、类目按整棵子树匹配。
+
+        G-05 / A-01（2026-12-02）：标题匹配不再用裸 ``title__icontains``，改走
+        ``search_utils.build_title_search_q``——原词 / 紧凑词 / 标题归一化三路
+        并集，与商家端同一份归一化（``iphone18`` 能搜到 ``iPhone 18``）。
+        UUID 精确 + 前缀两个分支保持原样，**不做**归一化。
         """
 
         prefix = "spu__" if sku_level else ""
         query = (request.query_params.get("q") or "").strip()
-        if query:
-            condition = Q(
-                **{
-                    f"{prefix}pk__in": SpuTranslation.objects.filter(title__icontains=query).values(
-                        "spu_id"
-                    )
-                }
-            )
+        title_condition = build_title_search_q(query, prefix=prefix)
+        if title_condition is not None:
+            condition = title_condition
             try:
                 condition |= Q(**{f"{prefix}public_id": uuid.UUID(query)})
             except ValueError:
@@ -595,34 +604,43 @@ class AdminProductPoolView(OpsAPIView):
     def _row_queryset(self, request):
         # 文档 04 M10：默认排序把「未分类」整体排到最后（有类目的在前），
         # 两个来源都带同一个排序键，外层 UNION 才能统一 ORDER BY。
+        # A-01：带关键词时再带上相关度列（两侧列顺序必须一致，UNION 才成立）。
+        query = (request.query_params.get("q") or "").strip()
+        ranked = bool(query)
+        row_fields = self.row_fields + (("row_search_rank",) if ranked else ())
+        sku_annotations = {
+            "row_sku_pk": F("id"),
+            "row_spu_pk": F("spu_id"),
+            "row_no_category": Case(
+                When(spu__local_category__isnull=True, then=Value(1)),
+                default=Value(0),
+                output_field=IntegerField(),
+            ),
+        }
+        orphan_annotations = {
+            "row_sku_pk": Value(None, output_field=IntegerField()),
+            "row_spu_pk": F("id"),
+            "row_no_category": Case(
+                When(local_category__isnull=True, then=Value(1)),
+                default=Value(0),
+                output_field=IntegerField(),
+            ),
+        }
+        if ranked:
+            sku_annotations["row_search_rank"] = title_search_rank(query, prefix="spu__")
+            orphan_annotations["row_search_rank"] = title_search_rank(query)
         sku_rows = (
             self._apply_pool_filters(Sku.objects.all(), request, sku_level=True)
-            .annotate(
-                row_sku_pk=F("id"),
-                row_spu_pk=F("spu_id"),
-                row_no_category=Case(
-                    When(spu__local_category__isnull=True, then=Value(1)),
-                    default=Value(0),
-                    output_field=IntegerField(),
-                ),
-            )
-            .values(*self.row_fields)
+            .annotate(**sku_annotations)
+            .values(*row_fields)
             .order_by()
         )
         orphan_spu_rows = (
             self._apply_pool_filters(
                 Spu.objects.filter(skus__isnull=True), request, sku_level=False
             )
-            .annotate(
-                row_sku_pk=Value(None, output_field=IntegerField()),
-                row_spu_pk=F("id"),
-                row_no_category=Case(
-                    When(local_category__isnull=True, then=Value(1)),
-                    default=Value(0),
-                    output_field=IntegerField(),
-                ),
-            )
-            .values(*self.row_fields)
+            .annotate(**orphan_annotations)
+            .values(*row_fields)
             .order_by()
         )
         # all=True → UNION ALL，规格行与占位行互不重复，MySQL 无需去重排序。
@@ -631,7 +649,7 @@ class AdminProductPoolView(OpsAPIView):
         # 同 SPU 的所有行共享 (row_no_category, row_spu_pk)，因此在结果里连续成块
         # （2026-12-01 起前端不再合并单元格，只用这层连续性画分组分隔线）。
         union = sku_rows.union(orphan_spu_rows, all=True)
-        return _PoolRowQueryset(sku_rows, orphan_spu_rows, union)
+        return _PoolRowQueryset(sku_rows, orphan_spu_rows, union, ordered_by_search=ranked)
 
     def get(self, request):
         rows, meta = paginate(self._row_queryset(request), request)
@@ -1374,14 +1392,15 @@ def _admin_grouped_listing_queryset(request):
             | Q(merchant__display_name__icontains=merchant_query)
         )
     # ``q``：商家编号/店名 + 商品标题/商品 UUID，保持可搜索下拉框的旧体验。
+    # 标题走 ``build_title_search_q``（A-01/G-05 归一化口径），UUID 分支不变。
     query = (request.query_params.get("q") or "").strip()
     if query:
         condition = Q(merchant__display_name__icontains=query) | Q(
             merchant__public_id__icontains=query
         )
-        condition |= Q(
-            sku__spu_id__in=SpuTranslation.objects.filter(title__icontains=query).values("spu_id")
-        )
+        title_condition = build_title_search_q(query, prefix="sku__spu__")
+        if title_condition is not None:
+            condition |= title_condition
         try:
             condition |= Q(sku__spu__public_id=uuid.UUID(query))
         except ValueError:

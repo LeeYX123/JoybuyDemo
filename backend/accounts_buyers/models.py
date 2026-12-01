@@ -55,6 +55,11 @@ class BuyerAccount(models.Model):
     # 平台管理后台 A13/A14：白名单余额账户。与商家钱包是两套独立账户，不可互相覆盖。
     balance = models.DecimalField(max_digits=18, decimal_places=4, default=0)
     region = models.CharField(max_length=32, blank=True, default="")
+    # 需求 C-02（迭代文档07，2026-12-02）：语言偏好持久化。
+    # DC-08 拍板用**单字段**：一个账号一份偏好，所有设备共用。取值是购物端
+    # 的短语言码（zh/en/fr/de/nl/ja/ko），空串表示「用户从未选过」——此时
+    # 前端回落 cookie 再回落默认 en（后端只存与下发，不负责跳转）。
+    last_locale = models.CharField(max_length=10, blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -172,6 +177,9 @@ class VerificationCode(models.Model):
 
     class Purpose(models.TextChoices):
         REGISTER = "REGISTER", "Register"
+        # C-08（迭代文档07，2026-12-02）：忘记密码/重置密码用同一张验证码表，
+        # 只按 purpose 区分，避免再造一套发码与限流。
+        PASSWORD_RESET = "PASSWORD_RESET", "Password reset"
 
     channel = models.CharField(max_length=16, choices=Channel.choices)
     target = models.CharField(max_length=254)

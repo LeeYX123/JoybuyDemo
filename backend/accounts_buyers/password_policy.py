@@ -1,15 +1,31 @@
-"""买家密码强度校验：设置密码 / 修改密码 / 管理端重设共用一个口径（迭代文档05 C2-01）。
+"""买家密码规则校验：设置密码 / 修改密码共用一个口径。
 
-为什么要单独一个模块：C2-01 新增「设置登录密码」入口，要求强度规则与既有改密入口
-**完全一致**（长度 / 复杂度 / 两次一致 / 不得与账号相同）。两边各写一套必然漂移，
-所以校验只有这一份，错误码与文案也以这里为准。
+2026-12-02 需求 C-08（迭代文档07，覆盖迭代文档05 C2-01）**放宽**了购物端口径：
+
+* 长度 8–30；
+* **不限字符集**——纯数字、纯字母、纯特殊字符、混合都允许；
+* 空格视为误触：提交前**剔除全部空格**（不只是首尾），不报错；
+* 两次输入需一致；不得与登录邮箱/账号相同（沿用旧口径，属身份限制而非强度）。
+
+DC-07 明确要求「**仅购物端**」放宽：管理端 / 商家端的密码校验不经过本模块
+（``merchant_ops.views_buyers`` 用的是它自己的 8–64 常量），所以这里放宽
+不影响它们。
+
+错误码保持向前兼容：``PASSWORD_REQUIRED`` / ``PASSWORD_TOO_SHORT`` /
+``PASSWORD_TOO_LONG`` / ``PASSWORD_MISMATCH`` / ``PASSWORD_SAME_AS_ACCOUNT``
+前端已按这些码做文案。``PASSWORD_WEAK`` 自 C-08 起不再抛出（保留常量以免
+前端引用报错）。
 """
 
 import re
 
 PASSWORD_MIN_LENGTH = 8
-MAX_PASSWORD_LENGTH = 64
+# C-08：购物端上限 30（原 64）。管理端重设密码有自己的一份 8–64，不受影响。
+MAX_PASSWORD_LENGTH = 30
 
+# 只用于「剔除误触空格」，不参与强度判断。
+_WHITESPACE = re.compile(r"\s+")
+# 兼容保留：C-08 起不再强制字母 + 数字组合。
 _HAS_LETTER = re.compile(r"[A-Za-z]")
 _HAS_DIGIT = re.compile(r"[0-9]")
 
@@ -30,6 +46,12 @@ class PasswordPolicyError(Exception):
         self.message = message
         self.status_code = status_code
         super().__init__(message)
+
+
+def strip_password_spaces(raw: str) -> str:
+    """剔除密码里的**全部**空白（半角/全角空格、制表、换行），C-08 规则 1。"""
+
+    return _WHITESPACE.sub("", str(raw or ""))
 
 
 def _account_tokens(account) -> set[str]:
@@ -55,22 +77,21 @@ def _account_tokens(account) -> set[str]:
 
 
 def validate_new_password(raw: str, *, confirm: str | None = None, account=None) -> str:
-    """校验并返回新密码；不合规抛 :class:`PasswordPolicyError`。
+    """校验并返回新密码（已剔除空格）；不合规抛 :class:`PasswordPolicyError`。
 
-    ``confirm=None`` 表示该入口没有「确认密码」字段（目前都用得到，留作扩展）。
+    ``confirm=None`` 表示该入口没有「确认密码」字段。返回值为剔除空格后的
+    明文——调用方必须用**返回值**去 ``set_password``，而不是请求原文。
     """
 
-    password = str(raw or "")
-    if not password.strip():
+    password = strip_password_spaces(raw)
+    if not password:
         raise PasswordPolicyError(CODE_REQUIRED, "请输入新密码。")
     if len(password) < PASSWORD_MIN_LENGTH:
         raise PasswordPolicyError(CODE_TOO_SHORT, f"密码至少 {PASSWORD_MIN_LENGTH} 位。")
     if len(password) > MAX_PASSWORD_LENGTH:
         raise PasswordPolicyError(CODE_TOO_LONG, f"密码不能超过 {MAX_PASSWORD_LENGTH} 位。")
-    if confirm is not None and password != str(confirm or ""):
+    if confirm is not None and password != strip_password_spaces(confirm):
         raise PasswordPolicyError(CODE_MISMATCH, "两次输入的新密码不一致。")
-    if not (_HAS_LETTER.search(password) and _HAS_DIGIT.search(password)):
-        raise PasswordPolicyError(CODE_WEAK, "密码需同时包含字母和数字。")
-    if password.strip().lower() in _account_tokens(account):
+    if password.lower() in _account_tokens(account):
         raise PasswordPolicyError(CODE_SAME_AS_ACCOUNT, "新密码不能与登录邮箱或账号相同。")
     return password

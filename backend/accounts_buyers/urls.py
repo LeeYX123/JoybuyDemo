@@ -40,6 +40,23 @@ urlpatterns = [
         views.BuyerDisplayNameView.as_view(),
         name="buyer-profile",
     ),
+    # 语言偏好落库（迭代文档07 C-02）：POST {locale}，未登录返回 200 不写库。
+    path(
+        "api/v1/account/locale",
+        views.BuyerLocaleView.as_view(),
+        name="buyer-locale",
+    ),
+    # 忘记密码（迭代文档07 C-08）：发码 + 用码重置，两步分开。
+    path(
+        "api/v1/auth/buyer/password/reset/request",
+        views.BuyerPasswordResetRequestView.as_view(),
+        name="buyer-password-reset-request",
+    ),
+    path(
+        "api/v1/auth/buyer/password/reset",
+        views.BuyerPasswordResetView.as_view(),
+        name="buyer-password-reset",
+    ),
     # 聊天图片上传（迭代文档05 X2-06 6.3 / C2-06 / C2-03）：登录买家与游客共用。
     path(
         "api/v1/account/chat/media",

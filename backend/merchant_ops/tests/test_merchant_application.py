@@ -109,7 +109,7 @@ class MerchantApplicationFlowTests(TestCase):
         payload = {
             "user_name": "王小明",
             "shop_name": "星光电子",
-            "phone": "+447700900123",
+            "phone": "447700900123",
             "referrer_code": "",
             "id_document_type": "ID_CARD",
             "residential_address": "12 Baker Street, London",
@@ -148,7 +148,7 @@ class MerchantApplicationFlowTests(TestCase):
         self.assertEqual(application["status"], "PENDING")
         self.assertEqual(application["user_name"], "王小明")
         self.assertEqual(application["shop_name"], "星光电子")
-        self.assertEqual(application["phone"], "+447700900123")
+        self.assertEqual(application["phone"], "447700900123")
         self.assertEqual(application["referrer_code"], "")
         self.assertEqual(application["id_document_type"], "ID_CARD")
         self.assertEqual(application["residential_address"], "12 Baker Street, London")
@@ -194,17 +194,32 @@ class MerchantApplicationFlowTests(TestCase):
         self.assertEqual(response.json()["error"]["code"], "PHONE_REQUIRED")
 
     def test_phone_format(self):
+        """C-01（迭代文档07）：仅数字、1–30 位；不校验国家码与号段。"""
+
         buyer = self._make_buyer()
-        # +44 国际写法、0 开头本地写法、带空格/横线的写法都放行。
-        for raw in ("+447700900123", "07700900123", "07700 900-123"):
+        # 1 位、30 位、带首尾空格的数字都放行（去首尾空格后判断）。
+        for raw in ("1", "0" * 30, " 447700900123 "):
             response = self._submit(buyer, phone=raw)
             self.assertEqual(response.status_code, 201, raw)
+            self.assertEqual(
+                MerchantApplication.objects.get(buyer=buyer).phone, raw.strip()
+            )
             MerchantApplication.objects.get(buyer=buyer).delete()
-        # 字母、过短、过长都拒绝。
-        for raw in ("abc123456", "12345", "0" * 25):
+        # 含字母 / 空格 / 横线 / 加号一律拒绝（针对性提示：只能包含数字）。
+        for raw in ("abc123456", "+447700900123", "07700 900-123", "07700900123-"):
             response = self._submit(buyer, phone=raw)
             self.assertEqual(response.status_code, 400, raw)
             self.assertEqual(response.json()["error"]["code"], "PHONE_INVALID")
+        # 超长（31 位）单独一个错误码，前端给「最多 30 位」的提示。
+        response = self._submit(buyer, phone="0" * 31)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["error"]["code"], "PHONE_TOO_LONG")
+
+    def test_phone_spaces_only_is_required(self):
+        buyer = self._make_buyer()
+        response = self._submit(buyer, phone="   ")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["error"]["code"], "PHONE_REQUIRED")
 
     def test_residential_address_required(self):
         buyer = self._make_buyer()
@@ -311,7 +326,7 @@ class MerchantApplicationFlowTests(TestCase):
         self.assertEqual(row["buyer_email"], buyer.email)
         self.assertEqual(row["user_name"], "王小明")
         self.assertEqual(row["shop_name"], "星光电子")
-        self.assertEqual(row["phone"], "+447700900123")
+        self.assertEqual(row["phone"], "447700900123")
         self.assertEqual(row["id_document_type"], "ID_CARD")
         self.assertEqual(row["residential_address"], "12 Baker Street, London")
         self.assertEqual(row["logo_image_url"], self.logo_url)
@@ -628,7 +643,7 @@ class BuyerApplicationMediaTests(TestCase):
         payload = {
             "user_name": "王小明",
             "shop_name": "星光电子",
-            "phone": "+447700900123",
+            "phone": "447700900123",
             "referrer_code": "",
             "id_document_type": "ID_CARD",
             "residential_address": "12 Baker Street, London",

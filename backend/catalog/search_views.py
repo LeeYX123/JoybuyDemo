@@ -13,7 +13,17 @@ PAGE_SIZE = 24
 # 顶部导航（一级品类行 + Categories 下拉面板）不展示的一级品类。
 # 只影响导航入口：品类树 / 频道页直链（/minihome/<code>）/ 列表页
 # （/c/<slug>）与商品全部保留可用。列表放后端常量，前端不硬编码 slug。
+#
+# C-07（功能需求迭代文档07，2026-12-02）：导航下拉恢复展示**全部** ACTIVE
+# 一级品类（共 11 个，含 computers-accessories / clothing-accessories），
+# 所以导航侧改用下面空的 ``NAV_HIDDEN_SLUGS``；本常量仅保留给频道页卡片与
+# 首页「品类发现」楼层沿用旧口径（见 content.channel_page_card_services /
+# content.campaign_services），不再参与导航可见性判断。
 NAV_HIDDEN_ROOT_SLUGS = frozenset({"computers-accessories", "clothing-accessories"})
+
+# 导航实际隐藏的一级品类：C-07 后为空集。留成常量是为了以后要再隐藏某个
+# 一级品类时只改一处（且不与上方的楼层/频道口径耦合）。
+NAV_HIDDEN_SLUGS: frozenset[str] = frozenset()
 
 
 def hidden_category_slugs() -> frozenset[str]:
@@ -120,8 +130,8 @@ def category_tree(request):
         data = serialize_category(root, locale)
         # 频道落地页（/minihome/<code>）入口：只有 depth=0 行带 code。
         data["channel_code"] = channel_codes.get(root.pk)
-        # 顶部导航/下拉面板可见性（见 NAV_HIDDEN_ROOT_SLUGS）。
-        data["visible_in_nav"] = root.slug not in NAV_HIDDEN_ROOT_SLUGS
+        # 顶部导航/下拉面板可见性（C-07：默认全部一级品类可见，见 NAV_HIDDEN_SLUGS）。
+        data["visible_in_nav"] = root.slug not in NAV_HIDDEN_SLUGS
         data["children"] = [
             serialize_category(child, locale) for child in children_by_parent.get(root.pk, [])
         ]

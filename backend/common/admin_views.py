@@ -22,6 +22,7 @@ from catalog.override_services import (
 )
 from common.platform_time import iso_platform
 from merchant_ops.api_utils import money_str, paginate
+from merchant_ops.search_utils import build_title_search_q, title_search_rank
 from offers.services import adjust_offer_inventory
 
 
@@ -112,7 +113,16 @@ class AdminSearchDocumentsView(StaffCsrfAPIView):
         query = (request.query_params.get("q") or "").strip()
         queryset = ProductSearchDocument.objects.select_related("spu", "local_category")
         if query:
-            queryset = queryset.filter(Q(title__icontains=query) | Q(brand_name__icontains=query))
+            # A-01 / G-05（2026-12-02）：标题匹配统一走 search_utils 归一化，
+            # 紧凑词（iphone18）也能命中「iPhone 18」；品牌仍按原词子串匹配。
+            title_condition = build_title_search_q(query, prefix="spu__")
+            condition = Q(brand_name__icontains=query)
+            order_by = ("pk",)
+            if title_condition is not None:
+                condition |= title_condition
+                queryset = queryset.annotate(_search_rank=title_search_rank(query, prefix="spu__"))
+                order_by = ("_search_rank", "pk")
+            queryset = queryset.filter(condition).order_by(*order_by)
         rows = [
             {
                 "spu_public_id": str(row.spu.public_id),
@@ -216,18 +226,20 @@ class AdminOfferSearchView(StaffCsrfAPIView):
             "merchant", "sku__spu", "currency"
         ).prefetch_related("sku__spu__translations")
         query = (request.query_params.get("q") or "").strip()
+        ordering = ("-updated_at", "-pk")
         if query:
             # 标题走子查询避免 JOIN 产生重复行（与 /admin/products 同一做法）。
-            condition = Q(
-                sku__spu__pk__in=SpuTranslation.objects.filter(title__icontains=query).values(
-                    "spu_id"
-                )
-            )
+            # A-01 / G-05（2026-12-02）：标题匹配复用 search_utils 归一化 +
+            # 相关度排序；报价 UUID / 商家名称 / 商家编号分支保持原样。
+            condition = build_title_search_q(query, prefix="sku__spu__")
             condition |= Q(public_id__icontains=query)
             condition |= Q(merchant__display_name__icontains=query)
             condition |= Q(merchant__public_id__icontains=query)
-            queryset = queryset.filter(condition)
-        rows, meta = paginate(queryset.order_by("-updated_at", "-pk"), request, default_size=20)
+            queryset = queryset.filter(condition).annotate(
+                _search_rank=title_search_rank(query, prefix="sku__spu__")
+            )
+            ordering = ("_search_rank", "-updated_at", "-pk")
+        rows, meta = paginate(queryset.order_by(*ordering), request, default_size=20)
         items = []
         for offer in rows:
             spu = offer.sku.spu

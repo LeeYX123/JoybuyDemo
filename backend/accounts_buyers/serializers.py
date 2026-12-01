@@ -16,8 +16,13 @@ class VerificationCodeRequestSerializer(serializers.Serializer):
         purpose = attrs["purpose"].strip().upper()
         if channel not in VerificationCode.Channel.values:
             raise serializers.ValidationError({"channel": "Use email or phone."})
-        if purpose != VerificationCode.Purpose.REGISTER:
-            raise serializers.ValidationError({"purpose": "Only register is currently supported."})
+        # C-08（迭代文档07）：注销类流程里还多了 PASSWORD_RESET（忘记密码）。
+        # 白名单之外一律拒绝，避免调用方用未知 purpose 写入验证码表。
+        if purpose not in (
+            VerificationCode.Purpose.REGISTER,
+            VerificationCode.Purpose.PASSWORD_RESET,
+        ):
+            raise serializers.ValidationError({"purpose": "Unsupported verification purpose."})
         try:
             target = normalize_target(channel, attrs["target"])
         except DjangoValidationError as exc:
@@ -38,6 +43,33 @@ class BuyerRegisterSerializer(VerificationCodeRequestSerializer):
         except DjangoValidationError as exc:
             raise serializers.ValidationError(exc.messages) from exc
         return value
+
+
+class BuyerPasswordResetRequestSerializer(serializers.Serializer):
+    """C-08 忘记密码第一步：只收邮箱（购物端账号即邮箱）。"""
+
+    email = serializers.CharField(max_length=254)
+
+    def validate_email(self, value):
+        try:
+            return normalize_target("EMAIL", value)
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError(exc.messages) from exc
+
+
+class BuyerPasswordResetSerializer(BuyerPasswordResetRequestSerializer):
+    """C-08 忘记密码第二步：邮箱 + 6 位验证码 + 新密码（两次）。
+
+    新密码强度**不在这里校验**：C-08 口径（8–30、剔除全部空格、不限字符集、
+    不得等于账号）统一由 ``accounts_buyers.password_policy.validate_new_password``
+    负责，视图层拿到规范化后的明文再交给它，错误码与「设置/修改密码」完全一致。
+    """
+
+    code = serializers.RegexField(r"^\d{6}$")
+    new_password = serializers.CharField(write_only=True, trim_whitespace=False, max_length=128)
+    confirm_password = serializers.CharField(
+        write_only=True, trim_whitespace=False, max_length=128, required=False
+    )
 
 
 class BuyerLoginSerializer(serializers.Serializer):

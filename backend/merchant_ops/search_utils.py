@@ -11,8 +11,11 @@
    命中同一批商品。
 3. **相关度排序**：整词命中 > 前缀命中 > 子串命中（> 仅归一化命中）。
 
-只服务商家端商品池（``/merchant/catalog/products``）与本店商品
-（``/merchant/listings``）；购物端搜索有自己的排序策略，这里不动。
+服务商家端商品池（``/merchant/catalog/products``）、本店商品
+（``/merchant/listings``），以及 2026-12-02 起的**管理端**按标题检索
+（G-05 / A-01：商品池、销售报价下拉、活动选品、一键下单选品共用
+:func:`build_title_search_q`，口径只有这一份）；购物端搜索有自己的排序策略，
+这里不动。
 """
 
 from __future__ import annotations
@@ -64,8 +67,29 @@ def title_match_spu_ids(query: str):
     )
 
 
-def title_search_rank(query: str):
-    """相关度：0 整词/前缀命中，1 原文子串命中，2 仅归一化后命中，3 未命中标题。"""
+def build_title_search_q(query: str, *, prefix: str = ""):
+    """「标题命中」条件（G-05 / A-01）：管理端各处共用本函数，不另写归一化。
+
+    与 :func:`title_match_spu_ids` 同口径——原词 icontains ∪ 紧凑词 icontains ∪
+    标题归一化后包含紧凑词，三路并集。``prefix`` 是外层 queryset 到 ``Spu`` 的
+    过滤路径（Spu 级留空，Offer 级 ``sku__spu__``，Sku 级 ``spu__``）。
+
+    没有关键词（空串 / 纯空格）时返回 ``None``——调用方据此视为「不筛选」，
+    不要把空词拼进 ``__icontains``（``%%`` 会扫全表）。
+    """
+
+    raw = str(query or "").strip()
+    if not raw:
+        return None
+    return Q(**{f"{prefix}pk__in": title_match_spu_ids(raw)})
+
+
+def title_search_rank(query: str, *, prefix: str = ""):
+    """相关度：0 整词/前缀命中，1 原文子串命中，2 仅归一化后命中，3 未命中标题。
+
+    ``prefix`` 同 :func:`build_title_search_q`：外层 queryset 不是 ``Spu`` 时
+    传 ``spu__`` / ``sku__spu__``，``When`` 的比较键跟着换。
+    """
 
     raw = str(query or "").strip()
     compact = normalise_search_text(raw)
@@ -74,15 +98,16 @@ def title_search_rank(query: str):
         .filter(**filters)
         .values("spu_id")
     )
+    key = f"{prefix}pk__in"
     whens = []
     if raw:
-        whens.append(When(pk__in=ids(title__iexact=raw), then=Value(0)))
-        whens.append(When(pk__in=ids(title__istartswith=raw), then=Value(0)))
-        whens.append(When(pk__in=ids(title__icontains=raw), then=Value(1)))
+        whens.append(When(**{key: ids(title__iexact=raw)}, then=Value(0)))
+        whens.append(When(**{key: ids(title__istartswith=raw)}, then=Value(0)))
+        whens.append(When(**{key: ids(title__icontains=raw)}, then=Value(1)))
     if compact:
-        whens.append(When(pk__in=ids(_norm__iexact=compact), then=Value(0)))
-        whens.append(When(pk__in=ids(_norm__startswith=compact), then=Value(0)))
-        whens.append(When(pk__in=ids(_norm__contains=compact), then=Value(2)))
+        whens.append(When(**{key: ids(_norm__iexact=compact)}, then=Value(0)))
+        whens.append(When(**{key: ids(_norm__startswith=compact)}, then=Value(0)))
+        whens.append(When(**{key: ids(_norm__contains=compact)}, then=Value(2)))
     if not whens:
         return Value(0)
     return Case(*whens, default=Value(3), output_field=IntegerField())
