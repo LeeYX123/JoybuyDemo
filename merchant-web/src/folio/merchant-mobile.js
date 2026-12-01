@@ -87,7 +87,15 @@
       activeConversation = -1;
       conversationOpen = false;
     }
-    if (current !== route) baseGo(route);
+    // 2026-12-01（fix6）：返回键回栈是「恢复当时的视图」，不是新的切页查询——
+    // 置标记门控，api.js 的 go 包装切页重置（页码/筛选归默认）在这里不生效，
+    // 让恢复的筛选词/页码原样回到界面上。
+    window.__JOYBUY_RESTORE_VIEW__ = true;
+    try {
+      if (current !== route) baseGo(route);
+    } finally {
+      window.__JOYBUY_RESTORE_VIEW__ = false;
+    }
     ({ search, category, listingPage, shopProductPage } = view);
     render();
     window.scrollTo(0, scroll);
@@ -730,14 +738,17 @@
 
     const composer = shell.querySelector('.chat-composer');
     const input = composer.querySelector('#chatInput');
-    const send = composer.querySelector('button[onclick="sendChat()"]');
+    // 2026-12-01（fix6）：发送按钮改为 #chatSendButton（发送中无 onclick、文字为
+    // 「发送中…」），这里取不到按钮时整段跳过；发送中不改按钮文字。
+    const send = composer.querySelector('#chatSendButton');
+    if (!send) return;
     // 需求 2：「添加图片」按钮 + 隐藏 file input 都在 controls 里，整体移到 composer
     // 末尾（不能像以前那样 remove()，否则手机端没有发图入口）。
     const controls = send.parentElement;
     input.rows = 1;
     input.placeholder = '输入消息';
     input.setAttribute('aria-label', '输入消息');
-    send.textContent = '发送';
+    if (!window.__JOYBUY_MERCHANT_CHAT_SENDING__?.()) send.textContent = '发送';
     composer.append(controls);
   }
 

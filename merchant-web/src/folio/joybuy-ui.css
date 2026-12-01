@@ -266,3 +266,19 @@ html[data-page-loading="1"] #app::before{
 @media (prefers-reduced-motion: reduce){
   .jy-global-loading-spinner{animation:none}
 }
+
+/* ---------------- 消息中心进入态 loading 骨架（2026-12-01 fix6） ---------------- */
+/* 进入消息中心时右侧聊天区先渲染骨架：占位高度与真实历史区一致，数据与图片就绪后
+   一次性渲染，避免「先闪一下再排好」。骨架结构对齐 .chat-message（头像+气泡）。 */
+.chat-history.chat-history-loading{min-height:340px;display:flex;flex-direction:column}
+.chat-skeleton-body{display:flex;flex-direction:column;gap:16px;padding:6px 0}
+.chat-skeleton-row{display:flex;align-items:flex-end;gap:8px}
+.chat-skeleton-row.mine{flex-direction:row-reverse}
+.chat-skeleton-avatar{width:26px;height:26px;flex:0 0 26px;border-radius:50%;background:#e8ebf1}
+.chat-skeleton-bubble{height:36px;border-radius:12px;background:linear-gradient(90deg,#eef1f6 25%,#f7f9fc 37%,#eef1f6 63%);background-size:400% 100%;animation:chatSkeletonShimmer 1.2s ease-in-out infinite}
+.chat-skeleton-row.mine .chat-skeleton-bubble{background:linear-gradient(90deg,#fdeef0 25%,#fff6f7 37%,#fdeef0 63%);background-size:400% 100%}
+.chat-skeleton-bubble.w75{width:75%}.chat-skeleton-bubble.w60{width:60%}.chat-skeleton-bubble.w50{width:50%}.chat-skeleton-bubble.w40{width:40%}
+@keyframes chatSkeletonShimmer{0%{background-position:100% 0}100%{background-position:0 0}}
+@media (prefers-reduced-motion: reduce){
+  .chat-skeleton-bubble{animation:none}
+}

@@ -47,6 +47,10 @@ export function getApiLocale() {
   }
 }
 
+// 请求超时（毫秒）：0/undefined = 不限时。超时走 AbortController 真正中止请求，
+// 抛 ApiError（code=TIMEOUT），调用方按「发送超时，请重试」口径提示。
+export const REQUEST_TIMEOUT_MESSAGE = '请求超时，请稍后重试'
+
 export async function apiRequest(path, options = {}) {
   const requestId = uuidv4()
   const headers = {
@@ -62,16 +66,42 @@ export async function apiRequest(path, options = {}) {
     if (locale) headers['Accept-Language'] = locale
   }
 
-  const response = await fetch(`${API_BASE_URL}${path}`, {
-    ...options,
-    credentials: 'include',
-    headers,
-  }).catch(() => {
-    throw new ApiError('网络请求失败，请检查连接后重试。', { requestId })
-  })
+  // 超时中止：fetch 与响应体读取都要在 controller 的信号之下。
+  const controller = new AbortController()
+  let timer = null
+  const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 0
+  if (timeoutMs) {
+    timer = setTimeout(() => controller.abort(new DOMException('timeout', 'TimeoutError')), timeoutMs)
+  }
 
-  const contentType = response.headers.get('content-type') || ''
-  const payload = contentType.includes('application/json') ? await response.json() : null
+  let response
+  try {
+    response = await fetch(`${API_BASE_URL}${path}`, {
+      ...options,
+      credentials: 'include',
+      headers,
+      signal: controller.signal,
+    })
+  } catch {
+    if (timer) clearTimeout(timer)
+    if (controller.signal.aborted) {
+      throw new ApiError(REQUEST_TIMEOUT_MESSAGE, { requestId, code: 'TIMEOUT' })
+    }
+    throw new ApiError('网络请求失败，请检查连接后重试。', { requestId })
+  }
+
+  let payload
+  try {
+    const contentType = response.headers.get('content-type') || ''
+    payload = contentType.includes('application/json') ? await response.json() : null
+  } catch {
+    if (timer) clearTimeout(timer)
+    if (controller.signal.aborted) {
+      throw new ApiError(REQUEST_TIMEOUT_MESSAGE, { requestId, code: 'TIMEOUT' })
+    }
+    throw new ApiError('网络请求失败，请检查连接后重试。', { requestId })
+  }
+  if (timer) clearTimeout(timer)
 
   if (!response.ok) {
     // 后端统一包成 {error:{code,message}}；同时兼容扁平的 {code,message}，
@@ -93,7 +123,8 @@ export async function apiRequest(path, options = {}) {
 }
 
 // 商家端写操作：/merchant/* 走同一套员工会话，CSRF 头不能少。
-export async function merchantWrite(path, body, method = 'POST') {
+// timeoutMs：请求超时（毫秒），0/缺省 = 不限时（消息发送等长操作由调用方传）。
+export async function merchantWrite(path, body, method = 'POST', timeoutMs = 0) {
   const session = await apiRequest('/merchant/session')
   return apiRequest(path, {
     method,
@@ -102,12 +133,13 @@ export async function merchantWrite(path, body, method = 'POST') {
       'X-CSRFToken': session.csrf_token || '',
     },
     body: JSON.stringify(body ?? {}),
+    timeoutMs,
   })
 }
 
 // 图片上传：multipart 表单。
 // 不能手动设 Content-Type —— 浏览器要自己补 boundary，设了后端就解析不出文件。
-export async function merchantUpload(file, purpose) {
+export async function merchantUpload(file, purpose, timeoutMs = 0) {
   const session = await apiRequest('/merchant/session')
   const form = new FormData()
   form.append('file', file)
@@ -116,5 +148,6 @@ export async function merchantUpload(file, purpose) {
     method: 'POST',
     headers: { 'X-CSRFToken': session.csrf_token || '' },
     body: form,
+    timeoutMs,
   })
 }

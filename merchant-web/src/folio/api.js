@@ -166,6 +166,12 @@ const state = {
   pageLoadedAt: {},
   // 文档05 S2-12：聊天待发送图片（单条 ≤9 张；每项 {key,file,url,localUrl,busy,failed}）。
   chatDrafts: [],
+  // 消息中心进入态（2026-12-01 体验修复）：切到消息中心时先渲染 loading 骨架，
+  // 会话/消息数据重拉完成后再一次性渲染真实内容，避免「先闪空/旧消息再排好」。
+  chatEntering: false,
+  // 消息发送锁定（2026-12-01 体验修复）：sendChat 进行中为 true，按钮禁用 + 「发送中…」，
+  // 上传中/投递中都不允许重复点击。
+  chatSending: false,
 }
 
 // 这些全局变量由静态稿 base-3.js 的分页模板读取（页码窗口/总数/加载态）。
@@ -367,8 +373,9 @@ window.FolioData = {
   },
 
   // 需求 2：聊天图片上传（走后端 /merchant/media，purpose=chat；返回站内 /media/ URL）。
-  async uploadChatImage(file) {
-    const up = await merchantUpload(file, 'chat')
+  // fix6：timeoutMs（毫秒）——单图上传 30s 超时，超时由 lib/api.js 真正中止请求。
+  async uploadChatImage(file, timeoutMs = 0) {
+    const up = await merchantUpload(file, 'chat', timeoutMs)
     const url = up.url || (up.media && up.media.url) || ''
     if (!url) throw new Error('图片上传失败，请重试')
     return url
@@ -746,19 +753,16 @@ function syncPageNumbers() {
 
 function buildProductRow(it, mode) {
   // 商品管理按 SPU 聚合后没有单一 price/cost，用价区间端值兜底（订单/其他模板只读单值）。
-  const price = it.price == null ? (it.price_max == null ? it.price_min : it.price_max) : it.price
-  const cost = it.cost == null ? (it.cost_min == null ? it.cost_max : it.cost_min) : it.cost
+  // 2026-12-01：规格级 sku_price/sku_cost 优先（管理端改价后商家端即时可见），缺失回落旧字段。
+  const price = firstPrice(it.sku_price, it.price) ?? (it.price_max == null ? it.price_min : it.price_max)
+  const cost = firstPrice(it.sku_cost, it.cost) ?? (it.cost_min == null ? it.cost_max : it.cost_min)
   const spec = mode === 'shop'
     ? { listable: firstCount(it.listed_count, it.sku_count), total: firstCount(it.total_sku_count, it.sku_count) }
     : catalogSpecCounts(it)
-  // 多规格商品的价区间：接口给了 min/max 就用区间，否则退回整品单值。
-  const hasRange = (lo, hi) => lo != null && hi != null && Math.abs(num(lo) - num(hi)) > 0.004
-  const costText = hasRange(it.cost_min, it.cost_max)
-    ? priceRangeText(it.cost_min, it.cost_max) // eslint-disable-line no-undef
-    : cost == null || cost === '' ? '—' : money(num(cost)) // eslint-disable-line no-undef
-  const priceText = hasRange(it.price_min, it.price_max)
-    ? priceRangeText(it.price_min, it.price_max) // eslint-disable-line no-undef
-    : price == null || price === '' ? '—' : money(num(price)) // eslint-disable-line no-undef
+  // 多规格商品的价区间：规格级字段（sku_price_min/max → sku_price）优先，
+  // 没给时回落整品 min/max，再退回整品单值（无任何价格显示 —）。
+  const costText = priceTextWithSku(it, 'sku_cost', 'cost')
+  const priceText = priceTextWithSku(it, 'sku_price', 'price')
   return {
     id: it.product_id || it.id || '',
     name: it.name,
@@ -1698,6 +1702,44 @@ function specText(spec) {
   return parts.length ? parts.join(' · ') : '标准款'
 }
 
+// ---------------------------------------------------------------------------
+// 规格级价格（2026-12-01）：后端在商家商品列表/详情的 SKU 上新增 sku_price /
+// sku_cost 字段，管理端改价后商家端立刻能看出分规格价格。展示一律「规格级
+// 字段优先，缺失回落旧字段」：
+//   · SPU 行：sku_price_min/sku_price_max（区间）→ sku_price（单值）→ price_min/max → price
+//   · SKU 行/规格表：sku.sku_price → sku.price（旧）；成本同理 sku_cost → cost
+// ---------------------------------------------------------------------------
+function firstPrice(...values) {
+  for (const v of values) {
+    if (v !== null && v !== undefined && v !== '') return v
+  }
+  return null
+}
+
+// 带 _min/_max 后缀的价格区间文案（prefix='sku_price' 读 sku_price_min/max）；
+// 没有任何该组字段时返回 ''（由调用方回落）。
+function skuPriceRangeText(item, prefix) {
+  if (!item || typeof item !== 'object') return ''
+  const lo = firstPrice(item[`${prefix}_min`])
+  const hi = firstPrice(item[`${prefix}_max`])
+  if (lo != null && hi != null) return priceRangeText(lo, hi) // eslint-disable-line no-undef
+  const single = firstPrice(item[prefix], hi, lo)
+  return single == null ? '' : priceRangeText(single, single) // eslint-disable-line no-undef
+}
+
+// 商品卡/详情的价格文案：规格级（skuPrice）优先，缺失回落整品（basePrice），再回落 '—'。
+function priceTextWithSku(item, skuPrefix, basePrefix) {
+  return skuPriceRangeText(item, skuPrefix) || skuPriceRangeText(item, basePrefix) || '—'
+}
+
+// 商品名截断（2026-12-01 用户要求）：展开明细里的商品名最多 35 字符，其余省略号；
+// CSS 单行 ellipsis 保留作容器宽度兜底，title 属性始终给全名。
+const PRODUCT_NAME_CLIP = 35
+function productNameClip(name) {
+  const s = String(name == null ? '' : name)
+  return s.length > PRODUCT_NAME_CLIP ? `${s.slice(0, PRODUCT_NAME_CLIP)}…` : s
+}
+
 function shopThumbHtml(item) {
   // productThumb 读 p[5]（真实图 URL）与 p[4]（无图时的 SVG 类型）。
   return productThumb([ // eslint-disable-line no-undef
@@ -1732,7 +1774,7 @@ function shopCardHtml(item, index) {
   }
   // 商家端不提供「下架」：上架后想下架只能联系平台客服（2026-11-29 用户口径）。
   // 卡片显示「在售规格数」（Q3：只给数量，不显示 N/M 分数）。
-  return `<article class="card product"><button class="product-image" onclick="productDetail(${index})" aria-label="查看${esc(item.name || '商品')}详情">${shopThumbHtml(item)}</button><div class="body"><button class="product-name" onclick="productDetail(${index})">${esc(item.name || '平台商品')}</button><p class="small">${esc(item.merchant_category_label || '平台商品')}　·　${listedCount} 个规格　${tag(statusLabel)}</p><div class="product-prices"><div><label>成本价</label><b>${priceRangeText(item.cost_min, item.cost_max)}</b></div><div><label>零售价</label><b class="red">${priceRangeText(item.price_min, item.price_max)}</b></div></div><div class="actions">${buttons.join('')}</div></div></article>`
+  return `<article class="card product"><button class="product-image" onclick="productDetail(${index})" aria-label="查看${esc(item.name || '商品')}详情">${shopThumbHtml(item)}</button><div class="body"><button class="product-name" onclick="productDetail(${index})">${esc(item.name || '平台商品')}</button><p class="small">${esc(item.merchant_category_label || '平台商品')}　·　${listedCount} 个规格　${tag(statusLabel)}</p><div class="product-prices"><div><label>成本价</label><b>${priceTextWithSku(item, 'sku_cost', 'cost')}</b></div><div><label>零售价</label><b class="red">${priceTextWithSku(item, 'sku_price', 'price')}</b></div></div><div class="actions">${buttons.join('')}</div></div></article>`
 }
 
 function shopCatalogueHtml() {
@@ -1752,9 +1794,14 @@ function shopCatalogueHtml() {
 }
 
 // 规格表（店铺管理）：只列在售规格，列为 规格 / 零售价 / 成本价（与上架中心详情同口径）。
+// 2026-12-01：规格级 sku_price/sku_cost 优先，缺失回落旧 price/cost。
 function shopVariantTableHtml(variants) {
   if (!variants.length) return '<p class="small">暂无在售规格</p>'
-  const rows = variants.map((variant) => `<tr><td>${esc(specText(variant.specification))}</td><td>${moneyOrDash(variant.price)}</td><td>${moneyOrDash(variant.cost)}</td></tr>`).join('')
+  const rows = variants.map((variant) => {
+    const price = firstPrice(variant.sku_price, variant.price)
+    const cost = firstPrice(variant.sku_cost, variant.cost)
+    return `<tr><td>${esc(specText(variant.specification))}</td><td>${moneyOrDash(price)}</td><td>${moneyOrDash(cost)}</td></tr>`
+  }).join('')
   return `<div class="tablewrap" style="max-height:46vh"><table><thead><tr><th>规格</th><th>零售价</th><th>成本价</th></tr></thead><tbody>${rows}</tbody></table></div>`
 }
 
@@ -1775,7 +1822,7 @@ function openShopProductDetail(index) {
   // 商家端没有「下架该商品」：下架需联系平台客服（2026-11-29 用户口径）。
   // 注意：base-3 的 modal 会跑 compactCopy()，它会把 <div class="rule"> 整块按白名单
   // 过滤掉（规格表会被吃掉）。规格区因此用 <p class="small"> + .tablewrap，不用 .rule。
-  const body = `<div class="product-detail-art">${shopThumbHtml(item)}</div><h3>${esc(item.name || '平台商品')}</h3><div class="info"><div><label>商品ID</label>${esc(item.product_id)}</div><div><label>商品品类</label>${esc(item.merchant_category_label || '—')}</div><div><label>零售价</label><b class="red">${priceRangeText(item.price_min, item.price_max)}</b></div><div><label>在售规格</label>${listedCount}</div></div><p class="small" style="margin-top:14px"><b>本店规格（${variants.length} 个）</b></p>${shopVariantTableHtml(variants)}<p class="small" style="margin-top:10px">上架时该商品全部在售规格一起上架。</p><p class="small" style="margin-top:6px">如需下架商品，请联系平台客服。</p>`
+  const body = `<div class="product-detail-art">${shopThumbHtml(item)}</div><h3>${esc(item.name || '平台商品')}</h3><div class="info"><div><label>商品ID</label>${esc(item.product_id)}</div><div><label>商品品类</label>${esc(item.merchant_category_label || '—')}</div><div><label>零售价</label><b class="red">${priceTextWithSku(item, 'sku_price', 'price')}</b></div><div><label>在售规格</label>${listedCount}</div></div><p class="small" style="margin-top:14px"><b>本店规格（${variants.length} 个）</b></p>${shopVariantTableHtml(variants)}<p class="small" style="margin-top:10px">上架时该商品全部在售规格一起上架。</p><p class="small" style="margin-top:6px">如需下架商品，请联系平台客服。</p>`
   modal(esc(`商品详情 · ${item.name || ''}`), body, buttons.join('')) // eslint-disable-line no-undef
 }
 
@@ -2027,9 +2074,10 @@ function overrideActions() {
     const rows = listableSkus(detail)
     if (!rows.length) return '<p class="small">暂无规格</p>'
     const body = rows.map((sku) => {
-      // 契约的 skus[] 带 price/cost；旧接口只有整品价，按整品兜底（不编造分规格价）。
-      const price = sku.price ?? sku.retail_price ?? sku.current_price ?? detail.price
-      const cost = sku.cost ?? sku.cost_price ?? detail.cost
+      // 规格级价格：后端新契约的 skus[].sku_price/sku_cost 优先（管理端改价后
+      // 商家端立刻能看出分规格价格）；缺失回落旧 price/cost，再回落整品价。
+      const price = firstPrice(sku.sku_price, sku.price, sku.retail_price, sku.current_price, detail.price)
+      const cost = firstPrice(sku.sku_cost, sku.cost, sku.cost_price, detail.cost)
       return `<tr><td>${esc(specLabelOf(sku))}</td><td>${moneyOrDash(price)}</td><td>${moneyOrDash(cost)}</td></tr>`
     }).join('')
     return `<div class="tablewrap" style="max-height:46vh"><table><thead><tr><th>规格</th><th>零售价</th><th>成本价</th></tr></thead><tbody>${body}</tbody></table></div>`
@@ -2043,7 +2091,7 @@ function overrideActions() {
     if (!item) { toast('商品数据缺失，无法上架'); return } // eslint-disable-line no-undef
     modal( // eslint-disable-line no-undef
       esc(`确认上架 · ${item.name || ''}`),
-      `<div class="review-product"><div class="review-product-art">${shopThumbHtml(item)}</div><div><h3>${esc(item.name || '')}</h3><p class="small">${esc(item.merchant_category_label || '')}　·　共 ${num(item.total_sku_count)} 个规格</p></div></div><div class="info"><div><label>零售价</label><b class="red">${priceRangeText(item.price_min, item.price_max)}</b></div><div><label>上架规格</label>${num(item.total_sku_count)} 个（全部在售规格）</div></div><p class="small" style="margin-top:14px">确认将该商品的全部在售规格上架至您的店铺？平台已下架的规格不会被上架。</p>`,
+      `<div class="review-product"><div class="review-product-art">${shopThumbHtml(item)}</div><div><h3>${esc(item.name || '')}</h3><p class="small">${esc(item.merchant_category_label || '')}　·　共 ${num(item.total_sku_count)} 个规格</p></div></div><div class="info"><div><label>零售价</label><b class="red">${priceTextWithSku(item, 'sku_price', 'price')}</b></div><div><label>上架规格</label>${num(item.total_sku_count)} 个（全部在售规格）</div></div><p class="small" style="margin-top:14px">确认将该商品的全部在售规格上架至您的店铺？平台已下架的规格不会被上架。</p>`,
       action('确认上架', `confirmShopListing('${item.product_id}')`, true), // eslint-disable-line no-undef
     )
   }
@@ -2957,8 +3005,9 @@ function installDoc05() {
       const amount = num(item.amount)
       const name = String(item.title || '商品')
       // 2026-12-01 用户实测：长商品名会把展开行撑成两行、行高跳动。
-      // 统一「单行省略号 + title 全名」，规格/数量列的位置由 CSS 网格固定，不随名字长短漂移。
-      const nameHtml = `<b class="order-detail-title" title="${esc(name)}">${esc(name)}</b>`
+      // 用户口径（fix6）：商品名最多显示 35 个字符，其余省略号（按字符数截断，
+      // 而不是按容器宽度截断）；CSS 单行 ellipsis 保留作兜底，title 给全名。
+      const nameHtml = `<b class="order-detail-title" title="${esc(name)}">${esc(productNameClip(name))}</b>`
       // 契约里的列表 items 是轻量版（只有 title/quantity），没有单价与小计 —— 有才渲染。
       if (!amount) return `<li class="is-lite">${nameHtml}<span>× ${qtyN}</span></li>`
       return `<li>${nameHtml}<span class="small">${esc(spec || '标准款')}</span><span>× ${qtyN}</span><span class="num">${money2(amount)}</span></li>`
@@ -3535,6 +3584,27 @@ function installDoc05() {
   const CHAT_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp']
   const CHAT_MAX_IMAGES = 9
   const CHAT_MAX_BYTES = 10 * 1024 * 1024
+  // fix6（2026-12-01）：单图上传 30s / 消息投递 15s 超时，超时中止并提示可重试。
+  const CHAT_UPLOAD_TIMEOUT_MS = 30_000
+  const CHAT_SEND_TIMEOUT_MS = 15_000
+
+  function isTimeoutError(error) {
+    return Boolean(error) && (error.code === 'TIMEOUT' || error.name === 'TimeoutError')
+  }
+
+  // 发送按钮锁定：进入「发送中…」禁用态（上传中与消息投递中都不允许再次点击）。
+  function setChatSendBusy(on) {
+    state.chatSending = Boolean(on)
+    const button = document.getElementById('chatSendButton')
+    if (button) {
+      button.disabled = state.chatSending
+      if (state.chatSending) button.setAttribute('aria-busy', 'true')
+      else button.removeAttribute('aria-busy')
+      button.textContent = state.chatSending ? '发送中…' : '发送消息'
+    }
+  }
+  // 手机壳（merchant-mobile.js improveChat）读取发送中状态，避免覆盖「发送中…」文案。
+  window.__JOYBUY_MERCHANT_CHAT_SENDING__ = () => state.chatSending === true
 
   function chatImageListOf(message) {
     const list = []
@@ -3596,7 +3666,8 @@ function installDoc05() {
     host.innerHTML = chatDraftHtml()
     host.hidden = !state.chatDrafts.length
     const button = document.getElementById('chatImageButton')
-    if (button) button.disabled = state.chatDrafts.length >= CHAT_MAX_IMAGES
+    // fix6：发送中不允许再追加图片（追加的草稿会被成功清空逻辑误吞）。
+    if (button) button.disabled = state.chatDrafts.length >= CHAT_MAX_IMAGES || state.chatSending
     // 2026-12-01（P0）：上传/选图**绝不触碰**输入框内容；若渲染刚好把
     // textarea 重建过（DOM 值为空），这里把草稿按回去，只加不减。
     pinChatDraft()
@@ -3604,7 +3675,7 @@ function installDoc05() {
 
   function uploadChatDraft(draft) {
     Promise.resolve()
-      .then(() => window.FolioData.uploadChatImage(draft.file))
+      .then(() => window.FolioData.uploadChatImage(draft.file, CHAT_UPLOAD_TIMEOUT_MS))
       .then((url) => {
         draft.url = url
         draft.busy = false
@@ -3613,7 +3684,9 @@ function installDoc05() {
       .catch((error) => {
         draft.busy = false
         draft.failed = true
-        toast((error && error.message) || '图片上传失败，请重试', 'danger') // eslint-disable-line no-undef
+        // fix6：单图上传超 30s → 中止（lib/api.js AbortController）+ 失败态，
+        // 缩略图保留重试入口（点击即 retryChatDraft 重新上传）。
+        toast(isTimeoutError(error) ? '发送超时，请重试' : ((error && error.message) || '图片上传失败，请重试'), 'danger') // eslint-disable-line no-undef
       })
       .then(() => updateChatAttachment())
   }
@@ -3728,6 +3801,14 @@ function installDoc05() {
     render() // eslint-disable-line no-undef
   }
 
+  // 消息中心进入态骨架（fix6）：布局占位与最终聊天区一致（标题条 + 历史 + 输入区），
+  // 数据就绪前只显示骨架行，不先渲染空/旧消息，避免进入时闪动后重排。
+  function chatSkeletonHtml(service) {
+    const rows = [75, 40, 60, 50, 75]
+    const items = rows.map((w, i) => `<div class="chat-skeleton-row${i % 2 ? ' mine' : ''}"><span class="chat-skeleton-avatar"></span><span class="chat-skeleton-bubble w${w}"></span></div>`).join('')
+    return `<div class="chat-history chat-history-loading" id="chatHistory" aria-busy="true"><div class="chat-date">${service ? '平台客服专属沟通记录' : '用户会话记录'}</div><div class="chat-skeleton-body" role="status" aria-label="消息加载中">${items}</div></div>`
+  }
+
   function chatPageDoc05() {
     const service = activeConversation === -1 // eslint-disable-line no-undef
     const conv = service ? null : conversations[activeConversation] // eslint-disable-line no-undef
@@ -3736,7 +3817,8 @@ function installDoc05() {
       ? { name: '客服中心', initial: '客', messages: supportMessages } // eslint-disable-line no-undef
       : conv
     const context = service ? null : conv.contextProduct
-    const productBar = (!service && context)
+    const entering = state.chatEntering === true
+    const productBar = (!service && context && !entering)
       ? `<div class="chat-product-context"><div class="chat-product-art">${context.image ? `<img src="${esc(context.image)}" alt="${esc(context.name)}" style="width:100%;height:100%;object-fit:cover;border-radius:5px">` : art('bag')}</div><div><span class="small">用户通过此商品联系商家</span><h3>${esc(context.name)}</h3><p class="small">${context.category ? esc(context.category) : '商品咨询'}</p></div><div class="chat-product-price"><b class="red">${context.price ? money(Number(context.price)) : '—'}</b><span class="small">零售价</span></div></div>` // eslint-disable-line no-undef
       : ''
     const messageHtml = (current.messages || []).map((m, index) => {
@@ -3747,14 +3829,20 @@ function installDoc05() {
       return `<div class="chat-message ${m[0] === 'me' ? 'mine' : ''}"><span class="chat-miniavatar">${m[0] === 'me' ? '商' : current.initial}</span><div><div class="bubble">${chatMessageHtml(m)}</div><time>${esc(m[2] || '')}</time></div></div>`
     }).join('')
     // S2-12：两个会话（平台客服 / 买家咨询）都提供【发送图片】，支持点击/拖拽/粘贴。
-    const composer = `<div class="chat-composer" id="chatComposer" ondragover="jyChatDragOver(event)" ondragleave="jyChatDragLeave(event)" ondrop="jyChatDrop(event)"><textarea id="chatInput" placeholder="输入回复内容…（Ctrl+Enter 发送）"${inputGuard()} oninput="jyChatDraftChange(this.value)" onkeydown="if(event.ctrlKey&&event.key==='Enter'){event.preventDefault();sendChat()}" onpaste="handleChatPaste(event)"></textarea><div id="chatAttachment" class="chat-attachment" ${state.chatDrafts.length ? '' : 'hidden'}>${chatDraftHtml()}</div><div class="chat-attachment-controls"><input id="chatImageInput" type="file" accept="image/png,image/jpeg,image/webp" multiple onchange="selectChatImages(this)" hidden${inputGuard()}><button type="button" id="chatImageButton" onclick="document.getElementById('chatImageInput').click()">发送图片</button><span class="chat-attachment-count">${state.chatDrafts.length}/${CHAT_MAX_IMAGES}</span>${action('发送消息', 'sendChat()', true)}</div></div>` // eslint-disable-line no-undef
+    const composer = `<div class="chat-composer" id="chatComposer" ondragover="jyChatDragOver(event)" ondragleave="jyChatDragLeave(event)" ondrop="jyChatDrop(event)"><textarea id="chatInput" placeholder="输入回复内容…（Ctrl+Enter 发送）"${inputGuard()} oninput="jyChatDraftChange(this.value)" onkeydown="if(event.ctrlKey&&event.key==='Enter'){event.preventDefault();sendChat()}" onpaste="handleChatPaste(event)"></textarea><div id="chatAttachment" class="chat-attachment" ${state.chatDrafts.length ? '' : 'hidden'}>${chatDraftHtml()}</div><div class="chat-attachment-controls"><input id="chatImageInput" type="file" accept="image/png,image/jpeg,image/webp" multiple onchange="selectChatImages(this)" hidden${inputGuard()}><button type="button" id="chatImageButton" onclick="document.getElementById('chatImageInput').click()">发送图片</button><span class="chat-attachment-count">${state.chatDrafts.length}/${CHAT_MAX_IMAGES}</span>${state.chatSending ? '<button type="button" class="primary" id="chatSendButton" disabled aria-busy="true">发送中…</button>' : '<button type="button" class="primary" id="chatSendButton" onclick="sendChat()">发送消息</button>'}</div></div>` // eslint-disable-line no-undef
     return head('消息中心', '') // eslint-disable-line no-undef
-      + `<div class="chat-shell"><section class="conversation-pane"><div class="conversation-head"><b>会话列表</b><span class="small">${conversations.length + 1} 个会话</span></div>${chatConversationListHtml()}</section><section class="chat-pane"><div class="chat-title"><div><b>${esc(current.name)}</b><p class="small">${service ? '平台客服专属会话' : '商品咨询会话'}</p></div>${service ? '<span class="small">服务时间：09:00–21:00</span>' : ''}</div>${service ? '' : productBar}<div class="chat-history" id="chatHistory"><div class="chat-date">${service ? '平台客服专属沟通记录' : '用户会话记录'}</div>${messageHtml}</div>${composer}</section></div>` // eslint-disable-line no-undef
+      + `<div class="chat-shell"><section class="conversation-pane"><div class="conversation-head"><b>会话列表</b><span class="small">${conversations.length + 1} 个会话</span></div>${chatConversationListHtml()}</section><section class="chat-pane"><div class="chat-title"><div><b>${esc(current.name)}</b><p class="small">${service ? '平台客服专属会话' : '商品咨询会话'}</p></div>${service ? '<span class="small">服务时间：09:00–21:00</span>' : ''}</div>${service ? '' : productBar}${entering ? chatSkeletonHtml(service) : `<div class="chat-history" id="chatHistory"><div class="chat-date">${service ? '平台客服专属沟通记录' : '用户会话记录'}</div>${messageHtml}</div>`}${composer}</section></div>` // eslint-disable-line no-undef
   }
 
   pages[9] = chatPageDoc05 // eslint-disable-line no-undef
 
   sendChat = async function () { // eslint-disable-line no-undef
+    // fix6：整段发送锁定 —— 点击后直到消息真正发出去（或失败/超时）期间，
+    // 按钮为「发送中…」禁用态，不允许重复点击（纯文本同样锁定）。
+    if (state.chatSending) {
+      toast('正在发送，请稍候', 'info') // eslint-disable-line no-undef
+      return
+    }
     const input = document.getElementById('chatInput')
     const text = input ? input.value.trim() : ''
     const ready = state.chatDrafts.filter((d) => d.url && !d.busy)
@@ -3764,7 +3852,8 @@ function installDoc05() {
       toast('请输入消息内容或添加图片', 'info') // eslint-disable-line no-undef
       return
     }
-    if (busy && !urls.length && !text) {
+    // fix6：上传中与投递中都不允许发送 —— 多图全部 done 才允许点发送。
+    if (busy) {
       toast('图片还在上传，请稍后再发送', 'info') // eslint-disable-line no-undef
       return
     }
@@ -3774,16 +3863,17 @@ function installDoc05() {
     if (!convId) { toast('会话尚未就绪，请稍后再试', 'danger'); return } // eslint-disable-line no-undef
     const isThread = Boolean(conv && conv.chatKind === 'THREAD')
     const now = new Date().toLocaleTimeString('zh-CN', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit' })
+    setChatSendBusy(true)
     try {
       let message
       if (isThread) {
-        const payload = await merchantWrite(`/merchant/chats/${convId}/messages`, { body: text, image_url: urls[0] || '', image_urls: urls })
+        const payload = await merchantWrite(`/merchant/chats/${convId}/messages`, { body: text, image_url: urls[0] || '', image_urls: urls }, 'POST', CHAT_SEND_TIMEOUT_MS)
         const sent = (payload && payload.message) || {}
         message = ['me', sent.body || text, now, urls[0] || sent.image_url || '', urls.length ? urls : (sent.image_url ? [sent.image_url] : [])]
         if (conv && payload && payload.thread && payload.thread.context_product) conv.contextProduct = payload.thread.context_product
       } else {
         // 平台客服会话：文字 + 图片一起发（后端未支持 image_url 时自动忽略，不阻塞文字）。
-        const payload = await merchantWrite(`/merchant/conversations/${convId}/messages`, { text, image_url: urls[0] || '', image_urls: urls })
+        const payload = await merchantWrite(`/merchant/conversations/${convId}/messages`, { text, image_url: urls[0] || '', image_urls: urls }, 'POST', CHAT_SEND_TIMEOUT_MS)
         message = ['me', (payload && payload.message && payload.message.text) || text, now, urls[0] || '', urls]
       }
       if (conv) conv.messages.push(message)
@@ -3793,14 +3883,18 @@ function installDoc05() {
       // 这里必须先清空（含影子副本），否则会被「草稿恢复」原样写回去。
       clearChatDraft()
       scrollChatToBottomNext()
-      if (busy) toast('图片仍在上传，本条消息先发送了文字', 'info') // eslint-disable-line no-undef
+      // 先解锁再渲染：composer 重绘时才会是可点的「发送消息」态。
+      setChatSendBusy(false)
       render() // eslint-disable-line no-undef
       const history = document.getElementById('chatHistory')
       if (history) history.scrollTop = history.scrollHeight
       const next = document.getElementById('chatInput')
       if (next) next.focus()
     } catch (error) {
-      toast((error && error.message) || '发送失败', 'danger') // eslint-disable-line no-undef
+      // fix6：超时/失败保留输入框与待发图片（重试入口 = 直接再点一次发送）。
+      toast(isTimeoutError(error) ? '发送超时，请重试' : ((error && error.message) || '发送失败'), 'danger') // eslint-disable-line no-undef
+    } finally {
+      setChatSendBusy(false)
     }
   }
 
@@ -3938,6 +4032,8 @@ function installDoc05() {
       state.convLoaded = {}
       state.threadLoadedFor = ''
       populateGlobals()
+      // fix6：数据就绪后再撤 loading 骨架并一次性渲染真实内容（聊天框不再闪动）。
+      state.chatEntering = false
       render() // eslint-disable-line no-undef
       return
     }
@@ -3964,16 +4060,35 @@ function installDoc05() {
   }
 
   const navGoInner = go // eslint-disable-line no-undef
+  // fix6（2026-12-01 用户再报「切 tab 后还是没刷新」）：每次切到**不同 tab** 时，
+  // 该页查询状态（页码/筛选词/日期）全部重置回默认再拉数——钱包管理把资金明细切到
+  // 第 2 页后切走再切回，必须回第 1 页/默认筛选，否则用户感知就是「没刷新」。
+  // 同 tab 重复点击不刷的规则保留（target === prev 直接返回）。
+  // 手机壳返回键回栈恢复视图（restoreView）时不清，由 __JOYBUY_RESTORE_VIEW__ 标记门控。
+  function resetRouteQueryState(target) {
+    if (window.__JOYBUY_RESTORE_VIEW__) return
+    if (target === 1) { search = ''; category = '全部品类'; shopProductPage = 1 } // eslint-disable-line no-undef
+    if (target === 2) { search = ''; category = '全部品类'; listingPage = 1 } // eslint-disable-line no-undef
+    if (target === 3) { queryOrder = ''; orderFilter = '全部订单'; orderFrom = ''; orderTo = ''; window.ordersPageNo = 1; state.openOrderItems.clear() } // eslint-disable-line no-undef
+    if (target === 5) { merchantWalletType = '全部类型'; merchantWalletPage = 1; state.openEntries.clear() } // eslint-disable-line no-undef
+    if (target === 7) { afterFilter = '全部售后' } // eslint-disable-line no-undef
+    if (target === 10) { noticeType = '全部通知' } // eslint-disable-line no-undef
+  }
   go = function (route) { // eslint-disable-line no-undef
     const prev = current // eslint-disable-line no-undef
     const target = Number(route)
+    const switching = Number.isFinite(target) && target !== Number(prev)
+    // 进入消息中心：重拉期间右侧聊天区显示 loading 骨架（fix6 聊天框闪动修复）。
+    if (switching && target === 9) state.chatEntering = true
+    if (switching) resetRouteQueryState(target)
     navGoInner(route)
     // 同一页面重复点当前 tab 不刷。
-    if (!Number.isFinite(target) || target === Number(prev)) return
+    if (!switching) return
     // 进入消息中心：首帧贴底（打开会话要停在最新消息）。
     if (target === 9) scrollChatToBottomNext()
     state.pageLoadedAt[target] = Date.now()
     Promise.resolve(refreshRouteData(target)).catch((error) => {
+      if (target === 9) state.chatEntering = false // 骨架兜底撤离，别把页面卡在 loading
       console.warn('[folio] 切页刷新失败:', error && error.message)
     })
   }

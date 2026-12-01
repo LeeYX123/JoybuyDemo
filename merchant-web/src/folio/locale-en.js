@@ -876,7 +876,7 @@ export const PHRASES = {
   暂无用户投诉: 'No complaints',
   暂无退货订单: 'No return requests',
   '用户投诉与退货订单会显示在这里。': 'Complaints and return requests will appear here.',
-  原因: 'Reason',
+  // 原因: 'Reason' 已在上方 474 行定义，这里不再重复（no-dupe-keys）。
   '展开明细 ▼': 'Show details ▼',
   '收起明细 ▲': 'Hide details ▲',
   提现退回: 'Withdrawal refunded',
@@ -911,6 +911,19 @@ export const PHRASES = {
   '规格：': 'Spec:',
   '数量：×': 'Qty: ×',
   '金额：': 'Amount:',
+  // ---- 2026-12-01 体验修复批（fix6）：发送锁定/超时、聊天骨架等新文案 ----
+  '发送中…': 'Sending…',
+  '正在发送，请稍候': 'Sending, please wait',
+  '发送超时，请重试': 'Send timed out. Please try again.',
+  '请求超时，请稍后重试': 'Request timed out. Please try again later.',
+  '消息发送中，请等待本条发送完成': 'A message is being sent, please wait',
+  '消息中心加载中…': 'Loading messages…',
+  '收款方式：': 'Receiving method:',
+  '币种：': 'Currency:',
+  '链类型：': 'Network:',
+  '商品数量：': 'Quantity:',
+  '本次发货扣款：': 'Shipping deduction:',
+  '扣款后钱包余额：': 'Balance after deduction:',
   // ---- 2026-12-01 补词（中文→英文，122 条；来源 var/merchant_i18n_20261201） ----
   'joyplay · 商家端': 'joyplay · Merchant',
   '更多功能': 'More features',
@@ -1283,6 +1296,35 @@ export const PATTERNS = [
   [/^(.+?)[，,]\s*原因[:：]\s*(.+)$/, (m) => `${cat(m[1])}. Reason: ${m[2]}`],
   [/^打回原因[:：]\s*(.+)$/, (m) => `Return reason: ${m[1]}`],
   [/^原因[:：]\s*(.+)$/, (m) => `Reason: ${m[1]}`],
+
+  // ---- 2026-12-01 体验修复批（fix6）：拼接串补词 ----
+  // 订单列表「商品」列摘要：首商品名 + 「等 N 件」
+  [/^等 (\d+) 件$/, (m) => plural(m[1], 'more item', 'more items')],
+  // 订单发货确认弹窗：数量行（<b> 内整段）
+  [/^(\d+) 件（(\d+) 个商品）$/, (m) => `${m[1]} items (${plural(m[2], 'product', 'products')})`],
+  // 上架确认弹窗：「共 N 个规格」/「N 个（全部在售规格）」
+  [/^共 (\d+) 个规格$/, (m) => `${plural(m[1], 'spec', 'specs')} in total`],
+  [/^(\d+) 个（全部在售规格）$/, (m) => `${plural(m[1], 'spec', 'specs')} (all on sale)`],
+  // 手机端订单卡摘要：品类 · 数量 × N · 等 M 个商品（同一文本节点整串匹配）
+  [/^(.+?) · 数量 × (\d+) · 等 (\d+) 个商品$/, (m) => `${cat(m[1])} · Qty × ${m[2]} · ${plural(m[3], 'more product', 'more products')}`],
+  // 手机端首页模块徽标 aria：「订单管理，3 笔待发货」/「消息中心，5 条未读」
+  [/^(.+?)，(\d+) 笔待发货$/, (m) => `${cat(m[1])}: ${plural(m[2], 'order', 'orders')} to ship`],
+  [/^(.+?)，(\d+) 条未读$/, (m) => `${cat(m[1])}: ${plural(m[2], 'unread', 'unread')}`],
+  // 桌面端「平台通知」红标 aria
+  [/^(\d+) 条未读通知$/, (m) => plural(m[1], 'unread notification', 'unread notifications')],
+  // 订单明细金额不一致提示（明细小计合计 $X 与订单商品金额 $Y 不一致…）
+  [
+    /^明细小计合计 (.+?) 与订单商品金额 (.+?) 不一致，金额以服务端订单金额为准。$/,
+    (m) => `Item subtotal ${m[1]} differs from the order amount ${m[2]}; the server-side order amount prevails.`,
+  ],
+  // 图片 alt / aria（评论图、会话图、待发图带序号）
+  [/^(?:查看)?评论图片(\d+)$/, (m) => `Review image ${m[1]}`],
+  [/^会话图片(\d+)$/, (m) => `Chat image ${m[1]}`],
+  [/^待发送图片(\d+)$/, (m) => `Image ${m[1]} to send`],
+  // 经营看板月视图柱状：第N天 · N 笔/次，及 aria「第N天 N」
+  [/^第(\d+)天 · ([\d,]+) 笔$/, (m) => `Day ${m[1]} · ${plural(m[2], 'order', 'orders')}`],
+  [/^第(\d+)天 · ([\d,]+) 次$/, (m) => `Day ${m[1]} · ${plural(m[2], 'view', 'views')}`],
+  [/^第(\d+)天 ([\d,]+)$/, (m) => `Day ${m[1]}: ${m[2]}`],
 ]
 
 // 精准翻译（精确字典 → 品类 → 正则）。返回 null 表示没有命中。
