@@ -2,6 +2,30 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+## 0e2. 时间展示统一为平台时区（2026-12-01，用户指令，✅ 已提交 `dbd1aef` + `8220776`，**未部署**）
+
+> **用户口径**：所有时间统一展示成平台时间（`TIME_ZONE=Europe/London`、`USE_TZ=True`），管理端/商家端/购物端一致；管理端一键下单任务也统一。**不再按访问者时区换算**。
+>
+> **实现**
+> - 后端：`ClientTimezoneMiddleware` 从 settings 移除；`common/client_timezone.get_client_timezone()` 恒返回 None（兼容壳）。新增 `backend/common/platform_time.py`（`iso_platform`/`strftime_platform`/`aware_platform`）作为**唯一展示口径**；`merchant_ops.api_utils.iso()`、`orders/order_views._local_iso()`、`orders/commerce_payloads._default_iso()` 全部委托它。订单/商家/管理端/一键下单任务/资金节点/活动卡片/爬虫任务/买家足迹/评价/CMS/健康检查等所有 API 展示 datetime 统一平台时区。
+> - 时间输入：naive 字符串按平台时区 `make_aware` 解释；带 offset 的采信绝对时刻（订单节点时间、发货、一键下单 `trigger_at` 等）。
+> - 看板按天聚合：`views_merchant_app.py` 统一 `TruncDate(tzinfo=Europe/London)`，去掉 `.extra("DATE(created_at)")` 的裸 UTC 混用。
+> - 前端：三端请求层删除 `X-Client-Timezone`；购物端去掉 SSR 按 Node 时区取头（`pages/account/orders/*`、`messages.vue`）；商家端 `PLATFORM_TIME_ZONE` + 清掉 `base-2/base-3` 的硬编码 `+08`（订单生命周期、业务日、零点调度、演示时间）；管理端 `toLocalInput()` 改 ISO 切片、`AutoOrdersView.trigger_at` 提交 naive 平台时间、`MerchantsView` 冷却时间兜底按 London。
+> - 内部字段保持 UTC（不展示）：`MerchantOrder.node_times` 持久化 JSON、结构化日志、management commands 产物、订单号日期前缀、分类树 version_key、媒体路径日期。
+>
+> **验证（真实执行）**
+> - 同一笔订单 `Order.pk=254`（父单 `JYO20261201TGNPOQ`）：`X-Client-Timezone` 为 `Asia/Shanghai` / `Europe/London` / `America/New_York` / 无头 四种情况下，买家列表/详情、商家列表、管理端订单返回逐字一致（`created_at=2026-12-01T08:02:09.587122+00:00` 父单 / `.595238+00:00` 子单，差 8ms 为父子单自身）。
+> - 一键下单任务 `GET /api/v1/admin/auto-orders`：四种头逐字一致（`trigger_at=06:15:00+00:00`、`executed_at=08:02:09.641278+00:00`、`created_at=06:13:32.697037+00:00`）。
+> - BST/GMT：`iso_platform(2026-07-15T12:00Z) = 13:00+01:00`、冬季 `12:00+00:00`；naive `2026-07-07T12:00` → `12:00+01:00`；带 offset 输入绝对时刻不变。
+> - 后端针对性测试：`test_timezone_platform` + 订单/商家相关 **60 tests OK**；收口批次受影响 **197 tests OK**；新增 `common/tests/test_platform_time.py` 6 例。`ruff check` 全过。
+> - 前端：admin/merchant/storefront 三端 build exit 0；受影响 vitest 20 + 32 例全过；前端源码 `X-Client-Timezone`、`Asia/Shanghai`、`+08` 均 0 处。
+>
+> **注意 / 待办**
+> - `Europe/London` 冬令时 = UTC，**夏令时 = UTC+1**。若要求"永远零偏移 UTC"，只需把 `APP_TIME_ZONE=UTC`（`backend/config/settings.py` 读 `APP_TIME_ZONE`），代码无需再改。
+> - dev `:8000` 是 `--noreload` 启动的旧进程，**新代码需重启后端才生效**；产线未部署（当前 `62e1511` + 旧构建）。
+> - 冒烟套件（`npm run smoke`）不含时间断言，无需随本改动调整；部署后仍按 AGENTS 纪律跑。
+> - 未实现「商家本地时区」（仍全平台 London），符合本次用户口径；若以后要多时区，再引入 `Merchant.timezone`。
+
 ## 0du. 翻译数据 dev→prod 同步（2026-12-01）
 
 ### 我们在做什么
