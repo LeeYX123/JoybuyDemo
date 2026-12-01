@@ -284,6 +284,8 @@ class AdminAutoOrdersView(OpsAPIView):
                     business_code="TRIGGER_TIME_INVALID", message="触发时间格式不正确。", status_code=400
                 )
             if timezone.is_naive(trigger_at):
+                # 2026-12-01 用户口径：naive 输入一律按平台时区（Europe/London）
+                # 解释；带 offset 的采信绝对时刻。库内仍存 UTC，展示走 ``iso()``。
                 trigger_at = timezone.make_aware(trigger_at)
 
         if account is None:

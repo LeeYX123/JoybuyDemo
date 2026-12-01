@@ -3,6 +3,7 @@
 from datetime import timedelta
 
 from django.db.models import Count, Sum
+from django.db.models.functions import TruncDate
 from django.utils import timezone
 from rest_framework.response import Response
 
@@ -29,15 +30,24 @@ def _day_bounds(days: int):
 
 
 def _order_bars(merchant, start) -> list:
-    """按天聚合已付款商家子单数量（文档 M01 §8：订单数量柱状图）。"""
+    """按天聚合已付款商家子单数量（文档 M01 §8：订单数量柱状图）。
 
+    2026-12-01：按天口径统一为**平台时区**。之前这里用裸
+    ``extra(select={"day": "DATE(created_at)"})``（MySQL session 为 UTC，即
+    **UTC 日**），而过滤条件 ``created_at__date__gte=start`` 走 Django 的
+    ``CONVERT_TZ(created_at,'UTC','Europe/London')``（**London 日**），夏令时
+    （BST，UTC+1）下 00:00–01:00 的订单会被算到前一天/图表与统计对不上。
+    现在两者都走 :class:`TruncDate` + 平台时区，与 ``created_at__date`` 同源。
+    """
+
+    platform_tz = timezone.get_current_timezone()
     rows = (
         MerchantOrder.objects.filter(merchant=merchant, created_at__date__gte=start)
-        .extra(select={"day": "DATE(created_at)"})
+        .annotate(day=TruncDate("created_at", tzinfo=platform_tz))
         .values("day")
         .annotate(count=Count("id"))
     )
-    counts = {str(row["day"]): row["count"] for row in rows}
+    counts = {row["day"].isoformat(): row["count"] for row in rows if row["day"]}
     today = timezone.localtime().date()
     series = []
     cursor = start

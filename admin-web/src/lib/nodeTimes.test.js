@@ -10,6 +10,7 @@ import {
   validateNodeChain,
   validateNodeEdit,
   isFutureNodeTime,
+  platformWallTimeToMs,
   renderNodeTimeMessage,
   NODE_FUTURE_TEXT,
 } from './nodeTimes'
@@ -32,6 +33,18 @@ describe('toInputValue / formatNodeTime', () => {
     expect(formatNodeTime(null)).toBe('—')
     expect(formatNodeTime('')).toBe('—')
     expect(formatNodeTime('2026-11-30T20:15:00')).toBe('2026-11-30 20:15')
+  })
+
+  it('keeps the platform timezone wall clock even with a non-zero offset', () => {
+    // 后端统一返回平台时区（Europe/London）的 ISO：只切片，不做浏览器时区换算。
+    expect(toInputValue('2026-12-01T08:02:09.587122+00:00')).toBe('2026-12-01T08:02')
+    expect(toInputValue('2026-07-01T13:45:00+01:00')).toBe('2026-07-01T13:45')
+  })
+
+  it('converts a platform wall time to epoch using Europe/London offsets', () => {
+    // 冬季 GMT(+00:00) / 夏季 BST(+01:00)，与浏览器时区无关。
+    expect(platformWallTimeToMs('2026-12-01T10:00')).toBe(Date.UTC(2026, 11, 1, 10, 0))
+    expect(platformWallTimeToMs('2026-07-01T12:00')).toBe(Date.UTC(2026, 6, 1, 11, 0))
   })
 })
 
@@ -59,8 +72,8 @@ describe('validateNodeChain', () => {
   })
 
   it('rejects a created_at later than the first logistics node (backend wording)', () => {
-    // 固定「服务器当前时间」，避免用例随运行日期变化失效。
-    const now = new Date('2027-01-01T00:00:00').getTime()
+    // 固定「服务器当前时间」（同样按平台时区解释），避免用例随运行日期变化失效。
+    const now = platformWallTimeToMs('2027-01-01T00:00')
     const result = validateNodeChain({
       created: '2026-12-01T10:00',
       nodes: chain(['2026-11-30T20:00']),
@@ -83,7 +96,7 @@ describe('validateNodeChain', () => {
   })
 
   it('keeps the same second-level tolerance so real "now" values are not rejected', () => {
-    const now = new Date('2026-12-01T10:00:00').getTime()
+    const now = platformWallTimeToMs('2026-12-01T10:00')
     expect(isFutureNodeTime('2026-12-01T10:02', now)).toBe(false)
     expect(isFutureNodeTime('2026-12-01T10:10', now)).toBe(true)
   })

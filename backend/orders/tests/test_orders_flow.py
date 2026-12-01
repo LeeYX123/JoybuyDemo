@@ -1,5 +1,5 @@
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from django.test import RequestFactory, TestCase
 from django.urls import reverse
@@ -232,6 +232,30 @@ class OrderPlacementTests(CheckoutOrderTestBase):
 
         # Re-running the sweep is idempotent.
         self.assertEqual(cancel_expired_orders()["canceled"], 0)
+
+    def test_buyer_order_times_ignore_client_timezone_header(self):
+        """2026-12-01 用户口径：购物端时间一律平台时区，四 header 输出完全一致。"""
+
+        order = self.place()
+        expected = timezone.localtime(order.created_at).isoformat()
+
+        seen = []
+        for header in (None, "Asia/Shanghai", "Europe/London", "America/New_York"):
+            kwargs = {"HTTP_X_CLIENT_TIMEZONE": header} if header else {}
+            listing = self.client.get(reverse("orders"), **kwargs).json()["orders"][0]
+            detail = self.client.get(
+                reverse("order-detail", kwargs={"public_id": order.public_id}), **kwargs
+            ).json()
+            seen.append((listing["created_at"], detail["created_at"]))
+
+        for listing_value, detail_value in seen:
+            self.assertEqual(listing_value, detail_value)
+            # 平台时区（Europe/London）的 localtime 表示，与请求头无关。
+            self.assertEqual(
+                datetime.fromisoformat(listing_value),
+                datetime.fromisoformat(expected),
+            )
+        self.assertEqual(len({value for pair in seen for value in pair}), 1)
 
     def test_buyer_order_listing_and_detail_states(self):
         order = self.place()

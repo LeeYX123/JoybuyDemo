@@ -120,7 +120,8 @@ INSTALLED_APPS = [
 
 MIDDLEWARE = [
     "common.middleware.RequestIdMiddleware",
-    "common.client_timezone.ClientTimezoneMiddleware",
+    # 2026-12-01 用户口径：全平台统一平台时区（TIME_ZONE）展示，
+    # 请求头 X-Client-Timezone 不再参与换算，故 ClientTimezoneMiddleware 已停用。
     "django.middleware.security.SecurityMiddleware",
     "accounts_buyers.middleware.BuyerSessionMiddleware",
     "accounts_staff.middleware.StaffSessionMiddleware",

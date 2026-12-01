@@ -5,16 +5,8 @@ const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api/v1/admin'
 // 管理端要探测「浏览器里是否只有商家端登录态」，需要拼同源的 /api/v1/merchant/session。
 export const API_ORIGIN_PREFIX = API_BASE_URL.replace(/\/admin\/?$/, '')
 
-// 迭代02：三端时间展示按"看的人所在时区"——请求头携带浏览器 IANA 时区，
-// 后端序列化时间时据此转换（只影响展示，不改业务逻辑）。
-function clientTimezone() {
-  try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || ''
-  } catch {
-    return ''
-  }
-}
-
+// 2026-12-01：三端时间展示统一按平台时区（后端 TIME_ZONE=Europe/London）。
+// 后端直接返回平台时区的 ISO 字符串，前端原样切片展示，不再携带浏览器时区。
 const API_ERROR_MESSAGES = {
   ACTION_FAILED: '操作失败，请检查当前状态后重试。',
   ACTION_INVALID: '不支持该操作。',
@@ -78,7 +70,6 @@ export async function apiRequest(path, options = {}) {
     headers: {
       Accept: 'application/json',
       'X-Request-ID': requestId,
-      'X-Client-Timezone': clientTimezone(),
       ...options.headers,
     },
   }).catch(() => {

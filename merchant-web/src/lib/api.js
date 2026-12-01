@@ -56,8 +56,7 @@ export async function apiRequest(path, options = {}) {
   const headers = {
     Accept: 'application/json',
     'X-Request-ID': requestId,
-    'X-Client-Timezone':
-      typeof Intl !== 'undefined' ? Intl.DateTimeFormat().resolvedOptions().timeZone || '' : '',
+    // 2026-12-01：时间展示统一按平台时区（Europe/London），不再发送浏览器时区。
     ...options.headers,
   }
   if (currentShopId) headers['X-Merchant-Id'] = currentShopId

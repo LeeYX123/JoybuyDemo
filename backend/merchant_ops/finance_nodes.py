@@ -245,17 +245,17 @@ def sync_bound_fields(
 
 
 def parse_client_datetime(raw, *, field="时间"):
-    """解析前端日期时间选择器的值；无时区的按浏览器时区解释。
+    """解析前端日期时间选择器的值：**naive 一律按平台时区**（Europe/London）。
 
-    管理端 ``iso()`` 已把时间转成浏览器当地时间展示，日期时间选择器回传的
-    也是当地时间（``YYYY-MM-DDTHH:mm``），因此 naive 值必须按客户端时区补 tz，
-    否则会整体偏移。
+    2026-12-01 用户口径：管理端展示与输入统一平台时区，``X-Client-Timezone``
+    已停用。日期时间选择器回传的 ``YYYY-MM-DDTHH:mm``（不带 offset）按
+    ``settings.TIME_ZONE`` 补 tz；带 offset / ``Z`` 的输入采信其绝对时刻
+    （存库仍为 UTC，展示用 ``timezone.localtime``）。
     """
 
     from django.utils.dateparse import parse_datetime
 
     from accounts_staff.api_exceptions import StaffApiError
-    from common.client_timezone import get_client_timezone
 
     if raw in (None, ""):
         return None
@@ -267,16 +267,7 @@ def parse_client_datetime(raw, *, field="时间"):
             status_code=400,
         )
     if timezone.is_naive(value):
-        tz_name = get_client_timezone()
-        if tz_name:
-            try:
-                from zoneinfo import ZoneInfo
-
-                value = value.replace(tzinfo=ZoneInfo(tz_name))
-            except Exception:
-                value = timezone.make_aware(value)
-        else:
-            value = timezone.make_aware(value)
+        value = timezone.make_aware(value)
     return value
 
 

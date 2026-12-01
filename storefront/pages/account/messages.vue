@@ -24,8 +24,6 @@ const { data } = await useFetch(ordersUrl, {
   key: 'buyer-orders',
   headers: {
     cookie: useRequestHeaders(['cookie']).cookie || '',
-    'X-Client-Timezone':
-      typeof Intl !== 'undefined' ? Intl.DateTimeFormat().resolvedOptions().timeZone || '' : '',
   },
 })
 

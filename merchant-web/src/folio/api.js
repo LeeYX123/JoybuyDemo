@@ -196,6 +196,11 @@ window.walletPageSize = 8
 // ---------------------------------------------------------------------------
 // 格式化工具
 // ---------------------------------------------------------------------------
+// 2026-12-01：时间展示统一按平台时区（后端 TIME_ZONE=Europe/London）。后端返回
+// 平台时区的 ISO，展示一律字符串切片（fmtDT），不得用 new Date() 转浏览器时区；
+// 少数「演示用当前时间」也只按平台时区格式化。
+const PLATFORM_TIME_ZONE = 'Europe/London'
+
 const num = (v) => {
   const n = Number(v)
   return Number.isFinite(n) ? n : 0
@@ -214,14 +219,23 @@ function fmtHM(iso) {
 }
 
 function todayStr() {
-  const d = new Date()
-  const p = (n) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+  // 平台时区的今天（YYYY-MM-DD），不随浏览器时区跨日漂移。
+  return new Intl.DateTimeFormat('sv-SE', { timeZone: PLATFORM_TIME_ZONE }).format(new Date())
 }
 
-function fmtDateCN(d) {
-  const wd = ['日', '一', '二', '三', '四', '五', '六'][d.getDay()]
-  return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日　星期${wd}`
+function fmtDateCN(date = new Date()) {
+  // 顶部日期标签按平台时区取年月日与星期，不用 getFullYear() 之类浏览器字段。
+  const [year, month, day] = new Intl.DateTimeFormat('sv-SE', {
+    timeZone: PLATFORM_TIME_ZONE,
+  })
+    .format(date)
+    .split('-')
+    .map(Number)
+  const weekday = new Intl.DateTimeFormat('zh-CN', {
+    timeZone: PLATFORM_TIME_ZONE,
+    weekday: 'long',
+  }).format(date)
+  return `${year}年${month}月${day}日　${weekday}`
 }
 
 function moneyNumber(n) {
@@ -3862,7 +3876,7 @@ function installDoc05() {
     const convId = conv ? conv.id : state.supportConvId
     if (!convId) { toast('会话尚未就绪，请稍后再试', 'danger'); return } // eslint-disable-line no-undef
     const isThread = Boolean(conv && conv.chatKind === 'THREAD')
-    const now = new Date().toLocaleTimeString('zh-CN', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit' })
+    const now = new Date().toLocaleTimeString('zh-CN', { timeZone: 'Europe/London', hour: '2-digit', minute: '2-digit' })
     setChatSendBusy(true)
     try {
       let message

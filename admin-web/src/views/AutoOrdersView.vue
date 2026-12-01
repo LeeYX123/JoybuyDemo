@@ -511,7 +511,9 @@ async function submitCreate() {
       createError.value = recipientError
       return
     }
-    const triggerIso = wizard.triggerAt ? new Date(wizard.triggerAt).toISOString() : undefined
+    // 触发时间按平台时区（Europe/London）的 naive 字符串原样提交，后端按平台时区
+    // 解释；不用 new Date().toISOString()（那会按浏览器时区换算，跨时区会错时）。
+    const triggerAt = wizard.triggerAt || undefined
     await adminWrite('/auto-orders', {
       account_id: wizard.buyer.id,
       merchant_id: wizard.merchant.id,
@@ -521,7 +523,7 @@ async function submitCreate() {
       })),
       recipient_name: wizard.recipientName.trim(),
       recipient_address: wizard.recipientAddress.trim(),
-      trigger_at: triggerIso,
+      trigger_at: triggerAt,
       payment_method: wizard.paymentMethod,
     })
     createOpen.value = false

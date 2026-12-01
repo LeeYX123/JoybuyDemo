@@ -666,14 +666,18 @@ class AutoOrderMultiItemTests(AutoOrderBase):
 
 
 class TimezoneDisplayTests(TestCase):
-    def test_iso_uses_client_timezone_header(self):
+    """2026-12-01 用户口径：全平台统一平台时区，请求头 X-Client-Timezone 被忽略。"""
+
+    def test_iso_ignores_client_timezone_header(self):
         from datetime import datetime
         from datetime import timezone as dt_timezone
 
         from common.client_timezone import set_client_timezone
         from merchant_ops.api_utils import iso
 
-        value = datetime(2026, 11, 7, 12, 0, 0, tzinfo=dt_timezone.utc)
+        # 7 月是 BST（UTC+1），能区分「平台时区」与「UTC」。
+        value = datetime(2026, 7, 7, 12, 0, 0, tzinfo=dt_timezone.utc)
+
         set_client_timezone(None)
         default = iso(value)
         set_client_timezone("Asia/Shanghai")
@@ -681,8 +685,24 @@ class TimezoneDisplayTests(TestCase):
         set_client_timezone("America/New_York")
         new_york = iso(value)
         set_client_timezone(None)
-        self.assertIn("+08:00", shanghai)
-        self.assertIn("20:00", shanghai)
-        self.assertIn("-05:00", new_york)
-        self.assertIn("07:00", new_york)
-        self.assertNotEqual(default, shanghai)
+
+        # 三种「客户端时区」下输出必须完全一致。
+        self.assertEqual(default, shanghai)
+        self.assertEqual(default, new_york)
+        # 平台时区 Europe/London 夏令时 = UTC+1。
+        self.assertIn("+01:00", default)
+        self.assertIn("13:00", default)
+        self.assertNotIn("+08:00", default)
+        self.assertNotIn("-05:00", default)
+
+    def test_iso_uses_platform_timezone_in_winter(self):
+        from datetime import datetime
+        from datetime import timezone as dt_timezone
+
+        from merchant_ops.api_utils import iso
+
+        # 12 月是 GMT（UTC+0），offset 为 +00:00。
+        self.assertEqual(
+            iso(datetime(2026, 12, 1, 8, 2, 9, 587122, tzinfo=dt_timezone.utc)),
+            "2026-12-01T08:02:09.587122+00:00",
+        )

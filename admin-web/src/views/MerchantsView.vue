@@ -333,7 +333,10 @@ const cooldownText = computed(() => {
       ? row.in_cooldown
       : Number.isFinite(endTs) && endTs > Date.now()
   if (!active || !Number.isFinite(endTs) || endTs <= Date.now()) return '—'
-  const end = row.cooldown_until || new Date(endTs).toISOString()
+  // 缺失 cooldown_until 时用平台时区（Europe/London）格式化回退值，不按浏览器时区显示。
+  const end =
+    row.cooldown_until ||
+    new Date(endTs).toLocaleString('sv-SE', { timeZone: 'Europe/London' })
   return `冷却中，至 ${formatTime(end)}（期间不会自动封店）`
 })
 

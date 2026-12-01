@@ -16,22 +16,17 @@ from orders.order_services import OrderError, attempt_payment, cancel_order, pla
 
 
 def _local_iso(value) -> str | None:
-    """购物端时间展示（迭代02）：按 X-Client-Timezone 转当地时区，只影响展示。"""
+    """购物端时间展示：一律平台时区（``settings.TIME_ZONE``，Europe/London）。
+
+    2026-12-01 用户口径：全平台统一平台时区，请求头 ``X-Client-Timezone`` 不再
+    参与展示换算（购物端 / 商家端 / 管理端同口径）。数据库仍存 UTC，这里只做
+    ``localtime`` 转换，输出带 offset 的 ISO（GMT 为 +00:00，BST 为 +01:00）。
+    """
 
     if not value:
         return None
     from django.utils import timezone as dj_tz
 
-    from common.client_timezone import get_client_timezone
-
-    tz_name = get_client_timezone()
-    if tz_name:
-        try:
-            from zoneinfo import ZoneInfo
-
-            return dj_tz.localtime(value, ZoneInfo(tz_name)).isoformat()
-        except Exception:
-            pass
     return dj_tz.localtime(value).isoformat()
 
 

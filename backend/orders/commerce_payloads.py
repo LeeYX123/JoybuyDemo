@@ -2,8 +2,9 @@
 
 三张表不单独做 CRUD 前端，只在既有订单/售后 payload 里内嵌数组；管理端另有
 三个只读列表（退款多一个手动创建）。这里统一字段，避免四个视图各写一份。
-``iso_fn`` 允许调用方沿用各自的时区展示口径（购物端 ``_local_iso``、管理端
-``iso``），默认按服务器业务时区。
+``iso_fn`` 只允许调用方沿用「同一个平台时区口径」的包装（购物端 ``_local_iso``、
+管理端 ``iso``），默认 ``_default_iso``；**不得**再按请求头时区转换（2026-12-01
+用户口径：全平台统一平台时区）。
 """
 
 from __future__ import annotations
@@ -12,6 +13,8 @@ from django.utils import timezone
 
 
 def _default_iso(value) -> str | None:
+    """平台时区（``settings.TIME_ZONE``）ISO；库内仍是 UTC，只影响展示。"""
+
     if not value:
         return None
     return timezone.localtime(value).isoformat()

@@ -9,6 +9,11 @@
 //
 // 本文件不依赖 Vue，便于 vitest 单独验证。
 
+// 2026-12-01：三端时间展示统一按平台时区（后端 TIME_ZONE=Europe/London）。
+// 后端返回平台时区的 ISO 字符串，前端一律「原样切片」，不得用 new Date() 取浏览器
+// 时区字段；只有「是否晚于当前时间」需要时间戳时，才用 Intl 求平台时区偏移换算。
+export const PLATFORM_TIME_ZONE = 'Europe/London'
+
 // —— 原文照用文案（一字不差，勿改写） ——
 export const UNSAVED_CONFIRM_TEXT = '当前有修改未保存，是否要保存？'
 export const PROGRESS_CONFLICT_TEXT = '订单进度已变更，请刷新后重试'
@@ -41,31 +46,64 @@ export function renderNodeTimeMessage({ template = '', name = '', time = '' } = 
 
 /**
  * 本地即时校验的「未来时间」判定：只有确实超过服务器当前时间（含 3 分钟容差）
- * 才返回 true。后端已经按客户端时区回传墙上时间，这里按本地时区解析。
+ * 才返回 true。后端按平台时区回传墙上时间，这里也按平台时区解释（不看浏览器时区）。
  */
 export function isFutureNodeTime(value, now = Date.now()) {
   const input = toInputValue(value)
   if (!input) return false
-  const timestamp = new Date(`${input}:00`).getTime()
+  const timestamp = platformWallTimeToMs(input)
   if (!Number.isFinite(timestamp)) return false
   return timestamp > Number(now) + FUTURE_TOLERANCE_MS
 }
 
-/** 后端时间（ISO / 带空格）→ datetime-local 的 `YYYY-MM-DDTHH:mm`。 */
+/** 平台时区（Europe/London）在某绝对时刻的偏移分钟数（处理 BST/GMT 夏令时）。 */
+function platformOffsetMinutes(timestamp) {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: PLATFORM_TIME_ZONE,
+    hourCycle: 'h23',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  }).formatToParts(new Date(timestamp))
+  const pick = (type) => Number((parts.find((part) => part.type === type) || {}).value)
+  const wallClockAsUtc = Date.UTC(
+    pick('year'),
+    pick('month') - 1,
+    pick('day'),
+    pick('hour'),
+    pick('minute'),
+    pick('second'),
+  )
+  return Math.round((wallClockAsUtc - Math.floor(timestamp / 1000) * 1000) / 60000)
+}
+
+/**
+ * 平台时区的墙上时间（`YYYY-MM-DDTHH:mm`，表单输入/回填的形状）→ 绝对毫秒。
+ * 表单里的 naive 字符串按口径就代表平台时间，不能用浏览器时区解析。
+ */
+export function platformWallTimeToMs(value) {
+  const input = toInputValue(value)
+  const match = input && input.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/)
+  if (!match) return NaN
+  const [year, month, day, hour, minute] = match.slice(1).map(Number)
+  const guess = Date.UTC(year, month - 1, day, hour, minute)
+  // 用偏移再修正一次：跨夏令时切换日也能落到正确的墙上时间。
+  const offset = platformOffsetMinutes(guess - platformOffsetMinutes(guess) * 60000)
+  return guess - offset * 60000
+}
+
+/** 后端时间（平台时区 ISO / 带空格）→ datetime-local 的 `YYYY-MM-DDTHH:mm`。 */
 export function toInputValue(value) {
   if (value === null || value === undefined) return ''
   const text = String(value).trim()
   if (!text) return ''
-  // 已经是本地墙上时间形状（后端按 X-Client-Timezone 转过时区），直接截到分钟，
-  // 不再 `new Date()` 二次换算（否则会再偏移一次）。
+  // 后端已统一返回平台时区的 ISO 字符串：只截取墙上时间，绝不再 `new Date()`
+  // 转成浏览器时区（否则会二次偏移）。
   const match = text.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}):(\d{2})/)
-  if (match) return `${match[1]}T${match[2]}:${match[3]}`
-  const date = new Date(text)
-  if (Number.isNaN(date.getTime())) return ''
-  const pad = (number) => String(number).padStart(2, '0')
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(
-    date.getHours(),
-  )}:${pad(date.getMinutes())}`
+  return match ? `${match[1]}T${match[2]}:${match[3]}` : ''
 }
 
 /** 展示用时间：`YYYY-MM-DD HH:mm`；缺失显示「—」（不隐藏、不显示 1970）。 */

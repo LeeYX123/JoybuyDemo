@@ -33,9 +33,6 @@ const { data, status } = await useFetch(ordersUrl, {
   key: 'buyer-orders',
   headers: {
     cookie: useRequestHeaders(['cookie']).cookie || '',
-    // 迭代02：时间展示按看的人所在时区（后端按此头转换，只影响展示）。
-    'X-Client-Timezone':
-      typeof Intl !== 'undefined' ? Intl.DateTimeFormat().resolvedOptions().timeZone || '' : '',
   },
 })
 

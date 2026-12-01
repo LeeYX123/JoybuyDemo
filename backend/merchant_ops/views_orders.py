@@ -11,6 +11,8 @@
 - 子单号/父单号字段口径见 X2-01（对外展示 ``sub_order_no``，``order_id`` 仅内部关联）。
 """
 
+from datetime import UTC
+
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
@@ -57,36 +59,16 @@ def _three_state(order: MerchantOrder) -> str:
     return states.state_of(order)
 
 
-def _client_tz():
-    """请求头 ``X-Client-Timezone`` 解析出的时区对象；缺失/非法返回 None。"""
-
-    from zoneinfo import ZoneInfo
-
-    from common.client_timezone import get_client_timezone
-
-    tz_name = get_client_timezone()
-    if not tz_name:
-        return None
-    try:
-        return ZoneInfo(tz_name)
-    except Exception:
-        return None
-
-
 def _parse_datetime(raw, *, field="时间"):
-    """解析前端日期时间选择器的值（2026-12-01 时区修复）。
+    """解析前端日期时间选择器的值（2026-12-01 时区口径统一）。
 
-    前端 ``datetime-local`` 回传的是**浏览器本地墙上时间**，不带 offset；后端
-    之前按站点时区（``settings.TIME_ZONE``，Europe/London）补 tz，浏览器 +08:00
-    时整体偏移 8 小时，正常的过去时间被判成「晚于当前系统时间」。
+    规则（**平台时区唯一口径**，用户 2026-12-01 拍板）：
 
-    规则（两边都兼容）：
-
-    1. 带 offset / ``Z`` 的 ISO 直接采信，不做任何换算；
-    2. naive 值按请求头 ``X-Client-Timezone``（浏览器时区）解释；
-    3. 头缺失或非法时回退站点时区 ``settings.TIME_ZONE``。
-
-    返回值一律是 aware datetime，后续所有比较都在 aware 上做。
+    1. 带 offset / ``Z`` 的 ISO 直接采信其**绝对时刻**，先转平台时区再存 UTC；
+    2. naive 值（``datetime-local`` 回传的墙上时间）按**平台时区**
+       ``settings.TIME_ZONE``（Europe/London）解释——前端须按平台时区展示/回填，
+       不再按浏览器时区解释（``X-Client-Timezone`` 已停用）；
+    3. 数据库仍存 UTC，返回值一律是 aware datetime，后续比较都在 aware 上做。
     """
 
     if raw in (None, ""):
@@ -99,12 +81,10 @@ def _parse_datetime(raw, *, field="时间"):
             status_code=400,
         )
     if timezone.is_naive(value):
-        client_tz = _client_tz()
-        if client_tz is not None:
-            value = value.replace(tzinfo=client_tz)
-        else:
-            value = timezone.make_aware(value)
-    return value
+        # naive → 平台时区；带 offset 的绝对时刻不变。
+        value = timezone.make_aware(value)
+    # 统一返回 UTC（库里 ``node_times`` 存的也是 UTC ISO，展示时才转平台时区）。
+    return value.astimezone(UTC)
 
 
 def _node_error(code: str, message: str, *, field: str, node_index=None, node_label=None):
@@ -127,17 +107,14 @@ def _node_error(code: str, message: str, *, field: str, node_index=None, node_la
 
 
 def _fmt_time(value) -> str:
-    """报错文案里的时间：「2026-11-30 20:00」。
+    """报错文案里的时间：「2026-11-30 20:00」（平台时区，``settings.TIME_ZONE``）。
 
-    2026-12-01：与前端展示同口径，按请求头 ``X-Client-Timezone`` 转换（缺失时
-    回退站点时区），否则报错里的时间会和页面上看到的时间差 8 小时。
+    2026-12-01 用户口径：全平台统一平台时区，错误文案与页面展示同一时区，
+    不再按请求头 ``X-Client-Timezone`` 转换。
     """
 
     if value is None:
         return ""
-    client_tz = _client_tz()
-    if client_tz is not None:
-        return timezone.localtime(value, client_tz).strftime("%Y-%m-%d %H:%M")
     return timezone.localtime(value).strftime("%Y-%m-%d %H:%M")
 
 
@@ -506,8 +483,8 @@ def _submit_time_changes(request, order: MerchantOrder, payload: dict) -> list:
 
     2026-12-01（P0 修复）三处口径变化：
 
-    1. 时间解析按 ``X-Client-Timezone``（浏览器时区）解释 naive 输入，见
-       :func:`_parse_datetime`；
+    1. 时间解析：naive 输入按**平台时区**（Europe/London）解释，带 offset 的采信
+       绝对时刻并统一存 UTC，见 :func:`_parse_datetime`（``X-Client-Timezone`` 已停用）；
     2. 「发货时间」进入节点链第一环 → 「待出库」不得早于发货时间；
     3. **校验顺序**：先比「与上一阶段节点」的先后，再比「晚于当前系统时间」，
        否则把节点往早里改会收到一句「不能晚于当前系统时间」，指错方向。

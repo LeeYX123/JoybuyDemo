@@ -444,14 +444,12 @@ function clearLedgerMerchant() {
 // M09 资金流水详情：状态时间节点展示 / 编辑
 // ---------------------------------------------------------------------------
 
+// 后端返回平台时区（Europe/London）的 ISO：编辑框原样截取墙上时间回填，
+// 不用 new Date() 转浏览器时区；保存时也提交同形状的 naive 字符串（= 平台时间）。
 function toLocalInput(value) {
   if (!value) return ''
-  const date = new Date(value)
-  if (Number.isNaN(date.getTime())) return ''
-  const pad = (number) => String(number).padStart(2, '0')
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(
-    date.getHours(),
-  )}:${pad(date.getMinutes())}`
+  const match = String(value).match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}):(\d{2})/)
+  return match ? `${match[1]}T${match[2]}:${match[3]}` : ''
 }
 
 async function openLedgerDetail(row) {
