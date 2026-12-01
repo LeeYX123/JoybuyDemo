@@ -1,0 +1,217 @@
+// 迭代文档07 新增校验文案（C-01 手机号 / C-08 密码）。
+//
+// 为什么不放进 locales/messages.js：07 批次由多个 agent 并行改同一份词典文件
+// （品类改名、筛选文案等），把新增键集中在这里可以避免写冲突；文案仍按当前
+// 界面语言取，缺语种时回退英文（与 useLocale 的回退口径一致）。
+//
+// 用法：const copy = computed(() => formCopy(locale.value))，模板里 copy.value.xxx。
+const COPY = {
+  en: {
+    passwordRequired: 'Enter a password.',
+    passwordTooShort: 'The password must be at least {min} characters.',
+    passwordTooLong: 'The password cannot be longer than {max} characters.',
+    passwordHint: '{min}–{max} characters. Spaces are ignored.',
+    showPassword: 'Show password',
+    hidePassword: 'Hide password',
+    phoneRequired: 'Enter your phone number.',
+    phoneDigitsOnly: 'Phone number must contain digits only.',
+    phoneTooLong: 'Phone number cannot be longer than {max} digits.',
+    resetIntro: 'Set a new password for your account email address.',
+    sendCode: 'Get code',
+    resendIn: 'Resend in {s}s',
+    codeSent: 'If this email is registered, a code has been sent. Please check your inbox.',
+    changeEmail: 'Change email',
+    codeLabel: 'Verification code',
+    codePlaceholder: '6-digit code',
+    codeRequired: 'Enter the 6-digit code.',
+    codeInvalid: 'The code is incorrect or has already been used.',
+    codeExpired: 'The code has expired. Request a new one.',
+    codeLocked: 'Too many attempts. Request a new code later.',
+    codeRateLimited: 'Too many requests. Please try again later.',
+    sendFailed: 'Could not send the code. Please try again.',
+    resetRequested: 'Enter the code we sent to {target} to set a new password.',
+    resetSuccess: 'Your password has been reset. Please sign in with the new password.',
+  },
+  zh: {
+    passwordRequired: '请输入密码。',
+    passwordTooShort: '密码至少 {min} 位。',
+    passwordTooLong: '密码不能超过 {max} 位。',
+    passwordHint: '{min}–{max} 位，空格将自动忽略。',
+    showPassword: '显示密码',
+    hidePassword: '隐藏密码',
+    phoneRequired: '请输入手机号码。',
+    phoneDigitsOnly: '手机号码只能包含数字。',
+    phoneTooLong: '手机号码不能超过 {max} 位。',
+    resetIntro: '为你的账号邮箱设置新密码。',
+    sendCode: '获取验证码',
+    resendIn: '{s}s 后重发',
+    codeSent: '若该邮箱已注册，验证码已发送，请查收。',
+    changeEmail: '换个邮箱',
+    codeLabel: '验证码',
+    codePlaceholder: '6 位数字验证码',
+    codeRequired: '请输入 6 位验证码。',
+    codeInvalid: '验证码不正确或已被使用。',
+    codeExpired: '验证码已过期，请重新获取。',
+    codeLocked: '尝试次数过多，请稍后再获取验证码。',
+    codeRateLimited: '发送过于频繁，请稍后再试。',
+    sendFailed: '验证码发送失败，请稍后再试。',
+    resetRequested: '请输入发送到 {target} 的验证码，并设置新密码。',
+    resetSuccess: '密码已重置，请用新密码登录。',
+  },
+  de: {
+    passwordRequired: 'Geben Sie ein Passwort ein.',
+    passwordTooShort: 'Das Passwort muss mindestens {min} Zeichen lang sein.',
+    passwordTooLong: 'Das Passwort darf höchstens {max} Zeichen lang sein.',
+    passwordHint: '{min}–{max} Zeichen. Leerzeichen werden ignoriert.',
+    showPassword: 'Passwort anzeigen',
+    hidePassword: 'Passwort verbergen',
+    phoneRequired: 'Geben Sie Ihre Telefonnummer ein.',
+    phoneDigitsOnly: 'Die Telefonnummer darf nur Ziffern enthalten.',
+    phoneTooLong: 'Die Telefonnummer darf höchstens {max} Ziffern enthalten.',
+    resetIntro: 'Legen Sie ein neues Passwort für Ihre Konto-E-Mail-Adresse fest.',
+    sendCode: 'Code senden',
+    resendIn: 'Erneut senden in {s}s',
+    codeSent: 'Wenn diese E-Mail registriert ist, wurde ein Code gesendet. Bitte prüfen Sie Ihr Postfach.',
+    changeEmail: 'E-Mail ändern',
+    codeLabel: 'Bestätigungscode',
+    codePlaceholder: '6-stelliger Code',
+    codeRequired: 'Geben Sie den 6-stelligen Code ein.',
+    codeInvalid: 'Der Code ist falsch oder wurde bereits verwendet.',
+    codeExpired: 'Der Code ist abgelaufen. Fordern Sie einen neuen an.',
+    codeLocked: 'Zu viele Versuche. Fordern Sie später einen neuen Code an.',
+    codeRateLimited: 'Zu viele Anfragen. Bitte später erneut versuchen.',
+    sendFailed: 'Der Code konnte nicht gesendet werden. Bitte erneut versuchen.',
+    resetRequested: 'Geben Sie den Code für {target} ein und legen Sie ein neues Passwort fest.',
+    resetSuccess: 'Ihr Passwort wurde zurückgesetzt. Bitte melden Sie sich mit dem neuen Passwort an.',
+  },
+  fr: {
+    passwordRequired: 'Saisissez un mot de passe.',
+    passwordTooShort: 'Le mot de passe doit contenir au moins {min} caractères.',
+    passwordTooLong: 'Le mot de passe ne peut pas dépasser {max} caractères.',
+    passwordHint: '{min}–{max} caractères. Les espaces sont ignorés.',
+    showPassword: 'Afficher le mot de passe',
+    hidePassword: 'Masquer le mot de passe',
+    phoneRequired: 'Saisissez votre numéro de téléphone.',
+    phoneDigitsOnly: 'Le numéro de téléphone ne doit contenir que des chiffres.',
+    phoneTooLong: 'Le numéro de téléphone ne peut pas dépasser {max} chiffres.',
+    resetIntro: 'Définissez un nouveau mot de passe pour l’adresse e-mail de votre compte.',
+    sendCode: 'Envoyer le code',
+    resendIn: 'Renvoyer dans {s}s',
+    codeSent: 'Si cet e-mail est enregistré, un code a été envoyé. Vérifiez votre boîte de réception.',
+    changeEmail: 'Changer d’e-mail',
+    codeLabel: 'Code de vérification',
+    codePlaceholder: 'Code à 6 chiffres',
+    codeRequired: 'Saisissez le code à 6 chiffres.',
+    codeInvalid: 'Le code est incorrect ou déjà utilisé.',
+    codeExpired: 'Le code a expiré. Demandez-en un nouveau.',
+    codeLocked: 'Trop de tentatives. Demandez un nouveau code plus tard.',
+    codeRateLimited: 'Trop de demandes. Réessayez plus tard.',
+    sendFailed: 'Impossible d’envoyer le code. Veuillez réessayer.',
+    resetRequested:
+      'Saisissez le code envoyé à {target} et définissez un nouveau mot de passe.',
+    resetSuccess:
+      'Votre mot de passe a été réinitialisé. Connectez-vous avec le nouveau mot de passe.',
+  },
+  nl: {
+    passwordRequired: 'Voer een wachtwoord in.',
+    passwordTooShort: 'Het wachtwoord moet minstens {min} tekens lang zijn.',
+    passwordTooLong: 'Het wachtwoord mag niet langer zijn dan {max} tekens.',
+    passwordHint: '{min}–{max} tekens. Spaties worden genegeerd.',
+    showPassword: 'Wachtwoord tonen',
+    hidePassword: 'Wachtwoord verbergen',
+    phoneRequired: 'Voer uw telefoonnummer in.',
+    phoneDigitsOnly: 'Het telefoonnummer mag alleen cijfers bevatten.',
+    phoneTooLong: 'Het telefoonnummer mag niet langer zijn dan {max} cijfers.',
+    resetIntro: 'Stel een nieuw wachtwoord in voor het e-mailadres van uw account.',
+    sendCode: 'Code versturen',
+    resendIn: 'Opnieuw in {s}s',
+    codeSent: 'Als dit e-mailadres bekend is, is er een code verstuurd. Controleer uw inbox.',
+    changeEmail: 'E-mailadres wijzigen',
+    codeLabel: 'Verificatiecode',
+    codePlaceholder: '6-cijferige code',
+    codeRequired: 'Voer de 6-cijferige code in.',
+    codeInvalid: 'De code is onjuist of al gebruikt.',
+    codeExpired: 'De code is verlopen. Vraag een nieuwe aan.',
+    codeLocked: 'Te veel pogingen. Vraag later een nieuwe code aan.',
+    codeRateLimited: 'Te veel verzoeken. Probeer het later opnieuw.',
+    sendFailed: 'De code kon niet worden verstuurd. Probeer het opnieuw.',
+    resetRequested: 'Voer de code in die naar {target} is gestuurd en stel een nieuw wachtwoord in.',
+    resetSuccess: 'Uw wachtwoord is opnieuw ingesteld. Meld u aan met het nieuwe wachtwoord.',
+  },
+  ja: {
+    passwordRequired: 'パスワードを入力してください。',
+    passwordTooShort: 'パスワードは{min}文字以上で入力してください。',
+    passwordTooLong: 'パスワードは{max}文字以内で入力してください。',
+    passwordHint: '{min}〜{max}文字。スペースは自動的に削除されます。',
+    showPassword: 'パスワードを表示',
+    hidePassword: 'パスワードを隠す',
+    phoneRequired: '電話番号を入力してください。',
+    phoneDigitsOnly: '電話番号は数字のみで入力してください。',
+    phoneTooLong: '電話番号は{max}桁以内で入力してください。',
+    resetIntro: 'アカウントのメールアドレスの新しいパスワードを設定します。',
+    sendCode: '認証コードを送信',
+    resendIn: 'あと{s}秒で再送',
+    codeSent: 'このメールアドレスが登録済みの場合、認証コードを送信しました。メールをご確認ください。',
+    changeEmail: 'メールアドレスを変更',
+    codeLabel: '認証コード',
+    codePlaceholder: '6桁のコード',
+    codeRequired: '6桁の認証コードを入力してください。',
+    codeInvalid: '認証コードが正しくないか、使用済みです。',
+    codeExpired: '認証コードの有効期限が切れました。再取得してください。',
+    codeLocked: '試行回数が多すぎます。しばらくしてから再取得してください。',
+    codeRateLimited: 'リクエストが多すぎます。しばらくしてからお試しください。',
+    sendFailed: '認証コードを送信できませんでした。もう一度お試しください。',
+    resetRequested: '{target} に送信されたコードを入力し、新しいパスワードを設定してください。',
+    resetSuccess: 'パスワードを再設定しました。新しいパスワードでログインしてください。',
+  },
+  ko: {
+    passwordRequired: '비밀번호를 입력해 주세요.',
+    passwordTooShort: '비밀번호는 최소 {min}자 이상이어야 합니다.',
+    passwordTooLong: '비밀번호는 최대 {max}자까지 가능합니다.',
+    passwordHint: '{min}–{max}자. 공백은 자동으로 제거됩니다.',
+    showPassword: '비밀번호 표시',
+    hidePassword: '비밀번호 숨기기',
+    phoneRequired: '전화번호를 입력해 주세요.',
+    phoneDigitsOnly: '전화번호는 숫자만 입력할 수 있습니다.',
+    phoneTooLong: '전화번호는 최대 {max}자리까지 가능합니다.',
+    resetIntro: '계정 이메일의 새 비밀번호를 설정하세요.',
+    sendCode: '인증번호 받기',
+    resendIn: '{s}초 후 재전송',
+    codeSent: '이 이메일이 등록되어 있다면 인증번호를 보냈습니다. 메일함을 확인해 주세요.',
+    changeEmail: '이메일 변경',
+    codeLabel: '인증번호',
+    codePlaceholder: '6자리 인증번호',
+    codeRequired: '6자리 인증번호를 입력해 주세요.',
+    codeInvalid: '인증번호가 올바르지 않거나 이미 사용되었습니다.',
+    codeExpired: '인증번호가 만료되었습니다. 다시 받아 주세요.',
+    codeLocked: '시도 횟수가 너무 많습니다. 잠시 후 다시 받아 주세요.',
+    codeRateLimited: '요청이 너무 많습니다. 잠시 후 다시 시도해 주세요.',
+    sendFailed: '인증번호를 보내지 못했습니다. 다시 시도해 주세요.',
+    resetRequested: '{target}(으)로 전송된 코드를 입력하고 새 비밀번호를 설정하세요.',
+    resetSuccess: '비밀번호가 재설정되었습니다. 새 비밀번호로 로그인해 주세요.',
+  },
+}
+
+/** 支持的额外语种（messages.js 缺词时按词条回退英文）。 */
+export const FORM_COPY_LOCALES = Object.keys(COPY)
+
+/**
+ * 取当前语言的新增校验文案，占位符 {min}/{max}/{target} 用 params 替换。
+ * @param {string} locale 语言基码（en/zh/de/fr/nl/ja/ko）
+ * @param {Record<string, unknown>} params 占位符值
+ */
+export function formCopy(locale, params = {}) {
+  const base = String(locale || 'en')
+    .split('-')[0]
+    .toLowerCase()
+  const table = { ...COPY.en, ...(COPY[base] || {}) }
+  const result = {}
+  for (const [key, text] of Object.entries(table)) {
+    let value = String(text)
+    for (const [name, replacement] of Object.entries(params)) {
+      value = value.replaceAll(`{${name}}`, String(replacement))
+    }
+    result[key] = value
+  }
+  return result
+}

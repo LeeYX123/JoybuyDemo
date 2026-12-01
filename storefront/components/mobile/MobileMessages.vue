@@ -2,6 +2,7 @@
 import { ref } from 'vue'
 
 import { useLocale } from '../../composables/useLocale'
+import SkeletonList from '../ui/SkeletonList.vue'
 
 // Mobile messages (docs/20 §5.7, new route /account/messages): two tabs —
 // 【客服】a support entry card (description + 在线咨询 button to
@@ -11,6 +12,8 @@ import { useLocale } from '../../composables/useLocale'
 defineProps({
   signedIn: { type: Boolean, default: false },
   notifications: { type: Array, default: () => [] },
+  // 迭代文档07 C-09：首屏等待接口时显示骨架，避免「点进去一片空白」。
+  loading: { type: Boolean, default: false },
 })
 
 const emit = defineEmits(['back'])
@@ -70,7 +73,12 @@ const tabs = [
 
     <!-- Orders tab: status notifications from the recent orders. -->
     <template v-else>
-      <div v-if="!signedIn" class="m-msg__card m-msg__card--empty" role="status">
+      <SkeletonList v-if="loading" variant="text" :rows="3" />
+      <div
+        v-else-if="!signedIn"
+        class="m-msg__card m-msg__card--empty"
+        role="status"
+      >
         <p class="m-msg__empty-text">{{ t('orders.signInRequired') }}</p>
         <NuxtLink class="m-msg__signin" to="/auth/login">{{ t('header.signIn') }}</NuxtLink>
       </div>

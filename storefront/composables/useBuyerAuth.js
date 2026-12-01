@@ -8,6 +8,8 @@ import {
   useState,
 } from '#imports'
 
+import { DEFAULT_LOCALE_CODE, LOCALE_COOKIE_NAME, normalizeLocaleCode } from './useLocale'
+
 // Buyer session state backed by WP-05 cookie sessions. SSR fetches Django
 // directly (forwarding cookies); the client uses the same-origin proxy.
 //
@@ -68,6 +70,26 @@ export function useBuyerAuth() {
     return Boolean(logoutAt) && startedAt > 0 && startedAt <= logoutAt
   }
 
+  // 迭代文档07 C-02：登录/会话刷新后，把账号的 last_locale 对齐到 cookie。
+  // UI 的首选语言由 useLocale 直接读共享会话（账号 > cookie > en），这里写
+  // cookie 只是让「退出登录后仍是该语言」以及服务端渲染后的后续请求一致。
+  // 后端未下发 last_locale（老 payload）时保持 cookie 原值，不误改成 en。
+  function syncLocaleCookie(payload) {
+    if (!payload?.authenticated) return
+    const code = normalizeLocaleCode(payload?.account?.last_locale ?? payload?.last_locale)
+    if (!code) return
+    try {
+      const localeCookie = useCookie(LOCALE_COOKIE_NAME, {
+        default: () => DEFAULT_LOCALE_CODE,
+        maxAge: 60 * 60 * 24 * 365,
+        sameSite: 'lax',
+      })
+      if (localeCookie.value !== code) localeCookie.value = code
+    } catch {
+      // 极简运行时（单测/嵌入场景）没有 cookie 上下文：忽略。
+    }
+  }
+
   function applySession(payload) {
     if (payload?.authenticated && invalidatedByCrossEndLogout(payload)) {
       // 另一端退出：本地立即降级为未登录（服务端会话已被 middleware 撤销）。
@@ -80,6 +102,7 @@ export function useBuyerAuth() {
       return session.value
     }
     session.value = payload ?? null
+    syncLocaleCookie(payload)
     return session.value
   }
 
@@ -192,6 +215,10 @@ export function useBuyerAuth() {
 
   const isAuthenticated = computed(() => Boolean(data.value?.authenticated))
   const account = computed(() => data.value?.account || null)
+  // 迭代文档07 C-02：账号语言偏好（归一化后的 BCP-47 代码，未设置时为 ''）。
+  const lastLocale = computed(() =>
+    normalizeLocaleCode(data.value?.account?.last_locale ?? data.value?.last_locale),
+  )
   const csrfToken = computed(() => data.value?.csrf_token || csrfCookie.value || '')
   // 需求 12.2：开店申请状态随买家 session 一次带回（后端 _account_payload
   // 注入 merchant_application_status / merchant_id），头部入口不再单独发请求。
@@ -289,6 +316,7 @@ export function useBuyerAuth() {
   return {
     isAuthenticated,
     account,
+    lastLocale,
     csrfToken,
     merchantApplicationStatus,
     purchaseWhitelisted,

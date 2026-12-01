@@ -27,6 +27,11 @@ import { useChannelPageCards } from '../../composables/useChannelPageCards'
 import { useLocale } from '../../composables/useLocale'
 import { useSearch } from '../../composables/useSearchApi'
 import { channelTileConfig, orderChannelTiles } from '../../utils/channelTiles'
+import {
+  channelRootSlugForCode,
+  collectSubtreeSlugs,
+  filterProductsByCategoryScope,
+} from '../../utils/channelCategoryScope'
 import { channelTileList } from '../../utils/channelTileLists'
 
 import AppContainer from '../../components/AppContainer.vue'
@@ -146,6 +151,9 @@ const newestParams = computed(() => ({
 const { data: hotData } = await useSearch(hotParams)
 const { data: newestData } = await useSearch(newestParams)
 
+// 这两个通用楼层的商品由接口按 `category=<一级 slug>` 做过子树过滤（见上方
+// hotParams/newestParams），本身不会越界；上面的运营楼层没有这个约束，所以在
+// modulePools 里补过滤（文档07 C-05）。
 const hotProducts = computed(() => (hotData.value?.items || []).slice(0, 10))
 const newestProducts = computed(() => (newestData.value?.items || []).slice(0, 10))
 
@@ -156,9 +164,27 @@ const resultsHref = computed(() =>
 // 楼层配置提供；【更多】落该一级的品类列表页 /c/<slug>。没有配置时回退下面
 // 两个通用楼层（按热度/上新），保证任何频道都不空白。
 const { modules } = useChannelModules(code)
+
+// 文档07 C-05（DC-04 已拍板）：频道页不允许任何**非过滤**区块。运营楼层
+// （/api/v1/channels/<code>/modules）是按真站抓取的清单，楼层里会混入别的
+// 一级品类（Gaming 的「New Arrivals」挂主板、Home-Appliances 的「New in
+// Electric Mobility」整层是电动车），所以在 SSR 阶段按该频道根类目的**子树**
+// 过滤商品——源站 HTML 里就不会出现越界商品，不是客户端隐藏。
+// 子树 slug 集合来自 useCategoryTree 的接口树（含全部后代），不写死清单。
+// 映射推导不出时（channelRootSlugForCode 返回 null）不过滤，宁可不改也不误杀。
+const channelScope = computed(() => {
+  const rootSlug = channelRootSlugForCode(categories.value, code.value) || channelRoot.value?.slug
+  return collectSubtreeSlugs(categories.value, rootSlug)
+})
+
 const modulePools = computed(() =>
   (modules.value || [])
-    .filter((module) => (module.products || []).length > 0)
+    // 过滤后 0 商品的楼层整块不渲染（标题、【查看更多】一起消失）。
+    .map((module) => ({
+      ...module,
+      products: filterProductsByCategoryScope(module.products, channelScope.value),
+    }))
+    .filter((module) => module.products.length > 0)
     .map((module) => ({
       title: module.title,
       href: module.href,

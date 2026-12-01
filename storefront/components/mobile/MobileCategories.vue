@@ -12,9 +12,9 @@ import { useLocale } from '../../composables/useLocale'
 const { t, categoryName } = useLocale()
 const { categories } = useCategoryTree()
 
-const allCategories = computed(() =>
-  (categories.value || []).filter((category) => category.visible_in_nav !== false),
-)
+// 文档07 C-07：「全部分类」与接口返回一致（11 个一级品类），不再按
+// `visible_in_nav` 隐藏【计算机与配件】【服装与配饰】。
+const allCategories = computed(() => categories.value || [])
 
 // 为你推荐: the first categories that ship a local card image (matches the
 // real page's image-backed cards); 全部分类: every root category.

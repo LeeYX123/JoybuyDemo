@@ -1,9 +1,15 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import { noAutofillSearch } from '../utils/noAutofill'
 
 // Category/search listing page shared by /c/[slug] and /search.
+//
+// 文档07 C-05（DC-04 已拍板）：品类页（mode === 'category'）**只允许**渲染按
+// category 过滤后的主列表——推荐/热销/最近浏览/猜你喜欢/广告位一个都不渲染，
+// 分页每一页同样成立。搜索页（mode === 'search'）如需追加推荐区块，必须放在
+// `<section data-listing-aux>` 内并带独立标题与分隔线，不得与主列表连成一片。
+// 本文件当前没有任何推荐区块；新增前请先看这条约束（验收按页面上不存在的区块为准）。
 const props = defineProps({
   mode: {
     type: String,
@@ -20,6 +26,7 @@ import { useCategoryTree } from '../composables/useCategoryTree'
 import { useLocale } from '../composables/useLocale'
 
 import CategoryTileCarousel from './CategoryTileCarousel.vue'
+import SkeletonList from './ui/SkeletonList.vue'
 import { resolveCategoryContext } from '../utils/categoryContext'
 import { allCardImage } from '../utils/categoryAllCards'
 import { categoryHref } from '../utils/categoryLinks'
@@ -82,11 +89,33 @@ const params = computed(() => {
   return base
 })
 
-const { data, error, status } = await useSearch(params)
+const searchState = useSearch(params)
+// SSR 首帧等数据落地：首屏 HTML 里直接是真实商品（SEO/无闪动）；客户端导航
+// 进来时**不等**，先渲染骨架再由响应替换（C-09「点了没反应」）。
+if (import.meta.server) await searchState
+const { data, error, status } = searchState
 
 const items = computed(() => (Array.isArray(data.value?.items) ? data.value.items : []))
 // 16.3：列表不再展示商品总数，页数仍按接口返回的 total_pages 计算。
 const totalPages = computed(() => data.value?.total_pages ?? 0)
+
+// C-09（文档07）：首屏骨架 + 重新请求时保留旧列表。
+// - SSR/首次进入：useSearch 已 await，HTML 里直接是真实列表（骨架不参与 SSR）；
+// - 客户端首次挂载或跨页导航进本页（data 仍为 null）→ 网格内渲染骨架占位；
+// - 切换品类/筛选/分页（已有列表）**不清空**，只在顶部给细进度条，避免闪空。
+// 换 params 时 useFetch 会把 data 重置为 null，所以这里留一份「上次成功结果」，
+// 请求进行中先用它顶上，请求成功后一次性替换。
+const lastItems = ref([])
+watch([items, status], () => {
+  if (status.value === 'success' && items.value.length) lastItems.value = items.value
+})
+const displayItems = computed(() => {
+  if (status.value !== 'pending') return items.value
+  return items.value.length ? items.value : lastItems.value
+})
+const hasItems = computed(() => displayItems.value.length > 0)
+const showSkeleton = computed(() => status.value === 'pending' && !hasItems.value)
+const refreshing = computed(() => status.value === 'pending' && hasItems.value)
 
 // 需求 14.7：底部分页按真站（页码窗口 ±1、首尾页 + 省略号，实测见
 // var/align_search_20261120/measurement.md）。
@@ -129,6 +158,9 @@ function updateQuery(patch) {
 
 // Custom sort dropdown state (click-outside closes it).
 const sortOpen = ref(false)
+// 文档07 C-06：<1024px 时筛选区收进顶部折叠面板（不再 sticky），默认收起，
+// 点【筛选】展开；展开在文档流内，不遮挡商品区。
+const filtersOpen = ref(false)
 const sortRoot = ref(null)
 const activeLabel = computed(
   () =>
@@ -172,11 +204,30 @@ useHead(() => ({ title: heading.value }))
 
 <template>
   <!-- Full-bleed white row (real listing pages are white edge to edge). -->
-  <div class="listing-page-bg">
+  <div class="listing-page-bg" :data-listing-mode="props.mode">
     <AppContainer>
       <div class="listing-layout">
+        <!-- 文档07 C-06：窄屏（<1024px）筛选区改为顶部折叠面板入口；
+             桌面端隐藏，左侧列始终展示。 -->
+        <button
+          class="listing-filters-toggle"
+          type="button"
+          aria-controls="listing-filters"
+          :aria-expanded="filtersOpen"
+          @click="filtersOpen = !filtersOpen"
+        >
+          <span>{{ t('listing.filters') }}</span>
+          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+            <path d="m12 15-5-5h10l-5 5Z" fill="currentColor" />
+          </svg>
+        </button>
+
         <!-- Left filter sidebar (joybuy /s?k= spec: 234px column). -->
-        <aside class="listing-sidebar">
+        <aside
+          id="listing-filters"
+          class="listing-sidebar"
+          :class="{ 'listing-sidebar--open': filtersOpen }"
+        >
           <p class="listing-sidebar__title">{{ t('listing.filters') }}</p>
           <section class="filter-card">
             <h2 class="filter-card__title">{{ t('listing.category') }}</h2>
@@ -254,6 +305,10 @@ useHead(() => ({ title: heading.value }))
             <h1>{{ heading }}</h1>
           </header>
 
+          <!-- C-09：重新请求（换品类/筛选/翻页）时旧列表保留，只在顶部给细进度条，
+               不清空列表、不闪骨架。 -->
+          <div v-if="refreshing" class="listing-progress" aria-hidden="true"><span /></div>
+
           <div class="listing-toolbar">
             <div ref="sortRoot" class="sort-control">
               <span class="sort-control__label">{{ t('listing.sortBy') }}</span>
@@ -291,8 +346,17 @@ useHead(() => ({ title: heading.value }))
             <p>{{ t('listing.loadError') }}</p>
           </div>
 
-          <ul v-else-if="items.length > 0" class="listing-grid">
-            <li v-for="item in items" :key="item.spu_public_id">
+          <!-- C-09：首屏请求未返回时的网格骨架（列数与卡片高度对齐真实卡片）。 -->
+          <SkeletonList
+            v-else-if="showSkeleton"
+            class="listing-skeleton"
+            variant="product"
+            :rows="4"
+            :label="t('common.loading')"
+          />
+
+          <ul v-else-if="displayItems.length > 0" class="listing-grid">
+            <li v-for="item in displayItems" :key="item.spu_public_id">
               <ProductCard :product="item" />
             </li>
           </ul>
@@ -453,16 +517,24 @@ useHead(() => ({ title: heading.value }))
   padding-block: 0 var(--space-5);
 }
 
+/* 文档07 C-06：筛选列吸顶不随页面滚动。偏移取站头实际高度
+ * （AppHeader 用 ResizeObserver 写入 --site-header-height，含窄屏换行），
+ * 否则会滚到吸顶 header 下面被遮住。 */
 .listing-sidebar {
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
   align-self: start;
   position: sticky;
-  top: calc(var(--header-height) + 40px + var(--space-4));
+  top: calc(var(--site-header-height, 120px) + var(--space-4));
   /* The carousel row sits in the right column, so the filter column starts at
    * the top of the page like the source site. */
   padding-block: var(--space-5) 0;
+}
+
+/* 折叠面板入口只在小屏出现（见文件末尾 64rem 断点）。 */
+.listing-filters-toggle {
+  display: none;
 }
 
 .listing-sidebar__title {
@@ -637,6 +709,78 @@ useHead(() => ({ title: heading.value }))
   gap: var(--space-2);
 }
 
+/* C-09 首屏骨架：复用 SkeletonList（variant=product），但按商品网格排版——
+ * 图片块 1:1、标题两行、价格一行，占位高度与 ProductCard 一致，数据到达时
+ * 不产生布局跳动。 */
+.listing-skeleton {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-2);
+}
+
+.listing-skeleton :deep(.skeleton-row) {
+  flex-direction: column;
+  gap: var(--space-2);
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.listing-skeleton :deep(.sk--thumb) {
+  width: 100%;
+  height: auto;
+  aspect-ratio: 1 / 1;
+  border-radius: 12px;
+}
+
+.listing-skeleton :deep(.skeleton-row__body) {
+  /* 真实卡片 266(图) + 196(内容) = 462px；骨架 = 图 + 本块 + 价格行 + 间距，
+   * 所以内容区取 162px 才能和真实卡等高（实测数据到达前后高度一致）。 */
+  min-height: 162px;
+  padding-top: 0;
+}
+
+.listing-skeleton :deep(.sk--price) {
+  align-self: flex-start;
+  width: 45%;
+}
+
+/* C-09：重新请求时的顶部细进度条（2px，不占布局高度）。 */
+.listing-progress {
+  position: relative;
+  height: 2px;
+  margin-bottom: var(--space-2);
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--colour-surface-muted);
+}
+
+.listing-progress span {
+  position: absolute;
+  inset-block: 0;
+  width: 32%;
+  background: var(--colour-accent, #e1251b);
+  animation: listing-progress-slide 1.1s ease-in-out infinite;
+}
+
+@keyframes listing-progress-slide {
+  from {
+    left: -32%;
+  }
+
+  to {
+    left: 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .listing-progress span {
+    width: 100%;
+    animation: none;
+  }
+}
+
 .listing-state {
   margin-block: var(--space-10);
   padding: var(--space-8);
@@ -752,32 +896,79 @@ useHead(() => ({ title: heading.value }))
 }
 
 @media (max-width: 80rem) {
-  .listing-grid {
+  .listing-grid,
+  .listing-skeleton {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
 
-@media (max-width: 48rem) {
+/* 文档07 C-06：<1024px 不做 sticky——左侧筛选列改为顶部折叠面板
+ * （文档流内展开，不遮挡商品区，也不做浮层抽屉）。 */
+@media (max-width: 64rem) {
   .listing-layout {
-    grid-template-columns: 1fr;
+    /* minmax(0, 1fr) 而非 1fr：单列时 1fr 的自动最小尺寸会把商品网格的
+     * min-content 顶成固定宽度（实测 900px 视口下 1316px），导致横向溢出。 */
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-3);
+  }
+
+  .listing-filters-toggle {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2);
+    width: 100%;
+    min-height: 44px;
+    padding: 0 var(--space-3);
+    border: 1px solid var(--colour-border-strong);
+    border-radius: var(--radius-sm);
+    background: var(--colour-surface);
+    color: var(--colour-text);
+    font: inherit;
+    font-size: var(--font-size-md);
+    font-weight: var(--font-weight-bold);
+    cursor: pointer;
+  }
+
+  .listing-filters-toggle svg {
+    transition: transform 0.15s ease;
+  }
+
+  .listing-filters-toggle[aria-expanded='true'] svg {
+    transform: rotate(180deg);
   }
 
   .listing-sidebar {
+    display: none;
     position: static;
+    padding-block: 0;
+  }
+
+  .listing-sidebar--open {
+    display: flex;
+  }
+
+  /* 折叠面板的标题由入口按钮承担，面板内不再重复「Filters」。 */
+  .listing-sidebar__title {
+    display: none;
   }
 
   /* Single-column layout: no sidebar gap left to divide. */
   .listing-main::before {
     display: none;
   }
+}
 
-  .listing-grid {
+@media (max-width: 48rem) {
+  .listing-grid,
+  .listing-skeleton {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
 @media (max-width: 30rem) {
-  .listing-grid {
+  .listing-grid,
+  .listing-skeleton {
     grid-template-columns: 1fr;
   }
 }

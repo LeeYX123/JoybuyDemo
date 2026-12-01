@@ -545,6 +545,30 @@ const galleryArchive = computed(() =>
 )
 // 档案有图用档案图；档案缺图回退保留 SPU 的图。
 const gallery = computed(() => variantGallery(galleryArchive.value, baseGallery.value))
+
+// 文档07 C-04：SPU 主图（画廊第一张）。规格卡没有自己的变体图时回退到它，
+// 不留空白、不出裂图——例如 spu 8586（a59e18cf…）两个 SKU 的
+// variant_archives 都是 0 条，Silver 的 spec_options.image_url 为空。
+const spuMainImage = computed(() => gallery.value[0]?.url || '')
+
+// 规格卡图片：规格自带图优先，缺图回退 SPU 主图（绝不渲染成空图框）。
+function specValueImage(value) {
+  const own = typeof value?.image_url === 'string' ? value.image_url : ''
+  return own || spuMainImage.value
+}
+
+// 图 404 再回退一次到 SPU 主图；主图也失败就藏图（不留裂图图标）。
+function onSpecImageError(event) {
+  const img = event?.target
+  if (!img) return
+  const fallback = spuMainImage.value
+  if (fallback && img.dataset.mainImageFallback !== '1') {
+    img.dataset.mainImageFallback = '1'
+    img.src = fallback
+    return
+  }
+  img.classList.add('detail__variant-image--broken')
+}
 const videos = computed(() => (Array.isArray(data.value?.videos) ? data.value.videos : []))
 
 // 画廊媒体：视频排在图片前面（Joybuy 详情页顺序），图片保持原顺序。
@@ -1193,11 +1217,14 @@ useHead(() => ({ title: displayTitle.value || 'Product' }))
                   ]"
                   @click="selectVariant(axis.name, value)"
                 >
+                  <!-- 文档07 C-04：规格图缺失时回退 SPU 主图（specValueImage），
+                       加载失败再回退一次，不留空白/裂图。 -->
                   <img
-                    v-if="value.image_url"
+                    v-if="axis.has_image && specValueImage(value)"
                     class="detail__variant-image"
-                    :src="value.image_url"
+                    :src="specValueImage(value)"
                     alt=""
+                    @error="onSpecImageError"
                   />
                   <span class="detail__variant-label">{{ value.value }}</span>
                 </button>
@@ -1922,6 +1949,11 @@ useHead(() => ({ title: displayTitle.value || 'Product' }))
   height: 28px;
   border-radius: var(--radius-sm);
   object-fit: cover;
+}
+
+/* 文档07 C-04：SPU 主图也加载失败时藏图，不显示裂图占位。 */
+.detail__variant-image--broken {
+  display: none;
 }
 
 .detail__variant--active {

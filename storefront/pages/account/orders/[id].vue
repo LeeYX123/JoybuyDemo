@@ -4,6 +4,8 @@ import { useFetch, useRequestHeaders, useRouter, useRuntimeConfig } from '#impor
 
 import { useLocale } from '../../../composables/useLocale'
 import { useMobileView } from '../../../composables/useMobileView'
+import { joinAddressParts, stripCountrySuffix } from '../../../utils/addressText'
+import { formatDateTime } from '../../../utils/datetime'
 import { formatDisplayPrice } from '../../../utils/display'
 import { orderDisplayNumber } from '../../../utils/orderNumbers'
 import {
@@ -21,7 +23,7 @@ import {
 // 存在未完成商家子单时显示【确认收货】——点击即全部完成并回款商家。
 const route = useRoute()
 const router = useRouter()
-const { t } = useLocale()
+const { t, locale } = useLocale()
 const config = useRuntimeConfig()
 // ADR 0001: on the m. host the same payload renders the mobile order detail
 // (docs/20 §5.2); the desktop template below is untouched.
@@ -66,7 +68,8 @@ const shipmentNumbers = computed(() =>
 // X2-01（2026-12-01）：详情页展示**子订单号**（多子单按逗号并列），父单号只用于
 // 路由与接口关联，不出现在界面上；缺子单号的老 payload 退回父单号。
 const orderNumber = computed(() => orderDisplayNumber(order.value))
-const placedAt = computed(() => order.value?.created_at?.slice(0, 16).replace('T', ' ') || '')
+// G-01：下单时间按界面语言重排（含秒），字符串截断一律不再就地写。
+const placedAt = computed(() => formatDateTime(order.value?.created_at, locale.value))
 
 const statusLabel = computed(() => t(orderStatusLabelKey(order.value)))
 const statusNote = computed(() => t(orderStatusNoteKey(order.value)))
@@ -79,20 +82,16 @@ const payMethod = computed(() => paymentMethodLabel(order.value?.payment_method,
 // 状态卡的【确认收货】：已付款且还有未完成子单（与列表口径一致）。
 const showConfirm = computed(() => !allCompleted.value && order.value?.status === 'PAID')
 
+// 迭代文档07 C-03 / G-03：地址只展示用户填写内容——不再拼 shipping.country_code，
+// 并对整行做一次兜底清洗（后端若仍把 `, GB` 拼进文本也会被去掉）。
 const addressLines = computed(() => {
   const shipping = order.value?.shipping_address
   if (!shipping) return []
-  const place = [
-    shipping.line1,
-    shipping.line2,
-    shipping.city,
-    shipping.county,
-    shipping.postcode,
-    shipping.country_code,
-  ]
-    .map((part) => String(part || '').trim())
-    .filter(Boolean)
-  return place
+  const place = joinAddressParts(
+    [shipping.line1, shipping.line2, shipping.city, shipping.county, shipping.postcode],
+    ' · ',
+  )
+  return place ? [place] : []
 })
 
 // 设计稿的【复制】：优先剪贴板；不可用时退化为选中订单号（与设计稿同款兜底）。
@@ -185,11 +184,14 @@ const mobileOrder = computed(() => {
     // X2-01：手机端标题同样只展示子订单号。
     number: orderDisplayNumber(order.value),
     statusLabel: statusLabel.value,
-    placedAt: order.value.created_at?.slice(0, 16).replace('T', ' ') || '',
+    placedAt: formatDateTime(order.value.created_at, locale.value),
     paymentMethod: order.value.payment_method || '',
     total: formatDisplayPrice(order.value.total),
+    // C-03：手机端地址同样去掉结尾两位国家码（如 `, GB`）。
     address: shipping
-      ? `${shipping.full_name} · ${shipping.line1}, ${shipping.city} ${shipping.postcode}`
+      ? stripCountrySuffix(
+          `${shipping.full_name} · ${shipping.line1}, ${shipping.city} ${shipping.postcode}`,
+        )
       : '',
     items: (Array.isArray(order.value.items) ? order.value.items : []).map((item) => ({
       title: item.title,

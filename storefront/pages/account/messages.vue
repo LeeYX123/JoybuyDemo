@@ -4,6 +4,7 @@ import { useFetch, useHead, useRequestHeaders, useRouter, useRuntimeConfig } fro
 
 import { useBuyerAuth } from '../../composables/useBuyerAuth'
 import { useLocale } from '../../composables/useLocale'
+import { formatDateTime } from '../../utils/datetime'
 import { orderDisplayNumber } from '../../utils/orderNumbers'
 
 // Messages (docs/20 §5.7, mobile-only surface): the drawer「消息」row lands
@@ -11,7 +12,7 @@ import { orderDisplayNumber } from '../../utils/orderNumbers'
 // status notifications built from the same orders endpoint the account hub
 // uses; the backend has no dedicated notifications API yet). There is no
 // desktop counterpart, so the mobile component renders on both hosts.
-const { t } = useLocale()
+const { t, locale } = useLocale()
 const { isAuthenticated } = useBuyerAuth()
 const router = useRouter()
 const config = useRuntimeConfig()
@@ -20,7 +21,7 @@ const ordersUrl = computed(() =>
   import.meta.server ? `${config.apiBaseInternal}/orders` : '/api/v1/orders',
 )
 
-const { data } = await useFetch(ordersUrl, {
+const { data, status } = await useFetch(ordersUrl, {
   key: 'buyer-orders',
   headers: {
     cookie: useRequestHeaders(['cookie']).cookie || '',
@@ -58,9 +59,8 @@ const notifications = computed(() =>
     number: orderDisplayNumber(order) || '',
     statusLabel: t(STATUS_KEYS[order.state] || 'orders.statusToShip'),
     statusClass: STATUS_CLASSES[order.state] || 'pending',
-    date: String(order.created_at || '')
-      .slice(0, 16)
-      .replace('T', ' '),
+    // G-01：通知时间统一格式（含秒）。
+    date: formatDateTime(order.created_at, locale.value),
   })),
 )
 
@@ -71,6 +71,7 @@ useHead(() => ({ title: t('mobile.messages.title') }))
   <MobileMessages
     :signed-in="isAuthenticated"
     :notifications="notifications"
+    :loading="status === 'pending'"
     @back="router.back()"
   />
 </template>

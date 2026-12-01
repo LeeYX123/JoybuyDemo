@@ -119,12 +119,12 @@ onBeforeUnmount(() => {
 // Category row: the standard categories from the API (requirement 1-1),
 // spread edge to edge like the real header. Roots with a channel code land on
 // the channel page (/minihome/<code>, joybuy minihome parity); the rest keep
-// the /c/<slug> results page. `visible_in_nav` comes from the backend
-// (catalog.search_views.NAV_HIDDEN_ROOT_SLUGS) — hidden roots stay reachable
-// by direct URL, so this filter only affects the header row and panel.
-const navCategories = computed(() =>
-  categories.value.filter((category) => category.visible_in_nav !== false),
-)
+// the /c/<slug> results page.
+//
+// 文档07 C-07（2026-12-02）：下拉/品类行必须与 /api/v1/categories 返回一致，
+// 共 11 个一级品类——【计算机与配件】【服装与配饰】不再被隐藏。前端不再按
+// `visible_in_nav` 过滤（接口已按 status=ACTIVE 过滤，HIDDEN 类目不会返回）。
+const navCategories = computed(() => categories.value)
 const items = computed(() =>
   navCategories.value.map((category) => ({
     label: categoryName(category),

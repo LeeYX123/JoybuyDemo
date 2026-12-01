@@ -4,6 +4,7 @@ import { useFetch, useHead, useRequestHeaders, useRuntimeConfig } from '#imports
 
 import { useBuyerAuth } from '../../composables/useBuyerAuth'
 import { useLocale } from '../../composables/useLocale'
+import { formatDateTime } from '../../utils/datetime'
 import { useMobileView } from '../../composables/useMobileView'
 
 import AccountEmpty from '../../components/account/AccountEmpty.vue'
@@ -15,7 +16,7 @@ import AccountShell from '../../components/account/AccountShell.vue'
 // (requirement 8-6 whitelist); the buyer API has no write path, so the page is
 // honest about the empty state. Entry amounts keep the wallet sign convention:
 // income positive, spending negative.
-const { t } = useLocale()
+const { t, locale } = useLocale()
 const { isAuthenticated } = useBuyerAuth()
 const config = useRuntimeConfig()
 const { isMobileHost } = useMobileView()
@@ -55,9 +56,9 @@ function formatMoney(value) {
   return `$${Number.isFinite(number) ? number.toFixed(2) : value}`
 }
 
-function formatDate(value) {
-  if (!value) return ''
-  return String(value).slice(0, 16).replace('T', ' ')
+// G-01：统一时间格式（钱包流水按界面语言，含秒）。
+function formatWhen(value) {
+  return formatDateTime(value, locale.value)
 }
 
 function goToPage(next) {
@@ -86,7 +87,7 @@ useHead(() => ({ title: t('accountMenu.balance') }))
         <li v-for="entry in entries" :key="entry.public_id" class="balance-row">
           <div class="balance-row__info">
             <span class="balance-row__kind">{{ kindLabel(entry) }}</span>
-            <span class="balance-row__date">{{ formatDate(entry.occurred_at) }}</span>
+            <span class="balance-row__date">{{ formatWhen(entry.occurred_at) }}</span>
           </div>
           <span
             class="balance-row__amount"
@@ -126,7 +127,7 @@ useHead(() => ({ title: t('accountMenu.balance') }))
           <li v-for="entry in entries" :key="entry.public_id" class="balance-row">
             <div class="balance-row__info">
               <span class="balance-row__kind">{{ kindLabel(entry) }}</span>
-              <span class="balance-row__date">{{ formatDate(entry.occurred_at) }}</span>
+              <span class="balance-row__date">{{ formatWhen(entry.occurred_at) }}</span>
             </div>
             <span
               class="balance-row__amount"

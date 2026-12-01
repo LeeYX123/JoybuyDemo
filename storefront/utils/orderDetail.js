@@ -1,3 +1,6 @@
+// G-01：节点时间统一走 docs/datetime-format.md 的实现（禁止就地截断）。
+import { formatMonthDayTime } from './datetime'
+
 // 订单详情页展示计算（2026-11-29 按设计稿 `商城订单详情-网页版.html` 复刻）。
 //
 // 只做纯函数：状态文案 / 支付方式人话 / 三节点进度。抽出来是为了能单测，
@@ -5,6 +8,7 @@
 //
 // 三态口径与列表页、后端 `_order_state` 完全同源：TO_SHIP / SHIPPED / COMPLETED
 // （未付款、取消单沿用后端原值，仅在三态兜底里显示为「待发货」）。
+
 
 /** 状态码 → 文案 key（含未付款 / 历史取消单的兜底）。 */
 export const ORDER_STATE_LABEL_KEYS = {
@@ -121,10 +125,13 @@ export function buildOrderSteps(order, t) {
   }))
 }
 
-/** `2026-11-27T15:42:29+08:00` → `11-27 15:42`（设计稿只有月-日 时:分）。 */
+/**
+ * 订单节点时间：`2026-11-27T15:42:29+08:00` → `11-27 15:42`。
+ * 设计稿的状态卡只保留「月-日 时:分」，因此这里用 G-01 的紧凑写法
+ * （utils/datetime.js formatMonthDayTime，取墙上时间、不做字符串截断）。
+ */
 export function formatStepTime(value) {
-  const text = String(value || '').replace('T', ' ')
-  return text.length >= 16 ? text.slice(5, 16) : text
+  return formatMonthDayTime(value)
 }
 
 /** 商品金额 = Σ 单价 × 数量（按分取整，避免浮点尾差）。 */

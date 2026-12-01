@@ -2,8 +2,10 @@
 // 商家目录 / 搜商家结果页（WP-42；需求 04 C06 / C07）。
 // C07：页面不再自带搜索框（搜索统一由顶部搜索框的【商家】按钮承担）。
 // - 无 q：商家目录（browse=1，取全量可搜商家）；
-// - 带 q：按商家名称 / 商家 ID（JYM…）/ slug 检索，展示「清除筛选」回目录；
+// - 带 q：按商家名称 / 商家 ID（JYM…）/ slug 检索，只展示结果口径说明；
 // - q 为空串/只有标点：空态提示，不回落到全量（C06「空输入不返回全部商家」）。
+// 文档07 C-12（DC-02 已拍板）：【清除筛选】按钮彻底移除，且不做等价替代
+// （不提供"重置条件"）——换条件只能回到顶部搜索框重新检索。
 import { useLocale } from '../../composables/useLocale'
 
 const route = useRoute()
@@ -24,8 +26,8 @@ const searchUrl = computed(() => {
 })
 
 const { data, status, error } = await useFetch(searchUrl, {
-  // 缓存键必须随 q 变化：从 /merchants?q=H 点「清除筛选」到 /merchants 时，
-  // 固定 key 会复用上一页的搜索结果（只显示 20 条而不是目录全量）。
+  // 缓存键必须随 q 变化：从 /merchants?q=H 换到 /merchants（目录）时，固定 key
+  // 会复用上一页的搜索结果（只显示 20 条而不是目录全量）。
   key: computed(() => `merchant-search-${searchMode.value ? `q:${query.value}` : 'browse'}`),
 })
 
@@ -43,12 +45,10 @@ useHead(() => ({
     <div class="merchant-search__inner">
       <h1 class="merchant-search__title">{{ t('merchant.searchTitle') }}</h1>
 
-      <!-- 搜索态：结果说明 + 清除筛选（回 /merchants 目录全量）。 -->
+      <!-- 搜索态：只说明结果口径。文档07 C-12：不再提供【清除筛选】入口，
+           也不做等价替代（要换条件回顶部搜索框重新检索）。 -->
       <p v-if="searchMode" class="merchant-search__filterbar">
         <span>{{ t('merchant.filtering', { query }) }}</span>
-        <NuxtLink class="merchant-search__clear" to="/merchants">
-          {{ t('merchant.clearFilter') }}
-        </NuxtLink>
       </p>
 
       <p v-if="status === 'pending'" class="merchant-search__hint">{{ t('common.loading') }}</p>
@@ -101,7 +101,7 @@ useHead(() => ({
   margin: 0 0 16px;
 }
 
-/* 搜索态说明行：结果口径 + 清除筛选（回到目录全量）。 */
+/* 搜索态说明行：结果口径（文档07 C-12 起没有【清除筛选】按钮）。 */
 .merchant-search__filterbar {
   display: flex;
   flex-wrap: wrap;
@@ -110,17 +110,6 @@ useHead(() => ({
   margin: 0 0 20px;
   color: #707070;
   font-size: 14px;
-}
-
-.merchant-search__clear {
-  color: #e1251b;
-  text-decoration: none;
-  border-bottom: 1px solid transparent;
-}
-
-.merchant-search__clear:hover,
-.merchant-search__clear:focus-visible {
-  border-bottom-color: currentColor;
 }
 
 .merchant-search__hint {

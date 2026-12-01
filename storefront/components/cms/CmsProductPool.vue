@@ -2,6 +2,13 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useLocale } from '../../composables/useLocale'
 
+// 楼层商品池（首页 CMS 楼层 + 频道页运营楼层共用）。
+//
+// 不变量（功能需求迭代文档07 C-05 / DC-04）：品类页、频道页只允许渲染
+// **按类目子树过滤后**的商品——本组件不做过滤，调用方必须在传 payload 之前
+// 完成（频道页见 pages/minihome/[code].vue 的 channelScope + modulePools：
+// 过滤后 0 商品的楼层整块不渲染）。若将来把本组件挂到新的品类/频道入口，
+// 先补齐过滤，不要在卡片层隐藏。
 const { t } = useLocale()
 
 const props = defineProps({

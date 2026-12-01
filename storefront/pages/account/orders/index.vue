@@ -4,6 +4,7 @@ import { useFetch, useHead, useRequestHeaders, useRoute, useRuntimeConfig } from
 
 import { useBuyerAuth } from '../../../composables/useBuyerAuth'
 import { useLocale } from '../../../composables/useLocale'
+import { formatDateTime } from '../../../utils/datetime'
 import { useMobileView } from '../../../composables/useMobileView'
 import { formatDisplayPrice } from '../../../utils/display'
 import { orderDisplayNumber } from '../../../utils/orderNumbers'
@@ -12,12 +13,13 @@ import AccountEmpty from '../../../components/account/AccountEmpty.vue'
 import AccountPager from '../../../components/account/AccountPager.vue'
 import AccountShell from '../../../components/account/AccountShell.vue'
 import AccountTabs from '../../../components/account/AccountTabs.vue'
+import SkeletonList from '../../../components/ui/SkeletonList.vue'
 
 // 2026-11-28 统一三态口径：全部 / 待发货 / 已发货 / 已完成。
 // 状态由后端 `state` 按物流节点阈值给出（progress<1=待发货、1–6=已发货、
 // >=7=已完成）。2026-11-29 用户口径：购物端没有取消按钮，买家侧不展示
 // CANCELED（demo 遗留单在数据里仍在，但列表与计数都排除）。
-const { t } = useLocale()
+const { t, locale } = useLocale()
 const { isAuthenticated } = useBuyerAuth()
 const route = useRoute()
 const config = useRuntimeConfig()
@@ -102,9 +104,9 @@ function stateClass(order) {
   return 'pending'
 }
 
-function formatDate(value) {
-  if (!value) return ''
-  return String(value).slice(0, 16).replace('T', ' ')
+// G-01：时间统一走 utils/datetime.js（按界面语言重排，含秒，不换算时区）。
+function placedAt(value) {
+  return formatDateTime(value, locale.value)
 }
 
 function itemPrice(item) {
@@ -132,7 +134,7 @@ const mobileOrders = computed(() =>
       // 一律显示完整编号（CSS 用等宽字体 + nowrap 防换行）。
       // X2-01：显示子订单号（见 displayNumber）。
       number: displayNumber(order) || '',
-      date: formatDate(order.created_at),
+      date: placedAt(order.created_at),
       statusLabel: stateLabel(order),
       statusClass: stateClass(order),
       total: orderTotal(order),
@@ -171,15 +173,9 @@ useHead(() => ({ title: t('accountMenu.orders') }))
       </div>
     </div>
 
-    <div v-else-if="status === 'pending'" class="orders-skeleton" aria-hidden="true">
-      <div v-for="index in 2" :key="index" class="order-card order-card--skeleton">
-        <BaseSkeleton variant="text" />
-        <div class="order-card__skeleton-row">
-          <BaseSkeleton variant="block" />
-          <BaseSkeleton variant="text" />
-        </div>
-      </div>
-    </div>
+    <!-- C-09：列表首屏统一骨架（components/ui/SkeletonList.vue），固定行高，
+         数据回来后不跳动。 -->
+    <SkeletonList v-else-if="status === 'pending'" variant="order" :rows="3" />
 
     <AccountEmpty
       v-else-if="filteredOrders.length === 0"
@@ -194,7 +190,7 @@ useHead(() => ({ title: t('accountMenu.orders') }))
             <header class="order-card__head">
               <div class="order-card__meta">
                 <span class="order-card__number">#{{ displayNumber(order) }}</span>
-                <span class="order-card__date">{{ formatDate(order.created_at) }}</span>
+                <span class="order-card__date">{{ placedAt(order.created_at) }}</span>
               </div>
               <span class="order-card__state" :class="`order-card__state--${stateClass(order)}`">
                 {{ stateLabel(order) }}

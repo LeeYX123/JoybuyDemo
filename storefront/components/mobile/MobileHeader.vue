@@ -23,11 +23,9 @@ const {
   openMerchantConsole,
 } = useMerchantEntry()
 
-// Same nav scope as the desktop header: categories hidden from the top nav
-// stay hidden here (需求文档03 12.4).
-const navCategories = computed(() =>
-  (categories.value || []).filter((category) => category.visible_in_nav !== false),
-)
+// 文档07 C-07：移动端导航与接口一致（11 个一级品类），不再按
+// `visible_in_nav` 隐藏【计算机与配件】【服装与配饰】。
+const navCategories = computed(() => categories.value || [])
 
 // Category tab row target page and the drawer's 分类 page swap the burger
 // for a back arrow (real-site expanded-state screenshots, 2026-11-24).

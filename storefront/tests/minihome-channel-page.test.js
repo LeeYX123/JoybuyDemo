@@ -278,7 +278,9 @@ describe('minihome channel page', () => {
         public_id: 'm1',
         title: 'Best sellers',
         href: '/c/home-living',
-        products: [hotItems[0]],
+        // 文档07 C-05：楼层商品必须属于该频道根类目子树，否则整块不渲染；
+        // 因此配置里的商品都带 category_slug（真实接口同样返回该字段）。
+        products: [{ ...hotItems[0], category_slug: 'kitchen-essentials' }],
       },
     ]
     const wrapper = await mountPage()
@@ -290,6 +292,53 @@ describe('minihome channel page', () => {
     expect(pools[0].get('.cms-pool__more').text()).toContain('View More')
     expect(pools[0].get('.cms-pool__more-arrow').text()).toBe('›')
     expect(pools[0].text()).toContain('Storage Box Set')
+  })
+
+  // 文档07 C-05（DC-04）：运营楼层的跨类目商品在 SSR 阶段就被剔除；
+  // 过滤后 0 商品的楼层整块不渲染（标题、【查看更多】一起消失）。
+  it('drops out-of-category module products and hides an emptied module (C-05)', async () => {
+    channelModuleItems.value = [
+      {
+        public_id: 'mixed',
+        title: 'New Arrivals',
+        href: '/c/home-living',
+        products: [
+          // 子树内（home-living → kitchen-essentials）
+          { ...hotItems[0], category_slug: 'kitchen-essentials' },
+          // 别的根类目（计算机与配件 / 户外运动）
+          {
+            spu_public_id: 'out-1',
+            title: 'Gaming Motherboard',
+            price_min: 99,
+            category_slug: 'gaming-pc-components',
+          },
+          // 接口没给类目字段：无法归属 → 不渲染
+          { spu_public_id: 'out-2', title: 'Unclassified thing', price_min: 12 },
+        ],
+      },
+      {
+        public_id: 'all-out',
+        title: 'New in Electric Mobility',
+        href: '/c/home-living',
+        products: [
+          {
+            spu_public_id: 'out-3',
+            title: 'Electric scooter',
+            price_min: 300,
+            category_slug: 'outdoor-sports',
+          },
+        ],
+      },
+    ]
+    const wrapper = await mountPage()
+    const pools = wrapper.findAll('.cms-pool')
+    expect(pools).toHaveLength(1)
+    expect(pools[0].get('.cms-pool__title').text()).toBe('New Arrivals')
+    expect(pools[0].findAll('.product-card')).toHaveLength(1)
+    expect(pools[0].text()).toContain('Storage Box Set')
+    expect(wrapper.text()).not.toContain('Gaming Motherboard')
+    expect(wrapper.text()).not.toContain('Unclassified thing')
+    expect(wrapper.text()).not.toContain('Electric scooter')
   })
 
   // 13.1②：没有精选清单的频道（清单返回 null）保持后端树顺序，且按
@@ -648,12 +697,14 @@ describe('minihome channel page', () => {
             price_min: 10,
             retail_price: '25.00',
             original_price: 40,
+            category_slug: 'kitchen-essentials',
           },
           {
             spu_public_id: 'retail-2',
             title: 'No retail price',
             price_min: 8.5,
             retail_price: null,
+            category_slug: 'bedding-textiles',
           },
         ],
       },
@@ -675,6 +726,7 @@ describe('minihome channel page', () => {
       price_min: 5,
       rating_average: 4.5,
       rating_count: 9,
+      category_slug: 'kitchen-essentials',
     }
     const shared = mount(ProductCard, {
       props: { product: rated },

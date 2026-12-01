@@ -24,10 +24,19 @@ const props = defineProps({
   },
 })
 
-const { t } = useLocale()
+const { t, accountLocaleCode, setLocale } = useLocale()
 const { availableLocales, localeCode, setMarketLocale } = useMarketLocale()
 const route = useRoute()
 const { login, registerEmail, isAuthenticated, lookupIdentifier } = useBuyerAuth()
+
+// 迭代文档07 C-02：登录/注册成功后以**账号 last_locale** 为准渲染。
+// 账号已设置语言时，useLocale 的语言计算属性会立刻切过去（首帧就是该语言）；
+// 账号还没有 last_locale（首次登录/新注册）时，把当前界面语言写回账号，
+// 这样换设备登录也回到同一语言。
+async function syncLocaleWithAccount() {
+  if (accountLocaleCode.value) return
+  setLocale(localeCode.value)
+}
 
 const step = ref(props.mode === 'register' ? 'register' : 'identifier')
 // 邮箱是否锁定（真站：从第一步带过来的邮箱显示为灰底只读 + 铅笔图标）
@@ -180,6 +189,8 @@ function resetErrors() {
 
 /** 第一屏：问后端这个标识是否已注册，决定进密码步还是注册步。 */
 async function submitIdentifier() {
+  // C-09：请求未结束前连点无效（按钮已 disabled，这里再兜一层）。
+  if (submitting.value) return
   resetErrors()
   if (!validateIdentifier()) return
 
@@ -205,6 +216,7 @@ async function submitIdentifier() {
 }
 
 async function submitPassword() {
+  if (submitting.value) return
   resetErrors()
   if (!validatePassword({ creating: false })) return
 
@@ -217,6 +229,7 @@ async function submitPassword() {
     }
     // 保存密码气泡的另一道防线：跳转前清空密码值。
     password.value = ''
+    await syncLocaleWithAccount()
     navigateTo(nextPath.value)
   } finally {
     submitting.value = false
@@ -224,6 +237,7 @@ async function submitPassword() {
 }
 
 async function submitRegister() {
+  if (submitting.value) return
   resetErrors()
   if (!EMAIL_PATTERN.test(identifier.value.trim())) {
     identifierError.value = t('auth.error.emailInvalid')
@@ -239,6 +253,7 @@ async function submitRegister() {
       return
     }
     password.value = ''
+    await syncLocaleWithAccount()
     navigateTo(nextPath.value)
   } finally {
     submitting.value = false
@@ -345,7 +360,15 @@ useHead({ title: () => title.value })
 
         <p v-if="formError" class="auth-form-error" role="alert">{{ formError }}</p>
 
-        <button class="auth-submit" type="button" :disabled="submitting" @click="submitIdentifier">
+        <button
+          class="auth-submit"
+          type="button"
+          :disabled="submitting"
+          :aria-busy="submitting ? 'true' : 'false'"
+          data-testid="auth-submit-identifier"
+          @click="submitIdentifier"
+        >
+          <span v-if="submitting" class="auth-submit__spinner" aria-hidden="true" />
           {{ submitting ? t('auth.submitting') : t('auth.continue') }}
         </button>
       </div>
@@ -480,11 +503,25 @@ useHead({ title: () => title.value })
             />
           </div>
           <p v-if="passwordError" class="auth-field__error" role="alert">{{ passwordError }}</p>
+          <!-- 迭代07 C-08：重置密码（忘记密码）入口。 -->
+          <p class="auth-forgot">
+            <NuxtLink to="/auth/forgot-password" data-testid="auth-forgot-password">
+              {{ t('auth.forgotPassword') }}
+            </NuxtLink>
+          </p>
         </div>
 
         <p v-if="formError" class="auth-form-error" role="alert">{{ formError }}</p>
 
-        <button class="auth-submit" type="button" :disabled="submitting" @click="submitPassword">
+        <button
+          class="auth-submit"
+          type="button"
+          :disabled="submitting"
+          :aria-busy="submitting ? 'true' : 'false'"
+          data-testid="auth-submit-password"
+          @click="submitPassword"
+        >
+          <span v-if="submitting" class="auth-submit__spinner" aria-hidden="true" />
           {{ submitting ? t('auth.submitting') : t('auth.submitSignIn') }}
         </button>
       </div>
@@ -551,7 +588,15 @@ useHead({ title: () => title.value })
 
         <p v-if="formError" class="auth-form-error" role="alert">{{ formError }}</p>
 
-        <button class="auth-submit" type="button" :disabled="submitting" @click="submitRegister">
+        <button
+          class="auth-submit"
+          type="button"
+          :disabled="submitting"
+          :aria-busy="submitting ? 'true' : 'false'"
+          data-testid="auth-submit-register"
+          @click="submitRegister"
+        >
+          <span v-if="submitting" class="auth-submit__spinner" aria-hidden="true" />
           {{ submitting ? t('auth.submitting') : t('auth.submitCreateAccount') }}
         </button>
       </div>
@@ -769,6 +814,23 @@ useHead({ title: () => title.value })
   line-height: 18px;
 }
 
+.auth-forgot {
+  margin: 8px 0 0;
+  font-size: 14px;
+  line-height: 20px;
+  text-align: right;
+}
+
+.auth-forgot a {
+  color: #1a1a1a;
+  font-weight: 500;
+  text-decoration: underline;
+}
+
+.auth-forgot a:hover {
+  color: #e1251b;
+}
+
 .auth-form-error {
   margin: 0;
   color: #e1251b;
@@ -777,6 +839,10 @@ useHead({ title: () => title.value })
 }
 
 .auth-submit {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
   width: 100%;
   height: 48px;
   border: 0;
@@ -793,6 +859,22 @@ useHead({ title: () => title.value })
 .auth-submit:disabled {
   background: #c2c4cc;
   cursor: default;
+}
+
+/* C-09：点了就有反应——按钮内转圈，与文案同高，不撑高布局。 */
+.auth-submit__spinner {
+  width: 16px;
+  height: 16px;
+  border: 2px solid currentcolor;
+  border-top-color: transparent;
+  border-radius: 50%;
+  animation: auth-submit-spin 0.7s linear infinite;
+}
+
+@keyframes auth-submit-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .auth-divider {

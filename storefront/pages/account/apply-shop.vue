@@ -4,7 +4,14 @@ import { navigateTo, useFetch, useHead, useRequestHeaders, useRuntimeConfig } fr
 import { useLocale } from '../../composables/useLocale'
 import { useBuyerAuth } from '../../composables/useBuyerAuth'
 import { useMobileView } from '../../composables/useMobileView'
+import { formCopy } from '../../utils/formCopy'
 import { noAutofill } from '../../utils/noAutofill'
+import {
+  SHOP_PHONE_ERROR,
+  SHOP_PHONE_MAX_LENGTH,
+  checkShopPhone,
+  normalizeShopPhone,
+} from '../../utils/shopPhone'
 
 import ShopApplicationDetails from '../../components/account/ShopApplicationDetails.vue'
 
@@ -16,7 +23,9 @@ import ShopApplicationDetails from '../../components/account/ShopApplicationDeta
 // 2026-11-26 视觉按用户设计稿重做：桌面 申请开店-电脑版.html /
 // 待审核-电脑版.html；m. host 走 MobileApplyShop（申请开店-手机版.html /
 // 待审核-手机版.html）。业务逻辑与接口契约不变。
-const { t } = useLocale()
+const { t, locale } = useLocale()
+// C-01 手机号提示文案（随界面语言；{max} 用 30 代入）。
+const copy = computed(() => formCopy(locale.value, { max: SHOP_PHONE_MAX_LENGTH }))
 
 const { isAuthenticated, refresh: refreshSession } = useBuyerAuth()
 // 2026-11-28（用户要求）：通过态不再给「进入/切换商家端」主 CTA，只保留通过说明
@@ -73,7 +82,8 @@ const docUploadError = ref('')
 // 与后端 store_upload / PHONE_PATTERN 同口径（客户端预检，服务端为准）。
 const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp']
 const MAX_UPLOAD_BYTES = 2 * 1024 * 1024
-const PHONE_PATTERN = /^\+?\d{6,20}$/
+// 迭代文档07 C-01：手机号必填、去首尾空格、**仅数字**、长度 1–30（见 utils/shopPhone.js）。
+// 不校验国家码格式、不校验号段（纯数字 1 位也通过）。
 
 const idDocumentTypes = computed(() => [
   { value: 'ID_CARD', label: t('shopApply.idTypeIdCard') },
@@ -208,9 +218,11 @@ function validateForm() {
   if (!logoUrl.value) errors.logo = t('shopApply.errLogoRequired')
   if (!userName.value.trim()) errors.userName = t('shopApply.errRequired')
   if (!shopName.value.trim()) errors.shopName = t('shopApply.errRequired')
-  const rawPhone = phone.value.replace(/[\s\-()]/g, '')
-  if (!rawPhone) errors.phone = t('shopApply.errRequired')
-  else if (!PHONE_PATTERN.test(rawPhone)) errors.phone = t('shopApply.errPhoneInvalid')
+  // 迭代文档07 C-01：去首尾空格 → 必填 → 仅数字 → 1–30 位，提示逐项针对性。
+  const phoneCheck = checkShopPhone(phone.value)
+  if (phoneCheck.code === SHOP_PHONE_ERROR.EMPTY) errors.phone = copy.value.phoneRequired
+  else if (phoneCheck.code === SHOP_PHONE_ERROR.NOT_DIGITS) errors.phone = copy.value.phoneDigitsOnly
+  else if (phoneCheck.code === SHOP_PHONE_ERROR.TOO_LONG) errors.phone = copy.value.phoneTooLong
   if (!docUrl.value) errors.doc = t('shopApply.errDocRequired')
   if (!residentialAddress.value.trim()) errors.residentialAddress = t('shopApply.errRequired')
   return errors
@@ -258,7 +270,8 @@ async function submitApplication() {
       body: {
         user_name: userName.value.trim(),
         shop_name: shopName.value.trim(),
-        phone: phone.value.trim(),
+        // C-01：提交去首尾空格后的纯数字（校验已保证只含数字）。
+        phone: normalizeShopPhone(phone.value),
         referrer_code: referrerCode.value.trim(),
         id_document_type: idDocumentType.value,
         residential_address: residentialAddress.value.trim(),

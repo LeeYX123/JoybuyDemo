@@ -21,6 +21,9 @@ vi.mock('../composables/useCategoryTree', () => ({
         name: 'Electronics',
         name_en: 'Electronics',
         name_zh: '电子产品',
+        // 文档07 C-07：接口仍带 visible_in_nav=false 的一级也必须出现在
+        // 品类行与下拉里（前端不再据此过滤）。
+        visible_in_nav: false,
         children: [],
       },
     ]),
@@ -184,6 +187,18 @@ describe('AppHeader', () => {
     // 【分类】按钮在政策页可点开下拉。
     await wrapper.get('.categories-button').trigger('click')
     expect(wrapper.find('.category-panel').exists()).toBe(true)
+  })
+
+  // 文档07 C-07：下拉必须与 /api/v1/categories 一致（11 个一级）——
+  // 【计算机与配件】【服装与配饰】曾被 visible_in_nav=false 隐藏，前端不再照此过滤。
+  it('lists every API root even when it carries visible_in_nav=false (C-07)', async () => {
+    const wrapper = mountHeader()
+    expect(wrapper.findAll('.category-nav__link').map((link) => link.text())).toContain('Electronics')
+    await wrapper.get('.categories-button').trigger('click')
+    expect(wrapper.findAll('.category-panel__root').map((root) => root.text())).toEqual([
+      'Home & Living',
+      'Electronics',
+    ])
   })
 
   it('keeps only the language selector in the top strip (requirement 11-4)', () => {

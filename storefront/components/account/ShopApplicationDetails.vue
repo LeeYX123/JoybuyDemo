@@ -2,6 +2,7 @@
 import { computed } from 'vue'
 
 import { useLocale } from '../../composables/useLocale'
+import { formatDateTime } from '../../utils/datetime'
 
 // 申请开店 / 待审核 / 已通过 / 未通过 共用的「申请信息」回显列表。
 // 视觉依据：申请开店页面/待审核-电脑版.html 与 待审核-手机版.html 的
@@ -17,11 +18,11 @@ const props = defineProps({
   mobile: { type: Boolean, default: false },
 })
 
-const { t } = useLocale()
+const { t, locale } = useLocale()
 
+// G-01：申请/审核时间统一格式（含秒）。
 function formatTime(value) {
-  if (!value) return '—'
-  return String(value).replace('T', ' ').slice(0, 16)
+  return formatDateTime(value, locale.value)
 }
 
 // 待审核态字段顺序与设计稿一致：logo → 用户名字 → 店铺名称 → 手机号码 →

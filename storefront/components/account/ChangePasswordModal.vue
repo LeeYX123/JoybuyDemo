@@ -1,10 +1,19 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
+import { navigateTo } from '#imports'
 
 import { useBuyerAuth } from '../../composables/useBuyerAuth'
 import { useLocale } from '../../composables/useLocale'
 import { useUiToast } from '../../composables/useUiToast'
-import { noAutofill } from '../../utils/noAutofill'
+import { formCopy } from '../../utils/formCopy'
+import {
+  PASSWORD_ERROR,
+  PASSWORD_MAX_LENGTH,
+  PASSWORD_MIN_LENGTH,
+  checkPassword,
+  normalizePassword,
+} from '../../utils/password'
+import PasswordField from '../ui/PasswordField.vue'
 
 // 需求 C（2026-11-28）：【修改密码】弹窗——桌面 AppHeader 头像下拉与手机
 // 账号页共用。校验：新密码 ≥8 位且与确认一致；旧密码错误走后端
@@ -24,9 +33,10 @@ const props = defineProps({
 })
 const emit = defineEmits(['close', 'success'])
 
-const { t } = useLocale()
-const { refresh, account, markPasswordSet } = useBuyerAuth()
+const { t, locale } = useLocale()
+const { refresh, account, markPasswordSet, logout } = useBuyerAuth()
 const { show: showToast } = useUiToast()
+const copy = computed(() => formCopy(locale.value, { min: PASSWORD_MIN_LENGTH, max: PASSWORD_MAX_LENGTH }))
 
 const isSetMode = computed(() => props.mode === 'set')
 const oldPassword = ref('')
@@ -62,14 +72,23 @@ const canSubmit = computed(
     !submitting.value,
 )
 
-// 与其它密码入口同一套强度规则（长度/一致/不得与邮箱或账号名相同）。
+// 迭代文档07 C-08（覆盖文档05 C2-01 的「与现有强度一致」口径）：8–30 位、
+// 不限字符、空格提交前剔除。规则与文案来自 utils/password.js + utils/formCopy.js，
+// 设置/修改/重置三处共用，不在组件里各写一份。
 function validate() {
-  if (newPassword.value.length < 8) return t('account.changePassword.errorTooShort')
-  if (newPassword.value !== confirmPassword.value) return t('account.changePassword.errorMismatch')
+  const check = checkPassword(newPassword.value)
+  if (!check.ok) {
+    if (check.code === PASSWORD_ERROR.EMPTY) return copy.value.passwordRequired
+    if (check.code === PASSWORD_ERROR.TOO_SHORT) return t('account.changePassword.errorTooShort')
+    return copy.value.passwordTooLong
+  }
+  if (check.password !== normalizePassword(confirmPassword.value)) {
+    return t('account.changePassword.errorMismatch')
+  }
   const identity = String(account.value?.email || account.value?.display_name || '')
     .trim()
     .toLowerCase()
-  if (identity && newPassword.value.trim().toLowerCase() === identity) {
+  if (identity && check.password.toLowerCase() === identity) {
     return t('account.changePassword.errorSameAsAccount')
   }
   return ''
@@ -104,18 +123,36 @@ function isMissingRoute(response) {
 }
 
 async function submitSetPassword() {
+  const password = normalizePassword(newPassword.value)
+  const confirm = normalizePassword(confirmPassword.value)
   let response = null
   for (const path of SET_PASSWORD_PATHS) {
     response = await postPassword(path, {
-      new_password: newPassword.value,
-      confirm_password: confirmPassword.value,
+      new_password: password,
+      confirm_password: confirm,
     })
     if (!isMissingRoute(response)) return response
   }
   return response
 }
 
+/** C-10：吊销会话（服务端 + cookie）后跳登录页，用新密码重新登录。 */
+async function signOutAfterPasswordChange() {
+  try {
+    await logout()
+  } catch {
+    // 登出失败也要跳：后端已吊销旧会话，/auth/login 本身不受登录态保护。
+  }
+  try {
+    await navigateTo('/auth/login')
+  } catch {
+    // 导航被中断（用户已离开页面）时忽略。
+  }
+}
+
 async function submit() {
+  // C-09：请求未结束前连点无效（按钮已 disabled，这里再兜一层）。
+  if (submitting.value) return
   error.value = ''
   const invalid = validate()
   if (invalid) {
@@ -131,8 +168,8 @@ async function submit() {
     } else {
       response = await postPassword('/api/v1/account/change-password', {
         old_password: oldPassword.value,
-        new_password: newPassword.value,
-        confirm_password: confirmPassword.value,
+        new_password: normalizePassword(newPassword.value),
+        confirm_password: normalizePassword(confirmPassword.value),
       })
     }
     if (response?.error) {
@@ -141,6 +178,8 @@ async function submit() {
         error.value = t('account.changePassword.errorOldWrong')
       } else if (code === 'PASSWORD_TOO_SHORT') {
         error.value = t('account.changePassword.errorTooShort')
+      } else if (code === 'PASSWORD_TOO_LONG') {
+        error.value = copy.value.passwordTooLong
       } else if (code === 'PASSWORD_MISMATCH') {
         error.value = t('account.changePassword.errorMismatch')
       } else if (code === 'PASSWORD_SAME_AS_ACCOUNT') {
@@ -166,8 +205,13 @@ async function submit() {
     succeeded.value = true
     if (isSetMode.value) showToast(t('account.changePassword.setSuccess'))
     emit('success')
+    // 迭代文档07 C-10：设置/修改密码成功后**清空登录态并跳登录页**。
+    // 后端改密已吊销该账号全部会话（当前会话被重签），前端再主动调登出接口
+    // 把这条新会话也吊销并清 cookie，保证旧 cookie 立即失效；随后去登录页用
+    // 新密码登录。留 1.2s 让成功提示可见，再执行。
     setTimeout(() => {
       emit('close')
+      void signOutAfterPasswordChange()
     }, 1200)
   } catch {
     error.value = t('account.changePassword.errorGeneric')
@@ -203,46 +247,38 @@ async function submit() {
           <p v-if="isSetMode" class="pwd-modal__intro">
             {{ t('account.changePassword.setIntro') }}
           </p>
-          <label v-if="!isSetMode" class="pwd-modal__field">
-            <span>{{ t('account.changePassword.old') }}</span>
-            <input
-              v-model="oldPassword"
-              type="text"
-              data-role="password"
-              v-bind="noAutofill"
-              :placeholder="t('account.changePassword.oldPlaceholder')"
-              data-testid="pwd-old"
-              required
-              @keydown.enter.prevent="submit"
-            />
-          </label>
-          <label class="pwd-modal__field">
-            <span>{{ t('account.changePassword.new') }}</span>
-            <input
-              v-model="newPassword"
-              type="text"
-              data-role="password"
-              v-bind="noAutofill"
-              minlength="8"
-              :placeholder="t('account.changePassword.newPlaceholder')"
-              data-testid="pwd-new"
-              required
-              @keydown.enter.prevent="submit"
-            />
-          </label>
-          <label class="pwd-modal__field">
-            <span>{{ t('account.changePassword.confirm') }}</span>
-            <input
-              v-model="confirmPassword"
-              type="text"
-              data-role="password"
-              v-bind="noAutofill"
-              :placeholder="t('account.changePassword.confirmPlaceholder')"
-              data-testid="pwd-confirm"
-              required
-              @keydown.enter.prevent="submit"
-            />
-          </label>
+          <PasswordField
+            v-if="!isSetMode"
+            id="pwd-old"
+            v-model="oldPassword"
+            :label="t('account.changePassword.old')"
+            :placeholder="t('account.changePassword.oldPlaceholder')"
+            :show-label="copy.showPassword"
+            :hide-label="copy.hidePassword"
+            testid="pwd-old"
+            @enter="submit"
+          />
+          <PasswordField
+            id="pwd-new"
+            v-model="newPassword"
+            :label="t('account.changePassword.new')"
+            :placeholder="t('account.changePassword.newPlaceholder')"
+            :hint="copy.passwordHint"
+            :show-label="copy.showPassword"
+            :hide-label="copy.hidePassword"
+            testid="pwd-new"
+            @enter="submit"
+          />
+          <PasswordField
+            id="pwd-confirm"
+            v-model="confirmPassword"
+            :label="t('account.changePassword.confirm')"
+            :placeholder="t('account.changePassword.confirmPlaceholder')"
+            :show-label="copy.showPassword"
+            :hide-label="copy.hidePassword"
+            testid="pwd-confirm"
+            @enter="submit"
+          />
 
           <p v-if="error" class="pwd-modal__error" role="alert" data-testid="pwd-error">
             {{ error }}
@@ -261,9 +297,11 @@ async function submit() {
               type="button"
               class="pwd-modal__save"
               :disabled="!canSubmit"
+              :aria-busy="submitting ? 'true' : 'false'"
               data-testid="pwd-save"
               @click="submit"
             >
+              <span v-if="submitting" class="pwd-modal__spinner" aria-hidden="true" />
               {{ submitting ? t('account.changePassword.saving') : t('account.changePassword.save') }}
             </button>
           </div>
@@ -379,6 +417,10 @@ async function submit() {
 }
 
 .pwd-modal__save {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2, 8px);
   min-height: 40px;
   min-width: 96px;
   padding: 0 var(--space-4);
@@ -389,6 +431,22 @@ async function submit() {
   cursor: pointer;
   font: inherit;
   font-weight: var(--font-weight-semibold);
+}
+
+/* C-09：提交中的转圈（与按钮文案同高，不撑高布局）。 */
+.pwd-modal__spinner {
+  width: 14px;
+  height: 14px;
+  border: 2px solid currentcolor;
+  border-top-color: transparent;
+  border-radius: 50%;
+  animation: pwd-modal-spin 0.7s linear infinite;
+}
+
+@keyframes pwd-modal-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .pwd-modal__save:disabled {
