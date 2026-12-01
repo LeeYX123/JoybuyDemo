@@ -1,3 +1,8 @@
 -r base.txt
 gunicorn==23.0.0
 celery==5.5.3
+# S-09 商家端聊天 WebSocket（可选：不装则 CHAT_WS_ENABLED 必须保持 0，
+# HTTP/WSGI 部署完全不受影响）。升级前必须能装 wheel（pypi 有 py3-none-any）。
+channels==4.3.2
+channels-redis==4.3.0
+daphne==4.2.3

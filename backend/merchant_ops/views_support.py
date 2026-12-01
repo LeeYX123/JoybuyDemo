@@ -12,6 +12,7 @@ from accounts_staff.api_exceptions import StaffApiError
 from accounts_staff.permissions import StaffRbacPermission
 from audit.services import record_audit
 from merchant_ops.api_utils import OpsAPIView, iso, paginate, require
+from merchant_ops.chat_events import publish_message
 from merchant_ops.crisp_mirror import queue_support_chat_mirror, queue_support_message_mirror
 from merchant_ops.models import (
     SupportChatMessage,
@@ -234,6 +235,13 @@ class AdminSupportConversationDetailView(OpsAPIView):
             if conversation.state == SupportConversation.State.PENDING:
                 conversation.state = SupportConversation.State.PROCESSING
             conversation.save(update_fields=["last_message_at", "state", "updated_at"])
+            # S-09：平台客服 → 商家，落库后推给该店铺的 WS 连接（失败只记日志）。
+            publish_message(
+                conversation.merchant,
+                thread="support",
+                thread_id=conversation.pk,
+                payload=_support_message_payload(message),
+            )
             return Response(
                 {
                     "message": _support_message_payload(message),

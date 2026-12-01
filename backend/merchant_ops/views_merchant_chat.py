@@ -24,6 +24,7 @@ from accounts_buyers.views import BuyerCsrfAPIView
 from accounts_staff.api_exceptions import StaffApiError
 from media.uploads import MAX_CHAT_IMAGES, UploadError, validate_chat_image_urls
 from merchant_ops.api_utils import iso, money_str
+from merchant_ops.chat_events import publish_message
 from merchant_ops.crisp_inbound import pull_merchant_chat
 from merchant_ops.crisp_mirror import merchant_chat_buyer_name, queue_merchant_chat_mirror
 from merchant_ops.localization import pick_title, request_locale, title_map_by_public_id
@@ -457,6 +458,14 @@ class BuyerMerchantChatMessagesView(BuyerCsrfAPIView):
         _touch_after_send(thread, message, side="buyer")
         # 批次 V2：落库后镜像到 Crisp（事务提交后才发，失败不影响本接口）。
         queue_merchant_chat_mirror(message)
+        # S-09：落库后推给该店铺的商家端 WS 连接（买家 → 商家）。
+        # publish_message 内部吞掉一切异常并记日志，绝不影响下面 201 的返回。
+        publish_message(
+            thread.merchant,
+            thread="merchant",
+            thread_id=thread.pk,
+            payload=_message_payload(message),
+        )
         return Response(
             {
                 "message": _message_payload(message),

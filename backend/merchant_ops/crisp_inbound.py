@@ -37,6 +37,7 @@ from django.db.models import F, Q
 from django.utils import timezone
 
 from merchant_ops import crisp_mirror
+from merchant_ops.chat_events import publish_message
 from merchant_ops.models import (
     CrispMirrorLog,
     CrispMirrorSession,
@@ -335,6 +336,17 @@ def _store_platform_reply(
         "crisp inbound message stored",
         extra={"event": "crisp_inbound_stored", "kind": "merchant", "message_id": message.pk},
     )
+    # S-09：Crisp 人工回复落库后立刻推给商家端 WS（线程 = 商家↔平台客服）。
+    # 延迟 import：views_support 顶层 import 了 views_merchant_chat，而
+    # views_merchant_chat 又 import 了本模块，顶层互相引用会形成环。
+    from merchant_ops.views_support import _support_message_payload
+
+    publish_message(
+        conversation.merchant,
+        thread="support",
+        thread_id=conversation.pk,
+        payload=_support_message_payload(message),
+    )
     return True
 
 
@@ -371,6 +383,16 @@ def _store_merchant_chat_reply(
     logger.info(
         "crisp inbound message stored",
         extra={"event": "crisp_inbound_stored", "kind": "bm", "message_id": message.pk},
+    )
+    # S-09：``bm:`` 线程的客服回复商家端也要立刻看到（线程 = 买家↔商家）。
+    # 延迟 import 的原因同 ``_store_platform_reply``（模块循环引用）。
+    from merchant_ops.views_merchant_chat import _message_payload
+
+    publish_message(
+        thread.merchant,
+        thread="merchant",
+        thread_id=thread.pk,
+        payload=_message_payload(message),
     )
     return True
 

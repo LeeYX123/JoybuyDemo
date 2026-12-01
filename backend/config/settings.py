@@ -92,13 +92,56 @@ if DEBUG:
         if _ip not in ALLOWED_HOSTS:
             ALLOWED_HOSTS.append(_ip)
 
+# ---------------------------------------------------------------------------
+# S-09 商家端聊天消息实时到达（WebSocket，DC-03 已拍板用 WS，不用轮询）
+# ---------------------------------------------------------------------------
+# 默认 **False** 的理由（不要改成 True）：上线顺序必须是「先改 Nginx 放行
+# Upgrade，再打开开关」。如果代码默认开启，运维先发后端就会出现：浏览器连
+# 不上，Nginx 把 Upgrade 请求当普通 HTTP 处理（400/502），前端连 4403 都拿不
+# 到，反而比纯轮询更难排查。开关放 env，由部署动作显式控制，顺序不会被搞反。
+CHAT_WS_ENABLED = env_bool("CHAT_WS_ENABLED", False)
+# WS 路径**必须**落在 /api/v1/ 下：商家端 staff 会话 cookie 的 path 是
+# /api/v1/（见 STAFF_SESSION_COOKIE_PATH），放在 /ws/ 下浏览器根本不会带
+# 这个 cookie；要鉴权就只能把 token 塞进 query 串，而 query 串会进 Nginx
+# access log / 浏览器历史（需求明令禁止）。所以路径定为 /api/v1/ws/merchant/chat。
+CHAT_WS_PATH = "/api/v1/ws/merchant/chat"
+# 单实例可跑 InMemoryChannelLayer；**多副本（多进程 gunicorn/daphne 或多机）
+# 必须切 redis**：A 实例 publish 的消息，只有订阅了同一个 channel layer 的
+# B 实例上的连接才收得到，InMemory 下跨实例直接丢消息、且不会报错。
+# 默认值：dev/test 用 memory（本机不一定有 Redis），其余环境用 redis。
+# 空串（.env 里写了 `CHAT_WS_LAYER_BACKEND=`）必须按「未配置」处理，
+# 否则 load_dotenv 注入的空值会覆盖默认值、直接 raise。
+CHAT_WS_LAYER_BACKEND = (
+    os.getenv("CHAT_WS_LAYER_BACKEND", "").strip()
+    or ("memory" if APP_ENV in {"development", "test"} else "redis")
+).lower()
+if CHAT_WS_LAYER_BACKEND not in {"memory", "redis"}:
+    raise ImproperlyConfigured("CHAT_WS_LAYER_BACKEND must be memory or redis")
+CHAT_WS_REDIS_URL = os.getenv("CHAT_WS_REDIS_URL") or os.getenv(
+    "REDIS_URL", "redis://127.0.0.1:63790/0"
+)
+
+# channels 是**可选依赖**：装不上时 WS 整体不可用，但 HTTP（WSGI）必须照常
+# 启动，所以下面所有注册都做存在性判断，绝不 import 失败就崩 settings。
+try:  # pragma: no cover - 取决于部署环境装没装 channels
+    import channels  # noqa: F401
+except ImportError:  # pragma: no cover
+    CHANNELS_AVAILABLE = False
+else:  # pragma: no cover
+    CHANNELS_AVAILABLE = True
+
 INSTALLED_APPS = [
+    # daphne 必须排在 django.contrib.staticfiles 之前（它接管 runserver，
+    # 让 dev 的 runserver 也能服务 WebSocket）。默认关闭时完全不注册，
+    # 现有 WSGI runserver 行为逐字节不变。
+    *(["daphne"] if CHANNELS_AVAILABLE and CHAT_WS_ENABLED else []),
     "django.contrib.admin",
     "django.contrib.auth",
     "django.contrib.contenttypes",
     "django.contrib.sessions",
     "django.contrib.messages",
     "django.contrib.staticfiles",
+    *(["channels"] if CHANNELS_AVAILABLE else []),
     "rest_framework",
     "common.apps.CommonConfig",
     "accounts_buyers.apps.AccountsBuyersConfig",
@@ -136,6 +179,27 @@ MIDDLEWARE = [
 ROOT_URLCONF = "config.urls"
 WSGI_APPLICATION = "config.wsgi.application"
 ASGI_APPLICATION = "config.asgi.application"
+
+# Channel layer（只在装了 channels 时定义；WSGI 部署完全不读它）。
+# 生产多副本必须用 redis：channel layer 就是跨进程/跨机器的消息总线，
+# InMemory 只在一个进程内可见 —— 「单实例能跑通、扩到两台就丢消息」是
+# 这类功能最典型的翻车方式，扩建前先确认 CHAT_WS_LAYER_BACKEND=redis。
+if CHANNELS_AVAILABLE:
+    if CHAT_WS_LAYER_BACKEND == "redis":
+        CHANNEL_LAYERS = {
+            "default": {
+                "BACKEND": "channels_redis.core.RedisChannelLayer",
+                "CONFIG": {
+                    "hosts": [CHAT_WS_REDIS_URL],
+                    # capacity=每个 channel 的积压上限；expiry=消息在 Redis 里
+                    # 的存活秒数（抢不到消费者的消息 10s 后自动丢弃，避免堆积）。
+                    "capacity": 1500,
+                    "expiry": 10,
+                },
+            }
+        }
+    else:
+        CHANNEL_LAYERS = {"default": {"BACKEND": "channels.layers.InMemoryChannelLayer"}}
 
 TEMPLATES = [
     {
