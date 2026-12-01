@@ -102,11 +102,17 @@ def get_or_create_spu_from_source(
             spu_updates.append("product_category")
         local_category_assigned = False
         if spu.local_category_id is None and not spu.is_activity:
-            resolved_local = local_category or (
+            # 2026-12-01 修复品类页混类目：建档/补类目时优先按源站商品类目的
+            # 回填映射（product_category.local_category，2026-11-23 人工校准）
+            # 解析。真站任务菜单节点的列表页常混入楼层/推荐位商品，任务节点
+            # 口径曾把家具/电脑外设挂进游戏（/s?category=games-accessories
+            # 混入其它一级品类，2026-12-01 实测取证）；「商品类目以源站为准」，
+            # 映射未回填（34 条待确认行）时才回退任务节点的 CategoryMapping。
+            resolved_local = (
                 product_category.local_category
                 if product_category is not None and product_category.local_category_id
                 else None
-            )
+            ) or local_category
             if resolved_local is not None:
                 spu.local_category = resolved_local
                 local_category_assigned = True
@@ -133,16 +139,17 @@ def get_or_create_spu_from_source(
 
     try:
         with transaction.atomic():
-            # 建档时 local_category 与 product_category.local_category 兜底口径
-            # 必须和重导分支一致，否则 merchant_category 会按「无类目」推导成空。
-            resolved_local = local_category
-            if (
-                resolved_local is None
-                and not is_activity
-                and product_category is not None
-                and product_category.local_category_id
-            ):
-                resolved_local = product_category.local_category
+            # 建档与重导分支同一口径（2026-12-01）：本地类目优先按源站商品类目
+            # 的回填映射解析，映射未回填时回退任务节点（见上方注释）。
+            resolved_local = (
+                product_category.local_category
+                if (
+                    not is_activity
+                    and product_category is not None
+                    and product_category.local_category_id
+                )
+                else None
+            ) or local_category
             spu = Spu.objects.create(
                 brand=brand,
                 local_category=resolved_local,

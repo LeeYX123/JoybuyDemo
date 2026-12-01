@@ -133,12 +133,15 @@ def campaign_payload(section: str = "campaign") -> dict | None:
     )
     if section == "discovery":
         from catalog.models import LocalCategory
-        from catalog.search_views import NAV_HIDDEN_ROOT_SLUGS
+        from catalog.search_views import NAV_HIDDEN_ROOT_SLUGS, hidden_category_slugs
 
+        # 2026-12-01 品类治理：除一级导航隐藏外，再按 LocalCategory.status=HIDDEN
+        # 过滤（含子孙 slug）——楼层锚点不得指向隐藏品类。
+        hidden_slugs = NAV_HIDDEN_ROOT_SLUGS | hidden_category_slugs()
         cards = [
             card
             for card in cards
-            if _discovery_category_slug(card.href) not in NAV_HIDDEN_ROOT_SLUGS
+            if _discovery_category_slug(card.href) not in hidden_slugs
             and _discovery_category_slug(card.href) not in DISCOVERY_HIDDEN_SLUGS
         ]
         cards = cards[:DISCOVERY_VISIBLE_LIMIT]

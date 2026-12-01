@@ -16,6 +16,24 @@ PAGE_SIZE = 24
 NAV_HIDDEN_ROOT_SLUGS = frozenset({"computers-accessories", "clothing-accessories"})
 
 
+def hidden_category_slugs() -> frozenset[str]:
+    """status=HIDDEN 的本地类目 slug 集合（含其全部子孙）。
+
+    2026-12-01 品类治理：楼层锚点（首页品类发现等按卡片 href 里的
+    ``/s?category=<slug>`` / ``/c/<slug>`` 反解 slug 的接口）用本集合过滤，
+    与类目树 ``status=ACTIVE`` 过滤同口径；管理端不使用本集合。
+    """
+
+    from catalog.services import local_category_descendants
+
+    slugs: set[str] = set()
+    hidden = LocalCategory.objects.filter(status=LocalCategory.Status.HIDDEN)
+    for category in hidden:
+        for node in local_category_descendants(category, include_self=True):
+            slugs.add(node.slug)
+    return frozenset(slugs)
+
+
 def root_channel_codes() -> dict:
     """depth=0 本地一级 → 频道 code（CategoryMapping 反查 ``minihome:<code>``）。
 

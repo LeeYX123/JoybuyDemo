@@ -96,6 +96,24 @@ class SearchParamsInvalid(Exception):
     pass
 
 
+def exclude_hidden_categories(queryset):
+    """排除隐藏类目（status=HIDDEN）及其直接子类目下的搜索文档。
+
+    2026-12-01 品类治理的第二道防线：正常情况下平台下架会删掉文档，但若
+    商家侧重新上架导致文档复建，全局搜索 / 推荐位也不得回渗隐藏品类商品。
+    类目树只有 depth 0/1（docs/15），「自身 HIDDEN 或父级 HIDDEN」即等价于
+    「隐藏子树」，用纯 SQL 条件表达——不引入额外查询（列表页有查询预算）。
+    ``local_category`` 为空的文档不受影响（NULL 比较恒假）。
+    """
+
+    from catalog.models import LocalCategory
+
+    return queryset.exclude(
+        Q(local_category__status=LocalCategory.Status.HIDDEN)
+        | Q(local_category__parent__status=LocalCategory.Status.HIDDEN)
+    )
+
+
 def _parse_decimal(value):
     try:
         parsed = Decimal(str(value))
@@ -114,9 +132,8 @@ def refresh_spu_search_documents(spu) -> int:
     返回删除的文档数（重建返回 0，方便调用方记日志）。
     """
 
-    from offers.models import Market, Offer
-
     from catalog.models import Spu
+    from offers.models import Market, Offer
 
     has_active_offer = Offer.objects.filter(
         sku__spu=spu, status=Offer.Status.ACTIVE
@@ -142,9 +159,8 @@ def rebuild_search_documents(*, market, locale_code: str | None = None, full: bo
     ``rebuild_search_document(spu, market)`` called by import flows.
     """
 
-    from offers.models import Offer
-
     from catalog.models import Spu
+    from offers.models import Offer
 
     del full
     spu_ids = set(
@@ -166,11 +182,11 @@ def rebuild_search_document(
     """Refresh the search document of one SPU from its ACTIVE offers."""
 
     from django.db.models import Avg, Count
-    from offers.models import Locale, Offer
-    from reviews.models import Review
 
     from catalog.localization_services import resolve_product_content
     from catalog.models import Spu
+    from offers.models import Locale, Offer
+    from reviews.models import Review
 
     active_offers = list(
         Offer.objects.filter(
@@ -329,6 +345,7 @@ def search_documents(
         is_searchable=True,
         is_family_representative=True,
     ).select_related("spu", "spu__detail", "local_category")
+    queryset = exclude_hidden_categories(queryset)
     query = (query or "").strip()
     # 边界：原串截断到 100 字符（防超长输入打爆 LIKE / MATCH），归一化在
     # search_normalize 里做（小写 / 去标点 / 单复数 / 压空格）。
@@ -454,10 +471,10 @@ def _first_gallery_images(rows: list[ProductSearchDocument]) -> dict[int, str]:
     if not rows:
         return {}
     from django.contrib.contenttypes.models import ContentType
-    from media.models import MediaUsage
-    from media.storage import media_url
 
     from catalog.models import Spu
+    from media.models import MediaUsage
+    from media.storage import media_url
 
     spu_type = ContentType.objects.get_for_model(Spu)
     usages = (
@@ -681,9 +698,9 @@ def recommendation_documents(
     # 快照会让「精选好物/为您推荐」混入 PDP 已 404 的商品（验收 FAIL-A）。
     # 池子构建时对 SPU ACTIVE + 该市场 ACTIVE Offer 做实时校验。
     from django.db.models import Exists, OuterRef
-    from offers.models import Offer
 
     from catalog.models import Spu
+    from offers.models import Offer
 
     active_offer = Offer.objects.filter(
         sku__spu=OuterRef("spu_id"),
@@ -697,6 +714,7 @@ def recommendation_documents(
         is_family_representative=True,
         spu__status=Spu.Status.ACTIVE,
     ).annotate(has_active_offer=Exists(active_offer)).filter(has_active_offer=True)
+    base = exclude_hidden_categories(base)
     if category is not None:
         # 与 search_documents 同口径：类目 + 全部后代（树只有 depth 0/1）。
         from catalog.services import local_category_descendants

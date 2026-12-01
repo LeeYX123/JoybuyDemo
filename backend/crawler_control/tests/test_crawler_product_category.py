@@ -328,6 +328,31 @@ class LocalCategoryFromJobSelectionTests(CrawlerControlTestBase):
         again.spu.refresh_from_db()
         self.assertEqual(again.spu.local_category_id, self.other_child.pk)
 
+    def test_product_category_mapping_wins_over_job_node_on_create(self):
+        # 2026-12-01 修复品类页混类目：建档时本地类目优先按源站商品类目的
+        # 回填映射（product_category.local_category）解析——任务菜单节点的
+        # 列表页常混入其它品类商品，任务节点口径会把家具挂进游戏。
+        from catalog.models import SourceCatalog
+
+        pc_catalog, _ = SourceCatalog.objects.get_or_create(source_system="joybuy")
+        pc = ProductCategory.objects.create(
+            catalog=pc_catalog,
+            source_id="288",
+            name="Living Room Furniture",
+            depth=0,
+            path="/288/",
+        )
+        pc.local_category = self.other_child
+        pc.save()
+
+        payload = self._payload("phone-pc-precedence")
+        payload["source_category_id"] = "l3-phones"
+        payload["product_category_path"] = [{"id": "288", "name": "Living Room Furniture", "depth": 0}]
+
+        outcome = self._import(payload)
+
+        self.assertEqual(outcome.spu.local_category_id, self.other_child.pk)
+
     def test_activity_product_stays_without_local_category(self):
         payload = self._payload("activity-1")
         # 任务选中的是「节庆装饰品」活动类目，即使 payload 里带了
