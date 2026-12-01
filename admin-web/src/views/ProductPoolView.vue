@@ -177,21 +177,33 @@ const editor = reactive({
   sectionsLoading: false,
 })
 
-// 商家端商品上架中心的 11 个固定品类（WP-42 文档 M03 §3）。
-// 在编辑表单里它就是「父品类」：先选它，再选它下面的子品类。
-const MERCHANT_CATEGORIES = [
+// 父品类 = 后端 11 个一级本地类目（与购物端顶部类目同一数据源），名称直接取
+// LocalCategory.name_zh，避免管理端再维护一份会走样的中文名（2026-12-02 用户口径：
+// 管理端一级品类名必须与购物端逐一对应，如「小家电」已改为「家用电器」）。
+// 接口失败时才用这份兜底，顺序与购物端一致。
+const MERCHANT_CATEGORY_FALLBACK = [
   { value: 'HOME', label: '家居生活' },
   { value: 'ELECTRONICS', label: '电子产品' },
-  { value: 'BEAUTY', label: '美妆个人护理' },
-  { value: 'SMALL_APPLIANCE', label: '小家电' },
-  { value: 'HEALTH', label: '健康与保健' },
+  { value: 'BEAUTY', label: '美妆' },
+  { value: 'SMALL_APPLIANCE', label: '家用电器' },
+  { value: 'HEALTH', label: '健康保健' },
   { value: 'COMPUTER', label: '计算机与配件' },
   { value: 'APPAREL', label: '服装与配饰' },
   { value: 'OUTDOOR', label: '户外运动' },
-  { value: 'PET', label: '宠物用品' },
-  { value: 'BABY', label: '婴幼儿用品' },
-  { value: 'GAMES', label: '游戏及配件' },
+  { value: 'PET', label: '宠物' },
+  { value: 'BABY', label: '母婴童玩' },
+  { value: 'GAMES', label: '游戏与配件' },
 ]
+
+const merchantCategoryOptions = computed(() => {
+  const options = parentCategories.value
+    .filter((item) => item.merchant_category)
+    .map((item) => ({
+      value: item.merchant_category,
+      label: item.name_zh || item.name_en || item.name || item.merchant_category,
+    }))
+  return options.length ? options : MERCHANT_CATEGORY_FALLBACK
+})
 
 // 「商家端品类（父）」→「子品类」联动：子品类只列所选父类目下的二级类目。
 const selectedParentCategory = computed(
@@ -1079,7 +1091,7 @@ onMounted(() => {
             @change="onMerchantCategoryChange"
           >
             <option value="">未分类</option>
-            <option v-for="item in MERCHANT_CATEGORIES" :key="item.value" :value="item.value">
+            <option v-for="item in merchantCategoryOptions" :key="item.value" :value="item.value">
               {{ item.label }}
             </option>
           </select>
@@ -1208,10 +1220,10 @@ onMounted(() => {
             purpose="product"
             multiple
             :reorderable="false"
-            :max="20"
+            :max="100"
             :max-size-mb="10"
             label="区块图片"
-            hint="本区块展示图片，最多 20 张，上传后存到服务器本地。"
+            hint="本区块展示图片，最多 100 张，上传后存到服务器本地。"
           />
         </div>
         <button type="button" class="btn btn--sm" @click="addSection">+ 新增图文区块</button>

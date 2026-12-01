@@ -2,12 +2,81 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
-## 0e6. 管理端一级品类名称对齐购物端（2026-12-02，✅ 已改，未 commit）
+## 0e8. 删除源站商品类目树里对应的近似节点（2026-12-02，✅ 已删库+改码，未 commit）
 
-> **问题**：购物端一级品类已改为「家用电器」，管理端商品池编辑弹窗「商家端品类（父品类）」仍显示「小家电」等旧名。
+> **用户口径**：0e7 删了本地二级后，Joybuy 源站 `product_category` 树里同名/近似节点也要删。
+
+> **目标节点（`product_category`，均 depth=1、父 26 Personal Care Devices、无子节点）**
+> | id | source_id | name | 对应被删二级 | 引用商品 |
+> | - | - | - | - | - |
+> | 103 | 167 | Dental Care Appliances | 牙刷与牙线 | 132 |
+> | 171 | 192 | Hair Care Appliances | 美发工具 | 91 |
+> | 162 | 8425 | Male Grooming Appliances | 男士理容 | 175 |
+>
+> 全库按名称（美发/牙刷/牙线/理容/Hair Styl|Toothbrush|Floss|Grooming）只命中这三个；它们没有子节点，外键只有 `spu.product_category_id`（PROTECT）。
+
+> **处理**
+> - 398 个 SPU 的 `product_category_id` 重挂到父节点 26（Personal Care Devices），再删三个节点；这些 SPU 的 `local_category` 保持原样（牙齿护理 96 / 剃须与脱毛 78 / 美妆 68 / 美发造型 23 …），PDP 面包屑按 2026-12-02 修复后的口径优先读 `local_category`，实测已显示本地类目。
+> - 备份：`backend/var/product_category_removal_20261202/`（节点 INSERT + 398 行 `UPDATE spu ...` 回滚语句）。
+> - 代码防复活：`catalog/models.py` 新增 `DELETED_PRODUCT_CATEGORY_SOURCE_IDS = {167,192,8425}`；`crawler_control/import_services._sync_product_categories()` 命中即跳过该层（商品挂父节点），下次重抓不会写回。
+> - `catalog/product_category_mapping_data.py` 移除 167/192/8425 三条映射并注明原因。
+> - 测试：`test_crawler_product_category.ProductCategoryImportTests.test_deleted_product_category_nodes_are_not_recreated`（导入 8425 → 不建节点、商品挂 159）。
+
+> **验证**
+> - DB：三节点计数 0；`product_category` 总数 310→307；398 个 SPU 的 `product_category_id=26`。
+> - 接口抽检：原 8425 商品（`72fb3c0a-…`）面包屑 = `Beauty / Shaving & Hair removal`；原 167 商品（`e01427d1-…`）= `Beauty / Dental`，均无源站类目名。
+> - `manage.py check` 0 issue；`crawler_control.tests.test_crawler_product_category` + `test_backfill_product_category_local_category` + `test_align_local_category_to_product_category` → **40 tests OK**。
+
+> **坑 / 说明**
+> - 删除源节点前必须先把 `spu.product_category` 重挂父级，否则 PROTECT 拦删；不要直接设 NULL——导入时会按父节点重挂，留 NULL 反而不一致。
+> - 只拦这三个 source_id；父节点 26「Personal Care Devices」保留，398 个商品的「商品类目（爬取）」现在显示它。
+> - 爬虫任务里这 8 个历史任务仍是已完成状态，未改。
+
+
+
+## 0e7. 删除家用电器下三个二级品类（美发工具/牙刷与牙线/男士理容，2026-12-02，✅ 已删库+改码，未 commit）
+
+> **用户口径**：这三个二级品类全平台删掉、不展示，数据库里也删。
+
+> **删除前审计（dev 库 `joybuy`）**
+> - `local_category`：`hair-styling-tools`(pk94)、`toothbrushes-flossers`(pk107)、`male-grooming`(pk112)，均 `ACTIVE`、`depth=1`、父 `small-home-appliances`(pk17)，`path` 分别 `/17/94/`、`/17/107/`、`/17/112/`。
+> - 引用计数全为 0：`spu.local_category=0`、`product_category.local_category=0`、`product_search_document.local_category=0`、子类目=0、属性绑定=0、翻译=0；仅 `category_mapping` 各 1 行。
+> - 运营配置无引用：`cms_module.payload` / `channel_page_card.link_url` / `channel_banner.href` / `home_banner.href` / `home_campaign_card.href` 搜 slug 与中文名均 0 命中。
+> - 爬虫：8 个历史任务引用这三个**源节点**（3/3/2），状态全为 `COMPLETED`/`CANCELED`，无进行中任务，未动。
+> - 源商品类目 `product_category` 的同名/近似节点（162 Male Grooming Appliances 等）属 Joybuy 源树，**已在 0e8 一并删除**（本地二级删除不涉及它们，两者是两套树）。
+
+> **代码修改（防复活）**
+> 1. `backend/catalog/joybuy_menu_crosswalk.py`
+>    - 新增 `DELETED_SOURCE_IDS = {l2:2551 美发工具, l2:2553 牙刷与牙线, l2:2555 男士理容}`；
+>    - `NODE_UNMAPPED` 并入 `DELETED_SOURCE_IDS`（`resolve_node()` 直接返回 None，同步不再建）；
+>    - 从 `NODE_SLUG` 删除这三个 slug；`RETIRED_LOCAL_SLUGS` 追加三个 slug（同步命令在无引用时清理）；
+>    - 新增 `HIDDEN_SOURCE_IDS = FOOD_SOURCE_IDS | DELETED_SOURCE_IDS`（给爬虫树选择器用）。
+> 2. `backend/crawler_control/tree_sync.py`：`prune_food_nodes` → 改名 `prune_hidden_nodes`（过滤 `HIDDEN_SOURCE_IDS`，保留 `prune_food_nodes` 别名兼容旧调用）；`backend/common/admin_views.py` 改用新名。效果：管理端爬虫品类选择器不再展示这三个源节点，避免再建任务把商品抓成未分类。
+> 3. 测试：`catalog/tests/test_joybuy_menu_crosswalk.py` 新增 `DeletedHomeApplianceChildrenTests`（resolve→None、slug 已退役且不在 NODE_SLUG）；`crawler_control/tests/test_crawler_rebuild.py` 新增三个源节点被隐藏的用例。
+
+> **数据库删除（已执行，可回滚）**
+> - Django shell 脚本按「无子类目/无商品/无商品类目/无搜索文档」前置校验后，先删 `category_mapping` 再删 `local_category`，3 行全部删除。
+> - 备份：`backend/var/category_removal_20261202/local_category_backup.sql`、`category_mapping_backup.sql`；同步 dry-run 报告 `sync_dryrun.json`（三个节点 action=unmapped）。
+
+> **验证（针对性）**
+> - DB：`local_category` 三 slug 计数 0；`parent_id=17` 仍余 16 个二级（含 厨房电器/地板清洁电器）。
+> - 接口：`GET :8000/api/v1/categories` 的 `small-home-appliances.children` 已无三个 slug；购物端 `/c/<slug>` 返回空页（与任意未知 slug 行为一致，未渲染类目名）。
+> - `manage.py check` 0 issue；`sync_local_categories_from_joybuy --dry-run` → 三节点 `action=unmapped`，`created=0`。
+> - 测试：`catalog.tests.test_joybuy_menu_crosswalk`（含新增 2 条）+ `TreeSyncTests.test_prune_hidden_nodes_hides_deleted_appliance_children` → 12 tests OK。
+
+> **坑 / 后续**
+> - 只删 `LocalCategory` 不够：`joybuy_menu_crosswalk` 的 `NODE_SLUG` 会在下次 sync 重建，必须同时进 `NODE_UNMAPPED`/`RETIRED_LOCAL_SLUGS`。
+> - 历史爬虫任务（已完成）仍指向这些源节点，重跑会产生未分类商品；选择器已隐藏，勿手工重建任务。
+> - `/c/<已删slug>` 目前是 200 + 空内容（Nuxt 对未知 slug 的既有一致行为），本次未改状态码。
+
+
+
+## 0e6. 全平台一级品类名称统一（管理端 + 后端枚举 + 商家端，2026-12-02，✅ 已改，未 commit）
+
+> **问题**：购物端一级品类已改为「家用电器」，管理端商品池编辑弹窗「商家端品类（父品类）」仍显示「小家电」等旧名。用户拍板：**全平台统一用购物端新品类名**（后端 `Spu.MerchantCategory` 标签一并更新）。
 
 > **审计（以购物端 11 个 ACTIVE 一级类目为准，数据源 `catalog_local_category` / `GET /api/v1/categories`）**
-> | # | 购物端 | 管理端旧名 | 结果 |
+> | # | 购物端（唯一口径） | 旧名 | 结果 |
 > | - | - | - | - |
 > | 1 | 家居生活 | 家居生活 | ✅ |
 > | 2 | 电子产品 | 电子产品 | ✅ |
@@ -21,21 +90,26 @@
 > | 10 | 母婴童玩 | 婴幼儿用品 | ❌ |
 > | 11 | 游戏与配件 | 游戏及配件 | ❌ |
 >
-> 6 个不一致。管理端其他位置的「品类」列/筛选/详情都读本地类目 name_zh，本来已是新名；只有 `admin-web/src/views/ProductPoolView.vue` 里硬编码的 `MERCHANT_CATEGORIES` 是旧名。
+> 6 个不一致。管理端表格/筛选/详情读本地类目 `name_zh` 本来就是新名；旧名只存在于管理端硬编码下拉、后端枚举 label、商家端静态演示数据。
 
-> **修改（1 个文件）**：`admin-web/src/views/ProductPoolView.vue`
-> - 删掉硬编码 11 项常量，改为 `merchantCategoryOptions` computed：直接由 `/categories` 返回的一级类目（含 `merchant_category` 映射）生成 `{value: merchant_category, label: name_zh}`，排序沿用 `sort_order` —— 管理端与购物端从此同一数据源，库里改名后管理端自动跟随。
-> - 保留 `MERCHANT_CATEGORY_FALLBACK`（已按购物端新名重写）仅在 `/categories` 失败时兜底。
+> **修改（3 处代码 + 1 个迁移）**
+> 1. `admin-web/src/views/ProductPoolView.vue`：删掉硬编码 11 项，改为 `merchantCategoryOptions` computed，由 `/categories` 一级类目（含 `merchant_category` 映射）生成 `{value, label: name_zh}`，排序沿用 `sort_order`；`MERCHANT_CATEGORY_FALLBACK`（新名）仅在接口失败时兜底。管理端不再维护第二份中文名。
+> 2. `backend/catalog/models.py`：`Spu.MerchantCategory` label 全部改为购物端名（value 代码不变：HOME/…/SMALL_APPLIANCE/…）。迁移 `catalog/0028_rename_merchant_category_labels.py`（choices 的 AlterField，`sqlmigrate` 为 no-op，已 apply）。
+> 3. `merchant-web/src/folio/base-3.js`：`merchantCategoryNames`、`currentProductCategory()` 返回值、演示商品品类全部改新名（上架中心筛选与 `resolveCategoryId` 依赖它与接口 label 一致，必须同步改）。
+> 4. `merchant-web/src/folio/locale-en.js`：`CATEGORIES` 补 健康保健/宠物/母婴童玩/游戏与配件 英译；**新名放在旧名之前**，`EN_TO_ZH` 反查表（首值优先）才会还原成新名。
 
-> **未改（有意）**：`backend/catalog/models.py` 的 `Spu.MerchantCategory` label 仍是旧名（小家电/美妆个人护理…）。该 label 供 `merchant_category_label` 接口字段使用，商家端商品上架中心按商家端文档 M03 的 12 固定品类口径展示，并与 `merchant-web` 静态稿 `base-3.js` 的 `merchantCategoryNames` + 筛选联动耦合；改它必须同步改商家端静态数据，超出本次「管理端对齐购物端」范围。若用户要求三端统一，再单独处理。
+> **未改（有意）**
+> - `backend/content/.../load_joybuy_demo.py` 的 `CATEGORY_DISCOVERY_TILES`（首页「品类发现」6 卡）仍是「小家电」。它是营销短名（家居/游戏/户外运动…）的独立口径，不是商家品类枚举；当前线上首页 zh/en 渲染均只出现「家用电器」，无「小家电」。CMS 里 5 个历史 link_grid 模块仍存该文案，但 PUBLISHED 首页不渲染它，未动数据。
+> - 文档 `docs/12-joybuy-co-uk-ui-spec.md`、`商家端及平台管理端文档/01_商家端开发文档.md` 的品类清单仍是旧名（属历史规格，改名口径见 `功能需求迭代文档03.md §12.4`）；**不要按旧文档把 label 改回去**。
 
 > **验证（按针对性验证纪律）**
-> - 数据审计：Django shell 打 11 个 ACTIVE 根类目 → 均有一级→商家品类映射，name_zh 与购物端一致（count 11）。
-> - `admin-web`: `npm run build` ✅ exit 0；`npx eslint admin-web/src/views/ProductPoolView.vue` ✅ 0 error。
-> - `npx vitest run --config admin-web/vitest.config.js` → 38 passed / 3 failed；失败均在 `LoginView.test.js` 与 `router/auth.test.js`（登录/路由守卫，未触碰，与本次改动无关）。
-> - 未做浏览器登录态实测（无管理端凭据）。
+> - 后端：`manage.py check` 0 issue；`makemigrations --check` No changes；`migrate catalog` OK（no-op）；Django shell 逐项对照 11 个根类目 → `MerchantCategory` label **11/11 OK**，抽样 `merchant_category_label` 返回新名。
+> - `manage.py test merchant_ops.tests.test_wp42_discount_listing merchant_ops.tests.test_admin_commerce --keepdb` → **78 tests OK**。
+> - `merchant-web`: `vite build --outDir ../var/merchant_category_rename_20261202` ✅；`eslint base-3.js` 89 errors = HEAD 基线（改动行无新增，266/275 等均为既有），`eslint locale-en.js` 0 error；dev server `5174/src/folio/base-3.js` 实测已返回新名数组。
+> - `admin-web`: `npm run build` ✅；`eslint ProductPoolView.vue` 0 error；`vitest`（admin）38 passed / 3 failed，失败均在 `LoginView.test.js` 与 `router/auth.test.js`（未触碰）。
+> - 未做登录态浏览器实测（无管理端/商家端凭据）。
 
-> **坑**：管理端品类名不要在前端再写死一份；`AdminCategoriesView` 已返回一级类目的 `merchant_category` 映射，直接用。
+> **坑**：①`Spu.MerchantCategory` 的 **value 是持久化代码，改名只动 label**；②商家端上架中心筛选是「静态品类名 → 接口品类 id」按名匹配，只改接口不改 base-3 会让筛选失效；③`locale-en.js` 的 `EN_TO_ZH` 反查首值优先，新旧同名英译时新名必须排前。
 
 ## 0e5. 管理端改类目后 PDP 面包屑仍显示旧源站类目（2026-12-02，✅ 已修复 `4fbe6e0`）
 
@@ -11824,3 +11898,20 @@ DC-04（品类页推荐区块去留）、DC-05（库存是否彻底不扣）、D
 - 验证：`test_crisp_mirror` 62 例基线全绿；新增 `test_crisp_selfheal` 25 例、`accounts_buyers/tests/test_display_name_crisp_refresh` 5 例；三文件合跑 **92 OK**（主会话独立复跑）。
 
 **S-31 未做的分期**：P1 = 定时对账（失败消息重试 + 会话存活校验 + 熔断告警 + 管理端「客服同步」页）；P2 = 指标看板、备用通道提示、镜像异步化（当前仍是 `on_commit` 同步，自愈已限 2s 预算）。
+
+## 商品池编辑页：区块图片上限 20 → 100（2026-12-02 03:2x，✅ 已提交，未部署）
+
+**用户需求**：商品池管理 → 编辑页，图文详情单个区块提示「最多 20 张图片」，放宽到 100 张。
+
+**改动（两处，必须成对改，否则前端能选 100 后端仍 400）**
+- `admin-web/src/views/ProductPoolView.vue:1223`：`ImageUploader :max="20"` → `:max="100"`，hint 文案同步「最多 100 张」。
+- `backend/merchant_ops/views_catalog.py:1928`：`MAX_SECTION_IMAGES = 20` → `100`（错误文案由常量拼出，自动变成「单个区块最多 100 张图片。」）。同文件顶部注释补了 2026-12-02 放宽记录。
+
+**验证（针对性）**
+- 后端 `manage.py shell` 直接调用 `_validated_content_sections`：100 张 → 通过并返回 100 张；101 张 → 抛 `单个区块最多 100 张图片。`
+- `admin-web` `vite build` → exit 0；`eslint ProductPoolView.vue` → 0 error；`ast.parse` 语法通过。
+- `test_merchant_modules.CatalogListingTests` 失败数与本轮改动**前后完全一致**（11 failures + 3 errors，19 例），并用 `git worktree` 在迭代前提交 `a259412` 上复跑确认同样 14 个红 → 属既有红，与本次无关（根因是商品池行集合不含用例新建商品，另立任务）。
+
+**注意**
+- 上限只放宽"选择/提交"数量，不改变单张 10MB 与类型白名单；图片仍是逐张上传到本地 `/media`。
+- 商家端商品上架侧没有同类 20 张限制（只有聊天 9 张、好评回复 9 张），本次未动。
