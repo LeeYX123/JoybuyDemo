@@ -1,0 +1,212 @@
+"""购物端聊天未读聚合（``GET /api/v1/account/chat/unread``）测试。
+
+覆盖（2026-12-01 修复：右下角【客服】/【联系商家】没有未读红标）：
+
+1. 买家登录态：客服 1 条未读 + 两个商家会话共 2 条未读 → 精确 1 / 2，线程 id 齐全；
+2. 游客（``X-Guest-Id``）：只拿到自己客服线程的未读，商家侧恒 0（游客不能发起商家会话）；
+3. 无会话 → 全 0 + 两个 id 为 ``null``；完全没有身份（匿名无 header）→ 200 全 0（不 401）；
+4. **只读**：连续调两次，``buyer_unread`` / ``support_unread`` / ``last_message_at`` /
+   ``updated_at`` / 消息 ``read_at`` 全都不变（红标接口绝不能顺手清零）。
+"""
+
+import json
+
+from django.test import TestCase
+
+from accounts_buyers.models import BuyerAccount
+from accounts_buyers.services import create_buyer_session
+from merchant_ops.models import (
+    MerchantChatMessage,
+    MerchantChatThread,
+    SupportChatMessage,
+    SupportChatThread,
+)
+from merchants.models import Merchant
+
+UNREAD_URL = "/api/v1/account/chat/unread"
+BUYER_PASSWORD = "Buyer#2026pass"
+
+
+class ChatUnreadTestBase(TestCase):
+    def setUp(self):
+        self.client.cookies.clear()
+        self.buyer = self._make_buyer("unread-buyer@joybuy.test")
+        self.other_buyer = self._make_buyer("unread-other@joybuy.test")
+
+    def _make_buyer(self, email):
+        buyer = BuyerAccount(email=email, password="x", display_name="")
+        buyer.set_password(BUYER_PASSWORD)
+        buyer.save()
+        return buyer
+
+    def _login(self, buyer=None):
+        token, _session = create_buyer_session(
+            account=buyer or self.buyer, ip_address="127.0.0.1", user_agent="test"
+        )
+        self.client.cookies["joybuy_buyer_session"] = token
+
+    def _merchant(self, slug):
+        return Merchant.objects.create(
+            slug=slug,
+            display_name=f"{slug} 店",
+            onboarding_status=Merchant.OnboardingStatus.ACTIVE,
+            admission_approved=True,
+            deposit_initial_paid=True,
+            referral_code=f"UNRD-{slug}".upper(),
+        )
+
+    def _support_thread(self, *, buyer=None, guest_id=""):
+        thread = SupportChatThread.objects.create(buyer=buyer, guest_id=guest_id)
+        return thread
+
+    def _support_message(self, thread, kind, body="hi"):
+        message = SupportChatMessage.objects.create(thread=thread, sender_kind=kind, body=body)
+        SupportChatThread.objects.filter(pk=thread.pk).update(last_message_at=message.created_at)
+        return message
+
+    def _merchant_thread(self, buyer, slug, *, buyer_unread):
+        thread = MerchantChatThread.objects.create(
+            buyer=buyer, merchant=self._merchant(slug), buyer_unread=buyer_unread
+        )
+        MerchantChatMessage.objects.create(
+            thread=thread, sender_kind=MerchantChatMessage.SenderKind.MERCHANT, body="在的"
+        )
+        return thread
+
+    def get_unread(self, **headers):
+        return self.client.get(UNREAD_URL, **headers)
+
+
+class BuyerChatUnreadTests(ChatUnreadTestBase):
+    def test_counts_support_and_all_merchant_threads(self):
+        thread = self._support_thread(buyer=self.buyer)
+        # 客服回 1 条未读（买家侧未读数 = 1）
+        SupportChatThread.objects.filter(pk=thread.pk).update(buyer_unread=1)
+        first = self._merchant_thread(self.buyer, "unread-shop-a", buyer_unread=1)
+        second = self._merchant_thread(self.buyer, "unread-shop-b", buyer_unread=1)
+
+        self._login()
+        response = self.get_unread()
+
+        self.assertEqual(response.status_code, 200, response.content)
+        body = response.json()
+        self.assertEqual(body["support_unread"], 1)
+        # Sum 聚合：两个会话各 1 → 2（不是最后一条，也不是 1）
+        self.assertEqual(body["merchant_unread"], 2)
+        self.assertEqual(body["support_thread_id"], str(thread.public_id))
+        self.assertIn(body["merchant_thread_id"], {str(first.public_id), str(second.public_id)})
+
+    def test_other_buyers_threads_are_not_counted(self):
+        other_thread = self._support_thread(buyer=self.other_buyer)
+        SupportChatThread.objects.filter(pk=other_thread.pk).update(buyer_unread=5)
+        self._merchant_thread(self.other_buyer, "unread-shop-other", buyer_unread=3)
+
+        self._login()
+        body = self.get_unread().json()
+
+        self.assertEqual(body["support_unread"], 0)
+        self.assertEqual(body["merchant_unread"], 0)
+        self.assertIsNone(body["support_thread_id"])
+        self.assertIsNone(body["merchant_thread_id"])
+
+    def test_zero_when_no_threads_and_ids_are_null(self):
+        self._login()
+        response = self.get_unread()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json(),
+            {
+                "support_unread": 0,
+                "merchant_unread": 0,
+                "support_thread_id": None,
+                "merchant_thread_id": None,
+            },
+        )
+
+    def test_anonymous_without_identity_gets_zeros_not_401(self):
+        response = self.client.get(UNREAD_URL)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["support_unread"], 0)
+        self.assertEqual(response.json()["merchant_unread"], 0)
+
+    def test_read_only_twice_does_not_clear_unread(self):
+        thread = self._support_thread(buyer=self.buyer)
+        message = self._support_message(thread, SupportChatMessage.SenderKind.SUPPORT)
+        SupportChatThread.objects.filter(pk=thread.pk).update(
+            buyer_unread=1, support_unread=0, last_message_at=message.created_at
+        )
+        merchant_thread = self._merchant_thread(self.buyer, "unread-shop-read", buyer_unread=2)
+        merchant_message = merchant_thread.messages.first()
+
+        self._login()
+        before_support = SupportChatThread.objects.get(pk=thread.pk)
+        before_merchant = MerchantChatThread.objects.get(pk=merchant_thread.pk)
+
+        first = self.get_unread().json()
+        second = self.get_unread().json()
+
+        self.assertEqual(first, second)
+        self.assertEqual(first["support_unread"], 1)
+        self.assertEqual(first["merchant_unread"], 2)
+
+        after_support = SupportChatThread.objects.get(pk=thread.pk)
+        after_merchant = MerchantChatThread.objects.get(pk=merchant_thread.pk)
+        self.assertEqual(after_support.buyer_unread, before_support.buyer_unread)
+        self.assertEqual(after_support.support_unread, before_support.support_unread)
+        self.assertEqual(after_support.last_message_at, before_support.last_message_at)
+        self.assertEqual(after_support.updated_at, before_support.updated_at)
+        self.assertEqual(after_merchant.buyer_unread, before_merchant.buyer_unread)
+        self.assertEqual(after_merchant.updated_at, before_merchant.updated_at)
+
+        # 消息的 read_at 也不能被这次「看一眼」改掉（那是 GET /messages 的语义）。
+        support_message = SupportChatMessage.objects.get(pk=message.pk)
+        self.assertIsNone(support_message.read_at)
+        self.assertIsNone(MerchantChatMessage.objects.get(pk=merchant_message.pk).read_at)
+
+
+class GuestChatUnreadTests(ChatUnreadTestBase):
+    def test_guest_sees_own_support_thread_only(self):
+        guest_thread = self._support_thread(guest_id="guest-unread-1")
+        SupportChatThread.objects.filter(pk=guest_thread.pk).update(buyer_unread=3)
+        # 别的游客 + 登录买家的线程都不该算进来
+        other_guest = self._support_thread(guest_id="guest-unread-2")
+        SupportChatThread.objects.filter(pk=other_guest.pk).update(buyer_unread=4)
+        buyer_thread = self._support_thread(buyer=self.buyer)
+        SupportChatThread.objects.filter(pk=buyer_thread.pk).update(buyer_unread=9)
+
+        response = self.get_unread(HTTP_X_GUEST_ID="guest-unread-1")
+
+        self.assertEqual(response.status_code, 200, response.content)
+        body = response.json()
+        self.assertEqual(body["support_unread"], 3)
+        self.assertEqual(body["support_thread_id"], str(guest_thread.public_id))
+        # 游客不能发起商家会话 → 恒 0
+        self.assertEqual(body["merchant_unread"], 0)
+        self.assertIsNone(body["merchant_thread_id"])
+
+    def test_guest_without_thread_gets_zero(self):
+        body = self.get_unread(HTTP_X_GUEST_ID="guest-nobody").json()
+        self.assertEqual(body["support_unread"], 0)
+        self.assertIsNone(body["support_thread_id"])
+
+    def test_logged_in_buyer_ignores_guest_header(self):
+        self._login()
+        guest_thread = self._support_thread(guest_id="guest-should-be-ignored")
+        SupportChatThread.objects.filter(pk=guest_thread.pk).update(buyer_unread=7)
+
+        body = self.get_unread(HTTP_X_GUEST_ID="guest-should-be-ignored").json()
+
+        self.assertEqual(body["support_unread"], 0)
+        self.assertIsNone(body["support_thread_id"])
+
+
+class ChatUnreadCsrfTests(ChatUnreadTestBase):
+    """游客 GET 不能被 CSRF 拦住（前端轮询不能带 csrftoken）。"""
+
+    def test_get_with_csrf_enforced_client_works(self):
+        from django.test import Client
+
+        client = Client(enforce_csrf_checks=True)
+        response = client.get(UNREAD_URL, HTTP_X_GUEST_ID="guest-csrf")
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(json.loads(response.content)["support_unread"], 0)

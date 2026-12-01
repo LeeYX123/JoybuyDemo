@@ -29,6 +29,7 @@ import { useRoute, useState } from '#imports'
 
 import { useBuyerAuth } from '../composables/useBuyerAuth'
 import { useChatUpload } from '../composables/useChatUpload'
+import { useChatUnread } from '../composables/useChatUnread'
 import { ensureGuestId } from '../composables/useGuestIdentity'
 import { useLocale } from '../composables/useLocale'
 import { messageImageUrls } from '../utils/chatMedia'
@@ -46,6 +47,11 @@ const BASE = '/api/v1/account/support-chat'
 const { t, localeCode } = useLocale()
 const { isAuthenticated } = useBuyerAuth()
 const route = useRoute()
+
+// 2026-12-01 修复：客服回复后右下角【客服】入口要显示未读数红标。
+// 数据来自轻量聚合接口（只读、不碰已读状态），与【联系商家】入口共用一份
+// 状态与同一个 45s 轮询（见 composables/useChatUnread）。
+const { supportBadge, markSupportRead, refresh: refreshUnread } = useChatUnread()
 
 // 开合状态放在 useState：全站唯一实例（布局里只挂一次），登录页【修改密码】
 // 弹框的【联系客服】需要直接唤起这一个实例，不能再 new 一个挂件（C03）。
@@ -293,6 +299,8 @@ async function init() {
     const clock = resolveServerClock(payload)
     const raws = (payload?.messages || []).map((raw) => serverMessage(raw))
     messages.value = filterSupportMessages(raws, clock)
+    // 打开会话即已读（后端 GET /messages 已清零 buyer_unread）：本地红标同步归 0。
+    markSupportRead()
     syncCursor()
     startPolling()
     await scrollToBottom()
@@ -414,6 +422,8 @@ async function poll() {
     }
     const incoming = payload?.messages || []
     if (mergeMessages(incoming)) {
+      // 面板开着 → 新消息已经看到（后端也随 GET /messages 清零了未读）。
+      markSupportRead()
       const last = incoming[incoming.length - 1]
       if (last) bumpCursor(last.created_at)
       await scrollToBottom()
@@ -542,6 +552,8 @@ watch(open, async (isOpen) => {
   draft.value = ''
   upload.clear()
   lightboxOpen.value = false
+  // 关闭面板后立刻对一次未读数（会话期间对方可能又发了消息）。
+  refreshUnread()
 })
 
 onMounted(() => {
@@ -589,6 +601,13 @@ onBeforeUnmount(() => {
         />
       </svg>
       <span class="support-chat__label">{{ t('support.launcher') }}</span>
+      <!-- 2026-12-01：客服/商家回复后的未读红标（0 不渲染，>99 显示 99+）。 -->
+      <span
+        v-if="supportBadge"
+        class="support-chat__badge"
+        data-testid="support-chat-unread-badge"
+        >{{ supportBadge }}</span
+      >
     </button>
 
     <Transition name="support-chat-pop">
@@ -929,6 +948,28 @@ onBeforeUnmount(() => {
 
 .support-chat__launcher svg {
   flex: none;
+}
+
+/* 未读红标（2026-12-01）：与站头购物车角标同口径——红底(--colour-accent)白字、
+   胶囊圆角、10px/700；贴在按钮右上角，不遮挡图标与文字。 */
+.support-chat__badge {
+  position: absolute;
+  top: 3px;
+  right: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--colour-accent);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
 }
 
 /* 2026-11-27：PDP【联系商家】已改成与本按钮同款（贴右 80 宽、60 高以上），

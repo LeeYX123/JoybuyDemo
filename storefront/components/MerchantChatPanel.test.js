@@ -10,6 +10,17 @@ import MerchantChatPanel from './MerchantChatPanel.vue'
 const MERCHANT = { slug: 'demo-shop', display_name: 'Demo Shop', avatar_url: '' }
 const BASE = '/api/v1/account/merchant-chat'
 const MESSAGES_URL = `${BASE}/threads/thread-1/messages`
+const UNREAD_URL = '/api/v1/account/chat/unread'
+
+// 2026-12-01：入口未读红标的轻量聚合接口响应。
+function unreadPayload({ support = 0, merchant = 0 } = {}) {
+  return {
+    support_unread: support,
+    merchant_unread: merchant,
+    support_thread_id: support ? 'thread-1' : null,
+    merchant_thread_id: merchant ? 'thread-1' : null,
+  }
+}
 
 function message(id, senderKind, body, createdAt) {
   return { id, sender_kind: senderKind, body, created_at: createdAt, read_at: null }
@@ -34,6 +45,7 @@ function createFetchMock(overrides = {}) {
         messages: [message(1, 'merchant', 'Hello from the shop', '2026-11-22T10:00:00+00:00')],
       }
     }
+    if (key === `GET ${UNREAD_URL}`) return unreadPayload()
     if (key === `POST ${MESSAGES_URL}`) {
       const body = JSON.parse(options.body).body
       return {
@@ -317,4 +329,48 @@ describe('MerchantChatPanel', () => {
       expect(wrapper.text().split(body)).toHaveLength(2)
     })
   }
+
+  // ---- 2026-12-01 修复：商家回复后【联系商家】入口没有未读红标 ----
+  // 入口按钮由 PDP 页面渲染（不在本次改动范围），面板只把未读数写到它的
+  // `data-unread` 上，样式（红底白字胶囊）在同文件的非 scoped style 块里。
+  it('mirrors merchant unread onto the PDP contact entry badge', async () => {
+    const entry = document.createElement('button')
+    entry.setAttribute('data-testid', 'pdp-contact-seller')
+    document.body.appendChild(entry)
+    try {
+      fetchMock = createFetchMock({
+        [`GET ${UNREAD_URL}`]: () => unreadPayload({ merchant: 4 }),
+      })
+      globalThis.$fetch = fetchMock
+      await mountPanel({ open: false })
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      await flushPromises()
+
+      expect(entry.getAttribute('data-unread')).toBe('4')
+    } finally {
+      entry.remove()
+    }
+  })
+
+  it('clears the entry badge after the thread is opened and read', async () => {
+    const entry = document.createElement('button')
+    entry.setAttribute('data-testid', 'pdp-contact-seller')
+    entry.setAttribute('data-unread', '4')
+    document.body.appendChild(entry)
+    try {
+      fetchMock = createFetchMock({
+        [`GET ${UNREAD_URL}`]: () => unreadPayload({ merchant: 4 }),
+      })
+      globalThis.$fetch = fetchMock
+      await mountPanel()
+
+      // 打开会话 = GET /messages（后端顺带清零 buyer_unread）→ 本地归 0 → 角标消失。
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      await flushPromises()
+
+      expect(entry.hasAttribute('data-unread')).toBe(false)
+    } finally {
+      entry.remove()
+    }
+  })
 })

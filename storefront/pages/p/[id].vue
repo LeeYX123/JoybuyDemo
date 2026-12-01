@@ -5,6 +5,7 @@ import { useFetch, useRuntimeConfig } from '#imports'
 import { useBuyerAuth } from '../../composables/useBuyerAuth'
 import { useCategoryTree } from '../../composables/useCategoryTree'
 import { useCart } from '../../composables/useCart'
+import { useChatUnread } from '../../composables/useChatUnread'
 import { useLocale } from '../../composables/useLocale'
 import { useMarketLocale } from '../../composables/useMarketLocale'
 import { useWishlist } from '../../composables/useWishlist'
@@ -42,7 +43,7 @@ import {
 // cart / quantity stepper / plain service-guarantee rows). Purchase actions
 // are gated by the account whitelist flag (requirement 6-6).
 const route = useRoute()
-const { t, categoryName } = useLocale()
+const { t, locale, categoryName } = useLocale()
 
 const publicId = computed(() => String(route.params.id || ''))
 // 需求 20.1/20.3：商家店铺页链接带 ?offer=<offer_id>&from=merchant。
@@ -357,6 +358,17 @@ const chatMerchant = computed(() => ({
   display_name: contactMerchant.value?.display_name || '',
   avatar_url: contactMerchant.value?.avatar_url || '',
 }))
+
+// 未读红标的无障碍文案（2026-12-01）：角标数字只有视觉，读屏靠 aria-label
+// 念出「联系商家，N 条未读」；0 条时保持原按钮文案。数据与角标同源
+// （composables/useChatUnread 的共享状态，MerchantChatPanel 用同一份）。
+const { merchantUnread } = useChatUnread()
+const contactSellerLabel = computed(() => {
+  const base = t('chat.contactSeller')
+  const count = merchantUnread.value
+  if (!count) return base
+  return locale.value === 'zh' ? `${base}，${count} 条未读` : `${base}, ${count} unread`
+})
 
 function onChatBlocked() {
   chatBlocked.value = true
@@ -1458,6 +1470,7 @@ useHead(() => ({ title: displayTitle.value || 'Product' }))
         class="detail__contact"
         type="button"
         data-testid="pdp-contact-seller"
+        :aria-label="contactSellerLabel"
         @click="chatOpen = true"
       >
         <svg viewBox="0 0 20 20" width="24" height="24" aria-hidden="true">

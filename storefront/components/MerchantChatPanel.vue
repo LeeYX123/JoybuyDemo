@@ -10,6 +10,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import { useChatUpload } from '../composables/useChatUpload'
+import { useChatUnread } from '../composables/useChatUnread'
 import { useLocale } from '../composables/useLocale'
 import { messageImageUrls } from '../utils/chatMedia'
 import { filterClearedMessages, readClearedAt, writeClearedAt } from '../utils/chatSession'
@@ -34,6 +35,10 @@ const props = defineProps({
 const emit = defineEmits(['close', 'blocked'])
 
 const { t, localeCode } = useLocale()
+
+// 2026-12-01 修复：商家/客服回复后【联系商家】入口要显示未读数红标。
+// 与【客服】入口共用同一份未读数据与同一个轮询（composables/useChatUnread）。
+const { merchantBadge, markMerchantRead, refresh: refreshUnread } = useChatUnread()
 
 const MAX_LENGTH = 2000
 const POLL_INTERVAL_MS = 5000
@@ -304,6 +309,8 @@ async function init() {
       return
     }
     messages.value = (payload?.messages || []).map(serverMessage)
+    // 打开会话即已读（后端 GET /messages 已清零 buyer_unread）：红标同步归 0。
+    markMerchantRead()
     // C2-11：商家会话**不按时间自动清理**，只应用「用户手动清除」的软隐藏标记。
     clearedAt.value = readClearedAt(clearStorageKey())
     clearNotice.value = ''
@@ -418,7 +425,11 @@ async function poll() {
       if (payload.error.code === 'NOT_WHITELISTED') handleAccessError(payload)
       return
     }
-    if (mergeMessages(payload?.messages || [])) await scrollToBottom()
+    if (mergeMessages(payload?.messages || [])) {
+      // 面板开着就是"看过了"：后端也随 GET /messages 清零了未读。
+      markMerchantRead()
+      await scrollToBottom()
+    }
   } catch {
     // 轮询失败静默，下一轮再试，避免每 5s 弹一次错误。
   } finally {
@@ -555,13 +566,68 @@ watch(
     clearDialogOpen.value = false
     lightboxOpen.value = false
     upload.clear()
+    // 关闭后对一次未读数（会话期间商家可能又发了消息）。
+    refreshUnread()
   },
   { immediate: true },
 )
 
+// ---------------------------- 入口未读红标（2026-12-01） ----------------------------
+// 【联系商家】按钮的标记由 PDP 页面渲染（不在本次改动范围），所以这里不复制一份
+// 按钮，只把未读数写到它的 `data-unread` 上，再用本 SFC 的非 scoped 样式把红标
+// 画在按钮右上角（按钮自身 position: fixed，绝对定位的 ::after 天然贴合）。
+const ENTRY_SELECTOR = '[data-testid="pdp-contact-seller"]'
+let entryObserver = null
+let entrySyncTimer = null
+
+function applyEntryBadge() {
+  entrySyncTimer = null
+  if (typeof document === 'undefined') return
+  const entry = document.querySelector(ENTRY_SELECTOR)
+  if (!entry) return
+  const text = merchantBadge.value
+  if (text) {
+    entry.setAttribute('data-unread', text)
+  } else {
+    entry.removeAttribute('data-unread')
+  }
+}
+
+// 合并同一帧内的多次触发（子节点变动 / 数字变化都可能连续来几发）。
+function scheduleEntryBadgeSync() {
+  if (typeof document === 'undefined' || entrySyncTimer) return
+  entrySyncTimer = setTimeout(applyEntryBadge, 0)
+}
+
+watch(merchantBadge, scheduleEntryBadgeSync)
+
+// 入口随商品详情异步出现（`v-if="canContactSeller"`）→ 监听 body 新增节点补齐；
+// 只观察 childList（不观察 attributes），设置属性不会引发回调死循环。
+function watchEntryBadge() {
+  if (typeof document === 'undefined') return
+  applyEntryBadge()
+  if (typeof MutationObserver === 'undefined') return
+  entryObserver = new MutationObserver(scheduleEntryBadgeSync)
+  entryObserver.observe(document.body, { childList: true, subtree: true })
+}
+
+function releaseEntryBadge() {
+  entryObserver?.disconnect()
+  entryObserver = null
+  if (entrySyncTimer) {
+    clearTimeout(entrySyncTimer)
+    entrySyncTimer = null
+  }
+  if (typeof document !== 'undefined') {
+    const entry = document.querySelector(ENTRY_SELECTOR)
+    entry?.removeAttribute('data-unread')
+  }
+}
+
 onMounted(() => {
   document.addEventListener('keydown', onKeydown)
   document.addEventListener('visibilitychange', onVisibilityChange)
+  watchEntryBadge()
 })
 
 onBeforeUnmount(() => {
@@ -569,6 +635,7 @@ onBeforeUnmount(() => {
   document.removeEventListener('visibilitychange', onVisibilityChange)
   stopPolling()
   unlockScroll()
+  releaseEntryBadge()
 })
 </script>
 
@@ -1420,5 +1487,33 @@ onBeforeUnmount(() => {
   .chat-drawer-leave-active .merchant-chat__panel {
     transition: none;
   }
+}
+</style>
+
+<style>
+/* 2026-12-01 修复：PDP 右下角【联系商家】入口的未读红标。
+   【联系商家】按钮由 pages/p/[id].vue 渲染（本次改动范围外），所以本组件只把
+   未读数写到按钮的 `data-unread` 上，由这条非 scoped 样式在按钮右上角画角标
+   （按钮自身 position: fixed，绝对定位的 ::after 天然贴着它）。样式与站头购物车
+   角标、【客服】角标同口径：红底白字、胶囊圆角、10px/700。 */
+[data-testid='pdp-contact-seller'][data-unread]::after {
+  content: attr(data-unread);
+  position: absolute;
+  top: 3px;
+  right: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--colour-accent);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
 }
 </style>

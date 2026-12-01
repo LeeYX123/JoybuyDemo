@@ -1,5 +1,5 @@
 import { computed } from 'vue'
-import { useFetch, useRequestHeaders, useRuntimeConfig } from '#imports'
+import { refreshNuxtData, useFetch, useRequestHeaders, useRuntimeConfig } from '#imports'
 
 // 结算勾选集（2026-12-01 缺陷修复）：购物车页把勾选的 cart item public_id 通过
 // `/checkout?items=...` 传进来，结算两步（quote / 下单）都以 `cart_item_ids`
@@ -110,13 +110,21 @@ export async function useCheckout() {
       body.offer_public_id = directPurchase.offerPublicId
       body.quantity = directPurchase.quantity || 1
     }
-    return $fetch(api('/orders'), {
+    const response = await $fetch(api('/orders'), {
       method: 'POST',
       body,
       headers: { 'X-CSRFToken': session?.csrf_token || '' },
       credentials: 'include',
       ignoreResponseError: true,
     })
+    // 2026-12-01 缺陷修复（4 件勾 3 件付款后角标仍显示 4）：下单成功后**立刻**
+    // 刷新共享的 `cart` 数据（layouts/default.vue / footer-page.vue 的
+    // `useCart()` 与这里同一个 key='cart'），右上角角标随即变成「剩余未结算件数」，
+    // 不必等用户点购物车图标。
+    //  · 下单失败（response.error）不动角标——购物车根本没被改；
+    //  · 直购（offer 上下文）不读写购物车，刷新拿到的仍是原值，不会被清零。
+    if (!response?.error) await refreshNuxtData('cart')
+    return response
   }
 
   return { addressList, createAddress, getQuote, placeOrder }

@@ -1,6 +1,6 @@
 from django.urls import path
 
-from accounts_buyers import views, views_chat_media
+from accounts_buyers import views, views_chat_media, views_chat_unread
 
 urlpatterns = [
     path(
@@ -45,6 +45,13 @@ urlpatterns = [
         "api/v1/account/chat/media",
         views_chat_media.BuyerChatMediaView.as_view(),
         name="buyer-chat-media",
+    ),
+    # 聊天未读聚合（2026-12-01 修复：右下角【客服】/【联系商家】红标）。只读、
+    # 免 CSRF、游客可用；给前端 30–60s 轮询用，不碰已读状态。
+    path(
+        "api/v1/account/chat/unread",
+        views_chat_unread.BuyerChatUnreadView.as_view(),
+        name="buyer-chat-unread",
     ),
     path(
         "api/v1/auth/buyer/merchant-handoff",

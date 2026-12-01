@@ -36,6 +36,11 @@ export const useAsyncData = (...args) => {
   stubCalls.push({ name: 'useAsyncData', args })
   return { data: computed(() => null), error: computed(() => null), status: ref('idle') }
 }
+// 下单成功后立刻刷新共享 cart 数据（问题 2：付款完角标不刷新）会用到它。
+export const refreshNuxtData = (...args) => {
+  stubCalls.push({ name: 'refreshNuxtData', args })
+  return Promise.resolve()
+}
 
 export default {
   useCookie,
@@ -50,4 +55,5 @@ export default {
   useHead,
   useState,
   useAsyncData,
+  refreshNuxtData,
 }

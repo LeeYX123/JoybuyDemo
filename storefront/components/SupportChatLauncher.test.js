@@ -29,6 +29,7 @@ import { stubCalls } from '../tests/nuxt-imports-stub'
 const BASE = '/api/v1/account/support-chat'
 const MESSAGES_URL = `${BASE}/messages`
 const ORDERS_URL = '/api/v1/orders'
+const UNREAD_URL = '/api/v1/account/chat/unread'
 
 const ORDERS = [
   {
@@ -84,8 +85,20 @@ function createFetchMock(overrides = {}) {
       }
     }
     if (key === `GET ${ORDERS_URL}`) return { orders: ORDERS }
+    // 2026-12-01：入口未读红标的轻量聚合接口（默认 0 = 不显示角标）。
+    if (key === `GET ${UNREAD_URL}`) return unreadPayload()
     throw new Error(`unexpected request: ${key}`)
   })
+}
+
+// 未读聚合响应（只读接口：support_unread / merchant_unread + 两个线程 id）。
+function unreadPayload({ support = 0, merchant = 0 } = {}) {
+  return {
+    support_unread: support,
+    merchant_unread: merchant,
+    support_thread_id: support ? 'thread-1' : null,
+    merchant_thread_id: merchant ? 'mthread-1' : null,
+  }
 }
 
 beforeEach(() => {
@@ -151,7 +164,8 @@ describe('SupportChatLauncher', () => {
     expect(launcher.exists()).toBe(true)
     expect(launcher.text()).toContain('Support')
     expect(wrapper.find('[data-testid="support-chat-panel"]').exists()).toBe(false)
-    expect(requests).toHaveLength(0)
+    // 挂载即对一次未读数（红标轮询），除此之外不发起任何请求。
+    expect(requests.filter((call) => call.url !== UNREAD_URL)).toHaveLength(0)
   })
 
   it('shows header and the conversation first screen directly', async () => {
@@ -357,5 +371,71 @@ describe('SupportChatLauncher', () => {
     expect(notice.exists()).toBe(true)
     expect(notice.text()).toContain('sign in to contact support')
     expect(wrapper.find('.support-chat__compose').exists()).toBe(false)
+  })
+
+  // ---- 2026-12-01 修复：客服回复后入口没有未读红标 ----
+  it('shows the unread badge on the launcher and clears it after opening the thread', async () => {
+    fetchMock = createFetchMock({
+      [`GET ${UNREAD_URL}`]: () => unreadPayload({ support: 3 }),
+    })
+    globalThis.$fetch = fetchMock
+    await mountLauncher()
+
+    const badge = () => wrapper.find('[data-testid="support-chat-unread-badge"]')
+    expect(badge().exists()).toBe(true)
+    expect(badge().text()).toBe('3')
+
+    // 打开会话 = POST thread + GET messages（后端顺带清零 buyer_unread）→ 本地归 0。
+    await openPanel()
+    await flushPromises()
+    expect(badge().exists()).toBe(false)
+  })
+
+  it('caps the unread badge at 99+', async () => {
+    fetchMock = createFetchMock({
+      [`GET ${UNREAD_URL}`]: () => unreadPayload({ support: 150 }),
+    })
+    globalThis.$fetch = fetchMock
+    await mountLauncher()
+
+    expect(wrapper.find('[data-testid="support-chat-unread-badge"]').text()).toBe('99+')
+  })
+
+  it('polls the unread aggregate and shows the number without opening the panel', async () => {
+    await mountLauncher()
+    expect(wrapper.find('[data-testid="support-chat-unread-badge"]').exists()).toBe(false)
+
+    // 45s 轮询回调（setInterval 已被打桩捕获）：客服回了一条 → 角标出现。
+    fetchMock.mockImplementation(async (url, options = {}) => {
+      requests.push({ url, method: options.method || 'GET', options })
+      if (url === UNREAD_URL) return unreadPayload({ support: 1 })
+      throw new Error(`unexpected request: ${url}`)
+    })
+
+    await globalThis.__pollCallback()
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="support-chat-unread-badge"]').text()).toBe('1')
+  })
+
+  it('keeps the last number when the unread polling fails', async () => {
+    fetchMock = createFetchMock({
+      [`GET ${UNREAD_URL}`]: () => unreadPayload({ support: 2 }),
+    })
+    globalThis.$fetch = fetchMock
+    await mountLauncher()
+    expect(wrapper.find('[data-testid="support-chat-unread-badge"]').text()).toBe('2')
+
+    // 轮询失败（500 / 断网）：保留上次数字，不弹错、不清零。
+    fetchMock.mockImplementation(async (url, options = {}) => {
+      requests.push({ url, method: options.method || 'GET', options })
+      if (url === UNREAD_URL) return { error: { code: 'SERVER_ERROR', message: 'boom' } }
+      throw new Error(`unexpected request: ${url}`)
+    })
+    await globalThis.__pollCallback()
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="support-chat-unread-badge"]').text()).toBe('2')
+    expect(wrapper.find('.support-chat__error').exists()).toBe(false)
   })
 })

@@ -12,6 +12,7 @@ import {
   unselectedQuoteItems,
   useCheckout,
 } from '../composables/useCheckout'
+import { stubCalls } from './nuxt-imports-stub'
 
 // 2026-12-01 缺陷修复：购物车未勾选的商品被带进付款页。
 // 目录约定：购物车把勾选行的 cart item public_id 写进 `/checkout?items=...`，
@@ -156,5 +157,64 @@ describe('quote / order payloads', () => {
     await getQuote('addr-1', null, [])
     const quoteCall = calls.find((call) => String(call.url).endsWith('/checkout/quote'))
     expect(quoteCall.body).toEqual({ address_public_id: 'addr-1' })
+  })
+})
+
+// 2026-12-01 缺陷修复（问题 2）：4 件勾 3 件付款后右上角购物车角标仍显示 4。
+// 下单成功后必须**立刻**刷新共享的 cart 数据（key='cart'，Header 角标读的就是它），
+// 不等用户点购物车图标；下单失败不动角标；直购不读写购物车（刷新结果仍是原值）。
+describe('下单后的购物车角标刷新', () => {
+  const realFetch = globalThis.$fetch
+  afterEach(() => {
+    globalThis.$fetch = realFetch
+    stubCalls.length = 0
+  })
+
+  function installFetch(response) {
+    const calls = []
+    globalThis.$fetch = async (url, options = {}) => {
+      calls.push({ url, options })
+      if (String(url).endsWith('/auth/buyer/session')) return { csrf_token: 'csrf-test' }
+      return response
+    }
+    return calls
+  }
+
+  function cartRefreshes() {
+    return stubCalls.filter((call) => call.name === 'refreshNuxtData').map((call) => call.args[0])
+  }
+
+  it('refreshes the shared cart data immediately after a successful order', async () => {
+    stubCalls.length = 0
+    installFetch({ public_id: 'order-1', state: 'PAID' })
+    const { placeOrder } = await useCheckout()
+
+    await placeOrder('addr-1', 'BALANCE', null, ['cart-1', 'cart-2'])
+
+    expect(cartRefreshes()).toEqual(['cart'])
+  })
+
+  it('never touches the badge when the order fails', async () => {
+    stubCalls.length = 0
+    installFetch({ error: { code: 'CART_ITEM_INVALID', message: '购物车条目已变化' } })
+    const { placeOrder } = await useCheckout()
+
+    const response = await placeOrder('addr-1', 'BALANCE', null, ['cart-1'])
+
+    expect(response.error.code).toBe('CART_ITEM_INVALID')
+    expect(cartRefreshes()).toEqual([])
+  })
+
+  it('keeps refreshing on the direct-purchase path too (cart is untouched, never zeroed)', async () => {
+    stubCalls.length = 0
+    const calls = installFetch({ public_id: 'order-2', state: 'PAID' })
+    const { placeOrder } = await useCheckout()
+
+    await placeOrder('addr-1', 'BALANCE', { offerPublicId: 'offer-1', quantity: 1 }, ['cart-1'])
+
+    // 直购不带 cart_item_ids（后端不动购物车）→ 刷新拿到的仍是原值，不会被清零。
+    const orderCall = calls.find((call) => String(call.url).endsWith('/orders'))
+    expect(orderCall.options.body.cart_item_ids).toBeUndefined()
+    expect(cartRefreshes()).toEqual(['cart'])
   })
 })
