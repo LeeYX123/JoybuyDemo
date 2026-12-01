@@ -2,9 +2,44 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
-## 0e5. 只读诊断：管理端改类目后 PDP 面包屑仍显示旧源站类目（2026-12-02，🔍 未修复/未改库）
+## 0e6. 管理端一级品类名称对齐购物端（2026-12-02，✅ 已改，未 commit）
 
-> 子代理只读诊断；**未改代码/未写库/未 commit**。
+> **问题**：购物端一级品类已改为「家用电器」，管理端商品池编辑弹窗「商家端品类（父品类）」仍显示「小家电」等旧名。
+
+> **审计（以购物端 11 个 ACTIVE 一级类目为准，数据源 `catalog_local_category` / `GET /api/v1/categories`）**
+> | # | 购物端 | 管理端旧名 | 结果 |
+> | - | - | - | - |
+> | 1 | 家居生活 | 家居生活 | ✅ |
+> | 2 | 电子产品 | 电子产品 | ✅ |
+> | 3 | 美妆 | 美妆个人护理 | ❌ |
+> | 4 | 家用电器 | 小家电 | ❌（用户报的问题） |
+> | 5 | 健康保健 | 健康与保健 | ❌ |
+> | 6 | 计算机与配件 | 计算机与配件 | ✅ |
+> | 7 | 服装与配饰 | 服装与配饰 | ✅ |
+> | 8 | 户外运动 | 户外运动 | ✅ |
+> | 9 | 宠物 | 宠物用品 | ❌ |
+> | 10 | 母婴童玩 | 婴幼儿用品 | ❌ |
+> | 11 | 游戏与配件 | 游戏及配件 | ❌ |
+>
+> 6 个不一致。管理端其他位置的「品类」列/筛选/详情都读本地类目 name_zh，本来已是新名；只有 `admin-web/src/views/ProductPoolView.vue` 里硬编码的 `MERCHANT_CATEGORIES` 是旧名。
+
+> **修改（1 个文件）**：`admin-web/src/views/ProductPoolView.vue`
+> - 删掉硬编码 11 项常量，改为 `merchantCategoryOptions` computed：直接由 `/categories` 返回的一级类目（含 `merchant_category` 映射）生成 `{value: merchant_category, label: name_zh}`，排序沿用 `sort_order` —— 管理端与购物端从此同一数据源，库里改名后管理端自动跟随。
+> - 保留 `MERCHANT_CATEGORY_FALLBACK`（已按购物端新名重写）仅在 `/categories` 失败时兜底。
+
+> **未改（有意）**：`backend/catalog/models.py` 的 `Spu.MerchantCategory` label 仍是旧名（小家电/美妆个人护理…）。该 label 供 `merchant_category_label` 接口字段使用，商家端商品上架中心按商家端文档 M03 的 12 固定品类口径展示，并与 `merchant-web` 静态稿 `base-3.js` 的 `merchantCategoryNames` + 筛选联动耦合；改它必须同步改商家端静态数据，超出本次「管理端对齐购物端」范围。若用户要求三端统一，再单独处理。
+
+> **验证（按针对性验证纪律）**
+> - 数据审计：Django shell 打 11 个 ACTIVE 根类目 → 均有一级→商家品类映射，name_zh 与购物端一致（count 11）。
+> - `admin-web`: `npm run build` ✅ exit 0；`npx eslint admin-web/src/views/ProductPoolView.vue` ✅ 0 error。
+> - `npx vitest run --config admin-web/vitest.config.js` → 38 passed / 3 failed；失败均在 `LoginView.test.js` 与 `router/auth.test.js`（登录/路由守卫，未触碰，与本次改动无关）。
+> - 未做浏览器登录态实测（无管理端凭据）。
+
+> **坑**：管理端品类名不要在前端再写死一份；`AdminCategoriesView` 已返回一级类目的 `merchant_category` 映射，直接用。
+
+## 0e5. 管理端改类目后 PDP 面包屑仍显示旧源站类目（2026-12-02，✅ 已修复 `4fbe6e0`）
+
+> 子代理先只读诊断、后按确认方案修复；**未改库/未改源类目映射**。
 >
 > **问题**：管理端把 SPU `2c3ddf84-bb92-4e7e-90f8-c9656032065b`(pk270)、`15408194-1761-450b-b58a-f6f568a2d3e8`(pk352) 改为「电子产品 > 电子配件」，购物端 PDP 面包屑仍显示 `Motorcycle Equipments & Parts / Motorcycle Parts` 与 `Automobiles, Parts & Accessories / Car Electronics`（纯文本、无链接）。
 >
@@ -31,6 +66,14 @@
 > **坑**：①dev 实际库名 `joybuy`，任务里的 `joybuy_dev_only` 不存在；host 无 mysql 客户端，用 `docker exec joybuy-dev-mysql-1 mysql -uroot -pjoybuy_root_dev_only`；②`spu.public_id` 存 32 位无连字符，API/URL 用带连字符 UUID；③禁止回到「按类目名全树取首个」（2026-11-23 已废弃）；④`Spu.product_category` 是源站爬取口径，不能当人工分类源。
 >
 > **下一步**：主代理确认修法后实现「local_category 优先」，做受影响单测 + 这两个 PDP SSR 复核。
+>
+> **修复结果（`4fbe6e0`，已核对）**
+> - `backend/catalog/detail_views.py`：`_active_spu_detail_queryset` 增 `select_related("local_category__parent")` + prefetch 翻译；`product_detail` 面包屑在 `spu.local_category_id` 有值时按本地父链（父→自身）生成 `{id: public_id, name: serialize_category 本地化名, depth, local_slug: slug}`，**仅当 local 为空才回退原 `product_category` 逻辑**（517 个无本地类目商品输出与修复前逐字一致，已抽查）。
+> - 前端零改动（`pdpBreadcrumb.js` 契约兼容：有 `local_slug` 即走本地树生成 `/minihome/...` 与 `/c/...`）。
+> - 测试：`catalog.tests.test_product_detail_api` **27 tests OK**、`test_product_detail_extras` **2 tests OK**（含新增 local 优先/回退/中英名称三组）；`ruff check` 通过。
+> - 实测两 SPU（重启 dev 后端后）：接口 zh `电子产品(electronics) → 电子配件(electronics-accessories)`、en `Electronics → Electronics Accessories`；SSR HTML `<a href="/minihome/UK-Mini-HP-Electronics">电子产品</a> / <a href="/c/electronics-accessories">电子配件</a>`，两级都有链接。
+> - 影响面收口：管理端商品池改类目 → PDP 面包屑即时跟随；列表/搜索仍走搜索文档快照（本来就对）。
+> - dev 后端已重启（`:8000`）以加载新代码；**未部署产线**。次生问题仍在：`audit_log` 的 before/after 不记录类目字段，后续建议补。
 
 ## 0e4. 产线部署「时间展示统一平台时区」（2026-12-01 晚，✅ 已部署 + 冒烟全绿）
 
