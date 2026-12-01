@@ -2,6 +2,24 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+## 0e1. 本地服务巡检 + 爬虫代理按用户要求关闭（2026-12-01 13:35，无代码改动）
+
+### 我们在做什么
+用户报「可能有个服务掉了」。逐项检查后：**Web 四端 + 三容器全部正常**，真正掉的是**爬虫出站代理（本地 mihomo 实例 7997/9098）**——它重启后不自启（`.env` 里 `CRAWL_HTTP(S)_PROXY=http://127.0.0.1:7997` 固化）。
+
+### 过程与最终状态
+1. 巡检：四端口 `0.0.0.0` LISTENING（3000/5173/5174/8000）、`/api/v1/health` ok、LAN 五处 200、三容器 Up 3 天 healthy、**最近 60 分钟 0 个 5xx**。
+2. 发现代理未运行（7997/9098 无监听、`instance.pid` 里的 36832 已死）→ `python var/clash_crawler_proxy/start_instance.py` 拉起（pid 51836），实测通过代理访问 `https://www.joybuy.co.uk/` 返回 307（未登录跳转，属正常）、节点组 `alive:true`。
+3. **用户随即指示「爬虫出站代理先别启动，把它关了」** → 已关：
+   - `start_instance.py --stop` 只打印「已停止」但进程仍活（**软停无效**），改用 `taskkill //F //PID 51836` 才真停；
+   - 现在 **7997/9098 均无监听**，`instance.pid` 已删；**用户自己的 Clash Verge（7897，pid 44804）未受影响**（仍在监听，确认活着）。
+   - `watch_rotate.py`（保活+自动切节点）此前本就没在跑，也没启动。
+4. 顺带把叠成 3 条的 backend 看护循环收成 1 条：现在 `backend/storefront/admin/merchant` 各 **2 条 bash = 一条循环**，health ok。
+
+### 重要后果（下一个会话必读）
+- **爬虫代理现在是关闭状态**。若要跑爬虫：要么先 `python var/clash_crawler_proxy/start_instance.py`（再按需起 `watch_rotate.py`），要么在启动进程的环境里显式 `CRAWL_HTTPS_PROXY=` / `CRAWL_HTTP_PROXY=`（空值）走直连（`load_dotenv` 不会覆盖已存在的空值）。
+- 用户当前意图是**先不用代理**，不要擅自重启它。
+
 ## 0e0. 三端部署后冒烟测试套件（2026-12-01，✅ 已交付并实测，**未部署/纯测试资产**）
 
 > **任务**：用户要求基于当前代码生成购物端/商家端/管理端冒烟用例，**每次部署后必须跑**，防止再出现 2026-11-30「产线分类全空」事故。
@@ -8885,6 +8903,13 @@ DRAFT SPU 的 Offer 11,457（DRAFT 6,169 / ACTIVE 4,724 / INACTIVE 564）。排�
   - **坑（不得再踩）**：①`messages.js` 只能精确 Read→Edit 字符串替换，另一 Agent 同时在改，整文件 Write 会覆盖对方改动；②`request.newContext({ baseURL: '.../api/v1' })` 再用 `/auth/...` 前导斜杠会丢掉 `/api/v1` 前缀、请求落到 SPA 返回 HTML（本轮踩过，改为 baseURL 不带路径 + 全路径）；③临时买家的 `MerchantApplication` 由 `buyer` OneToOne CASCADE，删买家即删申请，无需单独清理；④状态请求必须 catch 降级，否则后端 403/网络失败会让整个下拉菜单渲染卡住。
   - **未做/下一步**：①APPROVED 态只在单测覆盖，浏览器未实测（需管理端审核通过，属另一 Agent 的端到端范围）；②中文买家账号名过长时仍按原 ellipsis 处理；③**git 未提交**。
 
+- **当前任务（2026-12-01，日语收尾 → 韩语放量（无人值守链），⏳ 进行中，未 commit）**：用户「翻译完日语后，翻译韩语」。
+  - **日语进度**：12-01 04:38 已翻 **17,344 个商品**（剩余候选 550，units done 34,678），双机（Windows + Mac 192.168.1.130）并行；预计 1–2 小时内清零。
+  - **无人值守链 `var/chain_ja_ko.sh`**（已启动，日志 `var/night_20261129/chain.log`）：①轮询等 ja 剩余 <5 连续两轮 → ②ja 收尾（`recover-stale` → ja 失败术语重置 pending → `verify --all --langs ja` → `qc_scan ja` → `cleanup_pass --report`）→ ③**ko 放量循环**（每批 200、`--concurrency 2`、每批 `build-specs`、每 5 批 `verify` + `qc_scan --limit 3000`）→ ④ko 收尾（recover + `cleanup_pass --apply --recover --fix-specs --langs ko` + 终局 verify + 全量 QC + status）。
+  - **前置已就绪**：`locale` 表 ko-KR 已登记；`TARGET_LOCALES['ko']=('ko-KR',)` 已接线；ko 品牌 identity 术语 2,880 条已 seed（`var/seed_brand_terms_ja.py` 跑过 ja+ko）。
+  - **成本参考（若改用 DeepSeek API）**：每商品输入 ≈2,868 / 输出 ≈1,704 tokens；规格英文合计 649 万字符（去重 45 万，5.3 万条）；全五语规格走 API 约 2–5 元、标题约 9 元/语、图文约 180 元/语（空闲价）。
+  - **仍需注意**：日语 `verify` 的 FAIL 主要是「陈旧 spec 标记 / 空规格 SKU 计数 / 超时术语」，`cleanup_pass` 已在收尾链里自动处理；品牌音译标题不自动改写（已评估不安全，`brand_repair_preview.json` 留档待人工）。
+
 - **上一任务（2026-11-29，夜间放量 + 收尾清理，⚠️ 进行中（日语商品放量 ~13.5k 剩余），未 commit）**：用户「先清僵尸+跑完中文剩余176，再启动日语放量，我去睡觉」，随后「你把关就好」。
   - **运行方式**：`var/night_20261129/run_all.sh`（无人值守：recover → zh 收尾 → ja 每批 200 循环）+ `keep_awake.ps1`（阻止休眠，进程退出即恢复）。日志 `run.log` / `zh_run.log` / `ja_run.log` / `ja_verify.log`。
   - **已完成**：recover-stale 回收 3；中文剩余 175 全部翻完（zh-CN 行 18,495，**中文商品翻译清零**）；日语从 1,314 → ~4,700 行（batch14，剩余 13,469，双机并行 Windows+Mac 192.168.1.130）。
@@ -10907,3 +10932,148 @@ print('TOKEN='+t)"
 - `d0f4093` 购物端商家上下文
 - `6b1d721` 商家端 5 项 UI/交互
 （本条 HANDOFF 与上述提交同批；`locale-en.js` / `i18n.js` 含并行会话「文档06 词条」内容一并提交。）
+
+## 缺陷修复批 2：用户实测 8 组 + 客服发图热修（2026-12-01 05:0x，✅ 全部修复，未部署）
+
+**来源**：文档05 与修复批 1 交付后用户继续实测（管理端 5 组 / 商家端 2 组 / 购物端 1 组），及「客服发图 Crisp 收不到」的追加反馈。6 个并行 agent 实施，主会话做根因复核、契约裁决与端到端验证。
+
+### 管理端（5 组）
+
+1. **一键下单商品全显示「无图」**：`views_auto_orders.py` 只取 `spu.image_urls[0]`，而真实库 17,894 个 ACTIVE SPU 仅 4 个有该字段；图在媒体库 `MediaUsage(role="gallery")`。新增 `_first_gallery_images()`（整页 1 条 SQL，URL 走既有的 `media.storage.media_url`），兜底 `image_urls[0]`；前端按 `image → image_url → images[0] → ...` 兜底。
+2. **状态不同颜色**：`TASK_STATUS_LABELS` 与 `WITHDRAWAL_TAG_LABELS` 改 [文案,色调] 数组（待处理橙/进行中蓝/成功绿/失败红/取消灰），两页同色板。
+3. **订单详情**：`收件地区`→`收货地址`（`shipping_address` 8 键拼整串，缺失「未填写」）；`支付/退款/物流编号` 每行只留单号（去 status/金额/承运商）；商品行首列加【复制商品ID】（`navigator.clipboard` 失败降级 textarea）；列表与详情删除状态英文名（`· 子单 PENDING` 等）；三态只信后端 `state`。
+4. **金额符号**：admin-web 全量 `¥`→`$`，8 个视图 20 处。
+5. **资金审核**：状态色 + 详情节点色条；备注白话化（后端 note 改文案 + 前端 8 位 ID 正则兜底清洗）。
+6. **商家管理**：详情页加回封店冷却时间（`in_cooldown`/`cooldown_until`，列表仍不显示）。
+
+### 商家端（2 组）
+
+7. **订单列表数量恒为 1 / 无法看多商品**：后端列表分支原先只给首行 `quantity`，且没有 items。新增列表 `items[{title,quantity,spu_public_id}]` + `items_count` + `items_quantity_total`（别名 `total_quantity`），`prefetch_related` 一次查完（1 单 11 条 / 6 单 11 条，查询数恒定）。前端数量列与发货弹窗都用总件数，商品列支持行内展开（复用资金明细合并行交互）。
+8. **发货后仍显示【待发货】**：`_three_state` 只看 `progress>=1`，发货后 status=SHIPPED 但 progress=0（待出库）。新建 `orders/states.py` 唯一口径（status 优先），三端同源；前端只信后端 `state`。
+9. **详情地址未对齐**：`index.html`/`mobile.html` 里旧手机版残留的 `.od-fields{grid-template-columns:1fr 1fr}` 命中新字段表。CSS 收回单列并对齐。
+10. **节点时间提示错误**：真实数据 `JYO20261130LOYGCP`（now 20:54Z / shipped 20:05Z / Europe/London），浏览器 +08 提交 naive 时间被按 London 解释 → 必然 future 误报。改为：带 offset 直接采信 / naive 按 `X-Client-Timezone` / 无头回退站点时区；发货时间入链首；校验顺序先比上一阶段再比 future；文案改为「当前节点时间不能早于上一阶段节点的时间（发货时间 …）」。
+11. **切左侧 tab 不刷新**：`syncRouteData()` 命中缓存就渲染旧数据。新增导航刷新层：切到不同 route 按页重拉（看板/店铺/订单/钱包/售后/活动/消息…），**30s 内切回复用缓存**、同 tab 重复点不刷、刷新不清列表避免闪空。
+
+### 购物端（1 组）
+
+12. **未勾选商品被带进付款页**：购物车勾选只在页面本地，`goCheckout` 无参跳转；后端 `checkout_quote`/下单都是 `serialize_cart(整车)`，收尾还把整车置 CHECKED_OUT。新增 `cart_item_ids` 子集口径（不传=整车），只按子集算金额、`excluded_count` 提示、下单后只移除已下单条目；前端 `?items=` 传勾选并支持刷新还原，0 勾选提示不跳转，另加 fail-closed 兜底。
+
+### 客服发图热修（追加反馈）
+
+13. **购物端客服发图后气泡无图、Crisp 无图**：两个独立 bug——
+   - 前端：`useChatUpload` 把附件 push 进 `ref([])` 后仍写**原始对象**，Vue 代理收不到变更 → 托盘停 0%、`readyUrls` 恒空、发送按钮恒 disabled（图**根本没发出去**）。改为按 id 取数组内代理对象写入。探针修前 `sendDisabled=true/bubbleImgs=0` → 修后 `false/1`。
+   - 后端：`public_file_url()` 对回环地址一律返回空 → dev 必然降级成「[图片] /media/...」文本。新增 `CRISP_MEDIA_ALLOW_LOCAL`（dev true / 生产 false），dev `/media/...` 默认拼 `http://127.0.0.1:8000`。实测：Crisp 会话里出现 `type=file`、`content.url=http://127.0.0.1:8000/media/chats/...`，并保留文字消息。
+
+### 验证（主会话实跑）
+
+- 后端：`manage.py check` 0 issue、`makemigrations --check` 无变化；新增/受影响测试 `test_order_state_three_end`+`test_order_node_time_timezone`+`test_fix_20261201_notes_and_cooldown`+`test_admin_order_detail_extra_fields`+`test_selected_items_checkout` **34 OK**，`test_order_row_items_and_images` **9 OK**、`test_crisp_images_unread` 37 OK。
+- 数据核对：`state_of(JYO20261130LOYGCP)` → SHIPPED（父单因另一子单 PENDING 仍 TO_SHIP，符合预期）；商家列表行 `items_count=4 / total_quantity=6` 且带 4 条商品；一键下单 8/8 SPU 取到 gallery 图。
+- 构建：admin `vite build` exit 0、merchant `vite build --outDir .verify-final2` exit 0。
+- 端到端：Playwright 探针（`var/iter05_verify/probe_chat_image2.mjs`）修前/修后对比；Crisp API 只读核对 `type=file` 消息；结算链路由 agent 在临时 8010 + 同库验证（只勾商家 → 付款页仅 1 行 $51.99；刷新仍 1 行；0 勾选仅提示）。
+
+### 坑（本轮新增）
+
+1. **Vue `ref([])` 里 push 对象后再改原始对象不触发响应**：必须按 id 从数组里取代理对象再写；商家端聊天若也用同款写法要一并查。
+2. **Crisp 文件消息不校验 URL 可达性**：`type:file` + `content.url` 指向 `http://127.0.0.1:8000/...` 也会被接受（202）；收件箱在浏览器里渲染时本机可达。生产仍应用公网域名。
+3. **管理端订单详情原先没有 `shipping_address`/`items[].spu_public_id`**（只有商家端有），跨端字段不对齐会导致「未填写 / 复制不到 ID」；加字段时复用 `_shipping_snapshot()` 与 `_primary_images()`，不要另写一套。
+4. **`¥` 残留集中在活动/买家/售后等非订单页**（`grep "¥" admin-web/src` 才扫得全）。
+5. 节点时间误报的根因是**时区解释**而非阈值：`TIME_ZONE=Europe/London` + 浏览器 +08 的 naive 输入会被当 London 时间，造成 +8h 偏移。
+
+### commit
+
+- `c9ffd54` 后端三态/节点时区/备注/冷却/列表明细/商品图
+- `09a7ceb` 结算 cart_item_ids 子集
+- `4bdede1` Crisp 图片 dev 可投递
+- `4597b39` 购物端发图响应式 + 结算勾选
+- `0219ef5` 管理端 11 条
+- `81206d8` 商家端 6 条
+
+**HANDOFF 本次未提交**：文件里混有并行会话（文档06 ja/ko 翻译）的在途日志，避免代提交他人内容。
+
+## 登录态改为「滑动空闲过期」：在用就一直登录，闲置 3 天失效（2026-12-01 13:4x，✅ 已提交，未部署）
+
+**用户需求**：三端（购物端买家 / 商家端员工 / 管理端员工）登录态不要「固定 X 小时」，只要一直在用就一直保留；连续 **3 天**没有任何使用才要求重新登录。
+
+### 原实现（固定窗）
+- `settings.py`：`BUYER_SESSION_MAX_AGE_SECONDS` 默认 14 天、`STAFF_SESSION_MAX_AGE_SECONDS` 默认 8 小时，**都是绝对过期**。
+- `create_buyer_session` / `create_staff_session`：`expires_at = now + MAX_AGE`。
+- `resolve_buyer_session` / `resolve_staff_session`：只校验 `expires_at__gt=now`，每 5 分钟更新 `last_seen_at`，**从不延长 `expires_at`** → 连续用满 8 小时（员工）/14 天（买家）照样掉线。
+
+### 现实现（滑动空闲过期）
+- 新增 `SESSION_IDLE_TTL_SECONDS`（默认 `3*24*3600`，env 可覆盖）与 `SESSION_COOKIE_LIFETIME_SECONDS`（默认 400 天，浏览器侧兜底；Chrome 上限即 400 天）。
+- 建会话：`expires_at = now + SESSION_IDLE_TTL_SECONDS`。
+- 校验：通过 `expires_at__gt=now` 之后**滑动续期**——满足任一条件就一条 SQL 把 `last_seen_at/expires_at` 续满 3 天：
+  1. 距上次活动 > 5 分钟（沿用历史节流，避免每请求写库）；
+  2. 剩余有效期不足一个空闲窗口（兼容库里既有的 8h/14d 老会话，首次活动即升级成 3 天滑窗）。
+  **已过期会话不会被复活**（续期在有效性过滤之后）。
+- Cookie：`max_age` 改用 400 天（浏览器保住 cookie），**真正的过期判定在 DB**。
+- 商家端「进入商家中心」登录响应 `expires_in`：28800 → 259200。
+- 旧常量保留定义（外部 env 兼容），代码不再引用；中间件、登出、撤销、跨端退出广播均未改。
+
+### 验证（主会话实跑）
+- 单测：`accounts_buyers.tests.test_session_sliding` + `accounts_staff.tests.test_session_sliding` **17 例 OK**（新建=3 天、活动续期、刚活动也续、闲置 2d23h 有效、3d1h 失效且不复活、cookie max_age）。
+- 全量回归：`manage.py test accounts_buyers accounts_staff` → **146 OK**。
+- 真机（8000 重启后）：
+  1. shell 建买家会话 → `expires_in_h = 72.0`；
+  2. curl 带 cookie → `authenticated: true`；
+  3. 把 `expires_at` 改成 `now+1h`、`last_seen_at` 改成 `now-10min` → 再 curl 一次 → DB `expires_at` 回到 **now+72h**；
+  4. 把 `expires_at` 改成 `now-1min` → curl → `authenticated: false`，DB 仍为过期（不复活）。
+- 员工端：`create_staff_session` → `expires_in_h = 72.0`；`test_merchant_console_session` **11 例 OK**（含 `expires_in == 259200` 断言）。
+
+### 顺手修的既有红
+`merchant_ops/tests/test_merchant_console_session.py` 的 `_submit()` 只发 `{shop_name}`，而入驻表单早已要求 `user_name/phone/residential_address/id_document_type` + 站内真实 `MediaAsset` 的 logo/证件图 → 该文件此前 1 fail + 8 error（与本轮无关的既有红）。已把 helper 补齐（`setUpTestData` 造两条 `MediaAsset`），11 例转绿。
+
+### 注意
+1. **前端零改动**：三端都靠后端 401 判定，没有本地过期计时器（已 grep 确认）。
+2. 「一直使用」指的是**有请求**。若页面长时间静置（不发任何 API），到 3 天仍会失效——符合"闲置"语义。
+3. 想调整窗口只改 env：`SESSION_IDLE_TTL_SECONDS`（秒）。调小到几十秒可快速验证。
+4. 浏览器清 cookie / 用户换设备仍会掉线，这与需求一致。
+
+### commit
+- `6aed80e` 三端登录态改为滑动空闲过期（含两端 17 例新测试 + 控制台会话用例修复）
+
+## 缺陷修复批 3：商家端 9 条 / 购物端 2 条 / 商品池 2 条（2026-12-01 15:0x，✅ 已提交，未部署）
+
+### 商家端（9 条）
+1. **语言切换中英混排**：`setLang` 立即本地化、`reloadData` 异步 → 文案先变、商品名后变。新增 `switchLanguage`：不透明遮罩 → 遮罩下切语言 → 重拉全部数据（列表/详情/会话/钱包）→ 一次性替换；失败回滚 + toast。
+2. **展开明细长商品名折行**：改单行省略 + `title` 全名，行高固定 20px。
+3. **发货弹窗长名折行**：左侧单行省略，右侧固定显示「规格 · ×件」，弹窗固定 460px。
+4. **物流进度与后台不同步（P0）**：真实数据核对后结论——**后端 progress 与 node_times 自洽**（`JYO2026113088Z337` progress=4＝到达网点，`LOYGCP` progress=1＝已出库），问题在商家端**详情快照永久缓存**：管理端推进后详情仍用旧 `progress=0`。修法：`progressIndexOf()` 统一口径（progress → `progress_update.current.index` → status 兜底），详情缓存加 20s TTL + 详情页静默轮询，45s 内自动更新。另修正 `base-2` 硬编码节点名（「到达目的地网点」→ 改为吃后端 `node_labels`）。
+5. **进会话跳顶部**：渲染前后快照 `captureChatUi/restoreChatUi`，首帧/切会话/自己发送/原本贴底时才贴底，上翻不被拉回。
+6. **多图附件两端对齐**：真凶是 `index.html` 的 `.chat-composer > div{justify-content:space-between}`（选择器权重 0,1,1）盖过 `.chat-attachment`；用 `.chat-composer > .chat-attachment` 收回 `flex-start`，74×74、`gap 8`、超行换行；顺带修手机壳旧规则把图压成 52px。
+7. **先输文字再选图被清空**：输入只在 DOM，任何重渲染（懒加载/角标）都会丢。textarea 加 `oninput` 影子草稿 + `pinChatDraft()` 只回填不清空，只有发送成功才 clear。
+8. **侧栏数量不更新**：45s 轮询 + `visibilitychange` 恢复即拉，只改 badge 文本 + 轻微高亮，不整页重渲染；隐藏暂停。（踩坑：轮询里变量曾命名 `orders` 遮蔽全局数组。）
+9. **切 tab 不刷新（回归）**：删掉上一轮的 30s 缓存提前 return，只保留「同 tab 重复点不刷」；刷新保留旧列表 + 顶部 2px 进度条。
+
+### 购物端（2 条）
+10. **客服/联系商家未读红标**：新增 `GET /api/v1/account/chat/unread`（买家或 `X-Guest-Id`，匿名返 0；**严格只读**，不写 `read_at/buyer_unread/last_seen`，轮询不会吃掉未读）。前端 `useChatUnread` 45s 单例轮询 + 回前台立即刷 + 失败静默 + >99；客服入口与 PDP【联系商家】显示红标（后者 `data-unread` + 非 scoped 样式 + `aria-label`）。
+11. **付款后购物车角标不更新**：`placeOrder` 成功即 `refreshNuxtData('cart')`（与 Header 同 key）；失败不刷、直购不清零。实测 4 件勾 3 → 付款后角标 3→1，未结算件保留。
+
+### 管理端商品池（2 条，含 1 个连带 P0）
+12. **多规格同价（显示层 bug，非采集错）**：`_spu_payload` 的 `price/cost` 取 **SPU 级** `retail_price/cost_price`（爬虫写的是「商品页原价」单值），而列表自 11-29 起已是一 SKU 一行 → 每行同价。真实库：该 SPU `retail_price=1499`、无人工改价审计；自营 11 个 SKU 报价 1499/1699/1899/2099/2299/2599。影响面：11,425 个多规格商品中 397 个规格间价格本就不同、226 个 SPU 价 ≠ 自营最低价。
+   修法：每行新增 `sku_price/sku_cost`（+`*_source`：自营 ACTIVE → 最低 ACTIVE → SPU 兜底），聚合并入原有 Offer 统计 SQL（0 新增查询，SQL 条数与 SKU 数无关）；管理端商品池**去掉合并单元格、一规格一行**。
+13. **「下架→恢复」抹平规格价（连带 P0，已修）**：`_activate_offers_on_publish` / `_activate_sku_offers_on_publish` 原把 `current_price/list_price` 重置为 `spu.retail_price`（库里 764 条自营报价会被打回统一价）。改为恢复**只写状态字段、保留原价与成本快照**，仅缺失时用 SPU 价初始化；旧测试 `test_sku_publish_restores_platform_removed_offers_with_publish_pricing`（把 bug 写死）改名 `..._keeping_their_prices` 并按新语义重写，另加「两规格 1699/2599 下架→恢复价格不变」用例。
+14. 活动商品页同类显示问题一并修（`sku_price/sku_cost` + 同 SPU 多行重复 key + 行内规格标签）。
+
+### 验证（主会话 / agent 实跑）
+- 商家端：`vite build --outDir .verify-final3` exit 0、`eslint api.js/merchant-desktop.js/merchant-mobile.js` **0 error**；Playwright 打桩桌面+手机共 **40 项 PASS**，另用真实 payload 回灌验证 progress=4/1 的显示与「缓存过期自动刷新」专项。
+- 购物端：全量 **66 文件 / 457 测试通过**；端到端（真浏览器+真接口）客服角标 1→0、PDP 桌面 3/手机 6 不溢出、付款后角标 2→1 且 `GET /cart` 只剩 1 件；测试数据已清干净。
+- 商品池：`test_pool_sku_prices` **6/6 OK**（sqlite，含 `assertNumQueries` 与下架→恢复保价）；MySQL 侧 `AdminProductPoolSkuTests`+`ProductPoolPublishTests` 13/13、`test_doc04_admin_c`+`test_wp42_discount_listing` 27/27；真实接口四行价格 1699/2099/2299/2599（旧字段 `price` 仍为 SPU 价，未破坏其它消费方）；管理端 `vite build` exit 0。
+- 后端 `manage.py check` 0 issue；已重启 8000 生效。
+
+### 决策/遗留
+1. **Crisp 图片预览**：Crisp 文件消息 `content.url` 只接受 `https?://|blob:`（data URL 直接 400），且缩略图是 **Crisp 服务端抓图**生成 → 本地 `127.0.0.1` 永远只能"点开看"。生产（`CRISP_MEDIA_PUBLIC_BASE_URL=https://www.joyfumi.com`）正常；dev 若要在 Crisp 里直接预览，只能给 `/media` 一个公网可达地址（隧道）。**待用户选择 a/b**。
+2. **恢复时的成本重算口径**：现在「保留成本快照，只有缺失才按当前折扣计算」，与 `offers/models.py`「成本是上架快照」一致。若运营期望「恢复=按当前折扣重算」，需另开需求。
+3. **手机端订单卡长商品名**会折 5 行（不在本轮 9 条范围），加两行 `line-clamp` 即可，待确认。
+4. 商品池测试在 sqlite 下受 `JSON_LENGTH` 限制（既有环境问题，非本轮引入）；MySQL 测试残留 `test_joybuy` 库需手工 `DROP`。
+5. `Spu.retail_price` 语义已写明「仅兜底/起售价」，不应再被当作规格售价使用。
+
+### commit
+- `edaf21f` 商品池规格价 + 拆行 + 恢复保价
+- `c78081e` 购物端未读红标 + 结算后角标
+- `7ddb147` 商家端 9 条
+
+### 拍板（2026-12-01 15:28，用户确认，勿再改）
+1. **Crisp 图片 dev 方案 = a**：dev 接受「点开看」，不再做隧道/内联预览；生产走公网域名（`CRISP_MEDIA_PUBLIC_BASE_URL`）正常预览。本轮实现的 file 消息 + dev 回环放行维持现状。
+2. **入驻申请第 3 条「当前买家端」**：用户口误残留，无实际问题，忽略。
+3. **恢复旧 Offer 的成本口径**：**不重算**。已生成的订单与既有 Offer 一律保留成本快照（`compute_listing_cost` 只在成本缺失时补算）；任何「按当前折扣重算历史成本」的需求都被推翻。
