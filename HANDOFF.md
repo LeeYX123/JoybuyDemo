@@ -2,6 +2,36 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+## 0e5. 只读诊断：管理端改类目后 PDP 面包屑仍显示旧源站类目（2026-12-02，🔍 未修复/未改库）
+
+> 子代理只读诊断；**未改代码/未写库/未 commit**。
+>
+> **问题**：管理端把 SPU `2c3ddf84-bb92-4e7e-90f8-c9656032065b`(pk270)、`15408194-1761-450b-b58a-f6f568a2d3e8`(pk352) 改为「电子产品 > 电子配件」，购物端 PDP 面包屑仍显示 `Motorcycle Equipments & Parts / Motorcycle Parts` 与 `Automobiles, Parts & Accessories / Car Electronics`（纯文本、无链接）。
+>
+> **DB 现状（dev 库名是 `joybuy`，不是 `joybuy_dev_only`；表名无前缀：`spu/local_category/product_category/product_search_document`）**
+> - 两 SPU：`local_category_id=113`（`electronics-accessories`，path `/1/113/`，父 1 `electronics`）、`merchant_category=ELECTRONICS`、`status=ACTIVE`；搜索文档 `local_category_id=113`，于 17:59:02 / 17:58:30 刷新。
+> - `product_category_id` 分别 39（Motorcycle Parts，父 38 Motorcycle Equipments & Parts）、8（Car Electronics，父 7 Automobiles, Parts & Accessories），这四个节点的 `local_category_id` 全 NULL；catalog=2 `joybuy_uk`。
+> - `audit_log` 17:58/17:59 有 PRODUCT_UPDATED，但 before/after 只记 name/cost/price/status/activity，**不含 category** → 无法从审计确认本次类目变更（次生问题）。
+>
+> **接口/SSR 实测**
+> - `GET :8000/api/v1/products/<uuid>` → `category_slug=electronics-accessories`（正确），`category_breadcrumb` = 上述源站两级且两级 `local_slug:null`。
+> - `GET :3000/p/<uuid>` SSR HTML 直接渲染源站名称 `<span class="detail__crumb">Motorcycle ...`，无 `<a>`。
+>
+> **根因（一句话）**：PDP 面包屑取自 `Spu.product_category` 源站类目链 + `ProductCategory.local_category` 映射，**完全不读 `Spu.local_category`**；管理端改类目只写 `Spu.local_category`（共享的源类目节点/映射不可能按单商品改），这两条源类目在 `joybuy_uk` 未映射 → 前端回退按名字也找不到 → 原样显示旧源站类目且无链接。
+> - 后端：`backend/catalog/detail_views.py:700-712`（`node = spu.product_category`，`local_slug = node.local_category.slug if node.local_category_id`）。
+> - 管理端：`backend/merchant_ops/views_catalog.py:941-942` 只写 `spu.local_category`，随后 `:965 _refresh_search_documents` 只刷搜索文档。
+> - 前端：`storefront/pages/p/[id].vue:770-789`（有 `category_breadcrumb` 就不用 `categoryTrail`）+ `storefront/utils/pdpBreadcrumb.js:53-90`（无 `local_slug` 时按父级+名称回退）。
+>
+> **影响面**：不止这 2 个。dev ACTIVE 中 **481** 个 SPU 的 `local_category` 根域与 `product_category` 映射根域不一致、**238** 个源类目未映射（合计 719/17883），另有 517 个 ACTIVE 无 `local_category`。凡管理端给爬虫商品改类目，PDP 面包屑都不跟随；列表/搜索正确（吃搜索文档快照）。
+>
+> **修复建议（未执行）**
+> - 代码（推荐）：`detail_views.product_detail` 面包屑改为**优先由 `Spu.local_category` 父链**生成 `{id,name,depth,local_slug}`，`local_category` 为空时保留现有 `product_category` 逻辑；`_active_spu_detail_queryset`（:504-517）补 `local_category__parent`；前端 `pdpBreadcrumb.js` 无需改。同步更新 `backend/catalog/tests/test_product_detail_api.py` 三个面包屑断言，并新增「local_category 与 product_category 冲突时以 local 为准」用例。
+> - 数据（不可行/不持久）：把节点 8/39 映射到 113 会污染同节点 71/2 个商品（节点 8 下还有 cameras/fridges/monitors）；把 `Spu.product_category` 改指节点 30（source 1801 Accessories→113）会被下次导入覆盖（`backend/catalog/product_services.py:94-101` 每次导入刷新 product_category）。故必须改代码。
+>
+> **坑**：①dev 实际库名 `joybuy`，任务里的 `joybuy_dev_only` 不存在；host 无 mysql 客户端，用 `docker exec joybuy-dev-mysql-1 mysql -uroot -pjoybuy_root_dev_only`；②`spu.public_id` 存 32 位无连字符，API/URL 用带连字符 UUID；③禁止回到「按类目名全树取首个」（2026-11-23 已废弃）；④`Spu.product_category` 是源站爬取口径，不能当人工分类源。
+>
+> **下一步**：主代理确认修法后实现「local_category 优先」，做受影响单测 + 这两个 PDP SSR 复核。
+
 ## 0e4. 产线部署「时间展示统一平台时区」（2026-12-01 晚，✅ 已部署 + 冒烟全绿）
 
 > **背景**：用户要求「现在部署到产线，只部署时间统一的；迭代05、退货页等其他 agent 已部署完毕」。
@@ -11696,3 +11726,58 @@ DC-04（品类页推荐区块去留）、DC-05（库存是否彻底不扣）、D
 5. C-07：语言下拉仍只显示中/英（文档05 的 `VISIBLE_LOCALE_CODES` 约束），`?lang=fr` 时内容法语但选择器显示 English。
 6. 购物端 `storefront/tests/chat-scroll.test.js` 为更早会话留下的未跟踪文件，本轮**未纳入提交**（非本批产物）。
 7. G-04 除 en/zh 外的 ja/ko/de/fr/nl 是按语义补的（DC-06 只明确 en/zh），如需保守可只保留两语种。
+
+**2026-12-02 01:44（新增 S-32/S-33：Crisp 删除的反向同步）**
+- **S-32 删整段对话**：按 `thread_key` 物理清空——消息、线程主表、`CrispMirrorSession` 映射、`CrispMirrorLog`；
+  媒体只删引用（文件由孤儿清理）；审计**仅留一条不含内容的元数据**（时间/来源/thread_key 哈希/删除条数）。
+  三端联动：买家端、商家端、管理端都不可再读到；正打开的会话提示"已结束"并退回列表。
+  **在途竞态**：先置线程 `deleted_at`，之后该线程消息丢弃，直到用户主动发起新会话；
+  webhook 重试幂等、乱序做删除后补扫、Crisp 延迟投递的旧消息丢弃不复活。
+- **S-33 删单条**：用既有 `crisp_fingerprint`（消息表已有列 + `(thread, fingerprint)` 唯一约束）定位，
+  **不按正文匹配**；删消息同时要：会话预览与 `last_message_at` 回退到上一条、未读数减 1（不得为负）、
+  取消该消息的 failed 重试（否则对账会把它补发回去）、前端移除该条并调整滚动。
+- **通道**：仓库**没有 webhook 接收端**，需新建 `/api/v1/webhooks/crisp`（签名校验 + 幂等 + 异步处理）；
+  兜底为每 2 分钟 diff「最近 24h 有活动」的会话（Crisp 有我方无 → 补；我方有 Crisp 无 → 删）；
+  前端推送复用 S-09 的 WS 事件 `conversation:removed` / `message:removed`，WS 未上线前 5s 轮询。
+- ⚠️ **前置未核实**：Crisp Webhook 是否提供「删除会话 / 删除消息」事件。**若不提供**，只能走 2 分钟 diff，
+  验收需把"实时"放宽为"≤2 分钟"。实施前必须先查 Crisp 后台 Webhook 可配置事件清单。
+
+**2026-12-02 01:47（S-32 改为完全无痕删除）**
+- 用户拍板：**审计元数据也不要留**（时间/来源/thread_key 哈希/删除条数全部取消）→ 删除后数据库零痕迹。
+- 由此带来一个必须改的技术点：原先设计的 `deleted_at` 标记**不能再用**（用了就是留痕）。
+  改为「**镜像前校验消息是否仍存在**」：`transaction.on_commit` 的 `_run()` 里先
+  `MerchantChatMessage.objects.filter(pk=message_pk).exists()`，不存在则跳过。
+  - 这样"删除瞬间在途的那条"因消息行已被级联删除而不会镜像、不会新建会话 → 解决复活问题且**无需任何标记**；
+  - **现状 `_run()` 没有这个校验，实施 S-32 时必须补**（否则会复活出只含 1 条消息的新会话）。
+- 幂等：不靠记录，而靠"删无可删"——重复事件执行时已无对象，是空操作。
+- 新增"无痕删除的边界"小节：**DB binlog、应用日志、Crisp 侧归档、APM body 采样** 这几处仍可能留痕，
+  需分别定策略（binlog 靠保留期过期；日志约定不打正文；Crisp 需客服侧确认；APM 关该接口采样）。
+  已在文档中提示：交易沟通在部分辖区可能要求留存，本期按"彻底删除"执行，需纠纷举证时另评估。
+
+**2026-12-02 01:52（核实 Crisp 删除事件，S-32/S-33 通道定案，文档 v2.6）**
+- 来源：`https://docs.crisp.chat/references/web-hooks/v1/`（用户提供的 help 文章指向该参考）。
+- **确认存在两个删除事件**：
+  - **`session:removed`** —— "session has been removed (ie. conversation was deleted)"，字段 `website_id/session_id/inbox_id`；
+    → 用 `session_id` **反查 `CrispMirrorSession`** 得 `thread_key`（注意不是按 thread_key 直接查）。
+  - **`message:removed`** —— 字段含 **`fingerprint`**，正对应我方 `crisp_fingerprint`（已有 `(thread, crisp_fingerprint)` 唯一约束）。
+  - 两者 **Website Hooks 也支持**；无 `message:deleted` / `conversation:deleted`，也无 trash/restore 事件。
+- **实时性可行**：不再需要"2 分钟延迟"的验收口径；diff 降级为 **5 分钟兜底**（因 Website Hooks 失败不重试）。
+- ⚠️ **安全（重点）**：Website Hooks **无签名、失败不重试**。S-32 是彻底不可恢复删除，
+  伪造 `session:removed` 就能删光客户会话 → **优先用 Plugin Hooks（有 X-Crisp-Signature + 重试）**；
+  若只能先用 Website Hooks：endpoint 路径带 32 位随机密钥 + 严格校验 `website_id` + 只收 POST JSON + 记录来源 IP。
+- **端点必须快速返回 200**（Crisp 要求 200，否则重试；全部失败会暂停约 1 分钟投递，期间事件永久丢失）→
+  endpoint 只做「校验 + 入队 + 200」，**删除在后台执行**。
+- 待实测确认：①"移入垃圾箱"是否也触发 `session:removed`；②`message:removed` 的 `fingerprint` 是否与我们写入时传的一致
+  （若不一致，需另存 Crisp 侧消息 id，不能只靠 fingerprint）。
+
+### 补充：S-30 / S-31（文档 v2.0 实际是 47 条，首批按 45 条排漏了这两条）
+
+**commit `2a2849f`**
+
+- **S-31 P0（会话失效自愈）**：`is_session_invalid` 只对 404/410、或 400+明确文案（not_found / the route does not exist / invalid session / session not found / conversation not found）判失效；401/403/429/5xx/超时**一律不重建**（否则会拿坏凭据刷接口）。状态机 `ACTIVE/STALE/REBUILDING/BROKEN`，`_claim_rebuild` 用 `select_for_update` + 条件 UPDATE（CAS）抢占，60s 冷却、5 次/10min 熔断、REBUILDING 卡死 30s 可被接手。自愈 = 删映射 → 建会话 → 按**当前**昵称 PATCH meta → 重发**仅 1 次**；整段 ≤2s 预算，超时置 `STALE`（P1 对账再补）。并发 10 条只重建 1 次，其余走 fresh session。日志 `crisp session recreated`。
+- **S-30 方案 B（改名刷新标题）**：`_backfill_conversation_meta(force=True)` 清 `_META_READY` 并忽略「标题已存在」；`refresh_titles_for_buyer` 覆盖 `bp:<buyer>` 与 `bm:<buyer>:` 两类会话；改名接口 `on_commit` 触发，同一买家 60s 限频，钩子异常只 warning、**改名必须成功**。
+- 消息 GET payload 补 `crisp_status`（商家聊天与客服会话两处），保证前端「发送失败 + 重试」有字段可判。
+- 迁移：`merchant_ops/0016_crisp_session_selfheal`（新增 status/last_ok_at/last_verified_at/rebuild_count/last_error/rebuild_at）。
+- 验证：`test_crisp_mirror` 62 例基线全绿；新增 `test_crisp_selfheal` 25 例、`accounts_buyers/tests/test_display_name_crisp_refresh` 5 例；三文件合跑 **92 OK**（主会话独立复跑）。
+
+**S-31 未做的分期**：P1 = 定时对账（失败消息重试 + 会话存活校验 + 熔断告警 + 管理端「客服同步」页）；P2 = 指标看板、备用通道提示、镜像异步化（当前仍是 `on_commit` 同步，自愈已限 2s 预算）。
