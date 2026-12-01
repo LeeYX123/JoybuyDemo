@@ -32,7 +32,7 @@ npm run smoke
 | `SMOKE_WWW_URL` | `https://www.joyfumi.com` | 购物端源站 |
 | `SMOKE_MERCHANT_URL` | `https://merchant.joyfumi.com` | 商家端源站（`/api/v1/*` 同源） |
 | `SMOKE_ADMIN_URL` | `https://www.joyfumi.com/admin18vm6u4b83sf/` | 管理端入口，必须以 `/` 结尾 |
-| `SMOKE_STAFF_EMAIL` / `SMOKE_STAFF_PASSWORD` | 空 | 可选；设置后启用 `M04`，否则 `test.skip` |
+| `SMOKE_STAFF_EMAIL` / `SMOKE_STAFF_PASSWORD` | 空 | 可选；设置后启用 `M04`，否则 `test.skip`。**必须是「有买家身份 + 已 APPROVED 店铺申请」的账号**（走真实入口：买家登录 → `merchant-console-session`）；纯 staff 账号（如 `chiq@joybuy.test`，管理员直建、无 `BuyerAccount`）会让 M04 在 `POST /api/v1/auth/buyer/login` 返回 **401**。产线可用 `123456789@joybuy.com` / `123456789`。 |
 | `SMOKE_ADMIN_EMAIL` / `SMOKE_ADMIN_PASSWORD` | 空 | 可选；设置后启用 `A05`，否则 `test.skip` |
 
 - 未设置可选凭据的环境变量时，`M04`/`A05` 显示为 skipped，**不计为失败**。
