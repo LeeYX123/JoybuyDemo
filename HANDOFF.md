@@ -10801,6 +10801,26 @@ print('TOKEN='+t)"
 - ⚠️ **第 1 条未复现**：该句全仓只在 `base-3.js`，当前测试商家（Merchant 800）订单详情的 DOM 里既无中文也无英文 → 线上 `api.js` 版详情不渲染这句。
   已补词条并单测通过；若用户仍见，先怀疑浏览器缓存旧 bundle 或特定订单状态，要订单号再查。
 
+**2026-12-01 15:55（购物端两条：类目名已修，商品详情属数据缺口）**
+
+1. **类目名（已修，18 条）**：`local_category.name_zh/ko/de/fr/nl` 有一批值**直接照抄 name_en**（非空值，所以既不回退也不进缺译统计）。
+   - 脚本 `var/category_names_20261201/fix_category_names.py`（幂等，`--dry-run` 可预演）已执行 18 条：
+     zh: Robotics→机器人 / Drones→无人机系统 / Networking Devices→网络设备 / VR & Simulation→**VR和模拟设备**；
+     de: TVs→Fernseher / Squash & Cordial→Squash & Sirup / DIY→Heimwerken / VR→Virtuelle Realität & Simulation；
+     fr: Batteries→Piles et batteries / Consoles→Consoles de jeux；
+     nl: Beauty→Schoonheid / Premium Beauty→Premium schoonheid / Cider→Appelcider / Biscuits→Koekjes / Vapes→E-sigaretten /
+     Squash&Cordial→Siroop & limonade / DIY→Doe-het-zelf / Controllers→Gamecontrollers。
+   - **同形词不改**（目标语言本来同写法，硬改会造生造词）：de Smart Home/Laptops/Gaming、fr Biscuits/Drones、
+     nl Drones/Water/Laptops/Gaming/Consoles、ko DIY。
+   - 验证：`/api/v1/categories` 带 `joybuy-locale=zh-CN` 返回「机器人/无人机系统/VR和模拟设备/网络设备」✅；
+     de/fr/nl 命中对应值。**4 条 status=HIDDEN（squash-cordial/cider/biscuits/vapes）改了库但接口不下发**。
+2. **商品详情中文（数据缺口，未修）**：`/p/94d4ad66-…`（spu_id=3054）的 `SpuDetail.content_sections[1]`（Important Information）
+   **源数据就是中文**，而 `spu_detail_translation` 只有 ja/ko/zh、**没有 en 行**（管道无 en 目标）→ 英文页回退源数据 → 显示中文。
+   - 影响面：`spu_detail` 23,235 条中 **271 条** content_sections 含中文；清单
+     `var/category_names_20261201/detail_cjk_spus.csv`（spu_id/public_id/中文字符数/英文标题）。
+   - 结论：**不是前端翻译问题，也不该在英文页隐藏该段**（会丢卖点）；需按 L-01 加 en 目标后由翻译任务补 en 详情行。
+   - 另需排查：为何这 271 条抓成混合语言（中文站 A+ 图文并入英文商品）。
+
 ## 迭代需求文档05 全量落地（2026-12-01，✅ 52/52 实现，未部署）
 
 **任务**：用户要求按《功能需求迭代文档05.md》开发，并指定「用子 agent 开发，主会话只做验证与汇总」。
@@ -11077,3 +11097,11 @@ print('TOKEN='+t)"
 1. **Crisp 图片 dev 方案 = a**：dev 接受「点开看」，不再做隧道/内联预览；生产走公网域名（`CRISP_MEDIA_PUBLIC_BASE_URL`）正常预览。本轮实现的 file 消息 + dev 回环放行维持现状。
 2. **入驻申请第 3 条「当前买家端」**：用户口误残留，无实际问题，忽略。
 3. **恢复旧 Offer 的成本口径**：**不重算**。已生成的订单与既有 Offer 一律保留成本快照（`compute_listing_cost` 只在成本缺失时补算）；任何「按当前折扣重算历史成本」的需求都被推翻。
+
+## 品类治理 + 购物端展示治理（2026-12-01 16:0x，✅ 已提交 9ffbfc0/a325866，未部署）
+
+1. **全站移除【商家】【Joybuy自营】标签**（用户拍板：归属信息全站不展示）：商品卡/PDP 轴/Sold by 行/购物车分组头全部移除；多商家轴保留但条目只显示价格；【联系商家】与商家上下文逻辑不变。
+2. **厂家保修白名单**：仅根品类 electronics/computers-accessories/games-accessories 显示「厂家保修1年」，常量 `storefront/utils/pdpGuarantee.js`。
+3. **品类治理**：`护理辅具与日常辅助`(mobility-daily-living-aids)、`摩托骑行装备`(motorcycle-riding-gear) 标记 HIDDEN + 商品平台下架。命令 `hide_category_products`（dry-run 默认/--apply/--restore 幂等+审计）；**生产部署必须跑 `--apply`**（dev 已执行：11 SPU/22 SKU/27 offer/11 文档）。类目树/楼层/搜索/推荐接口层过滤，管理端商品池仍可见。
+4. **品类页混入其它品类商品（反复出现）**：根因=爬虫按菜单节点挂类目（真站列表页混入楼层/推荐位商品）+ 重导「已有类目不覆盖」→ 错误永久粘住。新命令 `align_local_category_to_product_category --apply`：7157 个 SPU 重指（备份 var/local_category_align_20261201/，review_needed.csv 1190 行待人工补映射）；建档/补类目改为优先源站 product_category 口径；games 469 条 0 跨类目，回归测试锁死。
+5. 验证：storefront 全量 67 文件/468 测试 OK；catalog 新增 12 例 OK；SSR 实测 games 页 0 混入、0 商家标签；隐藏品类树不可见、页面空态。8000 已重启。
