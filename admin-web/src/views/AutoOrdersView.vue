@@ -243,7 +243,6 @@ function addWizardItem() {
       specification: offer.specification || {},
       unitPrice: Number(offer.price),
       quantity,
-      inventory: offer.inventory,
     })
   }
   wizard.pendingQuantity = 1
@@ -273,9 +272,7 @@ function itemQuantityHint(item) {
   if (item.quantity > MAX_QTY_PER_ITEM) {
     return `单件上限 ${MAX_QTY_PER_ITEM} 件，提交时会被拒绝。`
   }
-  if (item.quantity > item.inventory) {
-    return `该规格库存仅 ${item.inventory} 件，提交时可能不可售。`
-  }
+  // G-02（2026-12-02 拍板）：库存不展示、不扣减、不拦截，这里不再提示"库存仅 N 件"。
   return ''
 }
 
@@ -987,7 +984,6 @@ onMounted(load)
                 <span class="spec-text">
                   {{ specText(offer) }}
                   <em>{{ formatMoney(offer.price) }}</em>
-                  <em class="muted">库存 {{ offer.inventory }}</em>
                 </span>
               </label>
               <div class="add-panel__qty">
@@ -1186,7 +1182,7 @@ onMounted(load)
               </div>
             </div>
             <p class="hint-text">
-              触发时间按电脑（服务器）时间判定；到点自动生成一个订单（多条明细）。若任一规格已失效或库存不足，任务会标记失败并给出原因。
+              触发时间按电脑（服务器）时间判定；到点自动生成一个订单（多条明细）。若任一规格已失效，任务会标记失败并给出原因。
             </p>
           </template>
         </div>

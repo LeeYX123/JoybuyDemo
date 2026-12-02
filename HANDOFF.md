@@ -12476,3 +12476,19 @@ Development / Production 是两个独立 URL。
 - `storefront/tests/order-detail.test.js`：断言改为 zh `2026-11-27 15:42:29` / en `27/11/2026 15:42:29`，并注明空值由页面 `v-if` 拦截。
 
 **验证（针对性）**：`eslint` 4 个文件 0 error；`vitest run tests/order-detail.test.js tests/datetime-format.test.js` → **2 files / 15 tests passed**。未跑全量、未重启 Nuxt dev（本次只改前端模板函数，dev 热更新即可）。
+
+## G-02 收尾：一键下单选品的库存展示（2026-12-02 15:0x，✅ 已提交）
+
+**现象**：管理端「一键下单任务」向导选商品时，规格行仍显示「库存 N」，与 G-02「库存不展示」冲突。
+
+**根因**：G-02 当时只处理了购物端（`cart/checkout/catalog detail`），管理端选品走的是**另一个接口** `GET /api/v1/admin/auto-orders/options`，它在 `views_auto_orders.py:466` 直接下发 `offer.local_inventory`，前端 `AutoOrdersView.vue:990` 原样渲染。
+
+**改动**
+- 后端 `views_auto_orders.py`：`"inventory"` 键保留但**恒为 `None`**（避免已缓存旧前端读到 undefined），注释写明 G-02 拍板 + 恢复闸门前先补超卖防护。
+- 前端 `AutoOrdersView.vue`：删掉规格行的 `库存 {{ offer.inventory }}`；`itemQuantityHint` 去掉「库存仅 N 件」分支（保留单件数量上限）；任务提示文案「已失效或库存不足」→「已失效」；向导条目不再存 `inventory`。
+- **未动**：`CatalogView.vue` 的「库存调整」功能仍显示当前库存（那是运营主动改库存的入口，不是商品展示）；购物车 `cart.stockReduced` 文案作为历史兜底保留（后端已不再产出该 issue）。
+
+**验证**
+- `GET /api/v1/admin/auto-orders/options?merchant_id=JYM3AZZ3YRFB1&q=iphone` → 200，20 个商品 / 96 个规格，`inventory` 去重取值只有 `None`，键仍存在。
+- `eslint AutoOrdersView.vue` 0 error；admin `vite build` exit 0。
+- **已重启 8000**（--noreload）让 payload 生效。

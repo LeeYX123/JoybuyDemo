@@ -463,7 +463,10 @@ class AdminAutoOrderOptionsView(OpsAPIView):
                             "offer_id": str(offer.public_id),
                             "specification": offer.sku.specification or {},
                             "price": money_str(offer.current_price),
-                            "inventory": offer.local_inventory,
+                            # G-02（2026-12-02 拍板）：库存不展示、不扣减、不拦截。
+                            # 键保留但恒为 None，避免已缓存的旧前端读到 undefined；
+                            # 库存列不删，恢复库存闸门前先补超卖防护。
+                            "inventory": None,
                         }
                         for offer in spu_offers
                     ],
