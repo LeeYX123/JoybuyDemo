@@ -13521,3 +13521,12 @@ CRISP_ALLOW_UNSIGNED=1                    # ⚠️ 过渡开关，切完 Plugin 
 **测试**：`test_merchant_chat` **36 OK**（新增「空线程不出现、发第一条后出现」；原 `test_buyer_product_is_saved_and_returned_to_merchant` 改为先发一条再断言列表）。
 **产线核对**：9 条线程 → 过滤后 7 条（被隐藏的正是 `#15`、`#25` 两个零消息线程）。
 **冒烟**：**19 passed / 2 skipped / 0 failed**。
+
+### 更正：`🟠 JYM9LIDZIESY7 → JoyBuy客服` 白底是**我测试时手动改的**（2026-12-03 01:2x）
+
+- 排查 Crisp 状态 API 时，我在 `session_5fc9ce8a-9956-4635-8158-f99fc481ae22`（就是这条会话）上手动 `PATCH state=unresolved` 做了可行性验证，**事后没有改回来**，于是它从浅蓝变白底。
+- 该会话消息全是 `from=user`、0 条 operator 回复，按规则本应保持 `pending`。
+- 已用 `PATCH {"state":"pending"}` 改回（Crisp 允许直接设回 pending，实测 `updated` → 复核 `state=pending`）。
+- 全量审计 88 条会话：**unresolved 且 0 条 operator 回复的 = 0 条**，确认没有其它误标（`crisp_sync_conversation_states` 的判定是"至少一条 operator 回复"，不会误伤）。
+
+**教训**：在生产 Crisp 上做状态类验证，必须挑一条自己造的测试会话，或验证后立即回滚；状态改动在 Inbox 里是直接可见的。
