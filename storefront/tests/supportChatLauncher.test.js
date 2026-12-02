@@ -1,6 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { useUiToast } from '../composables/useUiToast'
 import SupportChatLauncher from '../components/SupportChatLauncher.vue'
 
 // 面板（需求 23.3 / 批次 AB）：会话视图首屏（头像/欢迎语/FAQ/添加图片/输入框）、
@@ -295,9 +296,12 @@ describe('SupportChatLauncher 轮询', () => {
 
     await vi.advanceTimersByTimeAsync(5000)
     await flushPromises()
-    expect(state.gets.length).toBe(base + 1)
-    // 有已确认消息时轮询带增量游标 after。
-    expect(state.gets.at(-1)).toContain('after=')
+    // 文档07 S-32/S-33 起每个轮询周期发两次：①增量（带 after 游标）拉新消息；
+    // ②全量快照对账（不带 after），用来发现服务端已删除的消息/会话。
+    expect(state.gets.length).toBe(base + 2)
+    const tickRequests = state.gets.slice(base)
+    expect(tickRequests.some((url) => url.includes('after='))).toBe(true)
+    expect(tickRequests.some((url) => !url.includes('after='))).toBe(true)
 
     await wrapper.get('[data-testid="support-chat-close"]').trigger('click')
     await flushPromises()
@@ -305,5 +309,73 @@ describe('SupportChatLauncher 轮询', () => {
     await vi.advanceTimersByTimeAsync(10000)
     await flushPromises()
     expect(state.gets.length).toBe(afterClose)
+  })
+})
+
+// 文档07 S-32 / S-33（购物端联动，2026-12-02）：Crisp 删除后我方库物理删除，
+// WS 未上线 → 每轮轮询做一次全量对账。
+describe('SupportChatLauncher 对账（S-32 / S-33）', () => {
+  const m = (id, body, at) => ({
+    id,
+    sender_kind: 'support',
+    body,
+    created_at: at,
+  })
+
+  it('S-33：服务端少一条消息时，对应气泡随之消失', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    const state = installFetch({
+      messages: [
+        m(1, 'First message', '2026-11-23T09:00:00+00:00'),
+        m(2, 'Second message', '2026-11-23T09:01:00+00:00'),
+      ],
+    })
+    wrapper = mountLauncher()
+    await openPanel(wrapper)
+    await openConversation(wrapper)
+    expect(bubbleTexts(wrapper)).toEqual(['First message', 'Second message'])
+
+    // Crisp 侧删掉第 1 条（我方库同步删除）。
+    state.messages = [state.messages[1]]
+    await vi.advanceTimersByTimeAsync(5000)
+    await flushPromises()
+
+    expect(bubbleTexts(wrapper)).toEqual(['Second message'])
+    // 幂等：再对账一次不再变化、不弹提示。
+    await vi.advanceTimersByTimeAsync(5000)
+    await flushPromises()
+    expect(bubbleTexts(wrapper)).toEqual(['Second message'])
+    expect(useUiToast().toasts.value).toHaveLength(0)
+  })
+
+  it('S-32：整个会话被删除（THREAD_NOT_FOUND）→ 关闭面板并提示一次', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    installFetch({
+      messages: [m(1, 'Only message', '2026-11-23T09:00:00+00:00')],
+    })
+    useUiToast().toasts.value = []
+    wrapper = mountLauncher()
+    await openPanel(wrapper)
+    await openConversation(wrapper)
+
+    const base = globalThis.$fetch
+    globalThis.$fetch = vi.fn(async (url, options = {}) => {
+      if (String(url).includes('/support-chat/messages')) {
+        // 后端口径：会话被物理删除 → 详情接口 404（body 可能是通用 not found，
+        // 不带业务错误码），前端必须只靠状态码判定「已结束」。
+        options.onResponse?.({ response: { status: 404 } })
+        return { detail: 'Not found.' }
+      }
+      return base(url, options)
+    })
+
+    await vi.advanceTimersByTimeAsync(5000)
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="support-chat-panel"]').exists()).toBe(false)
+    const ended = useUiToast().toasts.value.filter(
+      (toast) => toast.message === 'This conversation has ended.',
+    )
+    expect(ended).toHaveLength(1)
   })
 })

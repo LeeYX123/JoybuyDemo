@@ -239,11 +239,15 @@ describe('MerchantChatPanel', () => {
       requests.push({ url, method, options })
       if (url === '/api/v1/auth/buyer/session') return { csrf_token: 'csrf-token' }
       if (method === 'GET' && url.startsWith(MESSAGES_URL)) {
+        // 文档07 S-32/S-33：轮询每周期发两次——增量（?after=）只回新消息，
+        // 不带 after 的全量快照是服务端真实状态（含历史消息）。对账不会误删。
+        const snapshot = [
+          message(1, 'merchant', 'Hello from the shop', '2026-11-22T10:00:00+00:00'),
+          message(9, 'merchant', 'Yes, next-day delivery.', '2026-11-22T10:05:00+00:00'),
+        ]
         return {
           thread: { id: 'thread-1' },
-          messages: [
-            message(9, 'merchant', 'Yes, next-day delivery.', '2026-11-22T10:05:00+00:00'),
-          ],
+          messages: url.includes('after=') ? [snapshot[1]] : snapshot,
         }
       }
       throw new Error(`unexpected request: ${method} ${url}`)

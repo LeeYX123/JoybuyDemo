@@ -82,6 +82,8 @@ import {
   __setAuthenticated,
   __setHasPassword,
 } from '../composables/useBuyerAuth'
+import { stubCalls } from '../tests/nuxt-imports-stub.js'
+import { useUiToast } from '../composables/useUiToast'
 import AppHeader from './AppHeader.vue'
 
 const RouterLinkStub = {
@@ -361,12 +363,14 @@ describe('AppHeader', () => {
     await settle()
 
     const items = wrapper.findAll('.account-menu__item')
-    // 需求 C（2026-11-28）：EMAIL 账号在【退出登录】上方多一行【修改密码】，
-    // 因此缺省（无 auth_provider → EMAIL 语义）是 6 行。
+    // 需求 C（2026-11-28）：EMAIL 账号在【退出登录】上方多一行【修改密码】。
+    // 文档07 C-15（2026-12-02）：「我的」下拉在【收藏】下方新增【关注的商家】，
+    // 因此缺省（无 auth_provider → EMAIL 语义）是 7 行。
     expect(items.map((item) => item.text().trim())).toEqual([
       'My orders',
       'Reviews and Q&A',
       'Favourites',
+      'Followed shops',
       'Addresses',
       'Change password',
       'Sign out',
@@ -387,7 +391,8 @@ describe('AppHeader', () => {
     await settle()
 
     const rows = wrapper.findAll('.account-menu__item')
-    expect(rows).toHaveLength(6)
+    // 7 行 = 4 个导航行（含 C-15 的【关注的商家】）+ 密码行 + 退出登录。
+    expect(rows).toHaveLength(7)
     expect(wrapper.find('[data-testid="account-menu-setPassword"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="account-menu-changePassword"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="account-menu-setPassword"]').text()).toContain(
@@ -460,9 +465,10 @@ describe('AppHeader', () => {
     expect(wrapper.findAll('svg[viewBox="0 0 56 56"]').length).toBeGreaterThanOrEqual(2)
     expect(panel.get('.account-menu__name').text()).toBe('user4323txlb')
     // 每行左右对齐：文字在前、icon 在后。
-    // 需求 C：缺省 session（无 auth_provider → EMAIL）共 6 行（含【修改密码】）。
+    // 需求 C：缺省 session（无 auth_provider → EMAIL）共 7 行（含【修改密码】与
+    // 文档07 C-15 的【关注的商家】）。
     const rows = wrapper.findAll('.account-menu__item')
-    expect(rows.length).toBe(6)
+    expect(rows.length).toBe(7)
     for (const row of rows) {
       expect(row.get('.account-menu__label').text().length).toBeGreaterThan(0)
       expect(row.find('.account-menu__icon').exists()).toBe(true)
@@ -530,12 +536,14 @@ describe('AppHeader', () => {
     expect(wrapper.find('.account-menu__name').exists()).toBe(true)
 
     const rows = wrapper.findAll('.account-menu__item')
-    // 需求 C：EMAIL 账号多一行【修改密码】→ 6 行（4 个链接行 + 修改密码 + 退出登录）。
-    expect(rows.length).toBe(6)
+    // 需求 C：EMAIL 账号多一行【修改密码】；文档07 C-15 再添【关注的商家】→ 7 行
+    // （5 个链接行 + 修改密码 + 退出登录）。
+    expect(rows.length).toBe(7)
     expect(rows.map((row) => row.text().trim())).toEqual([
       'My orders',
       'Reviews and Q&A',
       'Favourites',
+      'Followed shops',
       'Addresses',
       'Change password',
       'Sign out',
@@ -547,5 +555,57 @@ describe('AppHeader', () => {
     }
     // 退出登录灰化（17.2-5）：独立 modifier 承载 #6e7078（Playwright 验色）。
     expect(wrapper.find('.account-menu__item--sign-out').exists()).toBe(true)
+  })
+})
+
+// 文档07（2026-12-02）C-13 / C-15：
+//   C-13 空输入点【搜商家】→ 不发请求（不跳任何路由），只在原地提示；
+//   C-15「我的」下拉新增【关注的商家】入口 → 关注的商家**列表页**。
+describe('AppHeader 搜商家空输入（C-13）与关注的商家入口（C-15）', () => {
+  function merchantSearchButton(wrapper) {
+    // 按钮文案是 'Shops'（locales: header.searchMerchants），类名 .search__merchant。
+    return wrapper.findAll('button').find((button) => button.text().trim() === 'Shops')
+  }
+
+  it('空输入点【搜商家】不跳转、不发请求，只给提示', async () => {
+    const wrapper = mountHeader()
+    await settle()
+    stubCalls.length = 0
+    useUiToast().toasts.value = []
+
+    await wrapper.get('#site-search').setValue('')
+    await merchantSearchButton(wrapper).trigger('click')
+    await settle()
+
+    expect(stubCalls.some((call) => call.name === 'navigateTo')).toBe(false)
+    const toasts = useUiToast().toasts.value
+    expect(toasts.at(-1).message).toBe('Enter a shop ID or shop name to search.')
+  })
+
+  it('有输入时跳到商家搜索结果页（去掉首尾空格）', async () => {
+    const wrapper = mountHeader()
+    await settle()
+    stubCalls.length = 0
+
+    await wrapper.get('#site-search').setValue('  HOMCOM  ')
+    await merchantSearchButton(wrapper).trigger('click')
+    await settle()
+
+    const nav = stubCalls.filter((call) => call.name === 'navigateTo').at(-1)
+    expect(nav.args[0]).toBe('/merchants?q=HOMCOM')
+  })
+
+  it('「我的」下拉的【关注的商家】指向列表页', async () => {
+    __setAuthenticated(true)
+    const wrapper = mountHeader()
+    await settle()
+    await wrapper.get('.account-menu').trigger('mouseenter')
+    await settle()
+
+    const row = wrapper
+      .findAll('.account-menu__item')
+      .find((item) => item.text().includes('Followed shops'))
+    expect(row).toBeTruthy()
+    expect(row.attributes('href')).toBe('/account/followed-merchants')
   })
 })

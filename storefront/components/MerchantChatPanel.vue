@@ -12,8 +12,10 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useChatUpload } from '../composables/useChatUpload'
 import { useChatUnread } from '../composables/useChatUnread'
 import { useLocale } from '../composables/useLocale'
+import { useUiToast } from '../composables/useUiToast'
 import { messageImageUrls } from '../utils/chatMedia'
 import { filterClearedMessages, readClearedAt, writeClearedAt } from '../utils/chatSession'
+import { imageSyncChanges, isSessionGone, removedMessages } from '../utils/chatSync'
 import { noAutofill } from '../utils/noAutofill'
 
 import ImageLightbox from './chat/ImageLightbox.vue'
@@ -35,6 +37,7 @@ const props = defineProps({
 const emit = defineEmits(['close', 'blocked'])
 
 const { t, localeCode } = useLocale()
+const { show: showToast } = useUiToast()
 
 // 2026-12-01 修复：商家/客服回复后【联系商家】入口要显示未读数红标。
 // 与【客服】入口共用同一份未读数据与同一个轮询（composables/useChatUnread）。
@@ -54,6 +57,8 @@ const authRequired = ref(false)
 const sending = ref(false)
 const composeError = ref('')
 const draft = ref('')
+// 文档07 S-32：会话是否已被 Crisp 侧删除（只提示一次，见 endSession）。
+const sessionEnded = ref(false)
 
 // C2-06 图片附件（与平台客服同一套 composable）。
 const upload = useChatUpload()
@@ -191,8 +196,18 @@ async function postJson(path, body) {
   })
 }
 
-async function getJson(path) {
-  return $fetch(chatUrl(path), { credentials: 'include', ignoreResponseError: true })
+// 轮询/对账专用：同时带回 HTTP 状态码。S-32 之后详情接口对已删会话返回 **404**，
+// 需要按「该会话已结束」处理（而不是当通用错误重试/弹加载失败）。
+async function getJsonWithStatus(path) {
+  let httpStatus = 0
+  const payload = await $fetch(chatUrl(path), {
+    credentials: 'include',
+    ignoreResponseError: true,
+    onResponse: (context) => {
+      httpStatus = context?.response?.status || 0
+    },
+  })
+  return { payload, httpStatus }
 }
 
 // 401/403 是账号状态问题，不是网络错误：分别落到登录提示 / 白名单提示。
@@ -303,6 +318,7 @@ async function init() {
   blocked.value = false
   authRequired.value = false
   composeError.value = ''
+  sessionEnded.value = false
   if (!slug) {
     loading.value = false
     loadError.value = true
@@ -321,7 +337,12 @@ async function init() {
       return
     }
     threadId.value = id
-    const payload = await getJson(`/threads/${id}/messages`)
+    const { payload, httpStatus } = await getJsonWithStatus(`/threads/${id}/messages`)
+    // S-32：接口返回 404 = 这条会话已被删除 → 按「已结束」处理，不弹加载失败。
+    if (isSessionGone(payload, httpStatus)) {
+      endSession()
+      return
+    }
     if (payload?.error) {
       if (!handleAccessError(payload)) loadError.value = true
       return
@@ -435,13 +456,67 @@ async function retry(message) {
   }
 }
 
+// 文档07 S-32/S-33（2026-12-02）：Crisp 侧删除会话/单条消息后我方记录被物理删除，
+// WS 事件未上线 → 每次轮询再做一次**全量对账**（见 utils/chatSync）：
+//   · 本地有、服务端快照没有的已确认气泡 → 移除（保持滚动位置不跳）；
+//   · 会话整体消失（THREAD_NOT_FOUND）→ 关闭面板并提示「该会话已结束」。
+// 幂等：会话已结束标记只消费一次（反复 diff 不重复提示）。
+
+function endSession() {
+  if (sessionEnded.value) return
+  sessionEnded.value = true
+  stopPolling()
+  threadId.value = ''
+  messages.value = []
+  emit('close')
+  showToast(t('chat.sessionEnded'))
+}
+
+async function reconcile() {
+  const id = threadId.value
+  if (!id) return
+  const { payload, httpStatus } = await getJsonWithStatus(`/threads/${id}/messages`)
+  // S-32：详情 404（会话被物理删除）→ 关面板 + 提示一次。
+  if (isSessionGone(payload, httpStatus)) {
+    endSession()
+    return
+  }
+  if (payload?.error) return
+  const snapshot = payload?.messages || []
+  const el = listEl.value
+  const previousScrollTop = el ? el.scrollTop : 0
+  const wasPinned = listPinned.value
+
+  // S-33 image_index：消息 id 不变、只少了某一张图 → 只摘掉那张图，气泡保留。
+  const imageChanges = imageSyncChanges(messages.value, snapshot)
+  for (const change of imageChanges) change.message.imageUrls = [...change.imageUrls]
+
+  const removed = removedMessages(messages.value, snapshot)
+  if (!removed.length) {
+    if (imageChanges.length) await nextTick()
+    return
+  }
+  messages.value = messages.value.filter((message) => !removed.includes(message))
+  await nextTick()
+  // 保持滚动不跳：原本贴底就继续贴底，用户上翻过就恢复原位置。
+  if (!el) return
+  if (wasPinned) el.scrollTop = el.scrollHeight
+  else el.scrollTop = previousScrollTop
+}
+
 async function poll() {
   if (!threadId.value || pollInFlight || typeof document === 'undefined' || document.hidden) return
   pollInFlight = true
   try {
     const after = pollCursor.value
     const query = after ? `?after=${encodeURIComponent(after)}` : ''
-    const payload = await getJson(`/threads/${threadId.value}/messages${query}`)
+    const { payload, httpStatus } = await getJsonWithStatus(
+      `/threads/${threadId.value}/messages${query}`,
+    )
+    if (isSessionGone(payload, httpStatus)) {
+      endSession()
+      return
+    }
     if (payload?.error) {
       if (payload.error.code === 'NOT_WHITELISTED') handleAccessError(payload)
       return
@@ -451,6 +526,7 @@ async function poll() {
       markMerchantRead()
       await scrollToBottom()
     }
+    await reconcile()
   } catch {
     // 轮询失败静默，下一轮再试，避免每 5s 弹一次错误。
   } finally {
@@ -587,6 +663,7 @@ watch(
     blocked.value = false
     authRequired.value = false
     composeError.value = ''
+    sessionEnded.value = false
     draft.value = ''
     moreOpen.value = false
     clearDialogOpen.value = false

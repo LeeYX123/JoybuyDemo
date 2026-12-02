@@ -6,6 +6,10 @@
 // - q 为空串/只有标点：空态提示，不回落到全量（C06「空输入不返回全部商家」）。
 // 文档07 C-12（DC-02 已拍板）：【清除筛选】按钮彻底移除，且不做等价替代
 // （不提供"重置条件"）——换条件只能回到顶部搜索框重新检索。
+// 显式 import（而不是只靠 Nuxt 自动导入）：页面因此可以在 vitest 里直接挂载断言。
+import { computed } from 'vue'
+import { useAsyncData, useHead, useRoute, useRuntimeConfig } from '#imports'
+
 import { useLocale } from '../../composables/useLocale'
 
 const route = useRoute()
@@ -15,6 +19,9 @@ const { t } = useLocale()
 const hasQueryParam = computed(() => route.query.q !== undefined)
 const query = computed(() => String(route.query.q || '').trim())
 const searchMode = computed(() => hasQueryParam.value && query.value.length > 0)
+// 直接打开 /merchants?q=（历史链接/外部残留）时是「空输入」：只显示提示，
+// 不发任何请求（文档07 C-13 的口径——空输入不产生网络请求）。
+const emptyQuery = computed(() => hasQueryParam.value && !searchMode.value)
 
 // SSR 直连后端（apiBaseInternal），客户端走 devProxy（与 useSearch 同一模式）。
 const config = useRuntimeConfig()
@@ -25,11 +32,12 @@ const searchUrl = computed(() => {
     : `/api/v1/merchants/search?${qs}`
 })
 
-const { data, status, error } = await useFetch(searchUrl, {
+const { data, status, error } = await useAsyncData(
   // 缓存键必须随 q 变化：从 /merchants?q=H 换到 /merchants（目录）时，固定 key
   // 会复用上一页的搜索结果（只显示 20 条而不是目录全量）。
-  key: computed(() => `merchant-search-${searchMode.value ? `q:${query.value}` : 'browse'}`),
-})
+  () => `merchant-search-${searchMode.value ? `q:${query.value}` : 'browse'}`,
+  () => (emptyQuery.value ? Promise.resolve({ items: [] }) : $fetch(searchUrl.value)),
+)
 
 const merchants = computed(() => data.value?.items || [])
 
@@ -45,11 +53,8 @@ useHead(() => ({
     <div class="merchant-search__inner">
       <h1 class="merchant-search__title">{{ t('merchant.searchTitle') }}</h1>
 
-      <!-- 搜索态：只说明结果口径。文档07 C-12：不再提供【清除筛选】入口，
-           也不做等价替代（要换条件回顶部搜索框重新检索）。 -->
-      <p v-if="searchMode" class="merchant-search__filterbar">
-        <span>{{ t('merchant.filtering', { query }) }}</span>
-      </p>
+      <!-- 文档07 C-13：搜索结果页不再出现「"xxx"的搜索结果」这行文案（页面其余
+           结构不变）。C-12 的【清除筛选】按钮此前已移除，两者同页互不冲突。 -->
 
       <p v-if="status === 'pending'" class="merchant-search__hint">{{ t('common.loading') }}</p>
       <p v-else-if="error" class="merchant-search__hint merchant-search__hint--error">
@@ -99,17 +104,6 @@ useHead(() => ({
 .merchant-search__title {
   font-size: 22px;
   margin: 0 0 16px;
-}
-
-/* 搜索态说明行：结果口径（文档07 C-12 起没有【清除筛选】按钮）。 */
-.merchant-search__filterbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 12px;
-  margin: 0 0 20px;
-  color: #707070;
-  font-size: 14px;
 }
 
 .merchant-search__hint {

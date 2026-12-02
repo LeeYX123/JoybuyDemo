@@ -1,12 +1,13 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { useRoute } from '#imports'
+import { navigateTo, useRoute } from '#imports'
 
 import { useBuyerAuth } from '../composables/useBuyerAuth'
 import { useCategoryTree } from '../composables/useCategoryTree'
 import { useLocale } from '../composables/useLocale'
 import { useMarketLocale } from '../composables/useMarketLocale'
 import { useMerchantEntry } from '../composables/useMerchantEntry'
+import { useUiToast } from '../composables/useUiToast'
 import { categoryHref } from '../utils/categoryLinks'
 import { noAutofillSearch } from '../utils/noAutofill'
 
@@ -36,14 +37,18 @@ const { isAuthenticated, account, hasPassword, logout } = useBuyerAuth()
 
 // 搜商家：一个搜索框 + 两个按键（WP-42 文档「三、购物端 → 搜索框」拍板形态）。
 const searchInput = ref(null)
+const { show: showUiToast } = useUiToast()
 
 function searchMerchants() {
   const query = searchInput.value?.value?.trim() || ''
-  // 迭代05 C2-08（04 C06 重复项）：空输入点【搜商家】**不得**列出全部商家。
-  // 之前空输入直接跳 /merchants（目录全量 browse=1）。现在带一个空的 q 参数跳到
-  // 搜索页，页面按「搜索态 + 空输入」渲染「请输入商家名称或 ID」提示，不发搜索、
-  // 也不回落到目录全量。
-  navigateTo(query ? `/merchants?q=${encodeURIComponent(query)}` : '/merchants?q=')
+  // 文档07 C-13（2026-12-02）：空输入点【搜商家】**不发任何请求**，就地给提示。
+  // 之前是跳到 /merchants?q=（页面再发一次 browse=1 请求），既不提示也浪费一次
+  // 请求；现在改为与站点其他反馈一致的方式——右下角 toast（UiToast 全站挂载）。
+  if (!query) {
+    showUiToast(t('merchant.emptySearchToast'))
+    return
+  }
+  navigateTo(`/merchants?q=${encodeURIComponent(query)}`)
 }
 
 // 商品搜索不再依赖 <input name="q"> 原生 GET（name 改为客户端随机值防历史），
@@ -289,6 +294,9 @@ const accountMenuRows = computed(() => {
     { key: 'orders', to: '/account/orders', icon: 'orders' },
     { key: 'reviews', to: '/account', icon: 'reviews' },
     { key: 'wishlist', to: '/account/favourites', icon: 'wishlist' },
+    // 文档07 C-15（2026-12-02）：「我的」下拉新增【关注的商家】→ 关注的商家**列表页**
+    // （/account/followed-merchants，一行一个商家；点行才进该商家的商家页面）。
+    { key: 'followedMerchants', to: '/account/followed-merchants', icon: 'store' },
     { key: 'addresses', to: '/account/addresses', icon: 'addresses' },
   ]
   if (showChangePassword.value) {
@@ -307,6 +315,9 @@ const menuIcons = {
     'M12 20.3C8.4 17.7 3 13.9 3 9.5A4.5 4.5 0 0 1 12 7a4.5 4.5 0 0 1 9 2.5c0 4.4-5.4 8.2-9 10.8Z',
   addresses:
     'M12 21s-6.5-5.6-6.5-10.4a6.5 6.5 0 1 1 13 0C18.5 15.4 12 21 12 21Zm0-8.2a2.2 2.2 0 1 0 0-4.4 2.2 2.2 0 0 0 0 4.4Z',
+  // 【关注的商家】（C-15）：店铺雨棚 + 门洞的线性图形。
+  store:
+    'M4 9.5 5.7 4h12.6L20 9.5M4 9.5h16v9a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 18.5v-9Zm5.7 6h4.6v4.5h-4.6z',
   lock: 'M7 10V8a5 5 0 0 1 10 0v2h1a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1h1Zm2 0h6V8a3 3 0 0 0-6 0v2Z',
   signOut: 'M15 4h4a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-4M10 8l-4 4 4 4M6 12h9',
 }

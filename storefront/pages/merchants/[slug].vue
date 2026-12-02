@@ -1,8 +1,13 @@
 <script setup>
 // 商家主页（WP-42）：顶部商家头像/名称 + 右侧总关注/总曝光度，
 // 下方为该商家当前上架的全部商品，可直接购买。
+import { computed, watch } from 'vue'
+import { useFetch, useHead, useRoute, useRuntimeConfig } from '#imports'
+
 import { useLocale } from '../../composables/useLocale'
+import { useMerchantFollow } from '../../composables/useMerchantFollow'
 import { formatDisplayPrice } from '../../utils/display'
+import { merchantRatingLabel, merchantSoldLabel } from '../../utils/merchantProductStats'
 const route = useRoute()
 const { t } = useLocale()
 
@@ -24,6 +29,26 @@ const { data, status, error } = await useFetch(detailUrl, { key: `merchant-${slu
 const merchant = computed(() => data.value?.merchant || null)
 const products = computed(() => merchant.value?.products || [])
 
+// 文档07 C-14：商家信息区（商家名右侧）的【关注商家】/【已关注】。
+// 关注数走 useMerchantFollow 的单一状态源（服务端口径），不读本地缓存。
+const { isFollowing, followerCount, pending: followPending, hydrate, toggle } =
+  useMerchantFollow()
+watch(merchant, hydrate, { immediate: true })
+
+function toggleFollow() {
+  return toggle(merchant.value?.id)
+}
+
+// 文档07 C-16：销量/评价必须有展示口径——缺失时显示 0 /「暂无评价」，不留空白。
+// 口径函数在 utils/merchantProductStats（sold_amount 是展示串，不能 Number 化）。
+function ratingText(product) {
+  return merchantRatingLabel(product) || t('merchant.noReviews')
+}
+
+function soldText(product) {
+  return t('product.soldCount', { n: merchantSoldLabel(product) || 0 })
+}
+
 useHead(() => ({
   title: merchant.value?.name
     ? `${merchant.value.name} · ${t('merchant.shopTitle')}`
@@ -44,13 +69,28 @@ useHead(() => ({
             <template v-else>{{ merchant.name.slice(0, 1) }}</template>
           </span>
           <div class="shop-header__info">
-            <h1>{{ merchant.name }}</h1>
+            <!-- 文档07 C-14：【关注商家】在商家名称右侧（未关注）/【已关注】（已关注，
+                 点击可取消）；请求期间 disabled，连续点击只 +1。 -->
+            <div class="shop-header__name-row">
+              <h1>{{ merchant.name }}</h1>
+              <button
+                class="shop-header__follow"
+                :class="{ 'shop-header__follow--active': isFollowing }"
+                type="button"
+                :disabled="followPending"
+                :aria-pressed="isFollowing"
+                data-testid="merchant-follow"
+                @click="toggleFollow"
+              >
+                {{ isFollowing ? t('merchant.following') : t('merchant.follow') }}
+              </button>
+            </div>
             <p>{{ t('merchant.shopSubtitle') }}</p>
           </div>
           <dl class="shop-header__metrics">
             <div>
               <dt>{{ t('merchant.followers') }}</dt>
-              <dd>{{ merchant.followers_total }}</dd>
+              <dd data-testid="merchant-follower-count">{{ followerCount }}</dd>
             </div>
             <div>
               <dt>{{ t('merchant.exposure') }}</dt>
@@ -73,22 +113,18 @@ useHead(() => ({
               <template v-else>···</template>
             </span>
             <span class="shop-product-card__name">{{ product.name }}</span>
-            <span
-              v-if="Number(product.rating_average) > 0 || product.sold_amount"
-              class="shop-product-card__meta"
-            >
-              <span v-if="Number(product.rating_average) > 0" class="shop-product-card__rating">
-                ★ {{ Number(product.rating_average).toFixed(1) }}
+            <!-- 文档07 C-16：评分/评价与销量两处**恒有内容**——评分缺失显示
+                 「暂无评价」，销量缺失按 0 展示（不再整行隐藏成空白）。 -->
+            <span class="shop-product-card__meta" data-testid="merchant-product-meta">
+              <span
+                class="shop-product-card__rating"
+                :class="{ 'shop-product-card__rating--empty': !(Number(product.rating_average) > 0) }"
+              >
+                {{ ratingText(product) }}
               </span>
               <!-- 评分与已售之间的灰色竖线，与其他列表页同口径（2026-11-27）。 -->
-              <span
-                v-if="Number(product.rating_average) > 0 && product.sold_amount"
-                class="shop-product-card__divider"
-                aria-hidden="true"
-              ></span>
-              <span v-if="product.sold_amount" class="shop-product-card__sold">
-                {{ t('product.soldCount', { n: product.sold_amount }) }}
-              </span>
+              <span class="shop-product-card__divider" aria-hidden="true"></span>
+              <span class="shop-product-card__sold">{{ soldText(product) }}</span>
             </span>
             <b class="shop-product-card__price-row">
               <span class="shop-product-card__price">{{ formatDisplayPrice(product.price) }}</span>
@@ -154,6 +190,48 @@ useHead(() => ({
 .shop-header__info h1 {
   font-size: 20px;
   margin: 0 0 4px;
+}
+
+/* C-14：商家名 + 【关注商家】同一行（名称右侧）。 */
+.shop-header__name-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.shop-header__name-row h1 {
+  margin: 0;
+}
+
+.shop-header__follow {
+  height: 30px;
+  padding: 0 14px;
+  border: 1px solid #e1251b;
+  border-radius: 999px;
+  background: #e1251b;
+  color: #fff;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.shop-header__follow--active {
+  border-color: #d5d5d5;
+  background: #fff;
+  color: #1a1a1a;
+}
+
+.shop-header__follow:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.shop-header__follow:focus-visible {
+  outline: 2px solid #1a1a1a;
+  outline-offset: 2px;
 }
 
 .shop-header__info p {
@@ -262,6 +340,11 @@ useHead(() => ({
 
 .shop-product-card__sold {
   color: #666;
+}
+
+/* C-16：无评价时用弱化色显示「暂无评价」，与有评分时的实色区分。 */
+.shop-product-card__rating--empty {
+  color: #9a9ca3;
 }
 
 .shop-product-card__price-row {

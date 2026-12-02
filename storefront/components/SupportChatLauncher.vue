@@ -32,8 +32,10 @@ import { useChatUpload } from '../composables/useChatUpload'
 import { useChatUnread } from '../composables/useChatUnread'
 import { ensureGuestId } from '../composables/useGuestIdentity'
 import { useLocale } from '../composables/useLocale'
+import { useUiToast } from '../composables/useUiToast'
 import { messageImageUrls } from '../utils/chatMedia'
 import { filterSupportMessages, resolveServerClock } from '../utils/chatSession'
+import { imageSyncChanges, isSessionGone, removedMessages } from '../utils/chatSync'
 import { noAutofill } from '../utils/noAutofill'
 
 import ImageLightbox from './chat/ImageLightbox.vue'
@@ -45,6 +47,7 @@ const INPUT_ID = 'support-chat-input'
 const BASE = '/api/v1/account/support-chat'
 
 const { t, localeCode } = useLocale()
+const { show: showToast } = useUiToast()
 const { isAuthenticated } = useBuyerAuth()
 const route = useRoute()
 
@@ -65,6 +68,8 @@ const authRequired = ref(false)
 const sending = ref(false)
 const composeError = ref('')
 const draft = ref('')
+// 文档07 S-32：会话是否已被 Crisp 侧删除（只提示一次，见 endSession）。
+const sessionEnded = ref(false)
 
 // 轮询游标独立于 messages：点【清除】清屏后游标不回退，否则下一轮又会把
 // 后端历史拉回来。
@@ -168,12 +173,19 @@ async function postJson(path, body) {
   })
 }
 
-async function getJson(path) {
-  return $fetch(`${BASE}${path}`, {
+// 轮询/对账专用：带回 HTTP 状态码。S-32 后已删会话的详情接口返回 **404**，
+// 必须按「该会话已结束」处理（不当通用错误重试、也不弹加载失败）。
+async function getJsonWithStatus(path) {
+  let httpStatus = 0
+  const payload = await $fetch(`${BASE}${path}`, {
     credentials: 'include',
     headers: guestHeaders(),
     ignoreResponseError: true,
+    onResponse: (context) => {
+      httpStatus = context?.response?.status || 0
+    },
   })
+  return { payload, httpStatus }
 }
 
 function handleAccessError(payload) {
@@ -291,6 +303,7 @@ async function init() {
   loadError.value = false
   authRequired.value = false
   composeError.value = ''
+  sessionEnded.value = false
   try {
     // 幂等 get-or-create：同一买家永远拿到同一个平台客服会话。
     // 文档 04 C09：后端在这里判断「距上一条消息 > 24h」并开新会话，
@@ -306,7 +319,12 @@ async function init() {
       return
     }
     threadId.value = id
-    const payload = await getJson('/messages')
+    const { payload, httpStatus } = await getJsonWithStatus('/messages')
+    // S-32：404 = 会话已被删除 → 按「已结束」处理，不显示加载失败。
+    if (isSessionGone(payload, httpStatus)) {
+      endSession()
+      return
+    }
     if (payload?.error) {
       if (!handleAccessError(payload)) loadError.value = true
       return
@@ -434,13 +452,63 @@ async function retry(message) {
   }
 }
 
+// 文档07 S-32/S-33（2026-12-02）：Crisp 侧删除会话/单条消息后我方记录被物理删除，
+// WS 事件未上线 → 每次轮询再做一次全量对账（utils/chatSync）：
+//   · 本地有、服务端快照没有的已确认气泡 → 移除（滚动位置保持不变）；
+//   · 会话整体消失（THREAD_NOT_FOUND）→ 关闭面板并提示「该会话已结束」。
+// 幂等：已结束只处理一次，反复 diff 不重复提示。
+
+function endSession() {
+  if (sessionEnded.value) return
+  sessionEnded.value = true
+  stopPolling()
+  threadId.value = ''
+  messages.value = []
+  cursor.value = ''
+  open.value = false
+  showToast(t('chat.sessionEnded'))
+}
+
+async function reconcile() {
+  if (!threadId.value) return
+  const { payload, httpStatus } = await getJsonWithStatus('/messages')
+  if (isSessionGone(payload, httpStatus)) {
+    endSession()
+    return
+  }
+  if (payload?.error) return
+  const snapshot = payload?.messages || []
+  const el = listEl.value
+  const previousScrollTop = el ? el.scrollTop : 0
+  const wasPinned = listPinned.value
+
+  // S-33 image_index：消息 id 不变、只少了某一张图 → 只摘掉那张图，气泡保留。
+  const imageChanges = imageSyncChanges(messages.value, snapshot)
+  for (const change of imageChanges) change.message.imageUrls = [...change.imageUrls]
+
+  const removed = removedMessages(messages.value, snapshot)
+  if (!removed.length) {
+    if (imageChanges.length) await nextTick()
+    return
+  }
+  messages.value = messages.value.filter((message) => !removed.includes(message))
+  await nextTick()
+  if (!el) return
+  if (wasPinned) el.scrollTop = el.scrollHeight
+  else el.scrollTop = previousScrollTop
+}
+
 async function poll() {
   if (!threadId.value || pollInFlight || typeof document === 'undefined' || document.hidden) return
   pollInFlight = true
   try {
     const after = cursor.value
     const query = after ? `?after=${encodeURIComponent(after)}` : ''
-    const payload = await getJson(`/messages${query}`)
+    const { payload, httpStatus } = await getJsonWithStatus(`/messages${query}`)
+    if (isSessionGone(payload, httpStatus)) {
+      endSession()
+      return
+    }
     if (payload?.error) {
       handleAccessError(payload)
       return
@@ -455,6 +523,7 @@ async function poll() {
     } else if (incoming.length) {
       bumpCursor(incoming[incoming.length - 1].created_at)
     }
+    await reconcile()
   } catch {
     // 轮询失败静默，下一轮再试。
   } finally {
@@ -579,6 +648,7 @@ watch(open, async (isOpen) => {
   loadError.value = false
   authRequired.value = false
   composeError.value = ''
+  sessionEnded.value = false
   draft.value = ''
   upload.clear()
   lightboxOpen.value = false
