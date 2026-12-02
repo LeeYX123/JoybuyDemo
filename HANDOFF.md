@@ -13233,3 +13233,25 @@ cd backend && ../.venv/Scripts/python.exe ../var/crisp_hook_probe_20261202/resol
 - `catalog/management/commands/sync_products_from_dev_20261202.py:423（Spu）/:769（Offer）` **直接搬运 `cost_price`**。一旦 dev 与 prod 商家折扣不同，同步后的成本快照会跟着 dev 走、与 prod 口径不一致。建议：同步后对涉及商家跑一次 `reprice_listed_offers(merchant=…)`，或改脚本不搬 cost_price、改为按目标环境折扣重算。
 
 **待拍板**：909 家里**有在架商品的 769 家**（49,677 条 offer）是否补默认 20%/30% 并 reprice。补完"成本=零售价"会归零；不补则这些商家在商家端显示「待补折扣」。
+
+### 存量商家补折扣 + 同步脚本不再搬成本价（2026-12-02 22:3x，✅ 已执行）
+
+**用户拍板**：① 补（有在架商品的存量商家）；② 同步脚本不搬 `cost_price`，改按目标环境折扣重算。
+
+**1. 产线补折扣（`--only-with-active-offers`）**
+- 预演：范围内 819 家、需补 **769 家**（普通/活动各 769）。
+- 执行：`已更新：普通 769 / 活动 769` + `成本价重算：769 家，49,677 条 ACTIVE Offer`。
+- 复核（补前 → 补后）：
+  - `cost_price == Spu.retail_price`：**8,013 → 12**
+  - 仍缺折扣商家：909 → **140**（这 140 家**没有任何在架商品**，按口径不补）
+  - 成本为 0 的：0 条
+- 剩下 12 条不是折扣缺失：都是 `Joybuy自营` 的**小额商品**（£1.72–£239.98），`spec_base_price` 与 SPU 价相差极小 + 向上取整到分，成本恰好≈零售价（如售价 3.99 / 成本 4.00、售价 1.99 / 成本 2.00）。属规格级基价口径，不是 0% 折扣。
+- 备份：`/srv/joybuy/var/pricing_20261202/discounts_backup.csv`（769 家原值，可回滚）。
+- 冒烟（商家端 + 购物端）：**15 passed / 1 skipped / 0 failed**。
+
+**2. 同步脚本改造（`catalog/management/commands/sync_products_from_dev_20261202.py`）**
+- `Spu.cost_price` 与 `Offer.cost_price` **不再从 dev 复制**（创建时置 `None`）。
+- 同步结束后对本次**新建的 SPU**逐个调用 `reprice_listed_offers(spu=…)`，按**目标环境商家折扣**算成本，并把总条数写进 report（`repriced_offers`）。
+- 注意：脚本是"仅新建"语义（已有 SPU/Offer 不更新），所以历史商品的成本不会被这条改动影响。
+
+**遗留口径**：若以后再有 dev→prod 商品同步，成本价一律由目标环境折扣推导；**不要在 dev 侧预先算好成本再搬**。
