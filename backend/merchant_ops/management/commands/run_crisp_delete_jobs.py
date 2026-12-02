@@ -15,7 +15,9 @@ webhook 只入队（``CrispDeleteJob``），本命令负责延迟窗口到期后
     python manage.py run_crisp_delete_jobs [--limit 50] [--event session:removed]
                                           [--dry-run]
 
-建议由 cron / systemd timer 每 30–60 秒跑一次（``* * * * *`` 亦可，命令本身幂等）。
+建议常驻循环每 5 秒跑一次（``--quiet``）：``systemd`` 里
+``while true; do python manage.py run_crisp_delete_jobs --quiet; sleep 5; done``。
+单次 cron（``* * * * *``）也幂等，但最坏要给删除多等 60 秒。
 """
 
 import json
@@ -43,10 +45,16 @@ class Command(BaseCommand):
         parser.add_argument(
             "--dry-run", action="store_true", help="只列出到期 job，不执行、不改状态"
         )
+        parser.add_argument(
+            "--quiet",
+            action="store_true",
+            help="没有到期任务时什么都不输出（给常驻循环用，避免每 5 秒刷一行日志）",
+        )
 
     # ------------------------------------------------------------------
     def handle(self, *args, **options):
         limit = max(int(options["limit"]), 1)
+        self.quiet = bool(options.get("quiet"))
         event_filter = str(options["event"] or "").strip()
         dry_run = bool(options["dry_run"])
         now = timezone.now()
@@ -152,4 +160,14 @@ class Command(BaseCommand):
         return row
 
     def _write(self, summary: dict) -> None:
+        # --quiet：真的什么都没发生（无到期、无失败、无熔断、无跳过）就不写，
+        # 否则常驻循环每 5 秒一行会淹掉真正的删除记录。
+        if (
+            getattr(self, "quiet", False)
+            and not summary.get("processed")
+            and not summary.get("failed")
+            and not summary.get("held")
+            and not summary.get("skipped")
+        ):
+            return
         self.stdout.write(json.dumps(summary, ensure_ascii=False))
