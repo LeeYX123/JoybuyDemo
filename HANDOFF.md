@@ -12492,3 +12492,6 @@ Development / Production 是两个独立 URL。
 - `GET /api/v1/admin/auto-orders/options?merchant_id=JYM3AZZ3YRFB1&q=iphone` → 200，20 个商品 / 96 个规格，`inventory` 去重取值只有 `None`，键仍存在。
 - `eslint AutoOrdersView.vue` 0 error；admin `vite build` exit 0。
 - **已重启 8000**（--noreload）让 payload 生效。
+
+**线上进程备注（2026-12-02 15:0x）**：本机 **8000 有外部守护**（会以 `python backend/manage.py runserver 0.0.0.0:8000 --noreload`、cwd=仓库根 自动拉起）。手工再起一个会出现**两个进程同时 LISTENING :8000**（Windows 允许重复 bind，请求落到哪个不确定），排查时容易误判。约定：**不要自己起 8000**，只 `taskkill` 掉多余的那个，保留守护拉起的实例；改完后端代码时确认守护已重启（看进程创建时间晚于最后一次编辑）。
+实测（守护实例、真实 HTTP）：`GET /api/v1/admin/auto-orders/options?merchant_id=JYM3AZZ3YRFB1&q=iphone` → 200，20 商品 / 96 规格，`inventory` 全为 `None`。
