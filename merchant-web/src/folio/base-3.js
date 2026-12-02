@@ -266,10 +266,10 @@ if(typeof window.addEventListener==='function')window.addEventListener('hashchan
 applyUnseal=function(){support()};
 
 
-const merchantCategoryNames=['家居生活','电子产品','美妆个人护理','小家电','健康与保健','计算机与配件','服装与配饰','户外运动','宠物用品','婴幼儿用品','游戏及配件','活动商品'];
-function currentProductCategory(name){if(/宠物|猫|狗/.test(name))return '宠物用品';if(/婴|宝宝|奶瓶/.test(name))return '婴幼儿用品';if(/游戏|手柄|电竞/.test(name))return '游戏及配件';if(/计算机|鼠标|笔记本|拓展坞|键盘/.test(name))return '计算机与配件';if(/护肤|口红|美妆|洁面/.test(name))return '美妆个人护理';if(/手表|健康|血氧|按摩/.test(name))return '健康与保健';if(/净化器|吸尘|台灯|电热/.test(name))return '小家电';if(/户外|露营|运动鞋/.test(name))return '户外运动';if(/耳机|音箱|电子/.test(name))return '电子产品';if(/背包|手袋|丝巾|开衫|连衣裙|衬衫|夹克|行李箱|短靴/.test(name))return '服装与配饰';return '家居生活'}
+const merchantCategoryNames=['家居生活','电子产品','美妆','家用电器','健康保健','计算机与配件','服装与配饰','户外运动','宠物','母婴童玩','游戏与配件','活动商品'];
+function currentProductCategory(name){if(/宠物|猫|狗/.test(name))return '宠物';if(/婴|宝宝|奶瓶/.test(name))return '母婴童玩';if(/游戏|手柄|电竞/.test(name))return '游戏与配件';if(/计算机|鼠标|笔记本|拓展坞|键盘/.test(name))return '计算机与配件';if(/护肤|口红|美妆|洁面/.test(name))return '美妆';if(/手表|健康|血氧|按摩/.test(name))return '健康保健';if(/净化器|吸尘|台灯|电热/.test(name))return '家用电器';if(/户外|露营|运动鞋/.test(name))return '户外运动';if(/耳机|音箱|电子/.test(name))return '电子产品';if(/背包|手袋|丝巾|开衫|连衣裙|衬衫|夹克|行李箱|短靴/.test(name))return '服装与配饰';return '家居生活'}
 platformCategories.splice(0,platformCategories.length,...merchantCategoryNames);products.forEach(p=>p[1]=currentProductCategory(p[0]));
-products.push(['便携笔记本拓展坞','计算机与配件',229,129,'speaker'],['无线静音鼠标','计算机与配件',129,69,'speaker'],['宠物便携饮水杯','宠物用品',99,49,'bottle'],['宠物日常梳理套装','宠物用品',139,79,'bag'],['婴幼儿保温奶瓶','婴幼儿用品',199,109,'bottle'],['婴幼儿出行收纳包','婴幼儿用品',239,129,'bag'],['无线游戏手柄','游戏及配件',299,169,'speaker'],['电竞游戏耳机','游戏及配件',329,189,'headphones'],['便携健康血氧仪','健康与保健',199,99,'watch']);
+products.push(['便携笔记本拓展坞','计算机与配件',229,129,'speaker'],['无线静音鼠标','计算机与配件',129,69,'speaker'],['宠物便携饮水杯','宠物',99,49,'bottle'],['宠物日常梳理套装','宠物',139,79,'bag'],['婴幼儿保温奶瓶','母婴童玩',199,109,'bottle'],['婴幼儿出行收纳包','母婴童玩',239,129,'bag'],['无线游戏手柄','游戏与配件',299,169,'speaker'],['电竞游戏耳机','游戏与配件',329,189,'headphones'],['便携健康血氧仪','健康保健',199,99,'watch']);
 products.push(['活动精选无线耳机套装','活动商品',269,149,'headphones'],['活动精选家居礼盒','活动商品',199,99,'cup']);
 const beforeOwnedCategoryCatalogue=catalogue;
 function ownedProductCategories(){return merchantCategoryNames.filter(c=>listed.some(i=>products[i]?.[1]===c))}
