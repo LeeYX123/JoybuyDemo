@@ -1193,9 +1193,13 @@ async function refreshListedCategories() {
 // 数据来源优先级（逐个兼容，缺就退下一个，绝不假装 1）：
 //   ① 后端列表直出 items_quantity_total（2026-12-01 契约字段，等价 total_quantity）
 //   ② 列表行自带 items[]（轻量版含 quantity）求和
-//   ③ 本地缓存：该单详情已拉过时用 items 求和（state.orderQty）
-//   ④ 旧字段 quantity（只有首行数量，单商品订单是对的）
-//   ⑤ 都没有才回落到 1
+//   ③ **数组订单的元数据 orderMeta.qty**（buildOrders 存的商品总件数，见 api.js
+//      buildOrders 的 ord.orderMeta.qty）——数组订单的数量挂在 orderMeta 上，
+//      别在数组本身（o.items / o.total_quantity / o.quantity）上找，找不到。
+//   ④ 本地缓存：该单详情已拉过时用 items 求和（state.orderQty）
+//   ⑤ 旧字段 quantity（只有首行数量，单商品订单是对的）
+//   ⑥ 都没有才回落到 1
+// 注意：任何一环取到 0 / NaN / 非正数都视为「缺失」继续往下退，绝不返回 0。
 function orderTotalQuantityOf(o) {
   if (!o) return 1
   const direct = firstCount(o.items_quantity_total, o.total_quantity, o.total_qty)
@@ -1204,6 +1208,12 @@ function orderTotalQuantityOf(o) {
   if (rows.length) {
     const sum = rows.reduce((total, it) => total + (num(it && (it.quantity ?? it.qty)) || 1), 0)
     if (sum > 0) return sum
+  }
+  // 列表行是数组 [id, pIdx, 时间, 单价, '']，件数等元数据只存在 orderMeta 上。
+  const meta = o.orderMeta || null
+  if (meta) {
+    const metaQty = firstCount(meta.qty, meta.quantity)
+    if (metaQty != null && metaQty > 0) return metaQty
   }
   const cached = num(state.orderQty[o.id])
   if (cached > 0) return cached

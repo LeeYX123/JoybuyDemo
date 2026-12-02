@@ -156,11 +156,51 @@ export function writeLocaleCookie(locale) {
   }; samesite=lax${cookieDomain()}`
 }
 
+// 把「内存语言」同步到 DOM 与 localStorage（壳脚本读 LANGUAGE_KEY 的中文面值，
+// 商品请求读 LOCALE_KEY）。cookie 抢先时也要走一遍，否则会出现「界面英文、
+// html[lang] 还是 zh-CN、右上角语言标签还是中文、商品仍按 zh 拉取」的错位。
+function applyLangSideEffects(locale) {
+  try {
+    window.localStorage.setItem(LANGUAGE_KEY, lang === 'en' ? 'English' : '简体中文')
+    if (locale) window.localStorage.setItem(LOCALE_KEY, locale)
+  } catch {
+    /* localStorage 不可用时只改内存 */
+  }
+  if (typeof document === 'undefined' || !document.documentElement) return
+  document.documentElement.lang = lang === 'en' ? 'en' : 'zh-CN'
+  document.documentElement.dataset.merchantLang = lang
+}
+
+// cookie 已经和 localStorage 对齐过就不再重复写（getLang 会被 localize 高频调用）。
+let localeSyncedFromCookie = false
+
 export function getLang() {
   // S01：先看购物端写的 cookie —— 这是跨端同步的唯一事实源。
+  // 2026-12-02：购物端切语言后回商家端刷新，必须跟着变（反向同步）。
+  // 取舍说明：cookie 优先于 localStorage，包括「购物端首次访问默认写 en」的场景——
+  // 那样商家端会跟着变英文，这是双端共读同一键的既定口径；无 cookie 时行为不变
+  // （首次进入仍默认中文）。
   const cookieLocale = readLocaleCookie()
-  if (cookieLocale) lang = uiLangForLocale(cookieLocale)
-  else {
+  if (cookieLocale) {
+    const next = uiLangForLocale(cookieLocale)
+    if (next !== lang) {
+      lang = next
+      applyLangSideEffects(normalizeLocale(cookieLocale))
+      localeSyncedFromCookie = true
+    } else if (!localeSyncedFromCookie) {
+      // 内存值恰好一致（多半是默认 zh），但 localStorage 可能停在另一种语言：
+      // 一次性按 cookie 对齐，壳脚本的语言标签/商品 locale 才不会与界面不一致。
+      localeSyncedFromCookie = true
+      const savedLang = (() => {
+        try {
+          return window.localStorage.getItem(LANGUAGE_KEY)
+        } catch {
+          return ''
+        }
+      })()
+      if (normalizeLang(savedLang) !== next) applyLangSideEffects(normalizeLocale(cookieLocale))
+    }
+  } else {
     try {
       const saved = window.localStorage.getItem(LANGUAGE_KEY)
       if (saved) lang = normalizeLang(saved)

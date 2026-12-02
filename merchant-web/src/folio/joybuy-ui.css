@@ -295,9 +295,11 @@ html[data-page-loading="1"] #app::before{
 .conversation.chosen{padding-left:11px}
 .conversation .user-avatar{width:44px;height:44px;flex:0 0 44px;border-radius:50%;overflow:hidden;background:#eef1f6;padding:0}
 .conversation .user-avatar img{width:100%;height:100%;object-fit:cover;display:block}
-/* 客服会话：品牌 Logo 是方形标，留 5px 白底内边距才不会顶满圆。 */
-.conversation .user-avatar.support-avatar{background:#fff;border:1px solid #f2e2e4;padding:5px}
-.conversation .user-avatar.support-avatar img{object-fit:contain;border-radius:3px}
+/* 客服会话：品牌 Logo 铺满整个圆形（2026-12-02 用户实测修复）。
+   原来留 5px 白底内边距 + object-fit:contain + 3px 圆角，看起来是「方形圆角标 + 一圈白边」，
+   与圆形头像不符。改为容器 padding:0、图片 cover 铺满并自身裁成圆形。 */
+.conversation .user-avatar.support-avatar{background:#fff;border:1px solid #f2e2e4;padding:0}
+.conversation .user-avatar.support-avatar img{width:100%;height:100%;object-fit:cover;border-radius:50%;display:block}
 /* S-15 长昵称单行省略（不换行、不挤压预览与角标），title 里有全名。 */
 .conversation-text{min-width:0;flex:1}
 .conversation-text b{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
@@ -306,8 +308,8 @@ html[data-page-loading="1"] #app::before{
 /* S-06 客服会话标题区：只留标题（+ 品牌 Logo 头像），服务时间已删除。 */
 .chat-title-main{display:flex;align-items:center;gap:12px;min-width:0}
 .chat-title-main>div{min-width:0}
-.chat-title-avatar{width:40px;height:40px;flex:0 0 40px;border-radius:50%;overflow:hidden;background:#fff;border:1px solid #f2e2e4;display:grid;place-items:center;padding:5px}
-.chat-title-avatar img{width:100%;height:100%;object-fit:contain;display:block;border-radius:3px}
+.chat-title-avatar{width:40px;height:40px;flex:0 0 40px;border-radius:50%;overflow:hidden;background:#fff;border:1px solid #f2e2e4;display:grid;place-items:center;padding:0;box-sizing:border-box}
+.chat-title-avatar img{width:100%;height:100%;object-fit:cover;display:block;border-radius:50%}
 
 /* S-15 气泡头像 40px；S-14 商家头像 / S-11 买家头像都是图片。 */
 .chat-message{gap:12px}
