@@ -6,6 +6,9 @@
       之后成本价 = 零售价 ×(1−折扣%)，活动商品优先用活动折扣。
     - 因此本脚本做两件事：①补折扣 ②调用 reprice_listed_offers() 刷新已上架 Offer 的成本快照。
 
+产线口径（2026-12-02 用户拍板）：只补 **created_at >= 2026-11-26** 的新商家，
+更早的存量商家多为历史导入/无上架商品，不批量改其成本口径。用 ``--since 2026-11-26``。
+
 口径与安全
     - 只处理 `discount_rate IS NULL OR <= 0` 的商家；`activity_discount_rate` 同理，逐字段判定。
     - 幂等：已 >0 的字段不动，重复执行不产生二次变更。
@@ -64,12 +67,22 @@ def dump_backup(rows: list[Merchant]) -> Path:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--apply", action="store_true", help="真正写库（默认只预演）")
+    ap.add_argument(
+        "--since",
+        default="",
+        help="只处理 created_at >= 该日期（YYYY-MM-DD，含当天）。产线 2026-12-02 拍板：只补 2026-11-26 起的新商家",
+    )
     ap.add_argument("--no-reprice", action="store_true", help="跳过已上架商品成本价重算")
     args = ap.parse_args()
 
-    total = Merchant.objects.count()
-    plain_missing = [m for m in Merchant.objects.all() if needs(m.discount_rate)]
-    act_missing = [m for m in Merchant.objects.all() if needs(m.activity_discount_rate)]
+    scope = Merchant.objects.all()
+    if args.since:
+        scope = scope.filter(created_at__gte=args.since)
+        print(f"过滤条件            : created_at >= {args.since}")
+
+    total = scope.count()
+    plain_missing = [m for m in scope if needs(m.discount_rate)]
+    act_missing = [m for m in scope if needs(m.activity_discount_rate)]
     # 需要写库的：任一字段缺失
     targets = {m.pk: m for m in plain_missing}
     for m in act_missing:
@@ -114,8 +127,11 @@ def main() -> None:
 
     from merchant_ops.services import reprice_listed_offers
 
-    changed = reprice_listed_offers()
-    print(f"成本价重算：更新 {changed} 条 ACTIVE Offer 成本快照")
+    # 只重算本次补齐的商家，避免全量重算把别人的成本快照也改写一遍。
+    changed = 0
+    for merchant in rows:
+        changed += reprice_listed_offers(merchant=merchant)
+    print(f"成本价重算：{len(rows)} 家商家，共更新 {changed} 条 ACTIVE Offer 成本快照")
 
 
 if __name__ == "__main__":
