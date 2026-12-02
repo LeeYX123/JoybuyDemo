@@ -13283,3 +13283,31 @@ cd backend && ../.venv/Scripts/python.exe ../var/crisp_hook_probe_20261202/resol
 - 只保留 S-36【活动】标签（业务标记，不是口径解释）。
 - 验证：`eslint api.js` 0 error；全仓 grep「待补折扣」只剩 1 行注释；构建产物 0 命中；产线 `ad72b1d` 重建后 `dist/` 与线上 `main-VsQMPAsP.js` 均 0 命中；`merchant.smoke` **3 passed / 1 skipped / 0 failed**。
 - **口径沉淀（务必遵守）**：商家端**任何位置都不得出现「成本价公式 / 折扣比例 / 待补折扣」这类解释**；成本价只显示数值，算不出就「—」。
+
+### 管理端「平台活动与返佣」报 MIME 错误（2026-12-02 22:5x，✅ 已修，nginx 层）
+
+**现象**：点击【平台活动与返佣】控制台报
+`Failed to load module script: Expected a JavaScript-or-Wasm module script but the server responded with a MIME type of "text/html"`，
+以及 `Failed to fetch dynamically imported module: /admin18vm6u4b83sf/assets/ActivitiesView-Cx3__e7Y.js`。
+
+**根因（两层叠加，不是代码 bug）**
+1. `admin-web` 的入口 `index.html` **没有缓存头**，浏览器按 `Last-Modified` 启发式缓存 → 部署后仍跑**旧 index**，它引用的是**旧 hash 分片**。
+2. nginx 的 `location /admin18vm6u4b83sf/` 里 `try_files $uri $uri/ /admin18vm6u4b83sf/index.html` 会**回退**：旧分片已被新构建清掉 → 请求命中回退 → 返回 `200 text/html` → 浏览器按 JS 解析失败。
+   - 实测旧分片：`ActivitiesView-Cx3__e7Y.js` → `200 text/html`（就是回退）。
+
+**修复（`/etc/nginx/sites-available/joybuy`，两个 server block 都改；备份 `joybuy.bak_20261202_cache`）**
+- 入口 html：`add_header Cache-Control "no-cache, must-revalidate"`（admin 的 `/admin18vm6u4b83sf/`、merchant 的 `= /index.html`）。
+- 新增 `location ^~ /admin18vm6u4b83sf/assets/`（alias 到 `dist/assets/`）与 merchant 的 `location ^~ /assets/`：`expires 1y` + `public, immutable`，**缺失直接 404**（`try_files $uri =404`），不再回退 index.html。
+
+**验证（curl 实测）**
+| 请求 | 结果 |
+|---|---|
+| `/admin18vm6u4b83sf/` | `Cache-Control: no-cache, must-revalidate` |
+| 当前 `assets/index-B3s8qeH2.js` | `application/javascript` + `max-age=31536000, immutable` |
+| 旧分片 `ActivitiesView-Cx3__e7Y.js` | **404**（不再 200 text/html） |
+| 主包引用的 `ActivitiesView-DA2viV5X.js` | **200 `application/javascript`** |
+| `merchant.joyfumi.com/` | `no-cache, must-revalidate` |
+
+`nginx -t` 通过、`systemctl reload nginx` 完成；`admin.smoke` **4 passed / 1 skipped**。
+
+**用户侧**：旧 index 还压在他浏览器里，需要**硬刷新一次**（Ctrl+Shift+R）；之后每次部署都会立刻生效，不会再复现。
