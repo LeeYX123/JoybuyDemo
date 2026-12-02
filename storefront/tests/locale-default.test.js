@@ -10,7 +10,8 @@ import {
   toAccountLocaleCode,
 } from '../composables/useLocale'
 
-// 迭代文档07 C-11 / C-02：语言优先级链 = 账号 last_locale > cookie > 默认 en。
+// 迭代文档07 C-11 / C-02：语言优先级链 = cookie（本机最近一次显式选择）> 账号
+// last_locale > 默认 en（2026-12-02 修正，顺序断言见 tests/locale-priority.test.js）。
 // 明确**去掉**「浏览器语言请求头」这一级，浏览器语言不再参与任何判断。
 
 const setLocaleSpy = vi.hoisted(() => vi.fn())

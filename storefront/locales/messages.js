@@ -448,6 +448,10 @@ export const messages = {
     'media.viewerClose': 'Close image',
     'media.viewerPrev': 'Previous image',
     'media.viewerNext': 'Next image',
+    // 2026-12-02：查看器与商家端对齐后新增（对话框名 / 顶部操作提示 / 复位按钮）。
+    'media.viewerLabel': 'Image viewer',
+    'media.viewerTip': 'Scroll to zoom · Double-click to reset · Esc to close',
+    'media.viewerReset': 'Reset zoom',
     // 迭代05 C2-11：买家↔商家会话手动清除（仅清本人视图）。
     'chat.more': 'More',
     'chat.clear': 'Clear',
@@ -1243,6 +1247,9 @@ export const messages = {
     'media.viewerClose': '关闭图片',
     'media.viewerPrev': '上一张',
     'media.viewerNext': '下一张',
+    'media.viewerLabel': '图片查看器',
+    'media.viewerTip': '滚轮缩放 · 双击复位 · Esc 关闭',
+    'media.viewerReset': '复位缩放',
     // 迭代05 C2-11：买家↔商家会话手动清除（仅清本人视图）。
     'chat.more': '更多',
     'chat.clear': '清除',
@@ -2052,6 +2059,9 @@ export const messages = {
     'media.viewerClose': 'Bild schließen',
     'media.viewerPrev': 'Vorheriges Bild',
     'media.viewerNext': 'Nächstes Bild',
+    'media.viewerLabel': 'Bildansicht',
+    'media.viewerTip': 'Scrollen zum Zoomen · Doppelklick zum Zurücksetzen · Esc zum Schließen',
+    'media.viewerReset': 'Zoom zurücksetzen',
     // 迭代05 C2-11：买家↔商家会话手动清除（仅清本人视图）。
     'chat.more': 'Mehr',
     'chat.clear': 'Löschen',
@@ -2885,6 +2895,9 @@ export const messages = {
     'media.viewerClose': "Fermer l'image",
     'media.viewerPrev': 'Image précédente',
     'media.viewerNext': 'Image suivante',
+    'media.viewerLabel': "Visionneuse d'images",
+    'media.viewerTip': 'Molette pour zoomer · Double-clic pour réinitialiser · Échap pour fermer',
+    'media.viewerReset': 'Réinitialiser le zoom',
     // 迭代05 C2-11：买家↔商家会话手动清除（仅清本人视图）。
     'chat.more': 'Plus',
     'chat.clear': 'Effacer',
@@ -3706,6 +3719,9 @@ export const messages = {
     'media.viewerClose': 'Afbeelding sluiten',
     'media.viewerPrev': 'Vorige afbeelding',
     'media.viewerNext': 'Volgende afbeelding',
+    'media.viewerLabel': 'Afbeeldingsviewer',
+    'media.viewerTip': 'Scrollen om te zoomen · Dubbelklik om te resetten · Esc om te sluiten',
+    'media.viewerReset': 'Zoom resetten',
     // 迭代05 C2-11：买家↔商家会话手动清除（仅清本人视图）。
     'chat.more': 'Meer',
     'chat.clear': 'Wissen',
@@ -4526,6 +4542,9 @@ export const messages = {
     'media.viewerClose': '画像を閉じる',
     'media.viewerPrev': '前の画像',
     'media.viewerNext': '次の画像',
+    'media.viewerLabel': '画像ビューア',
+    'media.viewerTip': 'スクロールで拡大縮小 · ダブルクリックでリセット · Esc で閉じる',
+    'media.viewerReset': 'ズームをリセット',
     // 迭代05 C2-11：买家↔商家会话手动清除（仅清本人视图）。
     'chat.more': 'その他',
     'chat.clear': '削除',
@@ -5331,6 +5350,9 @@ export const messages = {
     'media.viewerClose': '이미지 닫기',
     'media.viewerPrev': '이전 이미지',
     'media.viewerNext': '다음 이미지',
+    'media.viewerLabel': '이미지 뷰어',
+    'media.viewerTip': '스크롤로 확대/축소 · 더블클릭으로 초기화 · Esc로 닫기',
+    'media.viewerReset': '확대/축소 초기화',
     // 迭代05 C2-11：买家↔商家会话手动清除（仅清本人视图）。
     'chat.more': '더보기',
     'chat.clear': '삭제',

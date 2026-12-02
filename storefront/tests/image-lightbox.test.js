@@ -97,4 +97,50 @@ describe('ImageLightbox (X2-02)', () => {
     expect(document.body.style.overflow).toBe('')
     expect(document.querySelector('.lightbox')).toBeNull()
   })
+
+  // 2026-12-02 缺陷修复：空白处点击关闭（此前只有根节点 @click.self，而 stage
+  // 撑满全屏，点空白落在 stage 上关不掉）。点图片本身不能关。
+  it('closes when the blank area around the image (stage) is clicked', async () => {
+    mountLightbox()
+    const stage = document.querySelector('[data-testid="image-lightbox-stage"]')
+
+    stage.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await wrapper.vm.$nextTick()
+
+    expect(wrapper.emitted('close')).toHaveLength(1)
+  })
+
+  it('does not close when the image itself is clicked', async () => {
+    mountLightbox()
+    const img = document.querySelector('.lightbox__image')
+
+    img.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await wrapper.vm.$nextTick()
+
+    expect(wrapper.emitted('close')).toBeFalsy()
+  })
+
+  // 对齐商家端查看器：底部操作条上的计数 / 缩放率 / 1:1 复位按钮。
+  it('renders the merchant-style bar with counter, zoom label and a 1:1 reset', async () => {
+    mountLightbox()
+    await wrapper.vm.$nextTick()
+
+    expect(document.querySelector('[data-testid="image-lightbox-zoom"]').textContent).toBe('100%')
+    expect(document.querySelector('[data-testid="image-lightbox-reset"]').textContent.trim()).toBe(
+      '1:1',
+    )
+    expect(document.querySelector('.lightbox__bar')).not.toBeNull()
+
+    document
+      .querySelector('.lightbox')
+      .dispatchEvent(new WheelEvent('wheel', { deltaY: -100, bubbles: true, cancelable: true }))
+    await wrapper.vm.$nextTick()
+    expect(document.querySelector('[data-testid="image-lightbox-zoom"]').textContent).toBe('112%')
+
+    document.querySelector('[data-testid="image-lightbox-reset"]').dispatchEvent(
+      new MouseEvent('click', { bubbles: true }),
+    )
+    await wrapper.vm.$nextTick()
+    expect(document.querySelector('[data-testid="image-lightbox-zoom"]').textContent).toBe('100%')
+  })
 })

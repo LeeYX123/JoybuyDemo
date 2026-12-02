@@ -29,8 +29,8 @@ const { availableLocales, localeCode, setMarketLocale } = useMarketLocale()
 const route = useRoute()
 const { login, registerEmail, isAuthenticated, lookupIdentifier } = useBuyerAuth()
 
-// 迭代文档07 C-02：登录/注册成功后以**账号 last_locale** 为准渲染。
-// 账号已设置语言时，useLocale 的语言计算属性会立刻切过去（首帧就是该语言）；
+// 迭代文档07 C-02：登录/注册成功后，账号 last_locale 只是**初始值**——
+// 语言优先级是 cookie > 账号（见 useLocale），本机 cookie 已存在时不会被动摇；
 // 账号还没有 last_locale（首次登录/新注册）时，把当前界面语言写回账号，
 // 这样换设备登录也回到同一语言。
 async function syncLocaleWithAccount() {

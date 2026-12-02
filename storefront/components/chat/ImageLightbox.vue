@@ -10,6 +10,17 @@ import { useLocale } from '../../composables/useLocale'
 // 移动端支持双指缩放与下滑关闭；缩到最小不消失、最大不无限放大；
 // 关闭后不残留遮罩、不锁滚动。
 //
+// 2026-12-02 缺陷修复（与商家端消息中心查看器样式不一致 + 点空白关不掉）：
+// 1) 关闭条件补齐——此前只有根节点 `.lightbox` 有 `@click.self`，但内部
+//    `.lightbox__stage` 撑满全屏，点击「图片外的空白」target 是 stage，`self`
+//    不成立，只能点右上角 ×；现在 stage 也加 `@click.self="close"`（点图片本身
+//    不关）。
+// 2) 视觉对齐商家端 merchant-web `openImageViewer` / `.jy-viewer*`：遮罩底色与
+//    圆角、图片最大宽高、底部胶囊操作条（‹ 计数 缩放率 1:1 › ✕）、顶部提示文案。
+//    缩放/拖拽/双击复位/ESC/滑动关闭等购物端既有行为一律保留。
+// 3) 所有可见文字走 i18n（media.viewerLabel / viewerTip / viewerReset /
+//    viewerClose / viewerPrev / viewerNext / imageLabel，7 个语种齐备）。
+//
 // 组件只负责「看」，不发起任何请求；接入方传入 URL 列表与起始下标。
 const props = defineProps({
   open: { type: Boolean, default: false },
@@ -43,6 +54,8 @@ const currentIndex = computed(() => {
 })
 const currentUrl = computed(() => urls.value[currentIndex.value] || '')
 const hasMultiple = computed(() => urls.value.length > 1)
+// 缩放率文案（100% / 250%）：纯数字+百分号，与商家端 .jy-viewer-zoom 一致，无需翻译。
+const zoomLabel = computed(() => `${Math.round(scale.value * 100)}%`)
 
 let previousBodyOverflow = ''
 let previousScrollY = 0
@@ -224,35 +237,18 @@ onBeforeUnmount(() => {
       class="lightbox"
       role="dialog"
       aria-modal="true"
-      :aria-label="t('media.imageLabel')"
+      :aria-label="t('media.viewerLabel')"
       data-testid="image-lightbox"
       @click.self="close"
       @wheel="onWheel"
     >
-      <button
-        class="lightbox__close"
-        type="button"
-        :aria-label="t('media.viewerClose')"
-        data-testid="image-lightbox-close"
-        @click="close"
-      >
-        ×
-      </button>
-
-      <button
-        v-if="hasMultiple"
-        class="lightbox__nav lightbox__nav--prev"
-        type="button"
-        :aria-label="t('media.viewerPrev')"
-        data-testid="image-lightbox-prev"
-        @click.stop="go(-1)"
-      >
-        ‹
-      </button>
+      <!-- 顶部操作提示：与商家端查看器同一句文案，全部走 i18n（7 语种）。 -->
+      <p class="lightbox__tip">{{ t('media.viewerTip') }}</p>
 
       <div
         class="lightbox__stage"
         data-testid="image-lightbox-stage"
+        @click.self="close"
         @dblclick="resetTransform"
         @pointerdown="onPointerDown"
         @pointermove="onPointerMove"
@@ -265,34 +261,72 @@ onBeforeUnmount(() => {
         <img
           class="lightbox__image"
           :src="currentUrl"
-          :alt="t('media.imageLabel')"
+          :alt="`${t('media.imageLabel')} ${currentIndex + 1} / ${urls.length}`"
           :style="{
             transform: `translate(${offsetX}px, ${offsetY}px) scale(${scale})`,
-            cursor: scale > 1 ? (dragging ? 'grabbing' : 'grab') : 'zoom-out',
+            cursor: scale > 1 ? (dragging ? 'grabbing' : 'grab') : 'zoom-in',
           }"
           draggable="false"
         />
       </div>
 
-      <button
-        v-if="hasMultiple"
-        class="lightbox__nav lightbox__nav--next"
-        type="button"
-        :aria-label="t('media.viewerNext')"
-        data-testid="image-lightbox-next"
-        @click.stop="go(1)"
-      >
-        ›
-      </button>
+      <!-- 底部操作条：位置/尺寸/底色对齐商家端 .jy-viewer-bar（上一张·计数·缩放率·1:1·下一张·关闭）。 -->
+      <div class="lightbox__bar">
+        <button
+          v-if="hasMultiple"
+          class="lightbox__nav lightbox__nav--prev"
+          type="button"
+          :aria-label="t('media.viewerPrev')"
+          data-testid="image-lightbox-prev"
+          @click.stop="go(-1)"
+        >
+          ‹
+        </button>
 
-      <p v-if="hasMultiple" class="lightbox__counter" data-testid="image-lightbox-counter">
-        {{ currentIndex + 1 }} / {{ urls.length }}
-      </p>
+        <p v-if="hasMultiple" class="lightbox__counter" data-testid="image-lightbox-counter">
+          {{ currentIndex + 1 }} / {{ urls.length }}
+        </p>
+
+        <span class="lightbox__zoom" data-testid="image-lightbox-zoom">{{ zoomLabel }}</span>
+
+        <button
+          class="lightbox__reset"
+          type="button"
+          :aria-label="t('media.viewerReset')"
+          data-testid="image-lightbox-reset"
+          @click.stop="resetTransform"
+        >
+          1:1
+        </button>
+
+        <button
+          v-if="hasMultiple"
+          class="lightbox__nav lightbox__nav--next"
+          type="button"
+          :aria-label="t('media.viewerNext')"
+          data-testid="image-lightbox-next"
+          @click.stop="go(1)"
+        >
+          ›
+        </button>
+
+        <button
+          class="lightbox__close"
+          type="button"
+          :aria-label="t('media.viewerClose')"
+          data-testid="image-lightbox-close"
+          @click="close"
+        >
+          ✕
+        </button>
+      </div>
     </div>
   </Teleport>
 </template>
 
 <style scoped>
+/* 视觉对齐商家端 .jy-viewer（merchant-web/src/folio/joybuy-ui.css）：
+   遮罩 rgba(12,16,22,.92)、图片 max 92vw/86vh + 4px 圆角、底部一条胶囊操作栏。 */
 .lightbox {
   position: fixed;
   inset: 0;
@@ -300,86 +334,97 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgb(0 0 0 / 78%);
+  background: rgb(12 16 22 / 92%);
+  color: #fff;
+  user-select: none;
   touch-action: none;
   overflow: hidden;
 }
 
+/* 撑满全屏：点击图片以外的任何空白都落在 stage 上，@click.self 才能关闭。 */
 .lightbox__stage {
+  position: absolute;
+  inset: 0;
   display: flex;
-  width: 100%;
-  height: 100%;
   align-items: center;
   justify-content: center;
   overflow: hidden;
 }
 
-/* 等比缩放，限最大宽高（窗口内 92%/88%），不拉伸、不留白底。 */
+/* 等比缩放，限最大宽高（92vw / 86vh，与商家端一致），不拉伸、不留白底。 */
 .lightbox__image {
   max-width: 92vw;
-  max-height: 88vh;
+  max-height: 86vh;
+  border-radius: 4px;
   object-fit: contain;
   user-select: none;
   transition: transform 60ms linear;
+  transform-origin: center center;
   will-change: transform;
 }
 
-.lightbox__close {
+.lightbox__tip {
   position: absolute;
-  top: 16px;
-  right: 20px;
-  z-index: 2;
-  width: 40px;
-  height: 40px;
-  border: 0;
-  border-radius: 50%;
-  background: rgb(255 255 255 / 12%);
-  color: #fff;
-  font-size: 1.6rem;
-  line-height: 1;
-  cursor: pointer;
-}
-
-.lightbox__close:hover {
-  background: rgb(255 255 255 / 24%);
-}
-
-.lightbox__nav {
-  position: absolute;
-  top: 50%;
-  z-index: 2;
-  width: 44px;
-  height: 44px;
-  transform: translateY(-50%);
-  border: 0;
-  border-radius: 50%;
-  background: rgb(255 255 255 / 12%);
-  color: #fff;
-  font-size: 1.8rem;
-  line-height: 1;
-  cursor: pointer;
-}
-
-.lightbox__nav:hover {
-  background: rgb(255 255 255 / 24%);
-}
-
-.lightbox__nav--prev {
-  left: 16px;
-}
-
-.lightbox__nav--next {
-  right: 16px;
-}
-
-.lightbox__counter {
-  position: absolute;
-  bottom: 20px;
+  top: 18px;
   left: 50%;
   margin: 0;
   transform: translateX(-50%);
+  color: rgb(255 255 255 / 55%);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.lightbox__bar {
+  position: absolute;
+  bottom: 22px;
+  left: 50%;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  transform: translateX(-50%);
+  border-radius: 999px;
+  background: rgb(255 255 255 / 10%);
+  backdrop-filter: blur(6px);
+}
+
+.lightbox__bar button {
+  min-width: 36px;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid rgb(255 255 255 / 18%);
+  border-radius: 8px;
+  background: rgb(255 255 255 / 8%);
   color: #fff;
   font-size: 14px;
-  letter-spacing: 0.04em;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.lightbox__bar button:hover {
+  border-color: rgb(255 255 255 / 40%);
+  background: rgb(255 255 255 / 20%);
+  color: #fff;
+}
+
+.lightbox__counter,
+.lightbox__zoom {
+  min-width: 44px;
+  margin: 0;
+  color: #e7ebf2;
+  font-size: 12px;
+  text-align: center;
+}
+
+@media (max-width: 760px) {
+  .lightbox__image {
+    max-width: 100vw;
+    max-height: 80vh;
+  }
+
+  .lightbox__tip {
+    display: none;
+  }
 }
 </style>

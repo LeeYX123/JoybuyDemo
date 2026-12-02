@@ -8,7 +8,7 @@ import {
   useState,
 } from '#imports'
 
-import { DEFAULT_LOCALE_CODE, LOCALE_COOKIE_NAME, normalizeLocaleCode } from './useLocale'
+import { LOCALE_COOKIE_NAME, normalizeLocaleCode } from './useLocale'
 
 // Buyer session state backed by WP-05 cookie sessions. SSR fetches Django
 // directly (forwarding cookies); the client uses the same-origin proxy.
@@ -70,21 +70,23 @@ export function useBuyerAuth() {
     return Boolean(logoutAt) && startedAt > 0 && startedAt <= logoutAt
   }
 
-  // 迭代文档07 C-02：登录/会话刷新后，把账号的 last_locale 对齐到 cookie。
-  // UI 的首选语言由 useLocale 直接读共享会话（账号 > cookie > en），这里写
-  // cookie 只是让「退出登录后仍是该语言」以及服务端渲染后的后续请求一致。
-  // 后端未下发 last_locale（老 payload）时保持 cookie 原值，不误改成 en。
+  // 迭代文档07 C-02（2026-12-02 修正）：账号 last_locale 只用于**初始化**本机 cookie。
+  // 语言优先级是 cookie > 账号（见 useLocale.resolveLocaleCode），cookie 代表「本机
+  // 最近一次显式选择」（商家端切语言写的也是同一个同域 cookie）。所以这里绝不能
+  // 反向用账号值覆盖已有 cookie——否则商家端切中文、购物端刷新后又被账号里的旧
+  // en 盖回英文。仅当 cookie 不存在时，才把账号值落地为初始 cookie。
   function syncLocaleCookie(payload) {
     if (!payload?.authenticated) return
     const code = normalizeLocaleCode(payload?.account?.last_locale ?? payload?.last_locale)
     if (!code) return
     try {
       const localeCookie = useCookie(LOCALE_COOKIE_NAME, {
-        default: () => DEFAULT_LOCALE_CODE,
         maxAge: 60 * 60 * 24 * 365,
         sameSite: 'lax',
       })
-      if (localeCookie.value !== code) localeCookie.value = code
+      // 已有明确选择（合法 BCP-47 值）→ 保持不动。
+      if (normalizeLocaleCode(localeCookie.value)) return
+      localeCookie.value = code
     } catch {
       // 极简运行时（单测/嵌入场景）没有 cookie 上下文：忽略。
     }

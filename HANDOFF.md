@@ -12676,3 +12676,34 @@ Development / Production 是两个独立 URL。
 - 桌面 1440：`logo.w = 36`（未变形，差 0），`Joybuy Global` 17px、宽 121.3、`truncated=false`、`cy=39` 与 logo 同一中线。
 - 手机 390（mobile.html）：`[JP] Joybuy Global　Go to Store ｜ EN`，无重叠无换行（`diag_mobile_en.png`）。
 - 中文态不受影响（17px 更紧凑）；`vite build` 未重跑（仅 CSS 改动，dev 热更新可见），上一轮 build 已 exit 0。
+
+## 用户实测 4 个 bug 修复（2026-12-02 16:1x，✅ 已提交）
+
+### 1. 两端语言互不生效（与 `last_locale` 字段直接相关）
+- **根因**：商家端 `i18n.js:187` 确实写了购物端同款 cookie `joybuy-locale`，但购物端 `useLocale.js` 的优先级是 **账号 `last_locale` > cookie**，C-02 落的账号值（en）把刚写的 cookie 盖掉了。
+- **改法**：优先级改为 **cookie（本机最近一次显式选择） > 账号 > 默认 en**；新增纯函数 `resolveLocaleCode({cookie, account})`；`useCookie` 去掉 default（否则缺 cookie 时读到 en 反过来盖账号）；`useBuyerAuth.syncLocaleCookie` 改为**只在 cookie 缺失时**用账号值初始化，不再反向覆盖。
+- 反向也修：商家端 `i18n.js` 新增 `applyLangSideEffects()`，`getLang()` 命中 cookie 时同步 `html[lang]` / `LANGUAGE_KEY` / `LOCALE_KEY`（原来只改内存值 → 出现「界面英文、右上角标签中文」的错位）。
+- 验证：新增 `tests/locale-priority.test.js` 3 例；实机 SSR cookie=zh-CN→「登录」、en-GB→「Sign in」；商家端探针 7/7（cookie 双向切换、默认中文、手动切换回写 cookie）。
+
+### 2. S-03 发货弹窗恒显示「本单共 1 件商品」
+- **根因**：`orders[selected]` 是**数组** `[id, pIdx, 时间, 单价, '']`，件数在 `orderMeta.qty`；`orderTotalQuantityOf()` 只查数组自身字段（`items_quantity_total/total_quantity/items/quantity`）全部落空 → 兜底 1。
+- **改法**：`api.js:1213` 在明细求和之后、`state.orderQty` 之前插入 `orderMeta.qty / orderMeta.quantity` 分支；每环取到 0/NaN 继续下退，绝不返回 0。列表数量列走 `o.orderMeta?.qty`，同一来源已核对一致。
+- 验证：探针 4/4 —— 4 行 × (1+2+1+2)=6 → 弹窗「本单共 **6** 件商品」；单件订单仍为 1。
+
+### 3. S-06 客服头像没填满圆形
+- **根因**：`joybuy-ui.css` 给 `.support-avatar` 加了 `padding:5px` + `img{object-fit:contain;border-radius:3px}`，方形圆角 logo 缩在圆形里露白边。
+- **改法**：容器 `padding:0`（保留 `border-radius:50%;overflow:hidden`），图片 `width/height:100%; object-fit:cover; border-radius:50%`；`.chat-title-avatar` 同步并加 `box-sizing:border-box`，尺寸仍 44/40px。
+- 验证：探针 16/16（object-fit=cover、radius=50%、padding=0、img=容器内径、四周间隙≤1px）+ 手机壳 PASS；截图 `var/merchant_fix2/avatar_conversation_list.png`（红底 J 标已铺满圆形）。
+
+### 4. S-08 图片放大两端样式不一致、购物端点空白关不掉
+- **根因**：购物端关闭只挂在根 `.lightbox` 的 `@click.self`，而内部 `.lightbox__stage` 是撑满容器——点"图外空白"target 是 stage，`self` 不成立。
+- **改法**：stage 改 `position:absolute;inset:0` 并补 `@click.self="close"`（点图片本身不关）；视觉对齐商家端 `.jy-viewer*`：遮罩 `rgb(12 16 22/92%)`、图片 `92vw/86vh + 4px 圆角`、底部胶囊操作条（计数 + 缩放率 + 复位 + 关闭 ✕）、按钮 36×34/8px 圆角、移动端 100vw/80vh 且隐藏 tip；缩放/拖拽/双击复位/ESC/滑动关闭全部保留。
+- **翻译点（用户要求）**：新增 `media.viewerLabel` / `media.viewerTip` / `media.viewerReset`，**7 语种齐全**；`messages-parity` 用例通过。
+- 验证：`tests/image-lightbox.test.js` 扩到 8 例（点 stage 空白 emit close、点 img 不关闭、计数 1/3 与缩放率 100%→112%→复位）。
+
+**验证汇总（主会话独立复跑）**
+- `eslint`：storefront 7 文件 0 error；`merchant-web api.js + i18n.js` 0 error。
+- `vitest`：image-lightbox 8 + locale-priority 3 + messages-parity 5 = **16 passed**（另 agent 报 mobile-apply-shop 16 / chat 系列 24 / 其余 16 全绿）。
+- `vite build --outDir ../var/merchant_fix2_verify` → exit 0。
+- 商家端 Playwright 桩探针：订单 4/4、头像 16/16 + 手机 1 轮、i18n 2/2 + 7/7。
+- 截图目录：`var/merchant_fix2/`。

@@ -3,15 +3,18 @@ import { useCookie, useState } from '#imports'
 
 import { messages, pickName } from '../locales/messages'
 
-// 迭代文档07 C-11 / C-02：语言优先级链
-//   **账号 last_locale > cookie > 默认 en**（明确去掉「浏览器语言请求头」一级）
+// 迭代文档07 C-11 / C-02：语言优先级链（2026-12-02 修正）
+//   **cookie（本机最近一次显式选择）> 账号 last_locale > 默认 en**
 // 1) 未登录/首次访问：无 cookie、无账号、无 ?lang= 时强制 en-GB，绝不读
 //    浏览器语言（本文件与全站都不读浏览器语言：既不看请求头，也不看浏览器 API）；
 // 2) ?lang=fr 这类显式参数由 middleware/locale.global.js 落到 cookie；
-// 3) 已登录：账号字段说了算（登录成功后据此渲染/跳转），切换语言时同步写回账号
-//    （未登录时只写 cookie + localStorage）。
-// SSR 与客户端读同一份时序：会话在 plugins/buyer-session.server.js 里渲染前已
-// await，因此首帧就是账号语言，不会水合后闪回。
+// 3) cookie 与账号同时存在时以 cookie 为准。理由：cookie 是**同一浏览器内「人刚
+//    点过」的事实**（商家端 i18n.js 的 setLang() 写的也是这个同域 cookie），账号
+//    字段用于**新设备/清缓存/换浏览器后的初始值**。若反过来让账号盖 cookie，
+//    商家端切中文后购物端永远读不到（账号里存的仍是旧的 en），两端就互相失效。
+// 4) 切换语言时仍**同时**写 cookie + 写回账号（跨设备按账号记住），契约不变。
+// SSR 与客户端读同一份时序：cookie 在服务端由 useCookie 从请求头读取，两端一致，
+// 不会水合后闪回（本文件在服务端不碰 localStorage）。
 export const LOCALE_COOKIE_NAME = 'joybuy-locale'
 export const LOCALE_STORAGE_KEY = 'joybuy-locale'
 export const DEFAULT_LOCALE_CODE = 'en-GB'
@@ -92,9 +95,18 @@ async function persistAccountLocale(code, csrfToken) {
 
 // Locale is persisted as a full BCP-47-like code. UI copy may fall back to
 // English while product content and specifications still use the exact locale.
+//
+// 最终语言的统一解析（供单测直接断言，不依赖 Nuxt 运行时）：
+//   本机 cookie（最近一次显式选择）> 账号 last_locale > 默认 en-GB。
+// cookie 缺失（undefined / 空串 / 非法值）才轮到账号，账号也为空则回默认。
+export function resolveLocaleCode({ cookie, account } = {}) {
+  return normalizeLocaleCode(cookie) || normalizeLocaleCode(account) || DEFAULT_LOCALE_CODE
+}
+
 export function useLocale() {
+  // 不设 default：只有「真的没写过 cookie」才能得到空值，从而区分「用户从未选择」
+  // 与「用户选了英文」。默认值在 resolveLocaleCode 里兜底。
   const cookie = useCookie(LOCALE_COOKIE_NAME, {
-    default: () => DEFAULT_LOCALE_CODE,
     maxAge: 60 * 60 * 24 * 365,
     sameSite: 'lax',
   })
@@ -102,11 +114,10 @@ export function useLocale() {
   const session = useState('buyer-session-data', () => null)
 
   const accountLocaleCode = computed(() => accountLocaleOf(session.value))
-  const cookieLocaleCode = computed(
-    () => normalizeLocaleCode(cookie.value) || DEFAULT_LOCALE_CODE,
+  // cookie > 账号 > 默认 en；浏览器语言这一级已按要求移除。
+  const localeCode = computed(() =>
+    resolveLocaleCode({ cookie: cookie.value, account: accountLocaleCode.value }),
   )
-  // 账号 > cookie > 默认 en；浏览器语言这一级已按要求移除。
-  const localeCode = computed(() => accountLocaleCode.value || cookieLocaleCode.value)
   const locale = computed(() => localeCode.value.split('-')[0].toLowerCase())
 
   function t(key, params) {
