@@ -13410,3 +13410,32 @@ CRISP_ALLOW_UNSIGNED=1                    # ⚠️ 过渡开关，切完 Plugin 
 - 同时验证了"纯靠列表刷新"那条路：切 tab 回来 `buildConversations` 已把 id 换成新的，直接一次 POST 成功。
 - `eslint api.js` 0 error、`base-3.js` 89（基线不变）、`vite build` ✓。
 - 产线重建后线上 `/assets/i18n-*.js`：新文案 2 处命中、旧文案 0、英文词条 1；全量冒烟 **19 passed / 2 skipped / 0 failed**。
+
+## Crisp Inbox「会话全是浅蓝底」排查与收口（2026-12-03 00:3x，✅ 已部署）
+
+**用户疑问**：Crisp Inbox 列表里所有会话都有浅蓝背景，已读未读都一样。
+
+**结论：浅蓝底 = Crisp 的 `pending` 状态，不是未读**
+- Crisp 官方帮助中心原文：*“Pending conversations use a light blue background”*；
+  `pending` 的定义是「访客还没收到过任何客服回复（人工或自动）」。
+- 实测我们全部会话 `state` 都是 `pending`（翻 5 页 87 条：pending 59 / unresolved 28），
+  其中包含**已经有 operator 回复**的会话；`unread.operator` 全是 0 —— 说明和"读没读"无关。
+- 根因：这些会话全部由我们通过 REST API 创建（`ensure_session`）并写入消息，消息也走 API；
+  Crisp 只在"客服在 Inbox 里回复/处理"这条路径上推进状态，**API 侧回复不会**把 pending 推成 unresolved
+  ⇒ 列表永远整片浅蓝。
+
+**改动**
+1. `crisp_mirror.mark_conversation_unresolved(session_id)`：`PATCH /conversation/{sid}/state {"state":"unresolved"}`，
+   best-effort（超时 3s、异常只记 debug、同 session 进程内只推一次，超 2000 条清缓存）。
+2. 出站消息 `payload["from"] == "operator"` 且发送成功后调用它 —— 语义就是"这一侧已经回复了"。
+3. 新增命令 `crisp_sync_conversation_states`：存量收口，只处理 `state=pending` 且**至少有一条 `from=operator`**
+   的会话；没回复过的保持 pending（浅蓝 = 真的待回复）；默认预演，`--apply` 才写。
+
+**产线执行**
+- 预演：`{"scanned":87,"pending":73,"has_operator_reply":19,...,"skipped_no_reply":54}`
+- `--apply`：`patched 14`（另 5 条在两次拉取之间已被新逻辑置为 unresolved）
+- 复核：`{"pending":59,"unresolved":28}`（剩余 pending 基本都是真的没人回过）
+
+**验证**：`test_crisp_mirror + test_crisp_inbound + test_crisp_delete_sync` = **127 OK**；`manage.py check` 无问题。
+
+**口径沉淀**：Crisp Inbox 的配色只看 `state`，不看未读；以后凡是"列表颜色不对"先查 `GET /conversation/{sid}/state`。
