@@ -13439,3 +13439,18 @@ CRISP_ALLOW_UNSIGNED=1                    # ⚠️ 过渡开关，切完 Plugin 
 **验证**：`test_crisp_mirror + test_crisp_inbound + test_crisp_delete_sync` = **127 OK**；`manage.py check` 无问题。
 
 **口径沉淀**：Crisp Inbox 的配色只看 `state`，不看未读；以后凡是"列表颜色不对"先查 `GET /conversation/{sid}/state`。
+
+### Crisp 列表配色口径（2026-12-03 00:5x，排查确认）
+
+| 颜色 | 状态 | 含义 |
+|---|---|---|
+| **浅蓝底** | `pending` | **访客从未收到过任何回复**（人工或自动）。Crisp 官方文档：*Pending conversations use a light blue background* |
+| **白底 + 右侧数字** | `unresolved` + `unread.operator>0` | **已经回过话、仍在进行中，且有 N 条未读**。数字就是未读条数 |
+
+实测（产线 87 条会话）：只有 2 条 `unread.operator>0`，都是 `unresolved`：
+- `session_f9f74751`（🟢 user8219urvy ➡️ JoyBuy客服）未读 1，**历史已有 3 次 operator 回复**，最后一条是买家「我找客服。」
+- `session_5ab984b4`（buyer↔merchant）未读 1，历史 5 次 operator 回复
+
+所以「白底 + 1」不是异常：这条会话早就回过话，属于 unresolved 区间的新未读。之前整片浅蓝才是异常的（Crisp 不认 API 侧回复，状态永远停在 pending），已由 `mark_conversation_unresolved` 修正。
+
+**注意**：Crisp 默认排序是 status-first（pending → unresolved → resolved），所以"进行中 + 有新未读"的会话会排在大量 pending 之后；客服要按未读处理时应使用 Crisp 的 **Unread 筛选** 或把排序切到 **Most recent**。
