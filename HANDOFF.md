@@ -12663,3 +12663,16 @@ Development / Production 是两个独立 URL。
 - 手机 390（mobile.html）：`[JP] Joybuy商家端 … 切换去商城 ｜ 中文`，无重叠。
 - `vite build --outDir ../var/merchant_v07s25b` exit 0。
 - 截图：`var/merchant_header_fix/aside_brand_1440.png`；探针 `diag_aside_brand.mjs`。
+
+### 英文态品牌名挤压 logo（2026-12-02 15:5x，✅ 已提交）
+
+**现象**：切到英文后 aside 品牌变成 `Joybuy Global`（`locale-en.js:55` 把「Joybuy商家端」映射为它），比中文宽，`.brand` 内 flex 空间不足 → **J 标被压成竖条**。
+
+**改法（`boot.css`）**
+- `.brand-name`：`19px/字距1px` → **`17px/字距0`**，并加 `min-width:0; overflow:hidden; text-overflow:ellipsis`（实在放不下时省略文字，而不是压图标）。
+- 新增 `body > aside .brand .logo { flex: none; }` —— 从根上禁止 logo 收缩。
+
+**验证（Playwright，en-GB）**
+- 桌面 1440：`logo.w = 36`（未变形，差 0），`Joybuy Global` 17px、宽 121.3、`truncated=false`、`cy=39` 与 logo 同一中线。
+- 手机 390（mobile.html）：`[JP] Joybuy Global　Go to Store ｜ EN`，无重叠无换行（`diag_mobile_en.png`）。
+- 中文态不受影响（17px 更紧凑）；`vite build` 未重跑（仅 CSS 改动，dev 热更新可见），上一轮 build 已 exit 0。

@@ -248,11 +248,20 @@ html:not([data-merchant]) body > header > .topright .folio-shell-trigger { white
    `.brand` 本身是 height:78px + display:flex + align-items:center，
    所以这里只补排版，不要加绝对定位。 */
 body > aside .brand .brand-name {
-  font-size: 19px;
+  font-size: 17px;
   font-weight: 600;
-  letter-spacing: 1px;
+  letter-spacing: 0;
   color: var(--ink, #202632);
   white-space: nowrap;
+  /* 2026-12-02：英文态标题是 Joybuy Global，比中文宽 —— 品牌名可收缩省略，
+     但 **J 标不允许被挤小**（.logo 固定 flex:none），否则换语言后 logo 变形。 */
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+body > aside .brand .logo {
+  flex: none;
 }
 
 /* ≥1600：空间充裕，右侧全部完整展示。 */
