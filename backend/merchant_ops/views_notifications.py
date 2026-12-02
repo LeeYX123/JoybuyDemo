@@ -299,6 +299,20 @@ class AdminNotificationDetailView(OpsAPIView):
         return Response({"notification": _notification_payload(self._get(public_id), detail=True)})
 
 
+def _review_buyer_label(record) -> str:
+    """好评通知线程的「买家侧」署名（2026-12-02 #5 用户定案）。
+
+    买家只能通过评价表达自己，管理端在 REVIEW 线程里的回复按买家侧呈现，
+    署名取该子单所属买家的昵称（display_name）；取不到就留空，由前端兜底显示「买家」。
+    """
+
+    suborder = record.order if record.order_id else None
+    order = getattr(suborder, "order", None) if suborder is not None else None
+    # Order 上的买家字段叫 ``account``（不是 buyer），别写错——写错只会静默空署名。
+    buyer = getattr(order, "account", None) if order is not None else None
+    return str(getattr(buyer, "display_name", "") or "").strip()[:120]
+
+
 class AdminNotificationReplyView(OpsAPIView):
     permission_classes = [StaffRbacPermission]
     required_permissions = ["notifications.manage"]
@@ -321,10 +335,18 @@ class AdminNotificationReplyView(OpsAPIView):
             raise StaffApiError(
                 business_code="CONTENT_TOO_LONG", message="回复最多 1000 个字。", status_code=400
             )
+        # #5（2026-12-02 用户定案）：好评通知线程里的回复按【买家】呈现——
+        # 买家只能用评价说话，管理端代回的内容属于买家侧；其它类型通知仍是平台回复。
+        if record.kind == MerchantNotification.Kind.REVIEW:
+            reply_role = MerchantNotificationReply.Role.BUYER
+            author_label = _review_buyer_label(record)
+        else:
+            reply_role = MerchantNotificationReply.Role.PLATFORM
+            author_label = request.staff_account.display_name
         reply = MerchantNotificationReply.objects.create(
             notification=record,
-            role=MerchantNotificationReply.Role.PLATFORM,
-            author_label=request.staff_account.display_name,
+            role=reply_role,
+            author_label=author_label,
             content=content,
             images=images,
         )

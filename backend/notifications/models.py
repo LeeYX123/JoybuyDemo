@@ -132,11 +132,15 @@ class MerchantNotification(models.Model):
 
 
 class MerchantNotificationReply(models.Model):
-    """通知下的多轮回复（商家 / 平台各一侧，永不覆盖历史）。"""
+    """通知下的多轮回复（商家 / 平台 / 买家侧各一侧，永不覆盖历史）。"""
 
     class Role(models.TextChoices):
         MERCHANT = "MERCHANT", "商家"
         PLATFORM = "PLATFORM", "平台"
+        # 2026-12-02（#5 用户定案）：好评通知线程里，管理端代回的回复按买家侧呈现
+        # （用户原话：这条要显示成【买家】，不是【平台 · 超级管理员】）。
+        # 仅 REVIEW 通知的新回复会写 BUYER，其它类型通知仍是 PLATFORM。
+        BUYER = "BUYER", "买家"
 
     notification = models.ForeignKey(
         MerchantNotification,

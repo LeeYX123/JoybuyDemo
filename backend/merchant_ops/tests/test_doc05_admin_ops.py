@@ -522,6 +522,41 @@ class NotificationDetailTests(Ops05TestBase):
         ).json()["notification"]
         self.assertEqual(len(detail["replies"][0]["images"]), 2)
 
+    def test_review_reply_is_stored_as_buyer_side(self):
+        """#5（2026-12-02 用户定案）：好评通知线程的回复按【买家】落库。
+
+        买家只能用评价表达自己，所以管理端在 REVIEW 线程里的回复不再记成
+        PLATFORM + 管理员姓名，而是 BUYER + 买家昵称（取不到昵称则空串）。
+        """
+
+        response = self.post_json(
+            f"/api/v1/admin/notifications/{self.notification.public_id}/replies",
+            {"content": "老板太客气啦"},
+        )
+        self.assertEqual(response.status_code, 201, response.content)
+        reply = response.json()["reply"]
+        self.assertEqual(reply["role"], "BUYER")
+        buyer = self.order.order.account
+        self.assertEqual(reply["author"], buyer.display_name or "")
+
+    def test_normal_reply_stays_platform(self):
+        """非好评通知不做一刀切：仍是 PLATFORM + 管理员姓名。"""
+
+        record = MerchantNotification.objects.create(
+            merchant=self.merchant,
+            kind=MerchantNotification.Kind.NORMAL,
+            title="普通通知",
+            content="维护公告",
+        )
+        response = self.post_json(
+            f"/api/v1/admin/notifications/{record.public_id}/replies",
+            {"content": "收到"},
+        )
+        self.assertEqual(response.status_code, 201, response.content)
+        reply = response.json()["reply"]
+        self.assertEqual(reply["role"], "PLATFORM")
+        self.assertEqual(reply["author"], self.staff.display_name)
+
     def test_reply_with_images_only_is_allowed(self):
         response = self.post_json(
             f"/api/v1/admin/notifications/{self.notification.public_id}/replies",

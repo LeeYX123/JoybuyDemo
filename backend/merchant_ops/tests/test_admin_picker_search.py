@@ -162,6 +162,26 @@ class ProductPickerSearchTests(PickerSearchTestBase):
         self.assertEqual(response.status_code, 200)
         self.assertIn(str(spu.public_id), [item["id"] for item in response.json()["items"]])
 
+    def test_auto_order_options_q_normalises_inner_space(self):
+        """A-01（2026-12-02 用户实测）：选品搜索「iphone 18」必须与「iphone18」同一批。
+
+        归一化口径只有 ``search_utils.build_title_search_q`` 一份——原词 icontains ∪
+        紧凑词 icontains ∪ 标题归一化后包含紧凑词，空格 / 连字符 / 大小写不影响命中。
+        """
+
+        spu = self.make_spu(title="Apple iPhone 18 256GB")
+        self.make_offer(spu)
+        url = "/api/v1/admin/auto-orders/options"
+        spaced = self.client.get(url, {"merchant_id": "JYMPICKER100", "q": "iphone 18"})
+        compact = self.client.get(url, {"merchant_id": "JYMPICKER100", "q": "iphone18"})
+        self.assertEqual(spaced.status_code, 200)
+        self.assertEqual(compact.status_code, 200)
+        spaced_ids = [item["id"] for item in spaced.json()["items"]]
+        compact_ids = [item["id"] for item in compact.json()["items"]]
+        self.assertIn(str(spu.public_id), spaced_ids)
+        self.assertEqual(spaced_ids, compact_ids)
+        self.assertEqual(spaced.json()["total"], compact.json()["total"])
+
     def test_offer_search_q_matches_partial_uuid(self):
         spu = self.make_spu(title="Offer 演示商品")
         offer = self.make_offer(spu)
