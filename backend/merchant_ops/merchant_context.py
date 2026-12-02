@@ -28,6 +28,12 @@ def memberships_for(staff):
 
 
 def merchant_payload(merchant: Merchant, membership=None) -> dict:
+    # S-35（迭代 07，2026-12-02）：商家端「成本价 = 零售价 ×(1−折扣%)」需要知道折扣是否
+    # 待补——折扣为空（NULL / ≤0）时该列显示「待补折扣」，不能展示成「等于零售价」的假
+    # 成本价。这里只**增量下发**折扣与「待补折扣」标记，不改任何既有字段语义、不改数据；
+    # 口径与商家管理端 /merchant_ops/views_merchants.py 的 discount_pending 完全一致。
+    from merchants.services import discount_missing
+
     return {
         "id": str(merchant.public_id),
         "name": merchant.display_name,
@@ -38,6 +44,11 @@ def merchant_payload(merchant: Merchant, membership=None) -> dict:
         "deposit_initial_paid": merchant.deposit_initial_paid,
         "can_operate": merchant.can_operate,
         "role": membership.role.name if membership else "",
+        "discount_rate": str(merchant.discount_rate) if merchant.discount_rate is not None else None,
+        "activity_discount_rate": str(merchant.activity_discount_rate)
+        if merchant.activity_discount_rate is not None
+        else None,
+        "discount_pending": discount_missing(merchant),
     }
 
 

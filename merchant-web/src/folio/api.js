@@ -172,6 +172,9 @@ const state = {
   // 消息中心进入态（2026-12-01 体验修复）：切到消息中心时先渲染 loading 骨架，
   // 会话/消息数据重拉完成后再一次性渲染真实内容，避免「先闪空/旧消息再排好」。
   chatEntering: false,
+  // S-32（2026-12-02）：当前打开的会话在 Crisp 里被删掉后，聊天区显示「该会话已结束」
+  // 空态并退回会话列表（不自动落到别的会话、不留空白页）；点任意会话即清除。
+  chatNoSelection: false,
   // 消息发送锁定（2026-12-01 体验修复）：sendChat 进行中为 true，按钮禁用 + 「发送中…」，
   // 上传中/投递中都不允许重复点击。
   chatSending: false,
@@ -747,11 +750,12 @@ function catalogSpecCounts(item) {
   return { listable, total }
 }
 
-function ensureProductIndex(built, { id, name, category, price, cost, image, specCount, specTotal, costText, priceText }) {
+function ensureProductIndex(built, { id, name, category, price, cost, image, specCount, specTotal, costText, priceText, activity }) {
   if (id && built.byId.has(id)) return built.byId.get(id)
   const idx = built.products.length
   // 第 6 位（p[5]）是商品真实图 URL（后端 image_url，/media/...）；空串时静态稿回退 art() SVG。
   // p[6]/p[7] = 可上架规格数 / 规格总数（上架中心卡片徽标）；p[8]/p[9] = 成本价/零售价文案。
+  // p[10] = 是否活动商品（S-36：后端字段 `activity` = Spu.is_activity）。
   built.products.push([
     name || '平台商品',
     // S12（2026-11-29）：不允许隐式兜底到「家居生活」，类目为空一律显示未分类。
@@ -764,6 +768,7 @@ function ensureProductIndex(built, { id, name, category, price, cost, image, spe
     specTotal == null ? null : specTotal,
     costText || '',
     priceText || '',
+    activity === true,
   ])
   built.ids.push(id || '')
   if (id) built.byId.set(id, idx)
@@ -828,6 +833,47 @@ function syncPageNumbers() {
   merchantWalletPage = state.entriesPage.page
 }
 
+// ---------------------------------------------------------------------------
+// S-35 / S-36（迭代 07，2026-12-02）：成本价展示口径 + 待补折扣 + 活动商品标记
+//
+// 成本价口径（DC-13 v2，已锁定，勿改数据）：
+//   成本价 = 零售价(crossOffPrice) × (1 − 折扣%)，向上取整到分；
+//   普通商品按普通折扣（存量补默认 20%）、活动商品优先用活动折扣（默认 30%）。
+//   后端 `compute_listing_cost` 已经按这条公式重算并下发，前端**只展示、不计算**，
+//   更不改价格字段（不许把零售价改成实售价，不许加第二行「实售价」）。
+//
+// 「待补折扣」：商家折扣仍为 NULL / ≤0 时后端判 discount_missing（商家端 payload 的
+//   标记名可能为 `discount_pending` / `discount_missing`，两者都认）。这种商家不是
+//   「0 扣点」，成本价不能显示成等于零售价，该列直接显示「待补折扣」。
+// ---------------------------------------------------------------------------
+const DISCOUNT_PENDING_TEXT = '待补折扣'
+const COST_PRICE_TIP = '成本价 = 零售价 ×（1 − 折扣%）；普通商品按 20%，活动商品按 30%'
+
+// 折扣是否待补：只读后端标记，缺标记时退一步看折扣字段本身（有值且 ≤0 才算）。
+function discountFlagOf(source) {
+  const raw = source || {}
+  const flag = raw.discount_missing != null ? raw.discount_missing : raw.discount_pending
+  if (flag === true || flag === 'true') return true
+  if (flag === false || flag === 'false') return false
+  return null
+}
+
+function merchantDiscountMissing() {
+  const merchant = state.merchant || {}
+  const flag = discountFlagOf(merchant)
+  if (flag != null) return flag
+  const rate = merchant.discount_rate
+  if (rate === null || rate === undefined || rate === '') return false
+  return !(Number(rate) > 0)
+}
+
+// 商品行级标记优先（后端将来按行下发时直接生效），否则用商家级口径。
+function itemDiscountMissing(item) {
+  const flag = discountFlagOf(item)
+  if (flag != null) return flag
+  return merchantDiscountMissing()
+}
+
 function buildProductRow(it, mode) {
   // 商品管理按 SPU 聚合后没有单一 price/cost，用价区间端值兜底（订单/其他模板只读单值）。
   // 2026-12-01：规格级 sku_price/sku_cost 优先（管理端改价后商家端即时可见），缺失回落旧字段。
@@ -838,20 +884,25 @@ function buildProductRow(it, mode) {
     : catalogSpecCounts(it)
   // 多规格商品的价区间：规格级字段（sku_price_min/max → sku_price）优先，
   // 没给时回落整品 min/max，再退回整品单值（无任何价格显示 —）。
-  const costText = priceTextWithSku(it, 'sku_cost', 'cost')
+  // S-35：折扣待补的商家不展示「假成本价」，统一显示「待补折扣」。
+  const discountPending = itemDiscountMissing(it)
+  const costText = discountPending ? DISCOUNT_PENDING_TEXT : priceTextWithSku(it, 'sku_cost', 'cost')
   const priceText = priceTextWithSku(it, 'sku_price', 'price')
   return {
     id: it.product_id || it.id || '',
     name: it.name,
     category: it.merchant_category_label || (it.category && it.category.name_zh) || '未分类',
     price,
-    cost,
+    cost: discountPending ? null : cost,
     image: it.image_url || it.image || '',
     listed: mode === 'shop' ? true : Boolean(it.listed),
     specCount: spec.listable,
     specTotal: spec.total,
     costText,
     priceText,
+    // S-36：后端字段名就是 `activity`（= Spu.is_activity），旧数据可能给 is_activity。
+    activity: it.activity === true || it.is_activity === true,
+    discountPending,
   }
 }
 
@@ -1907,15 +1958,46 @@ function shopCardHtml(item, index) {
   }
   // 商家端不提供「下架」：上架后想下架只能联系平台客服（2026-11-29 用户口径）。
   // 卡片显示「在售规格数」（Q3：只给数量，不显示 N/M 分数）。
-  return `<article class="card product"><button class="product-image" onclick="productDetail(${index})" aria-label="查看${esc(item.name || '商品')}详情">${shopThumbHtml(item)}</button><div class="body"><button class="product-name" onclick="productDetail(${index})">${esc(item.name || '平台商品')}</button><p class="small">${esc(item.merchant_category_label || '平台商品')}　·　${listedCount} 个规格　${tag(statusLabel)}</p><div class="product-prices"><div><label>成本价</label><b>${priceTextWithSku(item, 'sku_cost', 'cost')}</b></div><div><label>零售价</label><b class="red">${priceTextWithSku(item, 'sku_price', 'price')}</b></div></div><div class="actions">${buttons.join('')}</div></div></article>`
+  // S-35：折扣待补时成本价列显示「待补折扣」；S-36：活动商品在品类行尾加【活动】。
+  const costHtml = itemDiscountMissing(item)
+    ? DISCOUNT_PENDING_TEXT
+    : priceTextWithSku(item, 'sku_cost', 'cost')
+  return `<article class="card product"><button class="product-image" onclick="productDetail(${index})" aria-label="查看${esc(item.name || '商品')}详情">${shopThumbHtml(item)}</button><div class="body"><button class="product-name" onclick="productDetail(${index})">${esc(item.name || '平台商品')}</button><p class="small">${esc(item.merchant_category_label || '平台商品')}　·　${listedCount} 个规格　${tag(statusLabel)}${activityTagHtml(item)}</p><div class="product-prices"><div><label>${costPriceLabelHtml()}</label><b>${costHtml}</b></div><div><label>零售价</label><b class="red">${priceTextWithSku(item, 'sku_price', 'price')}</b></div></div><div class="actions">${buttons.join('')}</div></div></article>`
 }
+
+// S-35：表头「成本价」+ 口径 tooltip（hover / 键盘聚焦都能看，title 兜底）。
+function costPriceLabelHtml() {
+  return `成本价<span class="cost-hint" tabindex="0" role="note" data-tip="${esc(COST_PRICE_TIP)}" title="${esc(COST_PRICE_TIP)}" aria-label="${esc(COST_PRICE_TIP)}">i</span>`
+}
+
+// S-36：活动商品标记（既有活动色 = .tag orange；无活动不显示）。
+function activityTagHtml(item) {
+  const active = item && (item.activity === true || item.is_activity === true)
+  return active ? '<span class="tag orange" style="margin-left:6px">活动</span>' : ''
+}
+
+// S-37（2026-12-02）：「全部品类」下拉的固定顺序 —— 第 1 项「全部品类」、
+// 第 2 项「电子产品」，其余保持既有顺序。排序固定在前端，不依赖接口返回顺序。
+const CATEGORY_PINNED_SECOND = '电子产品'
+
+function orderedCategoryOptions(names) {
+  const rest = []
+  for (const name of names || []) {
+    const label = String(name == null ? '' : name).trim()
+    if (!label || label === '全部品类' || label === CATEGORY_PINNED_SECOND) continue
+    if (!rest.includes(label)) rest.push(label)
+  }
+  return ['全部品类', CATEGORY_PINNED_SECOND, ...rest]
+}
+
 
 function shopCatalogueHtml() {
   const items = shopPageItems()
   // S-28：只列本店在售商品用到的品类；集合尚未就绪时用当前页商品兜底。
   const fallback = items.map((item) => String(item.merchant_category_label || '').trim()).filter(Boolean)
   const source = listedCategories.length ? listedCategories : fallback
-  const categories = ['全部品类', ...source.filter((name, index) => source.indexOf(name) === index)]
+  // S-37：第 1 项【全部品类】、第 2 项【电子产品】，其余按既有顺序（前端固定）。
+  const categories = orderedCategoryOptions(source)
   const select = `<select onchange="category=this.value;shopProductPage=1;render()">${categories
     .map((name) => `<option${category === name ? ' selected' : ''}>${esc(name)}</option>`)
     .join('')}</select>`
@@ -1931,14 +2013,14 @@ function shopCatalogueHtml() {
 
 // 规格表（店铺管理）：只列在售规格，列为 规格 / 零售价 / 成本价（与上架中心详情同口径）。
 // 2026-12-01：规格级 sku_price/sku_cost 优先，缺失回落旧 price/cost。
-function shopVariantTableHtml(variants) {
+function shopVariantTableHtml(variants, { discountPending = false } = {}) {
   if (!variants.length) return '<p class="small">暂无在售规格</p>'
   const rows = variants.map((variant) => {
     const price = firstPrice(variant.sku_price, variant.price)
     const cost = firstPrice(variant.sku_cost, variant.cost)
-    return `<tr><td>${esc(specText(variant.specification))}</td><td>${moneyOrDash(price)}</td><td>${moneyOrDash(cost)}</td></tr>`
+    return `<tr><td>${esc(specText(variant.specification))}</td><td>${moneyOrDash(price)}</td><td>${discountPending ? DISCOUNT_PENDING_TEXT : moneyOrDash(cost)}</td></tr>`
   }).join('')
-  return `<div class="tablewrap" style="max-height:46vh"><table><thead><tr><th>规格</th><th>零售价</th><th>成本价</th></tr></thead><tbody>${rows}</tbody></table></div>`
+  return `<div class="tablewrap" style="max-height:46vh"><table><thead><tr><th>规格</th><th>零售价</th><th>${costPriceLabelHtml()}</th></tr></thead><tbody>${rows}</tbody></table></div>`
 }
 
 function moneyOrDash(value) {
@@ -1958,7 +2040,7 @@ function openShopProductDetail(index) {
   // 商家端没有「下架该商品」：下架需联系平台客服（2026-11-29 用户口径）。
   // 注意：base-3 的 modal 会跑 compactCopy()，它会把 <div class="rule"> 整块按白名单
   // 过滤掉（规格表会被吃掉）。规格区因此用 <p class="small"> + .tablewrap，不用 .rule。
-  const body = `<div class="product-detail-art">${shopThumbHtml(item)}</div><h3>${esc(item.name || '平台商品')}</h3><div class="info"><div><label>商品ID</label>${esc(item.product_id)}</div><div><label>商品品类</label>${esc(item.merchant_category_label || '—')}</div><div><label>零售价</label><b class="red">${priceTextWithSku(item, 'sku_price', 'price')}</b></div><div><label>在售规格</label>${listedCount}</div></div><p class="small" style="margin-top:14px"><b>本店规格（${variants.length} 个）</b></p>${shopVariantTableHtml(variants)}<p class="small" style="margin-top:10px">上架时该商品全部在售规格一起上架。</p><p class="small" style="margin-top:6px">如需下架商品，请联系平台客服。</p>`
+  const body = `<div class="product-detail-art">${shopThumbHtml(item)}</div><h3>${esc(item.name || '平台商品')}</h3><div class="info"><div><label>商品ID</label>${esc(item.product_id)}</div><div><label>商品品类</label>${esc(item.merchant_category_label || '—')}${activityTagHtml(item)}</div><div><label>零售价</label><b class="red">${priceTextWithSku(item, 'sku_price', 'price')}</b></div><div><label>在售规格</label>${listedCount}</div></div><p class="small" style="margin-top:14px"><b>本店规格（${variants.length} 个）</b></p>${shopVariantTableHtml(variants, { discountPending: itemDiscountMissing(item) })}<p class="small" style="margin-top:10px">上架时该商品全部在售规格一起上架。</p><p class="small" style="margin-top:6px">如需下架商品，请联系平台客服。</p>`
   modal(esc(`商品详情 · ${item.name || ''}`), body, buttons.join(''))
 }
 
@@ -2162,7 +2244,8 @@ function overrideActions() {
     if (!p) return
     const specCount = p[6]
     const isListed = listed.includes(index)
-    const info = `<div class="info"><div><label>商品ID</label>${esc(productId || '—')}</div><div><label>商品品类</label>${esc(p[1])}</div><div><label>成本价</label><b>${p[8] || money(p[3])}</b></div><div><label>零售价</label><b class="red">${p[9] || money(p[2])}</b></div></div>`
+    // S-36：活动商品在品类后加【活动】；S-35：成本价列表头带口径 tooltip。
+    const info = `<div class="info"><div><label>商品ID</label>${esc(productId || '—')}</div><div><label>商品品类</label>${esc(p[1])}${p[10] ? '<span class="tag orange" style="margin-left:6px">活动</span>' : ''}</div><div><label>${costPriceLabelHtml()}</label><b>${p[8] || money(p[3])}</b></div><div><label>零售价</label><b class="red">${p[9] || money(p[2])}</b></div></div>`
     const specBlock = `<p class="small" style="margin-top:14px"><b id="catalogSpecTitle">商品规格${specCount != null ? `（${specCount} 个）` : ''}</b></p><div id="catalogSpecTable"><p class="small">规格加载中…</p></div>`
     const body = `<div class="product-detail-art">${productThumb(p)}</div><h3>${esc(p[0])}</h3>${info}${specBlock}<p class="small" style="margin-top:10px">上架时该商品全部在售规格一起上架。</p><p class="small" style="margin-top:6px">如需下架商品，请联系平台客服。</p>`
     const buttons = isListed ? '' : action('上架至我的店铺', `listProduct(${index})`, true)
@@ -2209,14 +2292,16 @@ function overrideActions() {
   function catalogSpecTableHtml(detail) {
     const rows = listableSkus(detail)
     if (!rows.length) return '<p class="small">暂无规格</p>'
+    // S-35：折扣待补的商家不展示「等于零售价」的假成本价。
+    const discountPending = itemDiscountMissing(detail)
     const body = rows.map((sku) => {
       // 规格级价格：后端新契约的 skus[].sku_price/sku_cost 优先（管理端改价后
       // 商家端立刻能看出分规格价格）；缺失回落旧 price/cost，再回落整品价。
       const price = firstPrice(sku.sku_price, sku.price, sku.retail_price, sku.current_price, detail.price)
       const cost = firstPrice(sku.sku_cost, sku.cost, sku.cost_price, detail.cost)
-      return `<tr><td>${esc(specLabelOf(sku))}</td><td>${moneyOrDash(price)}</td><td>${moneyOrDash(cost)}</td></tr>`
+      return `<tr><td>${esc(specLabelOf(sku))}</td><td>${moneyOrDash(price)}</td><td>${discountPending ? DISCOUNT_PENDING_TEXT : moneyOrDash(cost)}</td></tr>`
     }).join('')
-    return `<div class="tablewrap" style="max-height:46vh"><table><thead><tr><th>规格</th><th>零售价</th><th>成本价</th></tr></thead><tbody>${body}</tbody></table></div>`
+    return `<div class="tablewrap" style="max-height:46vh"><table><thead><tr><th>规格</th><th>零售价</th><th>${costPriceLabelHtml()}</th></tr></thead><tbody>${body}</tbody></table></div>`
   }
 
   // 上架：确认后一次上架该商品全部在售规格（后端按 SKU 幂等，已上架的跳过）。
@@ -2410,6 +2495,8 @@ function overrideActions() {
   }
   function maybeLoadThread() {
     if (current !== 9 || threadLoading) return
+    // S-32：会话已结束的空态下不预取任何会话正文。
+    if (state.chatNoSelection === true) return
     const shell = document.querySelector('.chat-shell')
     if (!shell) return
     // dataset.view === 'thread' 是手机壳（merchant-mobile.js）的打开态标记；
@@ -4278,7 +4365,7 @@ function installDoc05() {
       // S-11 / S-15：买家头像统一用购物端默认头像（真实头像优先），44px 圆头像；
       // 昵称单行省略 + title，避免长昵称把列表挤成两行（S-15）。
       const name = String(conv.name || '买家')
-      return `<button class="conversation ${index === activeConversation ? 'chosen' : ''}" onclick="jyScrollChatBottom();activeConversation=${index};conversations[${index}].unread=0;persistV2();render()"><span class="user-avatar">${chatPartyAvatarHtml(false, conv, false)}</span><span class="conversation-text"><b title="${esc(name)}">${esc(name)}</b><small>${esc(preview)}</small></span>${unreadBadgeHtml(conv.unread)}</button>`
+      return `<button class="conversation ${!state.chatNoSelection && index === activeConversation ? 'chosen' : ''}" onclick="jyChatSelect(${index})"><span class="user-avatar">${chatPartyAvatarHtml(false, conv, false)}</span><span class="conversation-text"><b title="${esc(name)}">${esc(name)}</b><small>${esc(preview)}</small></span>${unreadBadgeHtml(conv.unread)}</button>`
     }).join('')
     // 平台客服会话置顶：未读红标 + 图片消息预览（crisp 客服回复的图）。
     let supportLast = null
@@ -4290,15 +4377,29 @@ function installDoc05() {
       ? `［图片 ×${supportImages.length}］`
       : (String((supportLast && supportLast[1]) || '').trim() || '平台专属客服 · 单独联系')
     // S-06：客服侧头像改为商家端品牌 Logo（与顶栏同一个本地资源），不再用「客」字红底。
-    return `<button class="conversation pinned ${activeConversation === -1 ? 'chosen' : ''}" onclick="openSupportConversation()"><span class="user-avatar support-avatar"><img src="${MERCHANT_LOGO_SRC}" alt="客服中心"></span><span class="conversation-text"><b title="客服中心">客服中心</b><small>${esc(supportPreview)}</small></span>${unreadBadgeHtml(state.supportUnread)}</button>${rows}`
+    return `<button class="conversation pinned ${!state.chatNoSelection && activeConversation === -1 ? 'chosen' : ''}" onclick="openSupportConversation()"><span class="user-avatar support-avatar"><img src="${MERCHANT_LOGO_SRC}" alt="客服中心"></span><span class="conversation-text"><b title="客服中心">客服中心</b><small>${esc(supportPreview)}</small></span>${unreadBadgeHtml(state.supportUnread)}</button>${rows}`
   }
 
   // 打开平台客服会话：清零未读红标（服务端已读由会话详情接口顺带完成）。
   window.openSupportConversation = function () {
     activeConversation = -1
+    state.chatNoSelection = false
     state.supportUnread = 0
     hideChatNewMessagePill()
     scrollChatToBottomNext()
+    render()
+  }
+
+  // S-32：点开任一买家会话（原来的内联 onclick 逻辑原样搬进来，多清一个「会话已结束」空态）。
+  // 手机壳按 `.conversation[onclick]` 是否存在判断可点，属性保留，交互不变。
+  window.jyChatSelect = function (index) {
+    state.chatNoSelection = false
+    scrollChatToBottomNext()
+    activeConversation = index
+    try {
+      if (conversations[index]) conversations[index].unread = 0
+    } catch { /* base 脚本尚未就绪 */ }
+    persistV2()
     render()
   }
 
@@ -4327,6 +4428,11 @@ function installDoc05() {
     const service = activeConversation === -1
     const conv = service ? null : conversations[activeConversation]
     if (!service && !conv) { activeConversation = -1; return chatPageDoc05() }
+    // S-32：当前会话在 Crisp 里被删掉后，右侧显示「该会话已结束」，左侧列表照常可点。
+    if (state.chatNoSelection === true) {
+      return head('消息中心', '')
+        + `<div class="chat-shell"><section class="conversation-pane"><div class="conversation-head"><b>会话列表</b><span class="small">${conversations.length + 1} 个会话</span></div>${chatConversationListHtml()}</section><section class="chat-pane chat-pane-ended"><div class="chat-ended-pane"><b>该会话已结束</b><p class="small">该会话已在 Crisp 中删除，请从左侧选择其他会话。</p></div></section></div>`
+    }
     const current = service
       ? { name: '客服中心', initial: '客', messages: supportMessages }
       : conv
@@ -4433,6 +4539,45 @@ function installDoc05() {
     return extra.length ? rest.concat(extra) : rest
   }
 
+  // 2026-12-02（与后端核对后确认）：WS 事件里的 `thread_id` 是后端**内部 int 自增主键**
+  // （`publish_message(thread_id=thread.pk)`），而 REST `/merchant/chats` 行的 `id` 是
+  // `public_id`（UUID）—— 两者不同源，之前用 `c.id === thread_id` 比对永远匹配不上，
+  // `message` 事件全部落到 refreshChatFromRest 兜底（功能对但「实时插气泡」没生效）。
+  // 后端在 `chat.message` / `chat.removal` 额外下发 `thread_public_id`（UUID）；
+  // 这里优先用它，`thread_id` 仅作为旧服务端兜底（兼容）。
+  function wsThreadKeyOf(payload) {
+    if (!payload) return ''
+    const direct = payload.thread_public_id || payload.threadPublicId
+    if (direct) return String(direct)
+    const nested = payload.payload && (payload.payload.thread_public_id || payload.payload.threadPublicId)
+    if (nested) return String(nested)
+    return payload.thread_id == null ? '' : String(payload.thread_id)
+  }
+
+  // S-32/S-33：后端删除推送（Crisp 删整个对话 / 删单条消息 / 只删一张图）。
+  // payload = {type:'removed', event:'conversation:removed'|'message:removed',
+  //            thread:'merchant'|'support', thread_id, thread_public_id,
+  //            payload:{message_id, image_index}}。
+  // 先用 thread_public_id 定位会话（正打开的直接走「已结束」），再统一走一次 REST 差集：
+  // 会话/消息/图片的删除逻辑只有一份，不在这里另写实现，避免实时与轮询两条路径分叉。
+  function applyWsRemoval(payload) {
+    const event = String((payload && payload.event) || '')
+    const convId = wsThreadKeyOf(payload)
+    if (event === 'conversation:removed' && convId) {
+      let openId = ''
+      try {
+        openId = activeConversation >= 0 && conversations[activeConversation]
+          ? String(conversations[activeConversation].id)
+          : ''
+      } catch { /* base 脚本尚未就绪 */ }
+      if (openId && openId === convId) {
+        handleConversationRemoved(convId)
+        render()
+      }
+    }
+    refreshChatFromRest({ render: routeIsChat() })
+  }
+
   function wsTargetOf(thread, threadId) {
     if (thread === 'support') return { service: true, conv: null }
     let list
@@ -4506,17 +4651,30 @@ function installDoc05() {
 
   function applyWsMessage(payload) {
     try {
-      if (!payload || payload.type !== 'message') return
+      if (!payload) return
+      // S-32/S-33（2026-12-02）：后端删除推送（Crisp 删整个对话 / 删单条消息 / 只删一张图）。
+      // payload = {type:'removed', event:'conversation:removed'|'message:removed',
+      //            thread:'merchant'|'support', thread_id, payload:{message_id, image_index}}。
+      // 统一走一次 REST 差集（会话/消息/图片的删除逻辑只有一份），轮询照旧兜底；
+      // 不在这里另写一套删除实现，避免实时与轮询两条路径行为分叉。
+      if (payload.type === 'removed') {
+        applyWsRemoval(payload)
+        return
+      }
+      if (payload.type !== 'message') return
       const thread = payload.thread === 'merchant' ? 'merchant' : 'support'
       const raw = payload.message || {}
       if (wsMarkSeen(raw.id)) return
-      const target = wsTargetOf(thread, payload.thread_id)
+      const target = wsTargetOf(thread, wsThreadKeyOf(payload))
       if (!target) {
         // 新买家会话不在当前列表：静默 REST 补拉一次（不重置已打开的会话）。
         refreshChatFromRest({ render: routeIsChat() })
         return
       }
       const tuple = chatTupleFromRow(raw)
+      // S-33：记下 WS 到达时间。轮询做「服务端少了哪些消息」的差集时，15s 内的实时
+      // 消息不参与删除（REST 快照可能晚于推送落库，避免把刚收到的消息误删）。
+      tuple.__wsAt = Date.now()
       const mine = tuple[0] === 'me'
       const open = chatOpenForWs(target)
       const list = target.service ? supportMessages : target.conv.messages
@@ -4591,17 +4749,43 @@ function installDoc05() {
   }
 
   async function reloadOpenChatDetailQuietly() {
+    // S-32：「该会话已结束」空态下没有正在打开的会话，不预取任何正文。
+    if (state.chatNoSelection === true) return false
     const service = activeConversation === -1
     const conv = service ? null : conversations[activeConversation]
     const convId = service ? state.supportConvId : (conv && conv.id)
-    if (!convId) return
+    if (!convId) return false
     const isThread = Boolean(conv && conv.chatKind === 'THREAD')
     const path = isThread ? `/merchant/chats/${convId}/messages` : `/merchant/conversations/${convId}`
-    const payload = await safe(apiRequest(path), null)
-    if (!payload) return
+    let payload
+    try {
+      payload = await apiRequest(path)
+    } catch (error) {
+      // S-32：会话已不存在时后端给 404（THREAD_NOT_FOUND / CONVERSATION_NOT_FOUND），
+      // 不是空数组。按「该会话已结束」处理，等下一次列表轮询把列表项也刷掉。
+      if (error && error.status === 404) {
+        handleConversationRemoved(convId)
+        return true
+      }
+      console.warn('[folio] 会话详情补拉失败（忽略）:', error && error.message)
+      return false
+    }
+    if (!payload) return false
     const rows = isThread ? (payload.messages || []) : ((payload.conversation || {}).messages || [])
     const fresh = rows.map((row) => chatTupleFromRow(row))
-    if (!fresh.length) return
+    // S-33（2026-12-02）：Crisp 里删掉单条消息 → 我方库物理删除 → 服务端不再下发。
+    // 这里按「本地有、服务端没有」的 message id 做差集，直接从气泡区移除；
+    // 移除后由 render 前后的 captureChatUi/restoreChatUi 保住滚动位置（不跳）。
+    const local = conv ? conv.messages : supportMessages
+    pruneDeletedChatMessages(local, fresh)
+    // S-33 补充：Crisp 只删某条消息里的第 i 张图时消息 id 不变（后端移除 image_urls[i]），
+    // 差集识别不到 —— 这里按服务端返回值刷新每条消息的图片数组，有变化就重渲染。
+    const imagesChanged = syncChatMessageImages(local, fresh)
+    if (!fresh.length) {
+      // 服务端已经一条都不剩（整段被删）：本地也被 prune 清空，别再用旧数据盖回去。
+      if (conv) conv.unread = 0
+      return imagesChanged
+    }
     if (conv) {
       conv.messages = mergeRestAndLocal(conv.messages, fresh)
       conv.unread = 0
@@ -4612,6 +4796,95 @@ function installDoc05() {
       state.convLoaded[convId] = true
       if (activeConversation === -1) state.supportUnread = 0
     }
+    return imagesChanged
+  }
+
+  // -------------------------------------------------------------------------
+  // S-32 / S-33（迭代 07，2026-12-02）：Crisp 侧「删对话 / 删单条消息」的商家端联动
+  //
+  // 后端新增的 Crisp webhook 会把我方库里的对应记录**物理删除**（不留痕），
+  // 所以本端只能靠「服务端少了什么」来同步。dev 环境 WS 没开，走 5s/10s 轮询 diff：
+  //   · 会话：本地有、服务端没有的 id → 从列表移除；正打开该会话 → 提示「该会话已结束」
+  //     并退回会话列表（选中态清空，不留空白页），未读角标随列表重算自动减少；
+  //   · 消息：同上按 message id 差集移除气泡（见 pruneDeletedChatMessages）；
+  //   · 幂等：同一会话只提示一次；比较基线每次轮询按当前状态重算，切换会话即重置。
+  // -------------------------------------------------------------------------
+  const chatEndedNotified = new Set()
+
+  function conversationIdSet(rows) {
+    const set = new Set()
+    for (const row of rows || []) {
+      if (row && row.id != null) set.add(String(row.id))
+    }
+    return set
+  }
+
+  // 本次轮询前后「会话/线程 id 集合」的差集 = 在 Crisp 里被删掉的会话。
+  function droppedConversationIds(prevThreadIds, prevConvIds) {
+    const dropped = new Set()
+    const nextThreadIds = conversationIdSet(state.chatThreads)
+    const nextConvIds = conversationIdSet(state.conversations)
+    for (const id of prevThreadIds) if (!nextThreadIds.has(id)) dropped.add(id)
+    for (const id of prevConvIds) if (!nextConvIds.has(id)) dropped.add(id)
+    return dropped
+  }
+
+  // 消息差集：本地有、服务端没有的 message id 直接移除。
+  // 刚通过 WS 推来的消息可能晚于本次 REST 快照落库，15s 内不参与删除（防误删实时消息）。
+  function pruneDeletedChatMessages(list, fresh, windowMs = 15_000) {
+    if (!Array.isArray(list) || !Array.isArray(fresh)) return 0
+    const serverIds = new Set()
+    fresh.forEach((m) => { if (m && m.__id != null) serverIds.add(String(m.__id)) })
+    const now = Date.now()
+    let removed = 0
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const m = list[i]
+      if (!m || m.__id == null) continue
+      if (serverIds.has(String(m.__id))) continue
+      if (m.__wsAt && now - m.__wsAt < windowMs) continue
+      list.splice(i, 1)
+      removed += 1
+    }
+    return removed
+  }
+
+  // 图片差集（Crisp 只删某条消息的第 i 张图）：消息 id 不变，只把该消息的图片数组
+  // 按服务端最新值重写。返回是否有变化（有变化要重渲染，否则签名不变会被跳过）。
+  function syncChatMessageImages(list, fresh) {
+    if (!Array.isArray(list) || !Array.isArray(fresh)) return false
+    const byId = new Map()
+    fresh.forEach((m) => { if (m && m.__id != null) byId.set(String(m.__id), m) })
+    let changed = false
+    for (const m of list) {
+      if (!m || m.__id == null) continue
+      const next = byId.get(String(m.__id))
+      if (!next) continue
+      const before = chatImageListOf(m)
+      const after = chatImageListOf(next)
+      if (before.length === after.length && before.every((url, i) => url === after[i])) continue
+      m[3] = next[3] || ''
+      m[4] = Array.isArray(next[4]) ? next[4].slice() : after
+      m.__wsAt = 0
+      changed = true
+    }
+    return changed
+  }
+
+  // 当前打开的会话被删：提示一次「该会话已结束」，清掉选中态回到会话列表。
+  // 不保留任何该会话的本地状态（草稿/待发图片/已加载标记），避免发给不存在的会话。
+  function handleConversationRemoved(convId) {
+    const id = String(convId || '')
+    if (!id || chatEndedNotified.has(id)) return
+    chatEndedNotified.add(id)
+    delete state.convLoaded[id]
+    if (String(state.threadLoadedFor) === id) state.threadLoadedFor = ''
+    state.chatDrafts = []
+    chatDraftText = ''
+    hideChatNewMessagePill()
+    activeConversation = -1
+    // 聊天区切到「该会话已结束」空态（不留空白页，也不自动切到别的会话），列表照常可点。
+    state.chatNoSelection = true
+    if (typeof toast === 'function') toast('该会话已结束', 'info')
   }
 
   // 渲染签名：轮询回来若列表 / 未读 / 当前会话正文都没变，就不整页 render
@@ -4640,6 +4913,12 @@ function installDoc05() {
     // 进入消息中心的骨架重拉期间让位给 refreshRouteData(9)，避免两路数据互相覆盖。
     if (state.chatEntering === true) return
     const before = chatRenderSignature()
+    // S-32：轮询前的会话 id 基线（差集 = 在 Crisp 里被删掉的会话）。
+    const prevThreadIds = conversationIdSet(state.chatThreads)
+    const prevConvIds = conversationIdSet(state.conversations)
+    const openConvId = activeConversation >= 0 && conversations[activeConversation]
+      ? String(conversations[activeConversation].id)
+      : ''
     try {
       const [convPayload, threadsPayload] = await Promise.all([
         safe(apiRequest(`/merchant/conversations?${pageQuery(30)}`), null),
@@ -4650,15 +4929,21 @@ function installDoc05() {
         state.supportUnreadApi = convPayload.support_unread == null ? null : num(convPayload.support_unread)
       }
       if (threadsPayload) state.chatThreads = threadsPayload.items || []
-      if (convPayload || threadsPayload) syncChatListsPreservingOpen()
+      if (convPayload || threadsPayload) {
+        // S-32：正打开的会话被删 → 先提示并清选中态，再按服务端列表重建（该项自然消失）。
+        const dropped = droppedConversationIds(prevThreadIds, prevConvIds)
+        if (openConvId && dropped.has(openConvId)) handleConversationRemoved(openConvId)
+        syncChatListsPreservingOpen()
+      }
     } catch (error) {
       console.warn('[folio] 聊天 REST 补拉失败（忽略）:', error && error.message)
     }
     if (routeIsChat()) {
-      await reloadOpenChatDetailQuietly()
+      const detailChanged = await reloadOpenChatDetailQuietly()
       // 左侧列表的最后一条 / 未读徽标即使不整页重绘也要同步（局部重绘会话列表）。
       if (chatFallbackTimer) paintChatListPane()
-      if (options.render !== false && chatRenderSignature() !== before) render()
+      // detailChanged：图片数组被删过（消息 id 不变）或会话已 404 —— 签名看不出来，必须重绘。
+      if (options.render !== false && (detailChanged || chatRenderSignature() !== before)) render()
     }
     paintChatWsBadge()
   }
@@ -4711,6 +4996,55 @@ function installDoc05() {
     if (onChat) syncChatFallbackPolling()
     else stopChatFallbackPolling()
   }
+
+  // S-35（2026-12-02）：成本价口径 tooltip。商品卡 `.product{overflow:hidden}` 会把
+  // CSS 伪元素气泡裁掉，这里改成挂在 body 上的定位气泡（指针悬停 / 键盘聚焦都能看）。
+  // 事件委托到 document，静态稿重渲染后无需重新绑定。
+  function installCostHintTooltip() {
+    if (window.__jyCostHintInstalled === true) return
+    window.__jyCostHintInstalled = true
+    let bubble = null
+    function hideCostTip() {
+      if (bubble) { bubble.remove(); bubble = null }
+    }
+    function showCostTip(hint) {
+      hideCostTip()
+      const tip = hint.getAttribute('data-tip') || ''
+      if (!tip) return
+      bubble = document.createElement('div')
+      bubble.className = 'cost-tip-bubble'
+      bubble.setAttribute('role', 'tooltip')
+      bubble.textContent = tip
+      document.body.appendChild(bubble)
+      const rect = hint.getBoundingClientRect()
+      const width = bubble.offsetWidth
+      const height = bubble.offsetHeight
+      let left = rect.left + rect.width / 2 - width / 2
+      left = Math.max(12, Math.min(left, window.innerWidth - width - 12))
+      let top = rect.top - height - 8
+      if (top < 8) top = rect.bottom + 8
+      bubble.style.left = `${left}px`
+      bubble.style.top = `${top}px`
+    }
+    const hintOf = (event) => {
+      const node = event.target
+      return node && node.closest ? node.closest('.cost-hint') : null
+    }
+    document.addEventListener('pointerover', (event) => {
+      const hint = hintOf(event)
+      if (hint) showCostTip(hint)
+      else hideCostTip()
+    })
+    document.addEventListener('pointerout', (event) => { if (hintOf(event)) hideCostTip() })
+    document.addEventListener('focusin', (event) => {
+      const hint = hintOf(event)
+      if (hint) showCostTip(hint)
+    })
+    document.addEventListener('focusout', hideCostTip)
+    window.addEventListener('scroll', hideCostTip, true)
+  }
+
+  installCostHintTooltip()
 
   sendChat = async function () {
     // fix6：整段发送锁定 —— 点击后直到消息真正发出去（或失败/超时）期间，
@@ -5389,6 +5723,8 @@ export async function switchShop(id) {
     state.convLoaded = {}
     state.threadLoadedFor = ''
     state.reviewDetailLoaded = {}
+    // S-32：切店后「会话已结束」空态与 toast 去重基线一并复位。
+    state.chatNoSelection = false
     populateGlobals()
     // 重置纯 UI 状态到首页，避免上一店的 selected/activeConversation 悬空。
     current = 0
