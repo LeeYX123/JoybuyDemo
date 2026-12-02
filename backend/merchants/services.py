@@ -282,13 +282,22 @@ def create_merchant(
         referral_code=generate_referral_code(),
     )
     # 迭代02：邀请入驻——填了推荐码即与邀请者建立绑定关系（不阻断入驻）。
+    # 2026-12-02（S-28 用户实测：邀请人列表里没有新商家）：入驻申请里的邀请码是
+    # 用户手填的，大小写/首尾空格都可能不一致（码本身是 ``M`` + 大写十六进制），
+    # 原来按 ``referral_code=code`` 精确匹配，``maaa06427`` 这类输入直接静默不绑定。
+    # 这里改为去空格 + 忽略大小写匹配；仍然无效的码照旧不阻断入驻。
     code = (referrer_code or "").strip()
     if code:
-        referrer = Merchant.objects.filter(referral_code=code).exclude(pk=merchant.pk).first()
+        referrer = (
+            Merchant.objects.filter(referral_code__iexact=code).exclude(pk=merchant.pk).first()
+            or Merchant.objects.filter(referral_code__iexact=code.upper())
+            .exclude(pk=merchant.pk)
+            .first()
+        )
         if referrer is not None:
             MerchantReferral.objects.get_or_create(
                 referee=merchant,
-                defaults={"referrer": referrer, "code_used": code},
+                defaults={"referrer": referrer, "code_used": referrer.referral_code or code},
             )
     return merchant
 

@@ -36,6 +36,10 @@
   const CLOSE_AUTH_REQUIRED = 4401
   const CLOSE_WS_DISABLED = 4403
   const MAX_QUEUE = 200
+  // 握手超时：网关把 Upgrade 当普通 HTTP 处理（Nginx 400/502、Vite dev proxy 无 ws:true）
+  // 时浏览器既拿不到 101 也拿不到 close，readyState 永远停在 0 —— 既没实时推送也不会
+  // 触发降级，用户只能手动刷新（S-09 实测根因）。超时按「一次失败」处理，走退避/降级。
+  const CONNECT_TIMEOUT_MS = 6000
 
   const machine = {
     // idle | connecting | open | reconnecting | degraded | auth-expired | disabled
@@ -44,10 +48,13 @@
     attempt: 0, // 连续失败的重连次数
     reconnectTimer: null,
     pingTimer: null,
+    connectTimer: null,
     pingMs: PING_MS,
     manualClose: false,
     authFailed: false,
     hadConnection: false,
+    degradedOnce: false,
+    degradedNotified: false,
     catchUpPending: false,
     queue: [],
     thread: 'support',
@@ -142,6 +149,33 @@
     }
   }
 
+  function stopConnectTimer() {
+    if (machine.connectTimer) {
+      window.clearTimeout(machine.connectTimer)
+      machine.connectTimer = null
+    }
+  }
+
+  // 握手超时兜底：readyState 还停在 0（CONNECTING）就当作一次连接失败。
+  function startConnectTimer(socket) {
+    stopConnectTimer()
+    machine.connectTimer = window.setTimeout(function () {
+      machine.connectTimer = null
+      if (socket !== machine.socket) return
+      if (socket.readyState !== 0) return
+      // 先摘掉引用再 close，onClose 会因为 socket !== machine.socket 直接返回，
+      // 失败计数与退避由这里显式处理。
+      machine.socket = null
+      machine.subscribed = ''
+      try {
+        socket.close(1000, 'connect-timeout')
+      } catch {
+        /* ignore */
+      }
+      scheduleReconnect()
+    }, CONNECT_TIMEOUT_MS)
+  }
+
   function startPing(ms) {
     stopPing()
     machine.pingMs = ms === PING_HIDDEN_MS ? PING_HIDDEN_MS : PING_MS
@@ -151,6 +185,7 @@
   }
 
   function closeSocketQuietly() {
+    stopConnectTimer()
     const socket = machine.socket
     machine.socket = null
     if (!socket) return
@@ -205,6 +240,7 @@
 
   function onOpen(socket) {
     if (socket !== machine.socket) return
+    stopConnectTimer()
     machine.status = 'open'
     machine.attempt = 0
     const reconnected = machine.hadConnection === true
@@ -274,11 +310,16 @@
   function degrade(silent) {
     if (machine.status === 'degraded') return
     machine.status = 'degraded'
+    machine.degradedOnce = true
     clearReconnectTimer()
     stopPing()
     machine.manualClose = true
     closeSocketQuietly()
-    if (!silent) notify('degraded')
+    // 同一次页面会话只提示一次：离开消息中心再回来不会重复弹 toast。
+    if (!silent && !machine.degradedNotified) {
+      machine.degradedNotified = true
+      notify('degraded')
+    }
     report({ degraded: true })
   }
 
@@ -308,6 +349,7 @@
 
   function onClose(socket, event) {
     if (socket !== machine.socket) return
+    stopConnectTimer()
     machine.socket = null
     machine.subscribed = ''
     stopPing()
@@ -354,6 +396,7 @@
     socket.onmessage = function (event) { onMessage(socket, event) }
     socket.onclose = function (event) { onClose(socket, event) }
     socket.onerror = function () { /* onclose 一定会跟随，统一在那里处理 */ }
+    startConnectTimer(socket)
     report()
   }
 
@@ -368,6 +411,13 @@
     if (machine.authFailed) return
     if (machine.status === 'open' || machine.status === 'connecting' || machine.status === 'reconnecting') return
     if (machine.status === 'degraded') return
+    // 本次页面已确认不可用：离开消息中心再回来直接回到降级态（不重复握手 + toast），
+    // 轮询由 api.js 的 fallback 定时器保证，刷新页面才重新尝试。
+    if (machine.degradedOnce) {
+      machine.status = 'degraded'
+      report({ degraded: true })
+      return
+    }
     machine.attempt = 0
     machine.hadConnection = false
     machine.thread = currentThread()

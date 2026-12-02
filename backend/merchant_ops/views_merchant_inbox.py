@@ -5,6 +5,8 @@
 - 通知走 ``notifications.MerchantNotification``（普通通知 + 商品好评推送，可多轮回复）。
 """
 
+from decimal import Decimal
+
 from django.db.models import Q
 from django.utils import timezone
 from rest_framework.response import Response
@@ -232,16 +234,115 @@ def _resolve_conversation(request, public_id) -> SupportConversation:
 # --------------------------------------------------------------------------
 
 
-def _notification_payload(
-    record: MerchantNotification, *, detail=False, product_names=None
+def _spec_label(specification) -> str:
+    """``sku.specification``（dict）→ 一行可读规格文案（``Colour: Camel · Size: M``）。
+
+    S-23（2026-12-02 用户实测）：商家端好评通知原来只回 ``product_snapshot``
+    （title/quantity/unit_price），前端 ``p.specification`` 是对象直接渲染成
+    「[object Object]」、金额与商品图也都没有，卡片只剩「标题 + 数量」。
+    """
+
+    if not isinstance(specification, dict):
+        return ""
+    parts = []
+    for key, value in specification.items():
+        if value is None:
+            continue
+        text = str(value).strip()
+        if not text:
+            continue
+        parts.append(f"{key}: {text}")
+    return " · ".join(parts)
+
+
+def _snapshot_spu_id(snapshot) -> str:
+    """商品快照里的 SPU 公开 ID：历史数据写的是 ``product_id``，新数据可能写 ``id``。"""
+
+    if not isinstance(snapshot, dict):
+        return ""
+    return str(snapshot.get("id") or snapshot.get("product_id") or "")
+
+
+def _notification_image_map(records) -> dict:
+    """批量取好评通知商品的展示图（按 SPU pk 索引，card/thumb 派生图优先）。
+
+    商品图不在 ``spu.image_urls``（该字段多数商品为空），权威来源是
+    ``media.MediaUsage``（主图角色）+ ``media.MediaVariant``（640/320 派生图），
+    与商家端商品列表同一套取法——整页固定 2 条 SQL，不逐条查。
+    """
+
+    from merchant_ops.views_catalog import _primary_images
+
+    spu_ids = [record.spu_id for record in records if record.spu_id]
+    if not spu_ids:
+        return {}
+    try:
+        return _primary_images(spu_ids, prefer_variant=True)
+    except Exception:  # pragma: no cover - 媒体表异常不该拖垮通知列表
+        return {}
+
+
+def _review_product_payload(
+    record: MerchantNotification, product_names=None, image_url=""
 ) -> dict:
-    product = record.product_snapshot or None
-    if product and product_names:
-        # 好评通知的商品快照是下单时的中文快照；按请求语言覆盖 name（id 命中才覆盖）。
-        product = {
-            **product,
-            "name": product_names.get(str(product.get("id") or "")) or product.get("name"),
-        }
+    """好评通知的商品信息：订单明细（图片 / 规格 / 金额）优先，历史快照兜底。
+
+    与平台运营侧 ``merchant_ops.views_notifications._product_payload`` 同一口径，
+    这里补上商家端卡片需要的 ``name`` / ``spec`` / ``amount`` / ``image`` 字段。
+    """
+
+    from merchant_ops.views_notifications import _product_payload as ops_product_payload
+
+    snapshot = record.product_snapshot or {}
+    detail = ops_product_payload(record) or {}
+    specification = (
+        detail.get("specification")
+        or snapshot.get("specification")
+        or snapshot.get("spec")
+        or {}
+    )
+    if not isinstance(specification, dict):
+        specification = {}
+    # 兼容三代快照字段名：title / name（演示数据）/ 订单明细实付。
+    title = detail.get("title") or snapshot.get("title") or snapshot.get("name") or ""
+    snapshot_id = _snapshot_spu_id(snapshot)
+    localized = (product_names or {}).get(snapshot_id) if snapshot_id and product_names else None
+    name = localized or title
+    quantity = detail.get("quantity") or snapshot.get("quantity") or 0
+    amount = detail.get("amount")
+    if not amount:
+        # 老快照只有 unit_price / price；金额 = 单价 × 数量，口径与平台运营侧一致。
+        try:
+            unit_price = snapshot.get("unit_price") or snapshot.get("price")
+            amount = (
+                money_str(Decimal(str(unit_price)) * Decimal(str(quantity or 1)))
+                if unit_price
+                else None
+            )
+        except Exception:  # pragma: no cover - 脏快照不阻塞详情
+            amount = None
+    image = image_url or detail.get("image") or ""
+    return {
+        "id": snapshot_id,
+        "name": name,
+        "title": name,
+        "specification": specification,
+        "spec": _spec_label(specification),
+        "quantity": quantity,
+        "amount": amount,
+        "price": amount,
+        "image": image,
+        "images": [image] if image else [],
+    }
+
+
+def _notification_payload(
+    record: MerchantNotification, *, detail=False, product_names=None, image_url=""
+) -> dict:
+    if record.kind == MerchantNotification.Kind.REVIEW:
+        product = _review_product_payload(record, product_names, image_url)
+    else:
+        product = record.product_snapshot or None
     payload = {
         "id": str(record.public_id),
         "kind": record.kind,
@@ -311,16 +412,24 @@ class MerchantNotificationsView(MerchantAPIView):
         # 好评通知的商品快照名按请求语言本地化：一次批量查询，逐行只读映射。
         product_names = title_map_by_public_id(
             [
-                (record.product_snapshot or {}).get("id")
-                for record in rows
-                if record.product_snapshot
+                snapshot_id
+                for snapshot_id in (
+                    _snapshot_spu_id(record.product_snapshot) for record in rows if record.product_snapshot
+                )
+                if snapshot_id
             ],
             request_locale(request),
         )
+        # 商品展示图：整页批量取一次（MediaUsage 主图 + card/thumb 派生图）。
+        images = _notification_image_map(rows)
         return Response(
             {
                 "items": [
-                    _notification_payload(record, product_names=product_names)
+                    _notification_payload(
+                        record,
+                        product_names=product_names,
+                        image_url=images.get(record.spu_id, ""),
+                    )
                     for record in rows
                 ],
                 "counts": counts,
@@ -338,14 +447,19 @@ class MerchantNotificationDetailView(MerchantAPIView):
             record.read_at = timezone.now()
             record.save(update_fields=["read_at", "updated_at"])
         snapshot = record.product_snapshot or {}
+        snapshot_id = _snapshot_spu_id(snapshot)
         product_names = title_map_by_public_id(
-            [snapshot.get("id")] if snapshot.get("id") else [],
+            [snapshot_id] if snapshot_id else [],
             request_locale(request),
         )
+        images = _notification_image_map([record])
         return Response(
             {
                 "notification": _notification_payload(
-                    record, detail=True, product_names=product_names
+                    record,
+                    detail=True,
+                    product_names=product_names,
+                    image_url=images.get(record.spu_id, ""),
                 )
             }
         )

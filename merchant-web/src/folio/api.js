@@ -400,6 +400,11 @@ window.FolioData = {
     } catch {
       // 首帧 base 脚本还没执行，退回接口返回值
     }
+    // 2026-12-02：与通知中心 tab 的未读数量共用后端 counts（一套口径），
+    // 保证「顶部有角标、tab 没数字」不会发生；只有拿不到 counts 时才本地推算。
+    if (state.noticeCounts && state.noticeCounts.UNREAD != null) {
+      return Math.max(0, num(state.noticeCounts.UNREAD))
+    }
     const normalTotal = notices ? notices.length : state.notifications.filter((n) => n.kind !== 'REVIEW').length
     const normalRead = readIdx
       ? readIdx.length
@@ -588,6 +593,14 @@ async function fetchAll() {
   state.afterSales = afterSales.items || []
   state.activities = activities.items || []
   state.notifications = notifications.items || []
+  // tab 数量与后端 counts 同源（与顶部「平台通知」角标共用一份，避免两套口径）。
+  state.noticeCounts = notifications.counts
+    ? {
+      ALL: num(notifications.counts.ALL),
+      UNREAD: num(notifications.counts.UNREAD),
+      READ: num(notifications.counts.READ),
+    }
+    : null
   state.conversations = conversations.items || []
   // 客服中心总未读：后端顶层 support_unread；缺失时 buildConversations 回落行内 unread。
   state.supportUnreadApi = conversations.support_unread == null ? null : num(conversations.support_unread)
@@ -654,6 +667,26 @@ function draftWithdrawal(w) {
   }
 }
 
+// 规格字段既可能是「Colour: Camel · Size: M」这种字符串，也可能是 {Colour:'Camel'} 对象
+// （后端 sku.specification 是 JSONField）。统一转一行可读文案，绝不让 [object Object] 上屏。
+function specTextOf(value) {
+  if (value == null) return ''
+  if (typeof value === 'string') return value.trim()
+  if (Array.isArray(value)) return value.map((item) => specTextOf(item)).filter(Boolean).join(' · ')
+  if (typeof value === 'object') {
+    return Object.keys(value)
+      .map((key) => {
+        const raw = value[key]
+        if (raw == null) return ''
+        const text = String(raw).trim()
+        return text ? `${key}: ${text}` : ''
+      })
+      .filter(Boolean)
+      .join(' · ')
+  }
+  return String(value)
+}
+
 function reviewFromNotification(n) {
   const p = n.product || {}
   return {
@@ -670,7 +703,7 @@ function reviewFromNotification(n) {
       id: p.id || '', // 仅用于内部比对，模板不再渲染
       category: p.category || '',
       price: num(p.price ?? p.amount ?? n.amount),
-      spec: p.spec || p.specification || p.spec_label || n.spec || '',
+      spec: specTextOf(p.spec || p.specification || p.spec_label || n.spec),
       quantity: num(p.quantity ?? p.qty ?? n.quantity),
       image: p.image || p.image_url || n.product_image || (Array.isArray(p.images) ? p.images[0] : '') || '',
     },
@@ -2435,6 +2468,7 @@ function overrideActions() {
     if (n.__nid && !readNotices.includes(i)) {
       await safe(apiRequest(`/merchant/notifications/${n.__nid}`), null)
       readNotices.push(i)
+      if (typeof window.markNoticeReadLocally === 'function') window.markNoticeReadLocally(n.__nid)
     }
     render()
     modal(n[0], `<h3>${n[1]}</h3><p>${n[2]}</p><p class="small">${n[3]}</p>`)
@@ -2443,6 +2477,11 @@ function overrideActions() {
     await safe(merchantWrite('/merchant/notifications/mark-all-read', {}), null)
     readNotices = systemNotices.map((_, i) => i)
     state.reviews.forEach((r) => { r.merchantRead = true })
+    state.notifications.forEach((n) => { n.read = true })
+    if (state.noticeCounts) {
+      state.noticeCounts.UNREAD = 0
+      state.noticeCounts.READ = num(state.noticeCounts.ALL)
+    }
     render()
   }
   merchantProductReviews = () => state.reviews
@@ -2462,7 +2501,8 @@ function overrideActions() {
         r.images = Array.isArray(detail.images) ? detail.images : r.images
         r.replies = (detail.replies || []).map((x) => ({
           id: x.id,
-          role: x.role === 'MERCHANT' ? 'merchant' : 'platform',
+          role: String(x.role || '').toLowerCase(),
+          author: x.author || '',
           content: x.content,
           // S-24：后端回复也会带图片（平台回复 + 商家自己发过的图）。
           images: Array.isArray(x.images) ? x.images : [],
@@ -2489,6 +2529,7 @@ function overrideActions() {
         r.replies.push({
           id: saved.id,
           role: 'merchant',
+          author: saved.author || '',
           content: saved.content || content,
           images: Array.isArray(saved.images) && saved.images.length ? saved.images : images,
           time: fmtDT(saved.created_at),
@@ -2496,6 +2537,9 @@ function overrideActions() {
         r.merchantRead = true
       }
       reviewImages(`pushed:${id}`).length = 0
+      // 已发送：清掉输入框，否则弹窗重建时会被「输入草稿回填」原样填回来。
+      const replyBox = document.getElementById('pushedReviewReply')
+      if (replyBox) replyBox.value = ''
       openPushedProductReview(id)
       toast('回复已发送')
     } catch (error) {
@@ -2574,6 +2618,39 @@ function overrideActions() {
   }
 
   // 12) 活动 → POST /merchant/activities/{id}/join
+  // S-28（2026-12-02 用户实测）：平台活动中心的弹窗标题左侧不要那个圆形图标
+  // （统一弹窗的色调图标在别处保留，这里只对活动中心的活动详情关掉）。
+  const prevActivityDetail = window.activityDetail
+  window.activityDetail = function (...args) {
+    window.__JOYBUY_MODAL_NO_ICON__ = true
+    try {
+      return typeof prevActivityDetail === 'function' ? prevActivityDetail(...args) : undefined
+    } finally {
+      window.__JOYBUY_MODAL_NO_ICON__ = false
+    }
+  }
+  // 参与成功后的「✓ 已记录参与意向」改为**一次性提示**：只在本次点击后显示 4 秒随即消失，
+  // 不写 localStorage / sessionStorage，刷新页面不会再出现（卡片模板里已不再渲染这行）。
+  function showActivityJoinedHint(i) {
+    const name = String((activityItems[i] || [])[0] || '')
+    if (!name) return
+    let card = null
+    for (const node of document.querySelectorAll('#app article.activity')) {
+      const h2 = node.querySelector('.content h2')
+      if (h2 && h2.textContent.trim() === name) { card = node; break }
+    }
+    if (!card) return
+    if (card.querySelector('.activity-joined-hint')) return
+    const hint = document.createElement('p')
+    hint.className = 'green small activity-joined-hint'
+    hint.setAttribute('role', 'status')
+    hint.textContent = '✓ 已记录参与意向，可在下方记录中查看'
+    const anchor = card.querySelector('.content p.small')
+    if (anchor) anchor.after(hint)
+    else (card.querySelector('.content') || card).appendChild(hint)
+    window.setTimeout(() => { hint.remove() }, 4000)
+  }
+
   joinV2 = async function (i) {
     if (joined.includes(i)) return
     const a = activityItems[i]
@@ -2582,6 +2659,7 @@ function overrideActions() {
       await merchantWrite(`/merchant/activities/${a.__id}/join`, {})
       joined.push(i)
       render()
+      showActivityJoinedHint(i)
       toast('已记录活动参与意向')
     } catch (error) {
       toast(error.message || '参与失败')
@@ -2616,6 +2694,33 @@ function overrideActions() {
     code: r.code_used,
     approvedAt: fmtDT(r.joined_at),
   }))
+
+  // S-28（2026-12-02 用户实测：邀请人侧看不到被邀请的商家）：
+  // ① `state.referral` 只在首屏 fetchAll 拉一次，新商家审核通过后不刷新就一直是空的；
+  // ② 打开弹窗时先按缓存渲染（点击有反馈），再静默重拉 /merchant/referral 并重绘弹窗。
+  const prevReferralMerchantActivity = window.referralMerchantActivity
+  window.referralMerchantActivity = async function (...args) {
+    if (typeof prevReferralMerchantActivity !== 'function') return
+    // 平台活动中心的弹窗不带标题图标（同上一条 S-28）。
+    window.__JOYBUY_MODAL_NO_ICON__ = true
+    try {
+      prevReferralMerchantActivity(...args)
+    } finally {
+      window.__JOYBUY_MODAL_NO_ICON__ = false
+    }
+    const payload = await safe(apiRequest('/merchant/referral'), null)
+    if (!payload) return
+    state.referral = payload
+    const overlay = document.getElementById('overlay')
+    if (overlay && overlay.innerHTML.trim()) {
+      window.__JOYBUY_MODAL_NO_ICON__ = true
+      try {
+        prevReferralMerchantActivity(...args)
+      } finally {
+        window.__JOYBUY_MODAL_NO_ICON__ = false
+      }
+    }
+  }
 
   // 14) 店铺资料编辑 → /merchant/media 上传 + PATCH /merchant/profile
   chooseShopAvatar = function (input) {
@@ -2890,10 +2995,21 @@ function disconnectChatWs() {
   hideChatNewMessagePill()
 }
 
+// 降级轮询的启停钩子：定时器与轮询实现都在 installDoc05 作用域内，这里只留一个
+// 注入点（installDoc05 末尾赋值），保证模块级路由守卫也能控制它。
+let chatFallbackSyncHook = null
+
 // 路由守卫：每条渲染路径都调用一次，幂等。
+// S-09（本次修复）：降级轮询的启停跟「路由」绑定，而不是只跟 WS 的 closed 事件绑定。
+// 之前只有 status==='degraded' 才启动轮询，而网关挂住 Upgrade 时状态会永远停在
+// connecting（既无 open 也无 close）→ 既不实时也不轮询；另外离开再回来时 connect()
+// 直接 early-return、不再 report，轮询也起不来。这里改为：在消息中心且 WS 未 open
+// 就一定跑 10s 轮询，离开消息中心一定停。
 function syncChatSocketRoute() {
-  if (routeIsChat()) connectChatWs()
+  const onChat = routeIsChat()
+  if (onChat) connectChatWs()
   else disconnectChatWs()
+  if (chatFallbackSyncHook) chatFallbackSyncHook(onChat)
 }
 
 function subscribeChatWsThread() {
@@ -3516,6 +3632,159 @@ function installDoc05() {
   }
 
   // ---------- S2-10：好评通知详情（不含商品 ID，图可放大） ----------
+  // S-23（2026-12-02 用户实测）：平台通知中心的好评卡片只显示「标题 + 数量」，
+  // 缺商品图 / 金额 / 规格。整页改由这里渲染（普通通知保持原样），好评卡片给出
+  // 缩略图（可点开大图）+ 规格 + 数量 + 金额；规格为空时整行不渲染。
+  function noticeReviewMetaHtml(p) {
+    const parts = [
+      p.spec ? `规格：${esc(p.spec)}` : '',
+      p.quantity ? `数量：× ${num(p.quantity)}` : '',
+      p.price ? `金额：${money2(p.price)}` : '',
+    ].filter(Boolean)
+    return parts.length ? `<p class="small">${parts.join('　·　')}</p>` : ''
+  }
+
+  function noticeReviewThumbHtml(p) {
+    if (p.image) {
+      return `<button type="button" class="notice-review-thumb" onclick="openImageViewer(['${esc(p.image)}'],0)" aria-label="查看商品图" style="flex:0 0 auto;padding:0;border:0;background:none;cursor:zoom-in"><img src="${esc(p.image)}" alt="${esc(p.name || '商品图')}" style="width:56px;height:56px;object-fit:cover;border-radius:6px;display:block"></button>`
+    }
+    return '<span class="order-item-thumb" aria-label="商品暂无图片" style="flex:0 0 auto">▦</span>'
+  }
+
+  function noticeReviewCardHtml(r) {
+    const p = r.product || {}
+    return `<div class="system-notice ${r.merchantRead ? 'isread' : ''}"><div style="display:flex;gap:12px;align-items:flex-start;min-width:0">${noticeReviewThumbHtml(p)}<div style="min-width:0"><div class="notification-title">${r.merchantRead ? '' : '<i class="dot" style="background:#df2636"></i>'}<b>${esc(r.title)}</b></div><p>${esc(p.name || '商品')}</p>${noticeReviewMetaHtml(p)}<p class="small" style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(r.content)}</p><time>${esc(r.createdAt)}</time></div></div>${action('查看详情', `openPushedProductReview('${r.id}')`)}</div>`
+  }
+
+  // ---------- M10 通知中心（2026-12-02 补派）：tab 数量红标 + 切 tab 重新请求 ----------
+  // 用户实测：管理端推一条好评通知到商家端后，通知中心各 tab 右侧没有数量，点别的 tab
+  // 再回来也不请求（`state.notifications` 只在首屏 fetchAll 拉过一次），只有硬刷新才看到。
+  // 这里每个 tab 都带数量（与后端 `counts: {ALL, UNREAD, READ}` 同源），点击即按
+  // `state=ALL|READ|UNREAD` 重新拉一页，并把 header 的平台通知角标一起更新。
+  const NOTICE_TABS = ['全部通知', '已读', '未读']
+  const NOTICE_STATE_OF_TAB = { 全部通知: 'ALL', 已读: 'READ', 未读: 'UNREAD' }
+  let noticeLoading = false
+
+  function noticeTabCount(tab) {
+    const counts = state.noticeCounts || null
+    if (!counts) return null
+    const value = tab === '未读' ? counts.UNREAD : tab === '已读' ? counts.READ : counts.ALL
+    return value == null ? null : num(value)
+  }
+
+  function noticeTabBadgeHtml(tab) {
+    const count = noticeTabCount(tab)
+    if (count == null) return ''
+    const hot = tab === '未读' && count > 0
+    const style = hot
+      ? 'background:#df2636;color:#fff'
+      : 'background:#eef0f3;color:#5b6472'
+    return `<span class="notice-tab-count" data-count="${count}" style="margin-left:6px;min-width:18px;height:18px;line-height:18px;padding:0 5px;border-radius:9px;display:inline-block;font-size:11px;font-weight:600;text-align:center;${style}">${count}</span>`
+  }
+
+  function noticeTabsHtml() {
+    return `<div class="tabs">${NOTICE_TABS.map((tab) => `<button class="${noticeType === tab ? 'selected' : ''}" onclick="setNoticeTab('${tab}')">${tab}${noticeTabBadgeHtml(tab)}</button>`).join('')}${noticeLoading ? '<span class="small" role="status" style="align-self:center;margin-left:8px">加载中…</span>' : ''}</div>`
+  }
+
+  // 把接口返回写成通知相关的全局（只重建通知，不动其它模块数据）。
+  function applyNotifications(payload) {
+    state.notifications = (payload && payload.items) || []
+    const built = buildNotices()
+    systemNotices.splice(0, systemNotices.length, ...built.notices)
+    readNotices = built.readIdx
+    state.reviews = state.notifications
+      .filter((n) => n.kind === 'REVIEW')
+      .map((n) => reviewFromNotification(n))
+    if (payload && payload.counts) {
+      state.noticeCounts = {
+        ALL: num(payload.counts.ALL),
+        UNREAD: num(payload.counts.UNREAD),
+        READ: num(payload.counts.READ),
+      }
+    }
+  }
+
+  async function loadNotices(tab = noticeType) {
+    const stateParam = NOTICE_STATE_OF_TAB[tab] || 'ALL'
+    noticeLoading = true
+    refreshNoticesView()
+    const payload = await safe(apiRequest(`/merchant/notifications?state=${stateParam}&${pageQuery(50)}`), null)
+    noticeLoading = false
+    if (payload) applyNotifications(payload)
+    refreshNoticesView()
+  }
+
+  function refreshNoticesView() {
+    if (current !== 10) return
+    render()
+    paintChatWsBadge()
+  }
+
+  window.setNoticeTab = function (tab) {
+    const next = NOTICE_TABS.includes(tab) ? tab : '全部通知'
+    noticeType = next
+    loadNotices(next)
+  }
+
+  // 打开详情后本地已读：tab 数量与顶部角标同步减一（口径仍以服务端 counts 为准）。
+  function markNoticeReadLocally(id) {
+    const counts = state.noticeCounts
+    if (!counts) return
+    const hit = (state.notifications || []).find((n) => n.id === id)
+    if (!hit || hit.read) return
+    counts.UNREAD = Math.max(0, num(counts.UNREAD) - 1)
+    counts.READ = num(counts.ALL) - counts.UNREAD
+  }
+  window.markNoticeReadLocally = markNoticeReadLocally
+
+  // 首次进入通知中心必须主动拉一次：tab 红标依赖服务端 counts，
+  // 而首屏只有 fetchAll 的列表、没有 counts → 三个 tab 都是空的
+  // （用户实测「顶部有角标、tab 没数字，切 tab 才拉到」）。
+  // 30s 节流，避免 render 重入造成的请求风暴。
+  let noticeLastLoadedAt = 0
+  function ensureNoticesLoaded() {
+    if (current !== 10) return
+    if (noticeLoading) return
+    if (Date.now() - noticeLastLoadedAt < 30000) return
+    noticeLastLoadedAt = Date.now()
+    loadNotices(noticeType)
+  }
+
+  function noticePageDoc05() {
+    ensureNoticesLoaded()
+    const matched = (read) => noticeType === '全部通知' || (noticeType === '已读' ? read : !read)
+    const normalRows = systemNotices
+      .map((n, i) => ({ n, i }))
+      .filter(({ i }) => matched(readNotices.includes(i)))
+      .map(({ n, i }) => `<div class="system-notice ${readNotices.includes(i) ? 'isread' : ''}"><div><div class="notification-title">${readNotices.includes(i) ? '' : '<i class="dot" style="background:#df2636"></i>'}<b>${n[1]}</b></div><p>${n[2]}</p><time>${n[3]}</time></div>${action('查看详情', `viewNotice(${i})`)}</div>`)
+      .join('')
+    const reviewRows = (state.reviews || []).filter((r) => matched(r.merchantRead)).map(noticeReviewCardHtml).join('')
+    const body = normalRows + reviewRows
+    return head('平台通知中心', '', action('全部标记已读', 'markAllPushedNoticesRead()'))
+      + `<section class="card">${noticeTabsHtml()}${body || `<div class="empty-state">暂无${noticeType === '全部通知' ? '' : noticeType}通知</div>`}</section>`
+  }
+
+  pages[10] = noticePageDoc05
+
+  // ---------- S-23：回复署名（team-lead 2026-12-02 定案）----------
+  // 按后端 role 精确映射，三种取值：
+  //   MERCHANT（自己）  → 「商家回复」
+  //   BUYER（好评线程里平台代回的买家侧发言）→ 「买家回复」
+  //   PLATFORM（平台真实发言，非好评类通知）→ 「平台回复」
+  // 未知 / 空 role 一律兜底「买家回复」（这条会话的对端是买家，旧代码把它写成
+  // 「平台回复」正是用户实测报的错）；另外保留「作者名 == 本店店名 → 商家回复」
+  // 兜底，保证自家回复永远不被标成对方。
+  function reviewReplyLabel(reply) {
+    const role = String((reply && reply.role) || '').toLowerCase()
+    if (role === 'merchant') return '商家回复'
+    if (role === 'buyer') return '买家回复'
+    if (role === 'platform') return '平台回复'
+    const author = String((reply && reply.author) || '').trim()
+    const shop = String((typeof shopProfile !== 'undefined' && shopProfile && shopProfile.name) || '').trim()
+    if (author && shop && author === shop) return '商家回复'
+    return '买家回复'
+  }
+
   function reviewProductHtml(r) {
     const p = r.product || {}
     const imageButton = p.image
@@ -3541,14 +3810,15 @@ function installDoc05() {
         r.product = {
           ...r.product,
           name: p.name || p.title || r.product.name,
-          spec: p.spec || p.specification || p.spec_label || r.product.spec,
+          spec: specTextOf(p.spec || p.specification || p.spec_label) || r.product.spec,
           quantity: num(p.quantity ?? p.qty) || r.product.quantity,
           price: num(p.price ?? p.amount) || r.product.price,
           image: p.image || p.image_url || r.product.image,
         }
         r.replies = (detail.replies || []).map((x) => ({
           id: x.id,
-          role: x.role === 'MERCHANT' ? 'merchant' : 'platform',
+          role: String(x.role || '').toLowerCase(),
+          author: x.author || '',
           content: x.content,
           // S-24：后端回复也会带图片（平台回复 + 商家自己发过的图）。
           images: Array.isArray(x.images) ? x.images : [],
@@ -3558,6 +3828,8 @@ function installDoc05() {
       }
     }
     r.merchantRead = true
+    // tab 数量 / 顶部角标同步减一（详情接口已把该通知标记为已读）。
+    markNoticeReadLocally(id)
     if (current === 10) render()
     const images = Array.isArray(r.images) ? r.images : []
     const imageBlock = images.length
@@ -3568,7 +3840,7 @@ function installDoc05() {
     reviewReopen[imageKey] = () => openPushedProductReview(id)
     const replyHtml = (r.replies || []).map((x) => {
       const replyImages = Array.isArray(x.images) ? x.images : []
-      return `<div class="review-reply"><b>${x.role === 'merchant' ? '商家回复' : '平台回复'}</b><p style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(x.content)}</p>${replyImages.length ? reviewImageThumbs(replyImages, '') : ''}<time class="small">${esc(x.time)}</time></div>`
+      return `<div class="review-reply"><b>${reviewReplyLabel(x)}</b><p style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(x.content)}</p>${replyImages.length ? reviewImageThumbs(replyImages, '') : ''}<time class="small">${esc(x.time)}</time></div>`
     }).join('')
     const body = `${reviewProductHtml(r)}<div class="review-content"><span class="review-stars">★★★★★</span><p class="review-text" style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(r.content)}</p>${imageBlock}<time class="small" style="display:block;margin-top:12px">${esc(r.createdAt)}</time></div><h3 style="margin:18px 0">回复记录</h3>${replyHtml}<label class="field-label" for="pushedReviewReply">继续回复</label><textarea id="pushedReviewReply" maxlength="1000" rows="3" style="width:100%"${inputGuard()}></textarea>${reviewImageControls(imageKey)}<div id="pushedReviewError" class="small red" role="alert"></div>`
     modal('商品好评详情', body, action('发送回复', `replyPushedProductReview('${id}')`, true))
@@ -4293,13 +4565,16 @@ function installDoc05() {
     if (!list || !supports) return
     const oldMap = new Map()
     list.forEach((c) => oldMap.set(`${c.chatKind}:${c.id}`, c))
+    const openId = activeConversation >= 0 && list[activeConversation] ? String(list[activeConversation].id) : ''
     built.convs.forEach((fresh) => {
       const old = oldMap.get(`${fresh.chatKind}:${fresh.id}`)
       if (!old) return
-      if (old.messages && old.messages.length) fresh.messages = old.messages
+      // 只保留「当前打开会话」的正文（详情由 reloadOpenChatDetailQuietly 增量补拉）；
+      // 其它会话的正文就是后端 last_message 的预览，必须跟着刷新，否则左侧列表
+      // 永远停在用户上次点开时的旧文案（S-09 实测：列表不刷新）。
+      if (String(fresh.id) === openId && old.messages && old.messages.length) fresh.messages = old.messages
       fresh.contextProduct = fresh.contextProduct || old.contextProduct || null
     })
-    const openId = activeConversation >= 0 && list[activeConversation] ? String(list[activeConversation].id) : ''
     const supportOpen = routeIsChat() && activeConversation === -1
     if (openId) {
       const fresh = built.convs.find((c) => String(c.id) === openId)
@@ -4337,9 +4612,32 @@ function installDoc05() {
     }
   }
 
+  // 渲染签名：轮询回来若列表 / 未读 / 当前会话正文都没变，就不整页 render
+  // （render 会重建输入框，中文输入法组词中途被打断；也避免 10s 一次的闪动）。
+  function chatRenderSignature() {
+    const sig = []
+    try {
+      for (const c of state.conversations || []) {
+        sig.push(`c${c.id}|${c.unread}|${c.kind || ''}|${c.last_message || ''}|${c.last_message_at || ''}`)
+      }
+      for (const t of state.chatThreads || []) {
+        sig.push(`t${t.id}|${t.merchant_unread}|${t.last_message || ''}|${t.last_message_at || ''}`)
+      }
+      const conv = activeConversation === -1 ? null : conversations[activeConversation]
+      const msgs = conv ? conv.messages : supportMessages
+      const body = (msgs || []).filter(chatMessageHasBody)
+      const last = body.length ? body[body.length - 1] : null
+      sig.push(`open=${activeConversation}|n=${body.length}|last=${last ? (last.__id != null ? last.__id : String(last[1] || '')) : ''}`)
+    } catch {
+      /* 静态稿 base 脚本尚未就绪 */
+    }
+    return sig.join('\n')
+  }
+
   async function refreshChatFromRest(options = {}) {
     // 进入消息中心的骨架重拉期间让位给 refreshRouteData(9)，避免两路数据互相覆盖。
     if (state.chatEntering === true) return
+    const before = chatRenderSignature()
     try {
       const [convPayload, threadsPayload] = await Promise.all([
         safe(apiRequest(`/merchant/conversations?${pageQuery(30)}`), null),
@@ -4356,7 +4654,9 @@ function installDoc05() {
     }
     if (routeIsChat()) {
       await reloadOpenChatDetailQuietly()
-      if (options.render !== false) render()
+      // 左侧列表的最后一条 / 未读徽标即使不整页重绘也要同步（局部重绘会话列表）。
+      if (chatFallbackTimer) paintChatListPane()
+      if (options.render !== false && chatRenderSignature() !== before) render()
     }
     paintChatWsBadge()
   }
@@ -4376,12 +4676,17 @@ function installDoc05() {
     chatFallbackTimer = null
   }
 
+  // 在消息中心且实时通道未 open → 跑 10s 轮询；其余情况一律停。
+  function syncChatFallbackPolling() {
+    if (routeIsChat() && chatWsLive !== true) startChatFallbackPolling()
+    else stopChatFallbackPolling()
+  }
+
   function handleChatWsStatus(update) {
     const status = update && update.status
     if (!status) return
     chatWsLive = status === 'open'
-    if (status === 'degraded') startChatFallbackPolling()
-    else stopChatFallbackPolling()
+    syncChatFallbackPolling()
   }
 
   function notifyChatWs(kind) {
@@ -4397,6 +4702,12 @@ function installDoc05() {
     status: handleChatWsStatus,
     notify: notifyChatWs,
     currentThread: chatWsThread,
+  }
+
+  // 把 installDoc05 作用域内的降级轮询接到模块级路由守卫上（见 syncChatSocketRoute）。
+  chatFallbackSyncHook = function (onChat) {
+    if (onChat) syncChatFallbackPolling()
+    else stopChatFallbackPolling()
   }
 
   sendChat = async function () {
@@ -4613,8 +4924,10 @@ function installDoc05() {
       return
     }
     if (route === 10) {
-      const payload = await safe(apiRequest(`/merchant/notifications?${pageQuery(50)}`), null)
-      if (payload) state.notifications = payload.items || []
+      // 2026-12-02：切回通知中心按当前 tab 重新拉（原来只拉 ALL 且不更新 counts）。
+      const noticeState = NOTICE_STATE_OF_TAB[noticeType] || 'ALL'
+      const payload = await safe(apiRequest(`/merchant/notifications?state=${noticeState}&${pageQuery(50)}`), null)
+      if (payload) applyNotifications(payload)
       populateGlobals()
       render()
       return

@@ -74,15 +74,73 @@
   // modal 只加「成套」的色调标记：标题带失败语义 → 红色系；带成功语义 → 绿色系。
   const baseModal = typeof window.modal === 'function' ? window.modal : null
   if (baseModal) {
+    // ---------------------------------------------------------------------
+    // S-24 fix（2026-12-02 用户实测）：先写文字再上传图片，文字被清空。
+    // 根因：上传成功后 `reopenReviewDialog` / `openPushedProductReview` 会整块重建弹窗
+    // （modal() 直接重写 #overlay.innerHTML），新 textarea 自然是空的。
+    // 这里在重建前按控件 id 记下草稿（值 / 光标 / 焦点），重建后同 id 且为空的控件回填，
+    // 一处修复覆盖所有「弹窗内文本 + 图片上传」的发送区（好评回复、评价回复等）。
+    // ---------------------------------------------------------------------
+    const DRAFT_FIELDS = 'textarea, input:not([type="file"]):not([type="hidden"]):not([type="checkbox"]):not([type="radio"])'
+
+    function captureOverlayDrafts(overlay) {
+      const snap = new Map()
+      if (!overlay) return snap
+      overlay.querySelectorAll(DRAFT_FIELDS).forEach((field) => {
+        const id = field.id
+        if (!id) return
+        const focused = document.activeElement === field
+        if (!field.value && !focused) return
+        let start = 0
+        let end = 0
+        try {
+          start = field.selectionStart
+          end = field.selectionEnd
+        } catch {
+          /* 部分 input 类型不支持选区 */
+        }
+        snap.set(id, { value: field.value, start, end, focused })
+      })
+      return snap
+    }
+
+    function restoreOverlayDrafts(snap) {
+      if (!snap || !snap.size) return
+      const overlay = document.getElementById('overlay')
+      if (!overlay) return
+      snap.forEach((saved, id) => {
+        const field = document.getElementById(id)
+        if (!field || !overlay.contains(field)) return
+        if (!field.value && saved.value) {
+          field.value = saved.value
+          try {
+            field.setSelectionRange(saved.start, saved.end)
+          } catch {
+            /* textarea 之外不支持选区，忽略 */
+          }
+        }
+        if (saved.focused && document.activeElement !== field) {
+          try {
+            field.focus({ preventScroll: true })
+          } catch {
+            /* ignore */
+          }
+        }
+      })
+    }
+
     window.modal = function (title, body, actions = '') {
+      const drafts = captureOverlayDrafts(document.getElementById('overlay'))
       baseModal(title, body, actions)
       const box = document.querySelector('#overlay .modal')
       if (!box) return
+      restoreOverlayDrafts(drafts)
       const tone = toneOf(String(title || ''), '')
       box.dataset.tone = tone
       box.classList.add('jy-modal', `jy-modal-${tone}`)
       const header = box.querySelector('h2')
-      if (header && !header.querySelector('.jy-modal-icon')) {
+      // 平台活动中心的弹窗标题左侧不要图标（S-28 用户实测）；其它弹窗保持成套色调图标。
+      if (header && !header.querySelector('.jy-modal-icon') && !window.__JOYBUY_MODAL_NO_ICON__) {
         const icon = document.createElement('span')
         icon.className = `jy-modal-icon jy-tone-${tone}`
         icon.setAttribute('aria-hidden', 'true')
