@@ -12645,3 +12645,21 @@ Development / Production 是两个独立 URL。
 - 探针脚本：`var/merchant_header_fix/diag_brand.mjs`（桌面单档）、`diag_brand_widths.mjs`（12 档）、`diag_mobile_brand.mjs`（手机）。
 
 **注意**：`merchant-web/dist` 仍是 2026-12-01 18:22 的旧构建（本次未重建，避免触碰沙箱删除保护）；若某处是直接托管 `dist` 预览，需要重新 `npm run build` 才能看到修复。
+
+### S-25 三次修正：品牌回到左上角原区域（2026-12-02 15:5x，✅ 已提交）
+
+**用户明确口径**：品牌名**不是**顶栏水平居中，而是**留在左上角原区域**（aside 的 `.brand` 里），与 J 标**上下居中**。
+
+**改动**
+- `merchant-web/index.html`：aside 的 `.brand` 加回 `<strong class="brand-name">Joybuy商家端</strong>`；**删除** header 里的 `<span class="topbar-brand">`。
+- `merchant-web/src/folio/boot.css`：
+  - 删掉整套 S-25 三列 grid 与 `.topbar-brand` 规则（`grep topbar-brand` 现为 0）。
+  - 桌面 header 改为 `display:flex; justify-content:flex-end`（面包屑 `display:none` 后只剩 `.topright`，原来 `space-between` 会让右区贴左 —— 这是最初"压住品牌"的根因，已写进注释）。
+  - 新增 `body > aside .brand .brand-name` 排版（19px/600/字距 1px/nowrap），**不加绝对定位**：`.brand` 本身 78px + flex `align-items:center` 负责上下居中。
+  - 右侧收敛规则（≥1600 / ≤1500 / ≤1320）保留并全部加 `html:not([data-merchant])` 作用域；`≤1240 品牌左对齐`那条随居中方案一起删掉。
+
+**验证（Playwright 桩接口，dev 5174）**
+- 1440 / 1280 / 1024：aside 品牌名 `Joybuy商家端`，`name.cy = logo.cy = 39`（**上下居中对齐**，差 0px）；header 无 `.topbar-brand`；`.topright` 右边界 = header 内边界（1408/1248/992）。
+- 手机 390（mobile.html）：`[JP] Joybuy商家端 … 切换去商城 ｜ 中文`，无重叠。
+- `vite build --outDir ../var/merchant_v07s25b` exit 0。
+- 截图：`var/merchant_header_fix/aside_brand_1440.png`；探针 `diag_aside_brand.mjs`。
