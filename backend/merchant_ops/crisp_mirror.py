@@ -1582,7 +1582,21 @@ def queue_support_message_mirror(message: SupportMessage) -> None:
         "session_segments": meta_segments(SCENARIO_MERCHANT_PLATFORM),
     }
 
+    message_pk = message.pk
+
     def _run() -> None:
+        # 迭代07 S-32：Crisp 侧删除对话会物理删掉本地消息行；在途消息的回调若照常
+        # 镜像，会重新建会话 + 重建映射（"删了又复活"）。消息行不存在就跳过。
+        if not SupportMessage.objects.filter(pk=message_pk).exists():
+            logger.info(
+                "crisp mirror skipped: message no longer exists",
+                extra={
+                    "event": "crisp_mirror_skipped_deleted",
+                    "thread_key": payload.get("thread_key", ""),
+                    "message_id": str(message_pk),
+                },
+            )
+            return
         try:
             mirror_message(**payload)
         except Exception:  # noqa: BLE001 - 镜像失败绝不能让 on_commit 抛回请求
@@ -1750,6 +1764,18 @@ def queue_merchant_chat_mirror(message: MerchantChatMessage) -> None:
     message_pk = message.pk
 
     def _run() -> None:
+        # 迭代07 S-32：删除对话瞬间在途的这条消息，行已被级联物理删除 → 不镜像、
+        # 不建会话、不重建映射（无需 deleted_at 标记）。
+        if not MerchantChatMessage.objects.filter(pk=message_pk).exists():
+            logger.info(
+                "merchant chat crisp mirror skipped: message no longer exists",
+                extra={
+                    "event": "crisp_mirror_skipped_deleted",
+                    "thread_key": payload.get("thread_key", ""),
+                    "message_id": str(message_pk),
+                },
+            )
+            return
         try:
             result = mirror_message(**payload)
             status = result.get("status")
@@ -1845,6 +1871,18 @@ def queue_support_chat_mirror(message: SupportChatMessage) -> None:
     message_pk = message.pk
 
     def _run() -> None:
+        # 迭代07 S-32：删除对话瞬间在途的这条消息，行已被级联物理删除 → 不镜像、
+        # 不建会话、不重建映射（无需 deleted_at 标记）。
+        if not SupportChatMessage.objects.filter(pk=message_pk).exists():
+            logger.info(
+                "support chat crisp mirror skipped: message no longer exists",
+                extra={
+                    "event": "crisp_mirror_skipped_deleted",
+                    "thread_key": payload.get("thread_key", ""),
+                    "message_id": str(message_pk),
+                },
+            )
+            return
         try:
             result = mirror_message(**payload)
             status = result.get("status")

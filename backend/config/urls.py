@@ -56,7 +56,9 @@ urlpatterns = [
         name="merchant-search",
     ),
     path(
-        "api/v1/merchants/<slug:slug>",
+        # C-14：路径参数允许商家编号（JYM…）或 slug，两者都指向同一家店
+        # （解析见 merchants.public_views._resolve_public_merchant）。
+        "api/v1/merchants/<str:identifier>",
         merchant_public_views.merchant_detail,
         name="merchant-public-detail",
     ),
@@ -177,6 +179,29 @@ urlpatterns = [
     *buyer_urlpatterns,
     *staff_urlpatterns,
     *merchant_ops_urlpatterns,
+]
+
+# ---------------------------------------------------------------------------
+# 迭代07 C-14 / C-15：关注商家（be-growth-follow 追加）
+#
+# 只做**末尾追加**（并行改动冲突最小）：关注 / 取关（未登录 401）与
+# 「我关注的商家」列表；详情接口的 `is_following`/`follower_count` 走上面
+# 已有的 merchant-public-detail。
+# ---------------------------------------------------------------------------
+urlpatterns += [
+    path(
+        "api/v1/merchants/<str:identifier>/follow",
+        merchant_public_views.merchant_follow,
+        name="merchant-follow",
+    ),
+    path(
+        "api/v1/account/followed-merchants",
+        merchant_public_views.merchant_followed_list,
+        name="buyer-followed-merchants",
+    ),
+]
+
+urlpatterns += [
     path("api/v1/<path:unmatched>", views.api_not_found, name="api-not-found"),
 ]
 

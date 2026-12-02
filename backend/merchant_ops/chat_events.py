@@ -48,7 +48,35 @@ def group_name_for(shop) -> str:
     return f"{GROUP_PREFIX}{shop_id}"
 
 
-def publish_message(shop, *, thread: str, thread_id, payload: dict) -> None:
+def thread_public_id_for(thread: str, thread_id) -> str:
+    """会话主键（int）→ 会话 ``public_id``（UUID 串）；查不到返回空串。
+
+    为什么需要它（2026-12-02 集成发现）：REST 列表里会话的 ``id`` 是
+    ``public_id``（UUID），而 WS 事件的 ``thread_id`` 是内部 int 主键 —— 前端按
+    ``c.id === thread_id`` 比对**永远匹配不上**，导致所有推送都落到「REST 补拉」
+    兜底，S-09 的实时插入路径静默失效。因此事件里额外带一份
+    ``thread_public_id``，前端优先用它匹配，``thread_id`` 保留做兜底 / 调试。
+    """
+
+    from merchant_ops.models import MerchantChatThread, SupportConversation
+
+    try:
+        pk = int(thread_id)
+    except (TypeError, ValueError):
+        return ""
+    if thread == "merchant":
+        model = MerchantChatThread
+    elif thread == "support":
+        model = SupportConversation
+    else:
+        return ""
+    value = model.objects.filter(pk=pk).values_list("public_id", flat=True).first()
+    return str(value or "")
+
+
+def publish_message(
+    shop, *, thread: str, thread_id, payload: dict, thread_public_id: str | None = None
+) -> None:
     """把一条已落库的消息推给该店铺的所有在线商家端连接。
 
     参数
@@ -56,8 +84,9 @@ def publish_message(shop, *, thread: str, thread_id, payload: dict) -> None:
     shop: ``Merchant`` 实例
     thread: ``"merchant"``（买家↔商家）或 ``"support"``（商家↔平台客服）
     thread_id: 会话主键（int）；与 REST 返回的 ``thread.id``（public_id/UUID）
-        不是一回事 —— 协议里单独给 ``thread_id`` 就是为了让前端能把推送精确
-        挂到某个会话上，见 ``docs/merchant-chat-ws.md``。
+        不是一回事，见 ``docs/merchant-chat-ws.md``。
+    thread_public_id: 会话 ``public_id``（UUID）。**前端匹配会话请优先用它**；
+        不传时这里按 ``thread_id`` 现查一次（WS 已关闭时不会查，零开销）。
     payload: 与 REST 消息结构一致的 dict；缺 ``seq`` 时用消息主键补。
 
     任何异常都在这里终结，调用方（HTTP 视图）不需要也不允许 try/except。
@@ -83,12 +112,18 @@ def publish_message(shop, *, thread: str, thread_id, payload: dict) -> None:
         # seq = 消息自增 id；前端按 (thread, seq) 去重 + 排序。
         message["seq"] = message.get("id")
 
+    # 前端按会话匹配请用 UUID；int 主键继续保留（老前端 / 调试用）。
+    public_id = thread_public_id
+    if public_id is None:
+        public_id = thread_public_id_for(thread, thread_id)
+
     event = {
         # channels 把 ``type`` 里的点转成下划线去找同名方法：
         # "chat.message" → ``MerchantChatConsumer.chat_message``。
         "type": "chat.message",
         "thread": thread,
         "thread_id": int(thread_id),
+        "thread_public_id": str(public_id or ""),
         "message": message,
     }
 

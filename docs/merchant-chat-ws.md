@@ -8,7 +8,7 @@
 ## 1. 一句话结论
 
 HTTP 接口行为**一点没变**：消息照旧落库、照旧返回 201。落库成功后额外调一次
-`merchant_ops.chat_events.publish_message(shop, thread=..., thread_id=..., payload=...)`，
+`merchant_ops.chat_events.publish_message(shop, thread=..., thread_id=..., thread_public_id=..., payload=...)`，
 把消息塞进 channel layer 的店铺分组 `merchant_chat_<merchant.pk>`；已连上的商家端
 浏览器收到 `{"type":"message",...}` 后直接渲染，不再等 5–10s 轮询。
 
@@ -39,8 +39,14 @@ query 串会进 Nginx access log、浏览器历史、Referer，等于把长期�
 ```json
 {"type": "hello", "shop_id": "<merchant.public_id>", "last_seq": 123}
 {"type": "message", "thread": "merchant", "thread_id": 17,
+ "thread_public_id": "<MerchantChatThread.public_id>",
  "message": {"id": 123, "seq": 123, "sender_kind": "buyer", "body": "...",
              "image_url": "", "image_urls": [], "created_at": "...", "read_at": null}}
+{"type": "removed", "event": "conversation:removed", "thread": "merchant",
+ "thread_id": 17, "thread_public_id": "<MerchantChatThread.public_id>", "payload": {}}
+{"type": "removed", "event": "message:removed", "thread": "merchant",
+ "thread_id": 17, "thread_public_id": "<MerchantChatThread.public_id>",
+ "payload": {"message_id": "456", "image_index": 1}}
 {"type": "pong", "t": 1795425803438}
 {"type": "error", "code": "BAD_PAYLOAD", "message": "..."}
 ```
@@ -57,8 +63,20 @@ query 串会进 Nginx access log、浏览器历史、Referer，等于把长期�
 - `thread` 只有两个值：`merchant` = 买家 ↔ 商家（`MerchantChatThread`），
   `support` = 商家 ↔ 平台客服（`SupportConversation`）。
 - `message` 与对应 REST 接口的结构一致（`seq` 是额外字段，= 消息自增主键）。
-- `thread_id` 是**会话主键（int）**，不是 REST 里的 `thread.id`（UUID）。前端要按
-  `thread_id` 找到本地会话，找的是 `id` 字段对应的 `public_id`，两者不要混。
+- **匹配会话请优先用 `thread_public_id`**（UUID 字符串）：它就是 REST 列表里那条会话的
+  `id`（`/merchant/chats` 的 `thread.public_id`、`/merchant/conversations` 的
+  `conversation.public_id`），前端直接 `c.id === thread_public_id` 即可命中。
+- `thread_id` 是**会话主键（int）**，不是 REST 里的 `thread.id`（UUID）。它只在前端
+  拿不到 UUID 时兜底 / 用于调试 —— 2026-12-02 集成发现：只按 `thread_id` 比对会
+  **永远匹配不上**，实时插入会静默退化成每推一条就 REST 全量补拉，所以新代码请用
+  `thread_public_id`。
+- `removed` 事件（迭代07 S-32 / S-33）：Crisp 侧删除对话 / 删除单条消息后的推送。
+  - `event=conversation:removed`：整段对话已**物理删除**，前端按会话 id 移除列表项，
+    若正打开该会话则提示「该会话已结束」并退回列表（详情接口会返回 404）；
+  - `event=message:removed`：删掉一条消息 → 按 `payload.message_id` 移除气泡；
+    若带 `payload.image_index` 则表示**只删了该消息第 i 张图**（消息还在），
+    只刷新图片区、不要删气泡；
+  - 事件只是「尽快变化」的提示，**以 REST 差集为准**（WS 可能丢事件）。
 - `seq` 单调递增，前端按 `(thread, seq)` **去重 + 排序**；`hello.last_seq` 只是
   「服务端已产生过消息」的粗略水位（跨表不可比），不能拿它做全量去重。
 - 心跳：客户端每 25–30s 发 `{"type":"ping"}`，服务端只回 `pong`（**不主动 ping**，

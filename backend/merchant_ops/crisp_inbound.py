@@ -354,6 +354,7 @@ def _store_platform_reply(
         conversation.merchant,
         thread="support",
         thread_id=conversation.pk,
+        thread_public_id=str(conversation.public_id),
         payload=_support_message_payload(message),
     )
     return True
@@ -401,6 +402,7 @@ def _store_merchant_chat_reply(
         thread.merchant,
         thread="merchant",
         thread_id=thread.pk,
+        thread_public_id=str(thread.public_id),
         payload=_message_payload(message),
     )
     return True

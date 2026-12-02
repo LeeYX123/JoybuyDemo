@@ -809,3 +809,43 @@ urlpatterns = [
         name="admin-channel-page-card-actions",
     ),
 ]
+
+# ---------------------------------------------------------------------------
+# 迭代07 S-32 / S-33：Crisp 删除事件接收端（be-crisp-delete 追加）
+#
+# 只做**末尾追加**（并行改动冲突最小）：Crisp Website Hooks 无签名，
+# 端点免登录 / 免 CSRF，靠 website_id 校验，见 ``views_crisp_webhook``。
+# ---------------------------------------------------------------------------
+from merchant_ops import views_crisp_webhook as _views_crisp_webhook  # noqa: E402
+
+urlpatterns += [
+    path(
+        "api/v1/webhooks/crisp",
+        _views_crisp_webhook.CrispWebhookView.as_view(),
+        name="crisp-webhook",
+    ),
+]
+
+# ---------------------------------------------------------------------------
+# 迭代07 A-05：曝光 / 关注量「时间窗内随机分摊」（be-growth-follow 追加）
+#
+# 只做**末尾追加**（并行改动冲突最小）：活动列表/新建、活动详情（分摊明细）、
+# 终止活动。真正的入账由 `manage.py apply_growth_slices` 推进（cron）。
+# ---------------------------------------------------------------------------
+urlpatterns += [
+    path(
+        "api/v1/admin/growth/campaigns",
+        views_growth.AdminGrowthCampaignsView.as_view(),
+        name="admin-growth-campaigns",
+    ),
+    path(
+        "api/v1/admin/growth/campaigns/<int:campaign_id>",
+        views_growth.AdminGrowthCampaignDetailView.as_view(),
+        name="admin-growth-campaign-detail",
+    ),
+    path(
+        "api/v1/admin/growth/campaigns/<int:campaign_id>/actions",
+        views_growth.AdminGrowthCampaignActionsView.as_view(),
+        name="admin-growth-campaign-actions",
+    ),
+]

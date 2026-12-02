@@ -12,7 +12,10 @@
 
     {"type": "hello", "shop_id": "<public_id>", "last_seq": <int|null>}
     {"type": "message", "thread": "merchant|support", "thread_id": <int>,
-     "message": {..., "seq": <int>}}
+     "thread_public_id": "<UUID>", "message": {..., "seq": <int>}}
+    {"type": "removed", "event": "conversation:removed|message:removed",
+     "thread": "merchant|support", "thread_id": <int>, "thread_public_id": "<UUID>",
+     "payload": {...}}
     {"type": "pong", "t": <server epoch ms>}
     {"type": "error", "code": "AUTH_REQUIRED|BAD_PAYLOAD|INTERNAL", "message": "..."}
 
@@ -155,12 +158,41 @@ class MerchantChatConsumer(WebsocketConsumer):
                         "type": "message",
                         "thread": thread,
                         "thread_id": event.get("thread_id"),
+                        # 前端匹配会话优先用这个（UUID），thread_id（int）仅兜底。
+                        "thread_public_id": event.get("thread_public_id") or "",
                         "message": event.get("message") or {},
                     }
                 )
             )
         except Exception:  # noqa: BLE001 - 单条推送失败不能拖垮整个连接循环
             logger.exception("chat ws send failed", extra={"event": "chat_ws_send_error"})
+
+    def chat_removal(self, event):
+        """``crisp_delete_sync._publish_removed`` 的落地端（type=chat.removal）。
+
+        迭代07 S-32 / S-33：Crisp 侧删了对话/单条消息后，前端要立刻把该会话或该条
+        从界面移除（WS 未上线时靠 5s 轮询 diff，走不到这里）。
+        """
+
+        thread = event.get("thread")
+        if self.subscriptions and thread not in self.subscriptions:
+            return
+        try:
+            self.send(
+                json.dumps(
+                    {
+                        "type": "removed",
+                        "event": event.get("event"),
+                        "thread": thread,
+                        "thread_id": event.get("thread_id"),
+                        # 前端匹配会话优先用这个（UUID），thread_id（int）仅兜底。
+                        "thread_public_id": event.get("thread_public_id") or "",
+                        "payload": event.get("payload") or {},
+                    }
+                )
+            )
+        except Exception:  # noqa: BLE001 - 单条推送失败不能拖垮整个连接循环
+            logger.exception("chat ws removal send failed", extra={"event": "chat_ws_send_error"})
 
     # ------------------------------------------------------------------
     # 内部工具
