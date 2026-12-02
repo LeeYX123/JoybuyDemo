@@ -14,6 +14,11 @@ import { adminWrite } from '@/composables/useAdminApi'
 import { useToast } from '@/composables/useToast'
 import { apiRequest } from '@/lib/api'
 import { formatUsd } from '@/lib/money'
+import {
+  categoryFilterParam,
+  childCategoryOptions as filterChildCategoryOptions,
+  parentCategoryOptions,
+} from '@/lib/productPoolCategories'
 import { uniqueSpuOptions } from '@/lib/productOptions'
 
 const { notify } = useToast()
@@ -28,6 +33,9 @@ const STATUS_TABS = [
 const state = reactive({
   status: '',
   q: '',
+  // 品类筛选分两级：先选一级（categoryParent），可直接查；再选二级（category）
+  // 则按二级精确查。两者都为空 = 全部品类。
+  categoryParent: '',
   category: '',
   page: 1,
   items: [],
@@ -58,11 +66,22 @@ const categories = ref([])
 // 一致；口径是 SPU 主类目为空（不是爬取类目映射失败）。
 const UNCATEGORIZED_VALUE = '__uncategorized__'
 // 筛选下拉只展示父类目（二级类目不展示）；后端按子树匹配，选父类目同样能查到子类目商品。
-const parentCategories = computed(() =>
-  categories.value
-    .filter((item) => (item.depth ?? 0) === 0)
-    .sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0)),
+const parentCategories = computed(() => parentCategoryOptions(categories.value))
+
+// 已选一级品类下的二级品类：只列它的子节点；未选一级时为空（二级下拉禁用）。
+const filterChildCategories = computed(() =>
+  filterChildCategoryOptions(categories.value, state.categoryParent),
 )
+
+// 换一级品类时清空二级（否则会带着旧一级的子类目去查新一级，必然查空）。
+function onCategoryParentChange() {
+  state.category = ''
+  load(true)
+}
+
+function onCategoryChildChange() {
+  load(true)
+}
 
 // 2026-11-28 可搜索下拉框：筛选改为选商品（名称/UUID 均可搜，服务端分页搜索）。
 // 商品池 2 万+，禁止全量拉取。
@@ -244,7 +263,8 @@ async function load(resetPage = false) {
   try {
     const params = new URLSearchParams({ page: String(state.page) })
     if (state.status) params.set('status', state.status)
-    if (state.category) params.set('category', state.category)
+    const categoryParam = categoryFilterParam(state.categoryParent, state.category)
+    if (categoryParam) params.set('category', categoryParam)
     // A-01：原样上送（空串不上送 = 无关键词），归一化交给后端。
     if (state.q) params.set('q', state.q)
     const payload = await apiRequest(`/products?${params}`)
@@ -556,6 +576,7 @@ function selectStatus(key) {
 
 function resetFilters() {
   state.q = ''
+  state.categoryParent = ''
   state.category = ''
   state.status = ''
   // 下拉框里的关键字草稿一并清空，否则下一次点【查询】会把它又提交上来。
@@ -626,10 +647,31 @@ onMounted(() => {
           @submit="submitSearch"
           @change="load(true)"
         />
-        <select v-model="state.category" @change="load(true)">
+        <select
+          v-model="state.categoryParent"
+          aria-label="一级品类"
+          title="先选一级品类，可直接查询该品类下全部商品"
+          @change="onCategoryParentChange"
+        >
           <option value="">全部品类</option>
           <option :value="UNCATEGORIZED_VALUE">未分类</option>
           <option v-for="item in parentCategories" :key="item.id" :value="item.id">
+            {{ item.name_zh || item.name_en || item.name }}
+          </option>
+        </select>
+        <select
+          v-model="state.category"
+          aria-label="二级品类"
+          title="可选：在已选一级品类下再按二级品类筛选"
+          :disabled="
+            !state.categoryParent ||
+            state.categoryParent === UNCATEGORIZED_VALUE ||
+            !filterChildCategories.length
+          "
+          @change="onCategoryChildChange"
+        >
+          <option value="">全部二级品类</option>
+          <option v-for="item in filterChildCategories" :key="item.id" :value="item.id">
             {{ item.name_zh || item.name_en || item.name }}
           </option>
         </select>
