@@ -13259,3 +13259,21 @@ cd backend && ../.venv/Scripts/python.exe ../var/crisp_hook_probe_20261202/resol
 **2026-12-02 22:4x 补充（用户："全都补了吧"）**：对剩余 140 家（无在架商品）也补了默认折扣 → `已更新：普通 140 / 活动 140`，`reprice 0 条`（本就没有在架 Offer）。
 最终产线分布：**963 家全部有折扣**——普通 954@20% + **9 家自定义 30%**；活动 952@30% + **10 家自定义 50%** + **1 家 35%**（自定义值全程未被覆盖）。缺折扣商家 **0**。
 因本次未改任何 ACTIVE Offer 成本快照（0 条），对买家/商家可见数据零影响，未重复跑冒烟（前一次补 769 家后已验证 15 passed / 1 skipped / 0 failed）。
+
+### 加急：移除「成本价口径说明」（2026-12-02 22:4x，✅ 已部署）
+
+**用户明确**：商家端「商品上架中心」成本价右侧的感叹号要去掉，**成本价的解释绝对不可展示**（商品详情里也有同样问题）。
+
+**改动（merchant-web）**
+- `api.js:1969 costPriceLabelHtml()`：只返回「成本价」，删除 ⓘ 图标、`data-tip`/`title`/`aria-label`。
+- `api.js`：删除 `COST_PRICE_TIP` 常量与整段 `installCostHintTooltip()`（含 body 级气泡、事件委托与调用）。
+- `base-3.js` 上架中心卡片：`<label>成本价<span class="cost-hint" …>i</span></label>` → `<label>成本价</label>`（精确替换，未跑 prettier）。
+- `joybuy-ui.css`：删除 `.cost-hint*` 与 `.cost-tip-bubble` 三行。
+- **保留**「待补折扣」状态展示（那是数据状态，不是口径解释）。
+- 涉及三处视图（卡片 / 详情 info / 规格表头）都走同一函数，改一处全覆盖。
+
+**验证**
+- `eslint api.js` 0 error；`base-3.js` 89（基线不变）；`vite build` ✓。
+- 构建产物 grep「成本价 = 零售价」「cost-hint」→ **0 命中**。
+- 产线：`git pull` → `fb070f7` → 重建 merchant（dist 更新）→ 线上 `/assets/main-0qVsfQYp.js` grep 该文案 **0 命中**；服务端 `dist/` 全量 grep 也是 0。
+- 冒烟 `merchant.smoke`：**3 passed / 1 skipped（M04 需凭据）/ 0 failed**。
