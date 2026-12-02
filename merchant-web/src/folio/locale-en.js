@@ -603,6 +603,10 @@ export const PHRASES = {
   '图片正在上传，请稍候': 'Image is uploading, please wait',
   '请选择不超过 1 MB 的 JPG、PNG 或 WebP 图片': 'Choose a JPG, PNG or WebP image up to 1 MB',
   '会话已切换，图片未加入发送': 'Conversation changed; the image was not attached',
+  // S-32（2026-12-03 用户口径）：会话在 Crisp 被删后的空态只提示「请从左侧选择其他会话」。
+  '该会话已结束': 'This conversation has ended',
+  '请从左侧选择其他会话。': 'Please select another conversation on the left.',
+  '会话不存在或不属于当前店铺。': 'Conversation not found for this store.',
   '图片上传失败，请重试': 'Image upload failed, please retry',
   '图片上传失败': 'Image upload failed',
   // 需求 4：支付方式代码 → 展示文案

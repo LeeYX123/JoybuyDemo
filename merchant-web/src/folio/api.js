@@ -540,6 +540,19 @@ function pageQuery(size) {
   return `page=1&page_size=${size}`
 }
 
+// 只重拉会话列表（轻量），把客服中心的 id 换成库里最新的那条。
+// 2026-12-03：客服会话被 Crisp 删过之后后端会重建一条新的（public_id 变了），
+// 旧的 id 一发消息就 404「会话不存在或不属于当前店铺」，这里负责跟上新 id。
+async function refreshSupportConversationId() {
+  const payload = await safe(apiRequest(`/merchant/conversations?${pageQuery(30)}`), null)
+  if (!payload) return state.supportConvId || ''
+  state.conversations = payload.items || []
+  state.supportUnreadApi = payload.support_unread == null ? null : num(payload.support_unread)
+  const support = state.conversations.find((c) => c.kind === 'PLATFORM_SUPPORT')
+  state.supportConvId = support ? support.id : ''
+  return state.supportConvId
+}
+
 async function fetchOverview(range) {
   const payload = await apiRequest(`/merchant/overview?range=${range}`)
   state.charts[range] = payload.charts || null
@@ -1342,11 +1355,18 @@ function buildConversations() {
   const convs = []
   let supportMsgs = null
   let supportUnread = 0
+  // 2026-12-03（用户实测）：客服会话在库里被重建后 public_id 会变（Crisp 删过整段
+  // → 后端物理删除 → `_ensure_support_conversation` 重新建一条），而原来
+  // supportConvId 只在首屏 bootstrap 里赋一次，切 tab 回来还拿着旧 id →
+  // 发消息报「会话不存在或不属于当前店铺」。这里跟着每次重建列表同步刷新。
+  state.supportConvId = ''
   // 平台客服会话（SupportConversation）：置顶那一条，走 /merchant/conversations/*。
   // 历史上买家商品咨询也落这张表（spu 外键），现在真实买家咨询走 /merchant/chats，
   // 这里保留列表兼容旧数据（chatKind=CONVERSATION，纯文字）。
   for (const c of state.conversations) {
     if (c.kind === 'PLATFORM_SUPPORT') {
+      // 客服中心的会话 id 以列表为准（后端重建后 id 会变，见函数开头注释）。
+      state.supportConvId = c.id
       // 后端顶层给 support_unread（客服中心总未读），没有才退回该行 unread/merchant_unread。
       supportUnread = state.supportUnreadApi == null
         ? num(c.unread == null ? c.merchant_unread : c.unread)
@@ -4392,7 +4412,7 @@ function installDoc05() {
     // S-32：当前会话在 Crisp 里被删掉后，右侧显示「该会话已结束」，左侧列表照常可点。
     if (state.chatNoSelection === true) {
       return head('消息中心', '')
-        + `<div class="chat-shell"><section class="conversation-pane"><div class="conversation-head"><b>会话列表</b><span class="small">${conversations.length + 1} 个会话</span></div>${chatConversationListHtml()}</section><section class="chat-pane chat-pane-ended"><div class="chat-ended-pane"><b>该会话已结束</b><p class="small">该会话已在 Crisp 中删除，请从左侧选择其他会话。</p></div></section></div>`
+        + `<div class="chat-shell"><section class="conversation-pane"><div class="conversation-head"><b>会话列表</b><span class="small">${conversations.length + 1} 个会话</span></div>${chatConversationListHtml()}</section><section class="chat-pane chat-pane-ended"><div class="chat-ended-pane"><b>该会话已结束</b><p class="small">请从左侧选择其他会话。</p></div></section></div>`
     }
     const current = service
       ? { name: '客服中心', initial: '客', messages: supportMessages }
@@ -4989,14 +5009,28 @@ function installDoc05() {
     setChatSendBusy(true)
     try {
       let message
+      let payload
+      try {
+        payload = isThread
+          ? await merchantWrite(`/merchant/chats/${convId}/messages`, { body: text, image_url: urls[0] || '', image_urls: urls }, 'POST', CHAT_SEND_TIMEOUT_MS)
+          : await merchantWrite(`/merchant/conversations/${convId}/messages`, { text, image_url: urls[0] || '', image_urls: urls }, 'POST', CHAT_SEND_TIMEOUT_MS)
+      } catch (error) {
+        // 2026-12-03（用户实测）：客服会话在 Crisp 里被删过之后，后端会重建一条新的
+        // （public_id 变了），前端手里的 id 就成了历史值 → 接口 404
+        // CONVERSATION_NOT_FOUND（「会话不存在或不属于当前店铺」）。
+        // 这里静默重拉一次会话列表拿最新 id 再发一次，用户不需要知道中间发生了什么；
+        // 买家会话（THREAD）不存在就是真没了，不重试、照常报错。
+        if (isThread || !error || error.status !== 404) throw error
+        const freshId = await refreshSupportConversationId()
+        if (!freshId || freshId === convId) throw error
+        payload = await merchantWrite(`/merchant/conversations/${freshId}/messages`, { text, image_url: urls[0] || '', image_urls: urls }, 'POST', CHAT_SEND_TIMEOUT_MS)
+      }
       if (isThread) {
-        const payload = await merchantWrite(`/merchant/chats/${convId}/messages`, { body: text, image_url: urls[0] || '', image_urls: urls }, 'POST', CHAT_SEND_TIMEOUT_MS)
         const sent = (payload && payload.message) || {}
         message = ['me', sent.body || text, now, urls[0] || sent.image_url || '', urls.length ? urls : (sent.image_url ? [sent.image_url] : [])]
         if (conv && payload && payload.thread && payload.thread.context_product) conv.contextProduct = payload.thread.context_product
       } else {
         // 平台客服会话：文字 + 图片一起发（后端未支持 image_url 时自动忽略，不阻塞文字）。
-        const payload = await merchantWrite(`/merchant/conversations/${convId}/messages`, { text, image_url: urls[0] || '', image_urls: urls }, 'POST', CHAT_SEND_TIMEOUT_MS)
         message = ['me', (payload && payload.message && payload.message.text) || text, now, urls[0] || '', urls]
       }
       if (conv) conv.messages.push(message)
