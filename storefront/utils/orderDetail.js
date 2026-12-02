@@ -1,5 +1,5 @@
 // G-01：节点时间统一走 docs/datetime-format.md 的实现（禁止就地截断）。
-import { formatMonthDayTime } from './datetime'
+import { formatDateTime } from './datetime'
 
 // 订单详情页展示计算（2026-11-29 按设计稿 `商城订单详情-网页版.html` 复刻）。
 //
@@ -126,12 +126,15 @@ export function buildOrderSteps(order, t) {
 }
 
 /**
- * 订单节点时间：`2026-11-27T15:42:29+08:00` → `11-27 15:42`。
- * 设计稿的状态卡只保留「月-日 时:分」，因此这里用 G-01 的紧凑写法
- * （utils/datetime.js formatMonthDayTime，取墙上时间、不做字符串截断）。
+ * 订单节点时间（G-01 全站口径）：`2026-11-30T20:05:29+00:00`
+ * → zh `2026-11-30 20:05:29` / en `30/11/2026 20:05:29`。
+ *
+ * 2026-12-02 修正：原先用紧凑写法 `11-30 20:05`（设计稿状态卡口径），
+ * 与 G-01「按界面语言区分格式」不一致 —— 页面出现"同一页两套时间格式"，
+ * 用户实测指出订单详情的 Shipped 时间没跟着语言变。现统一走 formatDateTime。
  */
-export function formatStepTime(value) {
-  return formatMonthDayTime(value)
+export function formatStepTime(value, locale) {
+  return formatDateTime(value, locale)
 }
 
 /** 商品金额 = Σ 单价 × 数量（按分取整，避免浮点尾差）。 */

@@ -277,7 +277,7 @@ useHead(() => ({
             >
               {{ step.label }}
               <time v-if="step.state === 'current' && step.at" :datetime="step.at">
-                {{ formatStepTime(step.at) }}
+                {{ formatStepTime(step.at, locale) }}
               </time>
             </li>
           </ol>

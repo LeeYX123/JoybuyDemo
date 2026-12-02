@@ -12463,3 +12463,16 @@ DC-04（品类页推荐区块去留）、DC-05（库存是否彻底不扣）、D
 Production token、**signing secret**、勾选的事件（`session:removed` + `message:removed`）。
 注意：Marketplace 账号与 Crisp 主账号不同；插件选 Private 免上架评审，但 **Production Web Hook 仍需人工审批**；
 Development / Production 是两个独立 URL。
+
+## G-01 收尾：购物端订单详情节点时间改全站格式（2026-12-02 14:5x，✅ 已提交）
+
+**现象**：订单详情页（Order details）状态卡里 Shipped 下方仍显示 `11-30 20:05`，没跟语言变。
+**根因**：`utils/orderDetail.js::formatStepTime` 用的是 `formatMonthDayTime`（设计稿的紧凑写法 `MM-DD HH:mm`），是 G-01 改造时**唯一有意留下的例外**——当时以为设计稿口径优先，结果造成同一页两套时间格式（下单时间已是 `YYYY-MM-DD HH:mm:ss`）。
+
+**改动**
+- `storefront/utils/orderDetail.js`：`formatStepTime(value, locale)` 改为委托 `formatDateTime`；导入从 `formatMonthDayTime` 换成 `formatDateTime`。
+- `storefront/pages/account/orders/[id].vue:280`：调用处补 `locale`（`formatStepTime(step.at, locale)`）。
+- `storefront/utils/datetime.js`：`formatMonthDayTime` 标注"业务代码不再使用，仅供历史用例"，防止再被新代码捡回去。
+- `storefront/tests/order-detail.test.js`：断言改为 zh `2026-11-27 15:42:29` / en `27/11/2026 15:42:29`，并注明空值由页面 `v-if` 拦截。
+
+**验证（针对性）**：`eslint` 4 个文件 0 error；`vitest run tests/order-detail.test.js tests/datetime-format.test.js` → **2 files / 15 tests passed**。未跑全量、未重启 Nuxt dev（本次只改前端模板函数，dev 热更新即可）。

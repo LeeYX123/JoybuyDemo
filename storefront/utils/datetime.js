@@ -45,8 +45,11 @@ export function formatDate(value, locale) {
 }
 
 /**
- * 订单节点时间（状态卡里的紧凑写法，设计稿只放到「月-日 时:分」）。
- * 仍走 parseParts 取墙上时间，不做字符串截断、不换算时区。
+ * 设计稿状态卡的紧凑写法（`11-27 15:42`）。
+ *
+ * 2026-12-02 起**业务代码不再使用**：订单详情节点时间已改为 formatDateTime，
+ * 避免同一页出现两套时间格式（G-01 要求按界面语言统一）。保留仅供历史用例，
+ * 新代码不要再调用。仍走 parseParts 取墙上时间，不做字符串截断、不换算时区。
  */
 export function formatMonthDayTime(value) {
   const p = parseParts(value)
