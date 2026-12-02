@@ -351,3 +351,233 @@ class CommandRunTests(TestCase):
         self.assertIn(stubborn.pk, sample_ids)
         # 残留商品仍应显示在残留明细里（不强制删）
         self.assertEqual(pc_entry["blocked_refs"]["spu"], 1)
+
+
+class ResidualRound2Tests(TestCase):
+    """第二轮（方案 D，--residual-map）：映射搬迁 / 目标缺失跳过 / 删除安全网 / 幂等。"""
+
+    @classmethod
+    def setUpTestData(cls):
+        def mk_category(slug, name_zh, parent=None, depth=0):
+            path = f"/{parent.pk}/{slug}/" if parent else f"/{slug}/"
+            return LocalCategory.objects.create(
+                slug=slug,
+                name=slug,
+                name_zh=name_zh,
+                name_en=slug,
+                parent=parent,
+                depth=depth,
+                path=path,
+            )
+
+        def mk_spu(category, title, merchant_category=""):
+            spu = Spu.objects.create(local_category=category, merchant_category=merchant_category)
+            if title is not None:
+                SpuTranslation.objects.create(spu=spu, locale="zh-CN", title=title)
+            return spu
+
+        # 目标根域（name_zh 用新名，避免触发一级改名逻辑）
+        cls.home_living = mk_category("home-living", "家居生活")
+        cls.beauty_root = mk_category("beauty-personal-care", "美妆")
+        cls.fragrance = mk_category("fragrance", "香水", cls.beauty_root, 1)
+        cls.games_root = mk_category("games-accessories", "游戏与配件")
+        cls.pc_gaming = mk_category("pc-gaming", "电脑游戏", cls.games_root, 1)
+        cls.memory = mk_category("gaming-memory-storage", "游戏内存与存储", cls.games_root, 1)
+        # 不在 ROOT_MERCHANT_CATEGORY 里的根（unknown_root 用）
+        cls.laptops_root = mk_category("laptops", "笔记本电脑")
+
+        # 标题避开第一阶段全部关键词 → 纯第二轮映射搬迁对象
+        cls.spu_a = mk_spu(cls.pc_gaming, "电竞椅 人体工学", "GAMES")
+        cls.spu_b = mk_spu(cls.pc_gaming, "USB 集线器 4 口", "GAMES")
+        # 标题命中第一阶段 pc-gaming-storage 规则 → 应被规则优先认领
+        cls.spu_rule = mk_spu(cls.pc_gaming, "Samsung 980 PRO SSD", "GAMES")
+
+        catalog, _ = SourceCatalog.objects.get_or_create(
+            source_system="joybuy_uk", defaults={"display_name": "Joybuy UK"}
+        )
+        cls.sc_gaming = SourceCategory.objects.create(
+            catalog=catalog,
+            source_id="l2:3501",
+            name_zh="电脑游戏",
+            first_seen_at=timezone.now(),
+            last_seen_at=timezone.now(),
+        )
+        cls.mapping = CategoryMapping.objects.create(
+            local_category=cls.pc_gaming, source_category=cls.sc_gaming, is_primary=True
+        )
+        cls.node_pc = ProductCategory.objects.create(
+            catalog=catalog, source_id="5287", name="PC Gaming", depth=1, path="/10/5287/"
+        )
+        cls.node_pc.local_category = cls.pc_gaming
+        cls.node_pc.save(update_fields=["local_category"])
+
+        currency = Currency.objects.create(code="TS2", name="Test2", symbol="T")
+        cls.market = Market.objects.create(
+            code="TS2",
+            name="Test Market 2",
+            default_locale="zh-CN",
+            time_zone="UTC",
+            default_currency=currency,
+        )
+        cls.doc_a = ProductSearchDocument.objects.create(
+            spu=cls.spu_a, market=cls.market, local_category=cls.pc_gaming, title="chair"
+        )
+
+        cls.tmpdir = Path(tempfile.mkdtemp(prefix="cleanup_round2_test_"))
+
+    @staticmethod
+    def _map_item(spu_or_pid, target_slug):
+        public_id = (
+            str(spu_or_pid.public_id) if hasattr(spu_or_pid, "public_id") else spu_or_pid
+        )
+        return {
+            "public_id": public_id,
+            "prod_spu_id": 0,
+            "status": "ACTIVE",
+            "dev_local_category": (
+                {"slug": target_slug, "pk": None, "name_zh": target_slug} if target_slug else None
+            ),
+        }
+
+    def _write_map(self, name, details):
+        path = self.tmpdir / name
+        path.write_text(json.dumps({"details": details}, ensure_ascii=False), encoding="utf-8")
+        return str(path)
+
+    @staticmethod
+    def _fake_rebuild(spu, *, market, locale_code=None):
+        ProductSearchDocument.objects.update_or_create(
+            spu=spu,
+            market=market,
+            defaults={"local_category": spu.local_category},
+        )
+
+    def _run(self, map_path, *, mode, report="", rollback=""):
+        args = ["apply_category_cleanup_20261202", f"--{mode}", "--residual-map", map_path]
+        if report:
+            args += ["--report", report]
+        if rollback:
+            args += ["--rollback-file", rollback]
+        out = StringIO()
+        with patch(
+            "catalog.search_services.rebuild_search_document",
+            side_effect=self._fake_rebuild,
+        ):
+            call_command(*args, stdout=out)
+        return out
+
+    def test_map_moves_clear_pc_refs_then_delete_and_idempotent(self):
+        map_path = self._write_map(
+            "map_ok.json",
+            {
+                "pc-gaming": [
+                    self._map_item(self.spu_a, "home-living"),
+                    self._map_item(self.spu_b, "fragrance"),
+                    # 规则优先：Samsung 命中 pc-gaming-storage，映射条目应跳过
+                    self._map_item(self.spu_rule, "gaming-memory-storage"),
+                ]
+            },
+        )
+        rollback_path = self.tmpdir / "rollback_round2.sql"
+        self._run(map_path, mode="apply", rollback=str(rollback_path))
+
+        # 搬迁：local_category + merchant_category 按目标根域重算
+        self.spu_a.refresh_from_db()
+        self.spu_b.refresh_from_db()
+        self.spu_rule.refresh_from_db()
+        self.assertEqual(self.spu_a.local_category_id, self.home_living.pk)
+        self.assertEqual(self.spu_a.merchant_category, "HOME")  # home-living 根
+        self.assertEqual(self.spu_b.local_category_id, self.fragrance.pk)
+        self.assertEqual(self.spu_b.merchant_category, "BEAUTY")  # beauty 根域
+        # 规则命中的商品按第一阶段规则走（COMPUTER），映射条目让位
+        self.assertEqual(self.spu_rule.local_category_id, self.memory.pk)
+        self.assertEqual(self.spu_rule.merchant_category, "COMPUTER")
+
+        # 搜索文档随搬迁重建 → 不再指向 pc-gaming
+        self.doc_a.refresh_from_db()
+        self.assertEqual(self.doc_a.local_category_id, self.home_living.pk)
+
+        # pc-gaming 搬空 → 删除；5287 节点只清指向不删；mapping 行删除
+        self.assertFalse(LocalCategory.objects.filter(slug="pc-gaming").exists())
+        self.node_pc.refresh_from_db()
+        self.assertIsNone(self.node_pc.local_category_id)
+        self.assertTrue(ProductCategory.objects.filter(source_id="5287").exists())
+        self.assertFalse(
+            CategoryMapping.objects.filter(local_category_id=self.pc_gaming.pk).exists()
+        )
+
+        # 回滚 SQL 覆盖：搬迁 / 清 product_category 指向 / 被删行重灌
+        sql = rollback_path.read_text(encoding="utf-8")
+        self.assertIn(f"UPDATE spu SET local_category_id={self.pc_gaming.pk}", sql)
+        self.assertIn(
+            f"UPDATE product_category SET local_category_id={self.pc_gaming.pk} WHERE id={self.node_pc.pk}",
+            sql,
+        )
+        self.assertIn("INSERT INTO local_category (id, public_id", sql)
+        self.assertIn("INSERT INTO category_mapping (id, local_category_id", sql)
+
+        # 幂等：带着同一份映射重跑 dry-run → 0 变更，全部条目 source_absent
+        report_path = self.tmpdir / "second_round2.json"
+        self._run(map_path, mode="dry-run", report=str(report_path))
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        self.assertEqual(report["totals"]["residual_moves_planned"], 0)
+        self.assertEqual(report["totals"]["rule_hits"], 0)
+        self.assertEqual(report["totals"]["local_categories_to_delete"], 0)
+        residual = report["residual_moves"]
+        self.assertEqual(residual["by_status"].get("source_absent"), 3)
+        self.assertEqual(residual["by_status"].get("planned", 0), 0)
+        by_slug = {e["slug"]: e for e in report["deletions"]["local_categories"]}
+        self.assertEqual(by_slug["pc-gaming"]["reason"], "already_absent")
+
+    def test_unresolved_target_skips_item_and_blocks_deletion(self):
+        map_path = self._write_map(
+            "map_missing_target.json",
+            {
+                "pc-gaming": [
+                    self._map_item(self.spu_a, "no-such-slug"),
+                    self._map_item(self.spu_b, "home-living"),
+                ]
+            },
+        )
+        self._run(map_path, mode="apply")
+
+        # 目标解析不到 → spu_a 不动（不猜），spu_b 正常搬
+        self.spu_a.refresh_from_db()
+        self.spu_b.refresh_from_db()
+        self.assertEqual(self.spu_a.local_category_id, self.pc_gaming.pk)
+        self.assertEqual(self.spu_b.local_category_id, self.home_living.pk)
+        # pc-gaming 还有 1 个残留 → 安全网跳过删除
+        self.assertTrue(LocalCategory.objects.filter(slug="pc-gaming").exists())
+
+    def test_skip_statuses_unknown_root_not_in_scope_and_missing_spu(self):
+        stray = Spu.objects.create(local_category=self.laptops_root)  # 源不在 6 类目
+        map_path = self._write_map(
+            "map_skips.json",
+            {
+                "pc-gaming": [
+                    self._map_item(self.spu_a, "laptops"),  # 根域 laptops 不在映射表
+                    self._map_item("12345678123456781234567812345678", "home-living"),
+                ],
+                "laptops": [self._map_item(stray, "home-living")],
+            },
+        )
+        report_path = self.tmpdir / "skips.json"
+        self._run(map_path, mode="dry-run", report=str(report_path))
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        residual = report["residual_moves"]
+        self.assertEqual(residual["by_status"].get("planned", 0), 0)
+        self.assertEqual(residual["by_status"].get("unknown_root"), 1)
+        self.assertEqual(residual["by_status"].get("spu_not_found"), 1)
+        self.assertEqual(residual["by_status"].get("source_not_in_scope"), 1)
+        statuses = {(e["public_id"], e["status"]) for e in residual["skips"]}
+        self.assertIn((str(self.spu_a.public_id), "unknown_root"), statuses)
+        self.assertIn(("12345678123456781234567812345678", "spu_not_found"), statuses)
+        # 商品都没动
+        self.spu_a.refresh_from_db()
+        stray.refresh_from_db()
+        self.assertEqual(self.spu_a.local_category_id, self.pc_gaming.pk)
+        self.assertEqual(stray.local_category_id, self.laptops_root.pk)
+        # pc-gaming 无映射命中 → 无搬迁 → 删除被安全网拦下（dry-run 报 skip）
+        by_slug = {e["slug"]: e for e in report["deletions"]["local_categories"]}
+        self.assertEqual(by_slug["pc-gaming"]["action"], "skip")
+        self.assertEqual(by_slug["pc-gaming"]["reason"], "residual_references")

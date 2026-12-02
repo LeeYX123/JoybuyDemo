@@ -14,6 +14,13 @@
    （绝不级联删业务数据）。
 3. **一级名统一**：6 个一级类目 ``name_zh`` 旧名 → 新名，仅当当前值仍是
    旧名才改（已是新名跳过），并记入回滚 SQL。
+4. **第二轮收尾（方案 D，``--residual-map``）**：A 轮后 6 个残留类目里还剩
+   414 个商品（规则不命中）。按「dev 现归类」映射（``residual_dev_mapping_fresh.json``，
+   public_id → dev 当前 ``local_category`` slug）把它们搬走：改
+   ``local_category`` + ``merchant_category`` 按**目标类目根域**重算 + 逐市场
+   重建搜索文档；搬完后这 6 个类目走与 A 轮相同的删除流程（含先清
+   ``product_category.local_category`` 指向）。dev 目标 slug 在本库解析不到、
+   商品不在源类目、根域无对应商家品类 → 一律跳过并列明细，绝不猜。
 
 定位一律用 slug / source_id / 外键，**不写死 dev 库主键**（dev 与产线
 主键可能不同）。
@@ -28,8 +35,17 @@
     python manage.py apply_category_cleanup_20261202 --apply \
         --rollback-file /srv/backups/category_cleanup_rollback_20261202.sql
 
+    # 第二轮（方案 D）：按 dev 现归类搬空 6 个残留类目后删除它们
+    python manage.py apply_category_cleanup_20261202 --dry-run \
+        --residual-map var/category_cleanup_20261202/residual_dev_mapping_fresh.json \
+        --report var/category_cleanup_20261202/prod_round2_dryrun.json
+    python manage.py apply_category_cleanup_20261202 --apply \
+        --residual-map var/category_cleanup_20261202/residual_dev_mapping_fresh.json \
+        --rollback-file /srv/backups/category_cleanup_round2_20261202.sql
+
 幂等：类目已不存在 → 跳过；商品已在目标类目 → 不再是候选；重复 ``--apply``
-第二次应为 0 变更。
+第二次应为 0 变更。``--residual-map`` 的执行同样幂等：6 个类目删完后重跑，
+所有映射条目按 ``source_absent`` 跳过，计划为 0 变更。
 """
 
 import json
@@ -64,6 +80,33 @@ DELETE_LOCAL_SLUGS = (
 
 #: 要删除的源站商品类目节点（ProductCategory.source_id，catalog=joybuy_uk）。
 DELETE_PRODUCT_CATEGORY_SOURCE_IDS = ("167", "192", "8425")
+
+#: 方案 D 第二轮（HANDOFF 0ee）：A 轮后仍残留商品的 6 个本地二级。
+#: 这些类目的商品按 ``--residual-map``（dev 现归类）搬空后再删除；
+#: DELETE_LOCAL_SLUGS 已包含它们（pet-health 在 A 轮已删，重跑报 already_absent）。
+RESIDUAL_SOURCE_SLUGS = (
+    "sexual-wellbeing-family-planning",
+    "period-products-intimate-care",
+    "hair-styling-tools",
+    "toothbrushes-flossers",
+    "male-grooming",
+    "pc-gaming",
+)
+
+#: 第二轮 merchant_category 按**目标类目根域**重算（用户 2026-12-02 口径）。
+#: key 是目标类目沿 parent 链走到的一级 slug。未收录的根域 → 该商品跳过
+#: 列明细（不猜商家品类）。
+ROOT_MERCHANT_CATEGORY = {
+    "home-living": "HOME",
+    "beauty-personal-care": "BEAUTY",
+    "computers-accessories": "COMPUTER",
+    "games-accessories": "GAMES",
+    "pet-supplies": "PET",
+    "clothing-accessories": "APPAREL",
+    "health-wellness": "HEALTH",
+    "outdoor-sports": "OUTDOOR",
+    "baby-toddler": "BABY",
+}
 
 #: 一级类目 name_zh 统一：仅当当前值 == 旧名才改成新名（别的一律不动并报告）。
 ROOT_NAME_RENAMES = (
@@ -282,6 +325,28 @@ def first_matching_rule(
     return assigned
 
 
+def load_residual_map(path: str) -> list[dict]:
+    """读 ``--residual-map`` JSON（``residual_dev_mapping_fresh.json`` 格式）。
+
+    只取 ``details`` 里每商品的 public_id + dev 当前 local_category slug；
+    其余字段（prod_spu_id、name_zh 等）仅报告用，不参与执行。
+    """
+
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    details = data.get("details") or {}
+    items: list[dict] = []
+    for source_slug, entries in details.items():
+        for entry in entries:
+            items.append(
+                {
+                    "source_slug": source_slug,
+                    "public_id": entry.get("public_id"),
+                    "target_slug": (entry.get("dev_local_category") or {}).get("slug"),
+                }
+            )
+    return items
+
+
 def sql_str(value) -> str:
     """把值写成 MySQL 字面量（None→NULL；转义反斜杠/单引号/换行）。"""
 
@@ -309,6 +374,11 @@ class Command(BaseCommand):
             "--rollback-file",
             default="",
             help="回滚 SQL 输出路径（仅 --apply 且实际发生变更时生成）",
+        )
+        parser.add_argument(
+            "--residual-map",
+            default="",
+            help="第二轮（方案 D）：按 dev 现归类 JSON 搬空 6 个残留类目后删除（路径）",
         )
 
     # ------------------------------------------------------------------ utils
@@ -439,6 +509,108 @@ class Command(BaseCommand):
             "no_title_candidates": no_title,
         }
 
+    # ---------------------------------------------------- residual moves (D)
+
+    def _root_slug(self, cat: LocalCategory) -> str | None:
+        """沿 parent 链走到一级（防御环：最多走 10 层）。"""
+
+        seen = set()
+        while cat.pk not in seen:
+            seen.add(cat.pk)
+            if cat.parent_id is None:
+                return cat.slug
+            cat = cat.parent
+        return None
+
+    def plan_residual_moves(self, items: list[dict], claimed: set[int]) -> dict:
+        """第二轮（方案 D）计划：按 dev 现归类映射搬 6 个残留类目的商品。
+
+        ``claimed`` 是第一阶段规则已认领的 SPU 主键——映射条目若与规则
+        撞车，规则优先，映射条目按 ``claimed_by_rule1`` 跳过（不重复搬）。
+        """
+
+        sources = {slug: self._local_category(slug) for slug in RESIDUAL_SOURCE_SLUGS}
+        missing_sources = sorted(s for s, c in sources.items() if c is None)
+
+        targets: dict[str, LocalCategory | None] = {}
+        for slug in sorted({it["target_slug"] for it in items if it.get("target_slug")}):
+            targets[slug] = self._local_category(slug)
+        missing_targets = sorted(
+            slug for slug, cat in targets.items() if cat is None
+        )
+
+        moves_by_spu: dict[int, dict] = {}
+        detail: list[dict] = []
+        samples_by_source: dict[str, list] = {}
+        by_status: dict[str, int] = {}
+        by_source: dict[str, int] = {}
+        by_target: dict[str, int] = {}
+        for item in items:
+            source_slug = item["source_slug"]
+            public_id = item.get("public_id")
+            target_slug = item.get("target_slug")
+            entry = {
+                "source_slug": source_slug,
+                "public_id": public_id,
+                "target_slug": target_slug,
+            }
+            status = "planned"
+
+            source_cat = sources.get(source_slug)
+            if source_slug not in RESIDUAL_SOURCE_SLUGS:
+                # 映射里出现 6 类目之外的源：不属于本命令范围，不搬
+                status = "source_not_in_scope"
+            elif source_cat is None:
+                status = "source_absent"
+            else:
+                spu = Spu.objects.filter(public_id=public_id).first()
+                if spu is None:
+                    status = "spu_not_found"
+                elif spu.local_category_id != source_cat.pk:
+                    status = "not_in_source"
+                elif spu.pk in claimed:
+                    status = "claimed_by_rule1"
+                elif not target_slug:
+                    status = "no_target_in_map"
+                elif targets.get(target_slug) is None:
+                    status = "unresolved_target"
+                else:
+                    target_cat = targets[target_slug]
+                    root_slug = self._root_slug(target_cat)
+                    merchant = ROOT_MERCHANT_CATEGORY.get(root_slug) if root_slug else None
+                    if not merchant:
+                        status = "unknown_root"
+                    else:
+                        moves_by_spu[spu.pk] = {
+                            "rule": f"residual:{source_slug}",
+                            "target_pk": target_cat.pk,
+                            "target_slug": target_cat.slug,
+                            "merchant_category": merchant,
+                        }
+                        by_target[target_cat.slug] = by_target.get(target_cat.slug, 0) + 1
+                        samples = samples_by_source.setdefault(source_slug, [])
+                        if len(samples) < 5:
+                            samples.append(
+                                {"spu_id": spu.pk, "public_id": str(spu.public_id)}
+                            )
+
+            entry["status"] = status
+            by_status[status] = by_status.get(status, 0) + 1
+            if status == "planned":
+                by_source[source_slug] = by_source.get(source_slug, 0) + 1
+            detail.append(entry)
+
+        return {
+            "moves_by_spu": moves_by_spu,
+            "detail": detail,
+            "samples_by_source": samples_by_source,
+            "by_status": by_status,
+            "by_source": by_source,
+            "by_target": by_target,
+            "missing_sources": missing_sources,
+            "missing_targets": missing_targets,
+        }
+
     # -------------------------------------------------------------- deletions
 
     def local_category_refs(self, cat: LocalCategory) -> dict:
@@ -453,28 +625,44 @@ class Command(BaseCommand):
             ).count(),
         }
 
-    def plan_deletions(self, moves_by_spu: dict[int, dict]) -> dict:
+    def plan_deletions(
+        self,
+        moves_by_spu: dict[int, dict],
+        residual_moves_by_spu: dict[int, dict] | None = None,
+    ) -> dict:
         """删除阶段计划。dry-run 时用「计划将搬走数」修正当前引用数。"""
 
         planned_moves_by_slug: dict[str, int] = {}
         rule_to_source = {r.key: r.source_slug for r in MOVE_RULES}
-        for spu_id, move in moves_by_spu.items():
+        rule_to_source.update(
+            {f"residual:{slug}": slug for slug in RESIDUAL_SOURCE_SLUGS}
+        )
+        all_moves = dict(moves_by_spu)
+        if residual_moves_by_spu:
+            all_moves.update(residual_moves_by_spu)
+        for spu_id, move in all_moves.items():
             slug = rule_to_source[move["rule"]]
             planned_moves_by_slug[slug] = planned_moves_by_slug.get(slug, 0) + 1
 
-        # pc-gaming 被删前：把引用它的 product_category 行 local_category 置 NULL
-        #（这些行不算删除阻塞项——它们会被先清空）。
+        # 被删类目如被 product_category.local_category 引用（如 pc-gaming ← 5287）：
+        # 删除前先把指向清空，这些行不算删除阻塞项。
+        pc_mapping_clear_by_slug: dict[str, list] = {}
         pc_mapping_clear = []
-        pc_gaming = LocalCategory.objects.filter(slug="pc-gaming").first()
-        if pc_gaming is not None:
-            for node in ProductCategory.objects.filter(local_category_id=pc_gaming.pk):
-                pc_mapping_clear.append(
-                    {
-                        "product_category_id": node.pk,
-                        "source_id": node.source_id,
-                        "name": node.name,
-                    }
-                )
+        for slug in DELETE_LOCAL_SLUGS:
+            cat = self._local_category(slug)
+            if cat is None:
+                continue
+            rows = [
+                {
+                    "product_category_id": node.pk,
+                    "source_id": node.source_id,
+                    "name": node.name,
+                }
+                for node in ProductCategory.objects.filter(local_category_id=cat.pk)
+            ]
+            if rows:
+                pc_mapping_clear_by_slug[slug] = rows
+                pc_mapping_clear.extend(rows)
 
         local_report = []
         for slug in DELETE_LOCAL_SLUGS:
@@ -492,11 +680,12 @@ class Command(BaseCommand):
             refs_after["search_document"] = max(
                 0, refs["search_document"] - will_move
             )
-            if slug == "pc-gaming":
-                # 引用 pc-gaming 的 product_category 行会先被置 NULL，不算残留
-                refs_after["product_category"] = max(
-                    0, refs_after["product_category"] - len(pc_mapping_clear)
-                )
+            # 指向该类目的 product_category 行会先被清 NULL，不算残留
+            refs_after["product_category"] = max(
+                0,
+                refs_after["product_category"]
+                - len(pc_mapping_clear_by_slug.get(slug, [])),
+            )
             blocked = {k: v for k, v in refs_after.items() if v > 0}
             entry = {
                 "slug": slug,
@@ -564,6 +753,7 @@ class Command(BaseCommand):
         return {
             "local_categories": local_report,
             "product_category_mapping_clear": pc_mapping_clear,
+            "product_category_mapping_clear_by_slug": pc_mapping_clear_by_slug,
             "product_categories": node_report,
         }
 
@@ -603,16 +793,18 @@ class Command(BaseCommand):
         moves = plan["moves"]
         deletions = plan["deletions"]
         renames = plan["root_renames"]
+        residual = plan.get("residual_moves") or {}
         total_hits = sum(r.get("hit_count", 0) for r in moves["rules"])
         deletable_local = [e for e in deletions["local_categories"] if e.get("action") == "delete"]
         skipped_local = [e for e in deletions["local_categories"] if e.get("action") == "skip"]
         deletable_nodes = [e for e in deletions["product_categories"] if e.get("action") == "delete"]
-        return {
+        report = {
             "command": "apply_category_cleanup_20261202",
             "mode": mode,
             "totals": {
                 "rule_hits": total_hits,
                 "spu_moves_planned": len(moves["moves_by_spu"]),
+                "residual_moves_planned": len(residual.get("moves_by_spu", {})),
                 "local_categories_to_delete": len(deletable_local),
                 "local_categories_skipped": len(skipped_local),
                 "product_categories_to_delete": len(deletable_nodes),
@@ -626,6 +818,21 @@ class Command(BaseCommand):
             "deletions": deletions,
             "root_renames": renames,
         }
+        if residual:
+            skips = [
+                e for e in residual.get("detail", []) if e.get("status") != "planned"
+            ]
+            report["residual_moves"] = {
+                "planned_total": len(residual.get("moves_by_spu", {})),
+                "by_status": residual.get("by_status", {}),
+                "by_source_slug": residual.get("by_source", {}),
+                "by_target_slug": residual.get("by_target", {}),
+                "samples_by_source": residual.get("samples_by_source", {}),
+                "skips": skips,
+                "missing_sources": residual.get("missing_sources", []),
+                "missing_targets": residual.get("missing_targets", []),
+            }
+        return report
 
     def write_report(self, report: dict) -> None:
         if not self._report_path:
@@ -656,31 +863,32 @@ class Command(BaseCommand):
         }
 
         moves = plan["moves"]
-        moves_by_spu = moves["moves_by_spu"]
+        residual_moves = (plan.get("residual_moves") or {}).get("moves_by_spu", {})
         moved = 0
         docs_rebuilt = 0
         markets_by_market: dict[str, int] = {}
         all_markets = list(Market.objects.filter(is_active=True).order_by("pk"))
-        for spu_id, move in moves_by_spu.items():
-            spu = Spu.objects.get(pk=spu_id)
-            old_local_id = spu.local_category_id
-            old_mc = spu.merchant_category
-            if old_local_id == move["target_pk"] and old_mc == move["merchant_category"]:
-                continue  # 已在目标（幂等保护）
-            spu.local_category_id = move["target_pk"]
-            spu.merchant_category = move["merchant_category"]
-            spu.save(update_fields=["local_category", "merchant_category", "updated_at"])
-            rollback["spu_local_category"].append((spu.pk, old_local_id, old_mc))
-            moved += 1
-            for market in all_markets:
-                has_doc = ProductSearchDocument.objects.filter(spu=spu, market=market).exists()
-                has_offer = Offer.objects.filter(
-                    sku__spu=spu, market=market, status=Offer.Status.ACTIVE
-                ).exists()
-                if has_doc or has_offer:
-                    rebuild_search_document(spu, market=market)
-                    docs_rebuilt += 1
-                    markets_by_market[market.code] = markets_by_market.get(market.code, 0) + 1
+        for moves_by_spu in (moves["moves_by_spu"], residual_moves):
+            for spu_id, move in moves_by_spu.items():
+                spu = Spu.objects.get(pk=spu_id)
+                old_local_id = spu.local_category_id
+                old_mc = spu.merchant_category
+                if old_local_id == move["target_pk"] and old_mc == move["merchant_category"]:
+                    continue  # 已在目标（幂等保护）
+                spu.local_category_id = move["target_pk"]
+                spu.merchant_category = move["merchant_category"]
+                spu.save(update_fields=["local_category", "merchant_category", "updated_at"])
+                rollback["spu_local_category"].append((spu.pk, old_local_id, old_mc))
+                moved += 1
+                for market in all_markets:
+                    has_doc = ProductSearchDocument.objects.filter(spu=spu, market=market).exists()
+                    has_offer = Offer.objects.filter(
+                        sku__spu=spu, market=market, status=Offer.Status.ACTIVE
+                    ).exists()
+                    if has_doc or has_offer:
+                        rebuild_search_document(spu, market=market)
+                        docs_rebuilt += 1
+                        markets_by_market[market.code] = markets_by_market.get(market.code, 0) + 1
 
         # --- 删除：本地二级 ---
         local_deleted = 0
@@ -894,15 +1102,25 @@ class Command(BaseCommand):
     def handle(self, *args, **options):
         self._report_path = options["report"]
         dry_run = bool(options["dry_run"])
+        residual_map_path = options["residual_map"]
 
         self.stdout.write("== category cleanup 2026-12-02 ==")
         plan_moves = self.plan_moves()
-        plan_deletions = self.plan_deletions(plan_moves["moves_by_spu"])
+        residual_plan: dict = {}
+        if residual_map_path:
+            items = load_residual_map(residual_map_path)
+            claimed = set(plan_moves["moves_by_spu"])
+            residual_plan = self.plan_residual_moves(items, claimed)
+            self.stdout.write(f"[residual-map] {residual_map_path} ({len(items)} items)")
+        plan_deletions = self.plan_deletions(
+            plan_moves["moves_by_spu"], residual_plan.get("moves_by_spu")
+        )
         root_renames = self.plan_root_renames()
         plan = {
             "moves": plan_moves,
             "deletions": plan_deletions,
             "root_renames": root_renames,
+            "residual_moves": residual_plan,
         }
         report = self.build_report(plan, "dry-run" if dry_run else "apply")
 
@@ -914,6 +1132,30 @@ class Command(BaseCommand):
                 f"  {r['rule']:<28} source={r.get('source_slug', '-'):<32} "
                 f"hits={r.get('hit_count', 0)}"
             )
+        if residual_plan:
+            self.stdout.write(
+                f"[residual] planned={report['totals']['residual_moves_planned']} "
+                f"by_status={residual_plan['by_status']}"
+            )
+            for slug, n in sorted(residual_plan["by_source"].items()):
+                self.stdout.write(f"  residual-move source={slug:<40} planned={n}")
+            for slug, n in sorted(residual_plan["by_target"].items()):
+                self.stdout.write(f"  residual-target {slug:<40} planned={n}")
+            for slug, samples in residual_plan["samples_by_source"].items():
+                ids = ",".join(str(s["spu_id"]) for s in samples)
+                self.stdout.write(f"  residual-sample {slug:<40} spu_ids={ids}")
+            for skip in [
+                e for e in residual_plan["detail"] if e["status"] != "planned"
+            ][:20]:
+                self.stdout.write(
+                    f"  residual-skip status={skip['status']:<20} "
+                    f"source={skip['source_slug']:<40} public_id={skip['public_id']}"
+                )
+            skip_total = sum(
+                n for s, n in residual_plan["by_status"].items() if s != "planned"
+            )
+            if skip_total:
+                self.stdout.write(f"  residual-skip total={skip_total} (details in report JSON)")
         for entry in plan_deletions["local_categories"]:
             self.stdout.write(
                 f"  delete-local {entry['slug']:<40} action={entry['action']} "
