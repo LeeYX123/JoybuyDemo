@@ -358,13 +358,14 @@ class ProductPoolApiTests(CommerceTestBase):
         self.assertEqual(listing.status_code, 200)
         self.assertEqual(listing.json()["total"], 1)
 
-    def test_price_below_cost_is_rejected(self):
+    def test_price_below_cost_is_allowed(self):
+        """A-07（2026-12-02 用户拍板）：零售价低于成本价不再拦截，允许保存。"""
+
         response = self.post_json(
             "/api/v1/admin/products",
             {"name": "亏本商品", "cost": "50.00", "price": "20.00"},
         )
-        self.assertEqual(response.status_code, 400)
-        self.assertEqual(response.json()["error"]["code"], "PRICE_BELOW_COST")
+        self.assertEqual(response.status_code, 201, response.content)
 
     def test_listing_remove_is_idempotent(self):
         spu = self.make_product()
@@ -1092,16 +1093,28 @@ class ProductPoolDetailContentTests(CommerceTestBase):
         self.assertIsNone(spu.cost_price)
         self.assertEqual(spu.retail_price, Decimal("20.00"))
 
-    def test_patch_price_below_cost_is_still_rejected(self):
+    def test_patch_price_below_cost_is_allowed_and_audited(self):
+        """A-07：允许保存 + 写一条 PRODUCT_PRICE_BELOW_COST 审计（原值/新值可追溯）。"""
+
+        from audit.models import AuditLog
+
         spu = self.make_product(cost="10.00", price="20.00")
 
         response = self.patch_json(
             f"/api/v1/admin/products/{spu.public_id}",
             {"cost": "50.00", "price": "20.00"},
         )
+        self.assertEqual(response.status_code, 200, response.content)
+        spu.refresh_from_db()
+        self.assertEqual(spu.cost_price, Decimal("50.00"))
+        self.assertEqual(spu.retail_price, Decimal("20.00"))
 
-        self.assertEqual(response.status_code, 400)
-        self.assertEqual(response.json()["error"]["code"], "PRICE_BELOW_COST")
+        log = AuditLog.objects.filter(
+            action="PRODUCT_PRICE_BELOW_COST", target_id=str(spu.public_id)
+        ).first()
+        self.assertIsNotNone(log, "应记录 PRODUCT_PRICE_BELOW_COST 审计")
+        self.assertEqual(Decimal(log.before_state.get("cost")), Decimal("10.00"))
+        self.assertEqual(Decimal(log.after_state.get("cost")), Decimal("50.00"))
 
 
 class MerchantOrderApiTests(CommerceTestBase):

@@ -240,6 +240,7 @@ class AdminSupportConversationDetailView(OpsAPIView):
                 conversation.merchant,
                 thread="support",
                 thread_id=conversation.pk,
+                thread_public_id=str(conversation.public_id),
                 payload=_support_message_payload(message),
             )
             return Response(

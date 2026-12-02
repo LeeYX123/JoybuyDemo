@@ -18,6 +18,7 @@ from django.http import JsonResponse
 
 from catalog.models import Sku, Spu
 from catalog.search_normalize import merchant_relevance_score, normalize_query
+from merchants.services import follow_merchant, is_following, unfollow_merchant
 from offers.models import Offer
 
 # 搜商家结果条数上限（结果页无分页，与旧行为一致）。
@@ -30,13 +31,17 @@ MERCHANT_BROWSE_LIMIT = 100
 PRODUCT_PLACEHOLDER_IMAGE = "/images/categories/_placeholder.svg"
 
 
-def _merchant_header(merchant) -> dict:
+def _merchant_header(merchant, *, following: bool = False) -> dict:
+    total = merchant.followers_total
     return {
         "id": str(merchant.public_id),
         "slug": merchant.slug,
         "name": merchant.display_name,
         "avatar": merchant.avatar_url,
-        "followers_total": merchant.followers,
+        # followers_total 保留旧字段（总值）；C-14 前端读 follower_count（同一个总量）。
+        "followers_total": total,
+        "follower_count": total,
+        "is_following": bool(following),
         "exposure_total": merchant.exposure,
         "status": merchant.onboarding_status,
     }
@@ -230,7 +235,9 @@ def merchant_search(request):
         if not browse:
             # 空输入 / 只有标点：空态（前端显示「输入商家名称或 ID」提示）。
             return JsonResponse({"items": []})
-        directory = merchants.order_by("-followers", "display_name", "pk")[:MERCHANT_BROWSE_LIMIT]
+        directory = merchants.order_by(
+            "-followers", "-follower_count", "display_name", "pk"
+        )[:MERCHANT_BROWSE_LIMIT]
         return JsonResponse({"items": [_merchant_header(merchant) for merchant in directory]})
 
     candidates = merchants.filter(
@@ -251,7 +258,7 @@ def merchant_search(request):
     ranked.sort(
         key=lambda item: (
             -item[0],
-            -item[1].followers,
+            -item[1].followers_total,
             item[1].display_name.casefold(),
             item[1].pk,
         )
@@ -265,13 +272,20 @@ def merchant_search(request):
     )
 
 
-def merchant_detail(request, slug):
-    merchant = _searchable_merchants().filter(slug=slug).first()
+def merchant_detail(request, identifier):
+    """商家页数据（C-14 起路径参数允许 ``public_id``（JYM…）或 ``slug``）。
+
+    前端既有路由用 slug，新契约用商家编号；两者都指向同一家店，先按编号
+    精确匹配，再按 slug 匹配（编号形如 ``JYM`` + 10 位，与 slug 不会冲突）。
+    """
+
+    merchant = _resolve_public_merchant(identifier)
     if merchant is None:
         return JsonResponse(
             {"error": {"code": "MERCHANT_NOT_FOUND", "message": "商家不存在。"}}, status=404
         )
-    payload = _merchant_header(merchant)
+    following = is_following(buyer=getattr(request, "buyer_account", None), merchant=merchant)
+    payload = _merchant_header(merchant, following=following)
     # 批次 DB（Q7）：商家页商品按同款族去重——同一族的多个变体 SPU 只出一张卡。
     # 单遍扫描（族内可能有大量变体挂在这个商家上），攒够 50 个族即停。
     offers = _listed_offers(merchant).iterator(chunk_size=500)
@@ -307,6 +321,104 @@ def merchant_detail(request, slug):
         for offer, family in picks
     ]
     return JsonResponse({"merchant": payload})
+
+
+def _resolve_public_merchant(identifier: str):
+    """商家页 / 关注接口的路径参数解析：优先商家编号（JYM…），再按 slug。"""
+
+    key = (identifier or "").strip()
+    if not key:
+        return None
+    merchants = _searchable_merchants()
+    merchant = merchants.filter(public_id=key).first() or merchants.filter(slug=key).first()
+    if merchant is not None:
+        return merchant
+    # 编号大小写不敏感兜底（前端复制粘贴时偶有大小写变化）。
+    return merchants.filter(public_id__iexact=key).first()
+
+
+def _auth_required():
+    return JsonResponse(
+        {
+            "error": {"code": "AUTH_REQUIRED", "message": "Sign in required."},
+            "request_id": None,
+        },
+        status=401,
+    )
+
+
+def _follow_payload(merchant, *, following: bool) -> dict:
+    return {"follower_count": merchant.followers_total, "is_following": bool(following)}
+
+
+def merchant_follow(request, identifier):
+    """C-14 关注 / 取消关注商家。
+
+    - ``POST``   → ``{"follower_count": N, "is_following": true}``（已关注再调幂等）；
+    - ``DELETE`` → ``{"follower_count": N, "is_following": false}``（未关注再调幂等）；
+    - 未登录 → 401（前端负责跳登录并带回跳地址）。
+    """
+
+    if request.method not in {"POST", "DELETE"}:
+        return JsonResponse(
+            {"error": {"code": "METHOD_NOT_ALLOWED", "message": "Unsupported method."}},
+            status=405,
+        )
+    buyer = getattr(request, "buyer_account", None)
+    if buyer is None:
+        return _auth_required()
+
+    merchant = _resolve_public_merchant(identifier)
+    if merchant is None:
+        return JsonResponse(
+            {"error": {"code": "MERCHANT_NOT_FOUND", "message": "商家不存在。"}}, status=404
+        )
+
+    if request.method == "POST":
+        merchant, _created = follow_merchant(buyer=buyer, merchant=merchant)
+        return JsonResponse(_follow_payload(merchant, following=True))
+    merchant, _removed = unfollow_merchant(buyer=buyer, merchant=merchant)
+    return JsonResponse(_follow_payload(merchant, following=False))
+
+
+def merchant_followed_list(request):
+    """C-15 关注的商家列表：按关注时间倒序，需登录。
+
+    真实关注数（``Merchant.follower_count``）与人工调整（``Merchant.followers``）
+    分账，列表里的 ``follower_count`` 给的是两者相加的展示总量。
+    """
+
+    buyer = getattr(request, "buyer_account", None)
+    if buyer is None:
+        return _auth_required()
+    if request.method != "GET":
+        return JsonResponse(
+            {"error": {"code": "METHOD_NOT_ALLOWED", "message": "Unsupported method."}},
+            status=405,
+        )
+
+    from merchants.models import MerchantFollower
+
+    rows = (
+        MerchantFollower.objects.filter(buyer=buyer)
+        .select_related("merchant")
+        .order_by("-created_at", "-pk")
+    )
+    return JsonResponse(
+        {
+            "items": [
+                {
+                    "public_id": str(row.merchant.public_id),
+                    "slug": row.merchant.slug,
+                    "name": row.merchant.display_name,
+                    "avatar": row.merchant.avatar_url,
+                    "followed_at": row.created_at.isoformat(),
+                    "follower_count": row.merchant.followers_total,
+                }
+                for row in rows
+            ]
+        }
+    )
 
 
 def _searchable_merchants():

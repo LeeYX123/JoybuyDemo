@@ -18,7 +18,14 @@ from accounts_staff.api_exceptions import StaffApiError
 from accounts_staff.permissions import StaffRbacPermission
 from audit.services import record_audit
 from merchant_ops.api_utils import OpsAPIView, iso, money_str, paginate
-from merchant_ops.search_utils import build_title_search_q, title_search_rank
+from merchant_ops.search_utils import (
+    NORMALISED_ALIAS,
+    apply_text_or_id_filter,
+    build_snapshot_title_q,
+    build_title_search_q,
+    rank_applies,
+    title_search_rank,
+)
 from orders.auto_order_services import (
     AutoOrderError,
     cancel_auto_order_task,
@@ -194,15 +201,26 @@ class AdminAutoOrdersView(OpsAPIView):
         query = (request.query_params.get("q") or "").strip()
         if query:
             # 2026-11-28 可搜索下拉框：买家号（JYU）/商家号（JYM）整号或部分号也能搜。
-            queryset = queryset.filter(
-                Q(product_title__icontains=query)
-                | Q(account__email__icontains=query)
-                | Q(account__public_id__icontains=query)
-                | Q(merchant__display_name__icontains=query)
-                | Q(merchant__public_id__icontains=query)
-                # X2-01：按子单号 / 父单号都能搜到任务。
-                | Q(executed_order__public_id__icontains=query)
-                | Q(executed_order__merchant_orders__public_id__icontains=query)
+            # A-11（2026-12-02）：先判形态再分流。UUID 形态（任务 UUID 整号/前缀）
+            # 只走 ID 分支；关键词形态才拼标题（快照标题，经 search_utils 归一化）
+            # + 买家/商家/订单号这些文本分支。
+            queryset = apply_text_or_id_filter(
+                queryset,
+                query,
+                title_q_builder=lambda raw: build_snapshot_title_q(
+                    raw, field="product_title", normalise_alias=NORMALISED_ALIAS
+                ),
+                id_field="public_id",
+                normalise_field="product_title",
+                extra_text_q=lambda raw: (
+                    Q(account__email__icontains=raw)
+                    | Q(account__public_id__icontains=raw)
+                    | Q(merchant__display_name__icontains=raw)
+                    | Q(merchant__public_id__icontains=raw)
+                    # X2-01：按子单号 / 父单号都能搜到任务。
+                    | Q(executed_order__public_id__icontains=raw)
+                    | Q(executed_order__merchant_orders__public_id__icontains=raw)
+                ),
             ).distinct()
         # A2-04：默认按创建时间倒序（最新在最前），切换筛选/翻页由同一 order_by 保持。
         rows, meta = paginate(queryset.order_by("-created_at", "-pk"), request)
@@ -426,12 +444,21 @@ class AdminAutoOrderOptionsView(OpsAPIView):
             # 商品 SPU UUID 整号/部分号也能搜。
             # A-01 / G-05（2026-12-02）：标题匹配复用 search_utils 归一化
             # （iphone18 / iPhone 18 / iPhone-18 同一批结果）+ 相关度排序。
-            condition = build_title_search_q(query)
-            condition |= Q(public_id__icontains=query)
-            queryset = queryset.filter(condition).annotate(
-                _search_rank=title_search_rank(query)
+            # A-11（2026-12-02）：形态分流——UUID 形态只走 ID 分支（等值 /
+            # 左锚定前缀），不再对 UUID 列做 ``__icontains``。
+            queryset = apply_text_or_id_filter(
+                queryset,
+                query,
+                title_q_builder=build_title_search_q,
+                id_field="public_id",
             )
-        ordering = ("_search_rank", "-created_at", "-pk") if query else ("-created_at", "-pk")
+            if rank_applies(query):
+                queryset = queryset.annotate(_search_rank=title_search_rank(query))
+        ordering = (
+            ("_search_rank", "-created_at", "-pk")
+            if rank_applies(query)
+            else ("-created_at", "-pk")
+        )
         rows, meta = paginate(queryset.order_by(*ordering), request)
 
         page_spu_ids = [row.pk for row in rows]

@@ -431,9 +431,97 @@ class MerchantActivityParticipation(models.Model):
         ordering = ["-joined_at", "-pk"]
 
 
+class GrowthCampaign(models.Model):
+    """A-05 曝光 / 关注量「时间窗内随机分摊」活动。
+
+    与 C-14 分账：曝光写 ``Merchant.exposure``；关注写 A-05 的人工调整计数
+    ``Merchant.followers``（真实买家关注在 ``Merchant.follower_count``），
+    展示时相加并标注来源。
+    """
+
+    class Metric(models.TextChoices):
+        EXPOSURE = "EXPOSURE", "曝光量"
+        FOLLOWER = "FOLLOWER", "关注量"
+
+    class Status(models.TextChoices):
+        SCHEDULED = "SCHEDULED", "待开始"
+        RUNNING = "RUNNING", "进行中"
+        DONE = "DONE", "已完成"
+        TERMINATED = "TERMINATED", "已终止"
+
+    merchant = models.ForeignKey(
+        "merchants.Merchant",
+        on_delete=models.CASCADE,
+        related_name="growth_campaigns",
+    )
+    metric = models.CharField(max_length=16, choices=Metric.choices)
+    target_total = models.PositiveIntegerField()
+    # 时间窗（小时，允许 0.5 这类小数）与片粒度（秒，= 时间窗 / 片数）。
+    window_hours = models.DecimalField(max_digits=8, decimal_places=2)
+    slices_total = models.PositiveIntegerField(default=20)
+    slice_seconds = models.PositiveIntegerField(default=60)
+    start_at = models.DateTimeField()
+    end_at = models.DateTimeField()
+    status = models.CharField(
+        max_length=16, choices=Status.choices, default=Status.SCHEDULED, db_index=True
+    )
+    # 固定 seed：同 seed 同分摊结果（验收要求可复现）。
+    seed = models.BigIntegerField(default=20261202)
+    applied_total = models.PositiveIntegerField(default=0)
+    created_by = models.ForeignKey(
+        "accounts_staff.StaffAccount",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="growth_campaigns_created",
+    )
+    terminated_by = models.ForeignKey(
+        "accounts_staff.StaffAccount",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="growth_campaigns_terminated",
+    )
+    terminated_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "growth_campaign"
+        ordering = ["-created_at", "-pk"]
+        indexes = [
+            models.Index(fields=["merchant", "status"], name="growth_campaign_merchant_idx"),
+            models.Index(fields=["status", "start_at"], name="growth_campaign_status_idx"),
+        ]
+
+
+class GrowthSlice(models.Model):
+    """活动的一个时间片（``(campaign, index)`` 唯一 ⇒ 入账幂等的物理基础）。"""
+
+    campaign = models.ForeignKey(
+        GrowthCampaign,
+        on_delete=models.CASCADE,
+        related_name="slices",
+    )
+    index = models.PositiveIntegerField()
+    planned = models.PositiveIntegerField(default=0)
+    scheduled_at = models.DateTimeField()
+    applied = models.BooleanField(default=False)
+    applied_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "growth_slice"
+        ordering = ["campaign", "index"]
+        constraints = [
+            models.UniqueConstraint(fields=["campaign", "index"], name="growth_slice_unique")
+        ]
+        indexes = [
+            models.Index(fields=["applied", "scheduled_at"], name="growth_slice_pending_idx")
+        ]
+
+
 class ReferralProgram(models.Model):
     """推荐返佣规则，单行配置（阶梯 + 有效月数）。"""
-
     tiers = models.JSONField(default=list)
     valid_months = models.PositiveSmallIntegerField(default=12)
     updated_by = models.ForeignKey(

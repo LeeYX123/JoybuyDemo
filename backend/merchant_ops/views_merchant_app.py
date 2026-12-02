@@ -76,6 +76,58 @@ def _daily_stat_series(merchant, start) -> list:
     ]
 
 
+def _growth_slice_series(merchant, start_dt) -> dict:
+    """A-05：把曝光/关注的分摊片按**小时**聚合，补在现有曝光曲线旁边。
+
+    商家看到的增长是"每个时间片都在涨"，而不是"总量已满但曲线是一根垂直柱"：
+    这里按片（applied）聚合到小时桶，口径与 ``exposure_trend``（按天）互补。
+    """
+
+    from django.db.models import Sum
+    from django.db.models.functions import TruncHour
+
+    from merchant_ops.models import GrowthCampaign, GrowthSlice
+
+    tz = timezone.get_current_timezone()
+    buckets: dict[str, dict] = {}
+    rows = (
+        GrowthSlice.objects.filter(
+            campaign__merchant=merchant,
+            applied=True,
+            scheduled_at__gte=start_dt,
+        )
+        .annotate(hour=TruncHour("scheduled_at", tzinfo=tz))
+        .values("hour", "campaign__metric")
+        .annotate(total=Sum("planned"))
+        .order_by("hour")
+    )
+    for row in rows:
+        if not row["hour"]:
+            continue
+        key = row["hour"].isoformat()
+        bucket = buckets.setdefault(key, {"hour": key, "exposure": 0, "followers": 0})
+        if row["campaign__metric"] == GrowthCampaign.Metric.EXPOSURE:
+            bucket["exposure"] += int(row["total"] or 0)
+        else:
+            bucket["followers"] += int(row["total"] or 0)
+    campaigns = [
+        {
+            "id": campaign.pk,
+            "metric": campaign.metric,
+            "status": campaign.status,
+            "target_total": campaign.target_total,
+            "applied_total": campaign.applied_total,
+            "slices_total": campaign.slices_total,
+            "start_at": campaign.start_at.isoformat(),
+            "end_at": campaign.end_at.isoformat(),
+        }
+        for campaign in GrowthCampaign.objects.filter(
+            merchant=merchant, start_at__gte=start_dt - timedelta(days=1)
+        ).order_by("-start_at")[:10]
+    ]
+    return {"buckets": list(buckets.values()), "campaigns": campaigns}
+
+
 def run_lazy_sweeps() -> None:
     """开发环境无调度器的兜底：读看板时顺手推进自动扭转与自动封店。
 
@@ -163,7 +215,9 @@ class MerchantOverviewView(MerchantAPIView):
                     "today_exposure": merchant.exposure_delta
                     if merchant.exposure_day == today
                     else 0,
-                    "follower_total": merchant.followers,
+                    "follower_total": merchant.followers_total,
+                    "follower_total_manual": merchant.followers,
+                    "follower_total_real": merchant.follower_count,
                     "follower_delta": merchant.follow_delta if merchant.follow_day == today else 0,
                     "credit_score": str(merchant.credit_score),
                     "store_status": merchant.onboarding_status,
@@ -175,6 +229,8 @@ class MerchantOverviewView(MerchantAPIView):
                     "range": "week" if days == 7 else "month",
                     "order_bars": _order_bars(merchant, start),
                     "exposure_trend": _daily_stat_series(merchant, start),
+                    # A-05：分摊片按小时聚合（与上面的按天曲线互补，不出现垂直柱）。
+                    "growth_slices": _growth_slice_series(merchant, start_dt),
                     "category_share": [
                         {
                             "category": Spu.merchant_category_label(
@@ -213,7 +269,8 @@ class MerchantProfileView(MerchantAPIView):
                 "deposit_required": money_str(merchant.deposit_required)
                 if merchant.deposit_required is not None
                 else None,
-                "followers": merchant.followers,
+                "followers": merchant.followers_total,
+                "followers_manual": merchant.followers,
                 "exposure": merchant.exposure,
                 "ban_after_days": merchant.ban_after_days,
                 "referral_code": merchant.referral_code,

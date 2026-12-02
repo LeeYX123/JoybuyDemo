@@ -20,6 +20,11 @@ from audit.services import record_audit
 from merchant_ops.api_utils import csv_response, iso, money_str, paginate
 from merchant_ops.localization import request_locale, title_map_by_public_id
 from merchant_ops.merchant_context import MerchantAPIView
+from merchant_ops.search_utils import (
+    NORMALISED_ALIAS,
+    apply_text_or_id_filter,
+    build_snapshot_title_q,
+)
 from merchant_ops.services import MerchantOpsError, ship_merchant_order
 from merchant_ops.views_catalog import _primary_images, _sku_spec_label
 from merchants.models import Merchant
@@ -262,12 +267,25 @@ def _filtered_queryset(request):
         queryset = states.filter_state(queryset, status)
     query = (request.query_params.get("q") or "").strip()
     if query:
-        condition = Q(items__title__icontains=query) | Q(tracking_reference__icontains=query)
         # 2026-11-27 全站编号改造：订单号是 JYO+YYYYMMDD+6 位随机字符串，
         # 直接按字符串（大小写不敏感）精确匹配，不再 uuid.UUID() 解析。
-        condition |= Q(public_id__iexact=query)
-        condition |= Q(order__public_id__iexact=query)
-        queryset = queryset.filter(condition).distinct()
+        # A-11（2026-12-02）：标题分支改走 search_utils 归一化（快照标题：
+        # 原词 ∪ 紧凑词，``iphone18`` 也能命中「iPhone 18」），运单号 / 订单号
+        # 作为附加文本分支保留；UUID 形态只走 ID 分支（左锚定前缀）。
+        queryset = apply_text_or_id_filter(
+            queryset,
+            query,
+            title_q_builder=lambda raw: build_snapshot_title_q(
+                raw, field="items__title", normalise_alias=NORMALISED_ALIAS
+            ),
+            id_field="public_id",
+            normalise_field="items__title",
+            extra_text_q=lambda raw: (
+                Q(tracking_reference__icontains=raw)
+                | Q(public_id__iexact=raw)
+                | Q(order__public_id__iexact=raw)
+            ),
+        ).distinct()
     start = (request.query_params.get("start") or "").strip()
     end = (request.query_params.get("end") or "").strip()
     if start:

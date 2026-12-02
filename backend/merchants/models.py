@@ -64,7 +64,12 @@ class Merchant(models.Model):
     suspend_reason = models.CharField(max_length=255, blank=True, default="")
 
     # --- 经营看板指标（后台正向调整，跨日归零的当天增量单独存） ---
+    # A-05 口径：``followers`` 只装**人工调整**（管理端「商家关注与曝光」写入，
+    # 也含 A-05 时间窗活动的分摊），`follower_count` 装**真实买家关注**（
+    # ``MerchantFollower`` 行数的冗余计数）。展示总量 = 两者相加（见
+    # ``followers_total``），来源可区分（C-14 要求分账记录）。
     followers = models.PositiveIntegerField(default=0)
+    follower_count = models.PositiveIntegerField(default=0)
     follow_delta = models.PositiveIntegerField(default=0)
     follow_day = models.DateField(null=True, blank=True)
     exposure = models.PositiveIntegerField(default=0)
@@ -128,6 +133,12 @@ class Merchant(models.Model):
         return self.onboarding_status == self.OnboardingStatus.ACTIVE
 
     @property
+    def followers_total(self) -> int:
+        """展示用关注总量 = 真实关注（follower 表）+ 人工调整（A-05）。"""
+
+        return int(self.followers or 0) + int(self.follower_count or 0)
+
+    @property
     def can_operate(self) -> bool:
         """接单中 + 入驻通过 + （保证金免缴或已首次缴足）。"""
         if self.onboarding_status != self.OnboardingStatus.ACTIVE:
@@ -135,6 +146,41 @@ class Merchant(models.Model):
         if not self.admission_approved:
             return False
         return not self.deposit_enabled or self.deposit_initial_paid
+
+
+class MerchantFollower(models.Model):
+    """买家关注商家（C-14）。
+
+    ``(buyer, merchant)`` 唯一：重复点击关注不会重复计数（幂等靠唯一约束 +
+    ``get_or_create`` 保证，不用先查后写）。真实关注总数冗余在
+    ``Merchant.follower_count``，与 A-05 的人工调整（``Merchant.followers``）分账。
+    """
+
+    buyer = models.ForeignKey(
+        "accounts_buyers.BuyerAccount",
+        on_delete=models.CASCADE,
+        related_name="followed_merchants",
+    )
+    merchant = models.ForeignKey(
+        Merchant,
+        on_delete=models.CASCADE,
+        related_name="follower_links",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "merchant_follower"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["buyer", "merchant"], name="merchant_follower_unique"
+            )
+        ]
+        indexes = [
+            models.Index(
+                fields=["buyer", "created_at"], name="merchant_follower_buyer_idx"
+            )
+        ]
+        ordering = ["-created_at", "-pk"]
 
 
 class MerchantDailyStat(models.Model):

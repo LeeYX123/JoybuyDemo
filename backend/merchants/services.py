@@ -543,6 +543,66 @@ def add_exposure(merchant: Merchant, *, count: int) -> Merchant:
         return locked
 
 
+def follow_merchant(*, buyer, merchant: Merchant) -> tuple[Merchant, bool]:
+    """买家关注商家（C-14）：幂等，重复关注不重复计数。
+
+    真实关注写 ``MerchantFollower``（唯一约束保证幂等），并把冗余计数
+    ``Merchant.follower_count`` +1；同时刷新「今日新增关注」与按天统计，
+    保证商家端趋势曲线能看到这次增长。与 A-05 的人工调整（``followers``）
+    分账：总量 = 两者相加。
+    """
+
+    from merchants.models import MerchantFollower
+
+    created = False
+    try:
+        with transaction.atomic():
+            _, created = MerchantFollower.objects.get_or_create(buyer=buyer, merchant=merchant)
+    except IntegrityError:
+        # 并发重复点击：唯一约束挡住第二次，等价于「已关注」。
+        created = False
+
+    today = timezone.localdate()
+    with transaction.atomic():
+        locked = Merchant.objects.select_for_update().get(pk=merchant.pk)
+        if not created:
+            return locked, False
+        if locked.follow_day != today:
+            locked.follow_day = today
+            locked.follow_delta = 0
+        locked.follower_count = int(locked.follower_count or 0) + 1
+        locked.follow_delta = int(locked.follow_delta or 0) + 1
+        locked.save(
+            update_fields=["follower_count", "follow_delta", "follow_day", "updated_at"]
+        )
+        _bump_daily_stat(locked, stat_date=today, followers_delta=1)
+        return locked, True
+
+
+def unfollow_merchant(*, buyer, merchant: Merchant) -> tuple[Merchant, bool]:
+    """买家取消关注（C-14）：幂等；计数不为负（钳制在 0）。"""
+
+    from merchants.models import MerchantFollower
+
+    with transaction.atomic():
+        deleted, _ = MerchantFollower.objects.filter(buyer=buyer, merchant=merchant).delete()
+        locked = Merchant.objects.select_for_update().get(pk=merchant.pk)
+        if deleted and int(locked.follower_count or 0) > 0:
+            locked.follower_count = int(locked.follower_count) - 1
+            locked.save(update_fields=["follower_count", "updated_at"])
+        return locked, bool(deleted)
+
+
+def is_following(*, buyer, merchant: Merchant) -> bool:
+    """当前买家是否已关注该商家（未登录恒 False）。"""
+
+    if buyer is None:
+        return False
+    from merchants.models import MerchantFollower
+
+    return MerchantFollower.objects.filter(buyer=buyer, merchant=merchant).exists()
+
+
 AUTO_SUSPEND_REASON = "订单未处理超过设定天数，系统自动封店"
 
 # 05 A2-01（拍板 3）：解封后的冷却窗口，窗口内不做任何自动封店。

@@ -77,7 +77,9 @@ def _merchant_payload(merchant: Merchant, *, pending=None) -> dict:
         # 文档 04 M05：任一折扣未补录（NULL / ≤ 0）→ 列表标【待补折扣】。
         "discount_pending": discount_missing(merchant),
         "suspend_reason": merchant.suspend_reason,
-        "followers": merchant.followers,
+        # C-14：展示总量（真实关注 + 人工调整），人工部分单独给字段。
+        "followers": merchant.followers_total,
+        "followers_manual": merchant.followers,
         "follow_delta": merchant.follow_delta,
         "follow_day": date_str(merchant.follow_day),
         "exposure": merchant.exposure,

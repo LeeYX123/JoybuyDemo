@@ -51,7 +51,12 @@ from merchant_ops.api_utils import (
     require,
 )
 from merchant_ops.localization import pick_title
-from merchant_ops.search_utils import build_title_search_q, title_search_rank
+from merchant_ops.search_utils import (
+    apply_text_or_id_filter,
+    build_title_search_q,
+    rank_applies,
+    title_search_rank,
+)
 from merchants.services import SELF_OPERATED_MERCHANT_ID
 from offers.models import Offer
 
@@ -562,21 +567,21 @@ class AdminProductPoolView(OpsAPIView):
         G-05 / A-01（2026-12-02）：标题匹配不再用裸 ``title__icontains``，改走
         ``search_utils.build_title_search_q``——原词 / 紧凑词 / 标题归一化三路
         并集，与商家端同一份归一化（``iphone18`` 能搜到 ``iPhone 18``）。
-        UUID 精确 + 前缀两个分支保持原样，**不做**归一化。
+
+        A-11（2026-12-02）：先判形态再分流（``search_utils.apply_text_or_id_filter``）。
+        UUID 形态的查询（完整 36 位或前缀）**只走 ID 分支**：完整 UUID 走唯一索引
+        等值匹配，前缀走左锚定 ``LIKE 'xxx%'``；不再拼
+        ``public_id__icontains``（那是 UUID 列全模糊 cast → 全表扫，实测 1.5s）。
         """
 
         prefix = "spu__" if sku_level else ""
         query = (request.query_params.get("q") or "").strip()
-        title_condition = build_title_search_q(query, prefix=prefix)
-        if title_condition is not None:
-            condition = title_condition
-            try:
-                condition |= Q(**{f"{prefix}public_id": uuid.UUID(query)})
-            except ValueError:
-                pass
-            # 可搜索下拉框：支持按部分 UUID 前缀搜商品（完整 UUID 走精确分支）。
-            condition |= Q(**{f"{prefix}public_id__icontains": query})
-            queryset = queryset.filter(condition)
+        queryset = apply_text_or_id_filter(
+            queryset,
+            query,
+            title_q_builder=lambda raw: build_title_search_q(raw, prefix=prefix),
+            id_field=f"{prefix}public_id",
+        )
 
         category = (request.query_params.get("category") or "").strip()
         if category == POOL_CATEGORY_UNCATEGORIZED:
@@ -606,7 +611,9 @@ class AdminProductPoolView(OpsAPIView):
         # 两个来源都带同一个排序键，外层 UNION 才能统一 ORDER BY。
         # A-01：带关键词时再带上相关度列（两侧列顺序必须一致，UNION 才成立）。
         query = (request.query_params.get("q") or "").strip()
-        ranked = bool(query)
+        # A-01：带关键词时再带上相关度列（两侧列顺序必须一致，UNION 才成立）。
+        # A-11：UUID 形态只走 ID 分支，不需要相关度（否则标题子查询白算一次）。
+        ranked = rank_applies(query)
         row_fields = self.row_fields + (("row_search_rank",) if ranked else ())
         sku_annotations = {
             "row_sku_pk": F("id"),
@@ -772,12 +779,8 @@ class AdminProductPoolView(OpsAPIView):
             raise StaffApiError(
                 business_code="PRICE_INVALID", message="零售价必须大于 0。", status_code=400
             )
-        if cost is not None and price < cost:
-            raise StaffApiError(
-                business_code="PRICE_BELOW_COST",
-                message="零售价不得低于成本价。",
-                status_code=400,
-            )
+        # A-07（2026-12-02 用户拍板）：不再拦截「零售价 < 成本价」，允许保存。
+        # 负毛利由商家端按「零售价 × (1-折扣)」自行呈现，平台侧只做非阻断提示 + 审计。
         images, specs = _validated_media_payload(payload)
         category = _resolve_category(payload.get("category"))
         merchant_category = _consistent_merchant_category(
@@ -928,12 +931,10 @@ class AdminProductPoolDetailView(OpsAPIView):
             if payload.get("price") not in (None, "")
             else spu.retail_price
         )
-        if cost is not None and price is not None and price < cost:
-            raise StaffApiError(
-                business_code="PRICE_BELOW_COST",
-                message="零售价不得低于成本价。",
-                status_code=400,
-            )
+        # A-07（2026-12-02）：零售价低于成本价**不再拦截**，只记一条审计供事后追溯。
+        price_below_cost = cost is not None and price is not None and price < cost
+        before_price = spu.retail_price
+        before_cost = spu.cost_price
         if "cost" in payload:
             spu.cost_price = cost
         if "price" in payload:
@@ -970,6 +971,24 @@ class AdminProductPoolDetailView(OpsAPIView):
             from merchant_ops.services import reprice_listed_offers
 
             reprice_listed_offers(spu=spu)
+
+        if price_below_cost:
+            record_audit(
+                request=request,
+                actor=request.staff_account,
+                action="PRODUCT_PRICE_BELOW_COST",
+                target_type="spu",
+                target_id=str(spu.public_id),
+                reason="零售价低于成本价（已允许保存，仅记录）",
+                before_state={
+                    "price": str(before_price) if before_price is not None else "",
+                    "cost": str(before_cost) if before_cost is not None else "",
+                },
+                after_state={
+                    "price": str(spu.retail_price) if spu.retail_price is not None else "",
+                    "cost": str(spu.cost_price) if spu.cost_price is not None else "",
+                },
+            )
 
         # 图文详情（content_sections）人工编辑：保存进 SpuDetail 并标记
         # content_source=manual，此后爬虫重导入不再覆盖图文区块（docs/14 §9.9）。

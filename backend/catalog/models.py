@@ -554,12 +554,9 @@ class Spu(models.Model):
                 condition=Q(cost_price__isnull=True) | Q(cost_price__gte=0),
                 name="spu_cost_nonnegative",
             ),
-            models.CheckConstraint(
-                condition=Q(retail_price__isnull=True)
-                | Q(cost_price__isnull=True)
-                | Q(retail_price__gte=F("cost_price")),
-                name="spu_retail_not_below_cost",
-            ),
+            # A-07（2026-12-02 用户拍板）：删除「零售价 >= 成本价」的 DB 约束。
+            # 平台侧允许保存亏本价（前端只做非阻断黄色提示 + 写审计），
+            # 否则后端放行也会被 MySQL 的 CHECK 拦住（3819）。
         ]
         indexes = [
             models.Index(

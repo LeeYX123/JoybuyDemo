@@ -467,6 +467,7 @@ class BuyerMerchantChatMessagesView(BuyerCsrfAPIView):
             thread.merchant,
             thread="merchant",
             thread_id=thread.pk,
+            thread_public_id=str(thread.public_id),
             payload=_message_payload(message),
         )
         return Response(

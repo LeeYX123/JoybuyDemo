@@ -22,7 +22,12 @@ from catalog.override_services import (
 )
 from common.platform_time import iso_platform
 from merchant_ops.api_utils import money_str, paginate
-from merchant_ops.search_utils import build_title_search_q, title_search_rank
+from merchant_ops.search_utils import (
+    apply_text_or_id_filter,
+    build_title_search_q,
+    rank_applies,
+    title_search_rank,
+)
 from offers.services import adjust_offer_inventory
 
 
@@ -230,15 +235,25 @@ class AdminOfferSearchView(StaffCsrfAPIView):
         if query:
             # 标题走子查询避免 JOIN 产生重复行（与 /admin/products 同一做法）。
             # A-01 / G-05（2026-12-02）：标题匹配复用 search_utils 归一化 +
-            # 相关度排序；报价 UUID / 商家名称 / 商家编号分支保持原样。
-            condition = build_title_search_q(query, prefix="sku__spu__")
-            condition |= Q(public_id__icontains=query)
-            condition |= Q(merchant__display_name__icontains=query)
-            condition |= Q(merchant__public_id__icontains=query)
-            queryset = queryset.filter(condition).annotate(
-                _search_rank=title_search_rank(query, prefix="sku__spu__")
+            # 相关度排序。
+            # A-11（2026-12-02）：先判形态再分流——UUID 形态（报价 UUID 整号/前缀）
+            # 只走 ID 分支（等值 / 左锚定 LIKE），不再拼 ``public_id__icontains``；
+            # 商家名称 / 编号这类文本分支只在关键词形态下并入（UUID 形态命不中）。
+            queryset = apply_text_or_id_filter(
+                queryset,
+                query,
+                title_q_builder=lambda raw: build_title_search_q(raw, prefix="sku__spu__"),
+                id_field="public_id",
+                extra_text_q=lambda raw: (
+                    Q(merchant__display_name__icontains=raw)
+                    | Q(merchant__public_id__icontains=raw)
+                ),
             )
-            ordering = ("_search_rank", "-updated_at", "-pk")
+            if rank_applies(query):
+                queryset = queryset.annotate(
+                    _search_rank=title_search_rank(query, prefix="sku__spu__")
+                )
+                ordering = ("_search_rank", "-updated_at", "-pk")
         rows, meta = paginate(queryset.order_by(*ordering), request, default_size=20)
         items = []
         for offer in rows:
