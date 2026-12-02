@@ -2,6 +2,67 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+## 0ee. 类目清理方案 D 收尾：6 残留类目按 dev 现归类搬空并删除（2026-12-02，✅ 已部署 + 冒烟全绿）
+
+> **任务**：0ed 方案 A 的收尾轮（用户拍板方案 D）——把产线 6 个残留类目里的 414 个商品按「dev 现归类」搬走，然后删掉这 6 个类目，使产线类目树与 dev 一致。红线：带残留删除绝对禁止；dev 目标 slug 解析不到 → 跳过列明细；5287 源节点只清 `product_category.local_category` 指向不删。
+
+### 1. commit（已推 origin/main，产线 pull 到 tip `2954469`）
+| commit | 内容 |
+| --- | --- |
+| `415d868` | `apply_category_cleanup_20261202` 增加第二阶段 `--residual-map`（映射搬迁 + merchant_category 按目标根域重算 + 逐市场重建搜索文档 + 删除流程复用；单测 10→13 条） |
+| `2954469` | smoke S03 二级类目下限 140→130（方案 D 删 6 个二级类目后 144→138，断言过时） |
+
+### 2. fresh 映射（关键前置）
+- 产线 pull 后重导残留：`backend/var/category_cleanup_20261202/prod_residuals_round2.tsv`，414 个（美发 98 / 理容 97 / PC游戏 59 / 经期 73 / 计生 21 / 牙刷 66），与昨天快照完全一致。
+- `build_residual_dev_mapping_fresh.py` → `residual_dev_mapping_fresh.json`：414/414 命中，**与昨天旧映射逐 public_id 对比 0 条差异**（dev 又动过的按 dev 现状走，实际没有）。
+- 17 个 dev 目标 slug 在产线**全部解析成功**（含 `sexual-wellness` id=80 性保健，挂在美妆下——0ed 里「产线没有 sexual-wellness」的记录已过时）。目标分布：beauty 303 / sexual-wellness 21 / home-living 22 / computers-accessories 18 / desktop-pcs 12 / fragrance 6 / nails 6 / womens 6 / pet 4 / pharmacy 4 / gaming-gear 3 / controllers 2 / headsets 2 / peripherals 2 / baby-toddler 1 / baby-feeding 1 / outdoor-sports 1。
+- merchant_category 不照抄 dev（dev 自己没重算，414 里仅 13 条与根域一致），按 0ee 任务口径「目标类目根域重算」：根域→枚举映射 `ROOT_MERCHANT_CATEGORY`（9 个根：home-living→HOME、beauty-personal-care→BEAUTY、computers-accessories→COMPUTER、games-accessories→GAMES、pet-supplies→PET、clothing-accessories→APPAREL、health-wellness→HEALTH、outdoor-sports→OUTDOOR、baby-toddler→BABY）；未收录根域→跳过列明细不猜。
+- READY 爬虫任务核对：引用 l2:1456/1458/2551/2553/2555/3536/3501 的 READY 任务 = 0（A 轮取消 155/191/226 后无新增）。
+
+### 3. 本地验证（按验证纪律仅针对性）
+- 新单测 3 条（`ResidualRound2Tests`：映射搬迁+根域重算+规则优先认领 / 目标解析不到跳过且安全网拦删除 / unknown_root+source_not_in_scope+spu_not_found 状态），`catalog.tests.test_apply_category_cleanup_20261202` **13/13 OK**（sqlite 隔离跑法同 0ed）。
+- `manage.py check` 0 issue；基线 `catalog.tests.test_joybuy_menu_crosswalk` 17 OK；ruff 通过。
+- dev 上 `--residual-map` dry-run **0 变更**（414 条全部 `source_absent`，6 类目 dev 已不存在）→ 幂等自测通过，产物 `dev_round2_dryrun.json`。
+
+### 4. 产线执行（备份→pull→dry-run 闸门→apply→幂等复跑）
+- **备份**：`/srv/backups/db/joybuy_preround2_20261202.sql.gz`，308,310,608 B，SHA256 `a044a882bb21ab85c76e09b5ff74ba185c0eff68c51150585300f78ca58a936d`，gzip -t OK。
+- `git pull --ff-only`：4c767c9 → 415d868（之后又推 2954469 仅 smoke 用例，不影响运行时）。
+- **dry-run 闸门核对**（`prod_round2_dryrun.json`）：planned=414 / skips=0；by_source 与 6 类目计数逐一吻合；6 个删除目标 refs_after 全 0 → 全部 action=delete（pc-gaming 的 product_category 引用=1 即节点 5287/pk180，先清后删）；phase-1 规则命中 0；30 条样例肉眼核对标题↔目标 slug 全部合理（宠物美容刷→pet-supplies、香水→fragrance、经期内裤→womens-clothing、止痛药→pharmacy-health、电脑桌/游戏椅→home-living、避孕套→sexual-wellness）。
+- **apply**（`--residual-map /tmp/residual_dev_mapping_fresh.json --rollback-file /srv/backups/category_cleanup_round2_20261202.sql`）：**moved=414、docs_rebuilt=414（全部 GB 市场）、local_deleted=6、mapping_deleted=6、node_deleted=0、mapping_clear_count=1（5287 清指向）、renamed=0**。
+- **幂等复跑**：二次 dry-run 0 变更（414 全 `source_absent`、to_delete=0）。
+- **未重启 joybuy-api**：本轮代码变更只有管理命令与测试（无运行时影响），按任务预案跳过重启；apply 后 health 200、服务 active。
+
+### 5. 删除清单（6 个，全部搬空后删除）
+`sexual-wellbeing-family-planning`(64)、`period-products-intimate-care`(67)、`hair-styling-tools`(94)、`toothbrushes-flossers`(107)、`male-grooming`(112)、`pc-gaming`(191) + 各自 `category_mapping` 1 条（共 6 条）；pet-health A 轮已删（本轮报 already_absent）。源节点 5287（pk180 "PC Gaming"）保留、仅 `local_category_id` 置 NULL。
+
+### 6. 校验清单（5 项全过）
+1. `/api/v1/categories`：6 个 slug + 6 个中文名全部消失；目标类目全部在树（149 节点）✓
+2. DB：6 类目 `local_category` 行 0、`category_mapping` 残留 0；5287 `local_category_id=NULL` ✓
+3. 抽 6 个被搬商品（每目标域 1 个）：PDP `category_slug` 与面包屑全部=目标类目（如 避孕套→美妆>性保健、经期内裤→服装与配饰>女装）✓；`/api/v1/search?category=<目标>` 6/6 能见（controllers 翻到第 4 页、womens 第 7 页，`q=` 英文关键词直查也命中）✓
+4. `sync_local_categories_from_joybuy --dry-run`：**新建 0**、未映射 72 个节点中含本轮 6 个源节点（+l2:3536 医疗保健与营养）✓（注：0ed 时的「110 planned create 漂移」今日 dry-run 已显示新建 0，未深究原因）
+5. 搬移总数 414 = dev 映射行数，按目标 slug 分布逐一相等 ✓
+
+### 7. 冒烟（先败后修，最终全绿）
+- 第 1 次 `npm run smoke`（带 admin 凭据）：**19 passed / 1 failed（S03）/ 1 skipped**。S03 失败原因 = 方案 D 删 6 个二级类目后 children 144→138 < 旧断言下限 140（断言过时，非故障）。按纪律先记录本节再修复：下限 140→130（commit `2954469`）。
+- 第 2 次全量重跑：**20 passed / 0 failed / 1 skipped（1.9m）全绿**；M04 因无商家凭据跳过（如实记录，不算通过）。
+- 顺带：journalctl 近 40 分钟唯一 traceback 是外部扫描器 `api.inxy.io` 打来的 DisallowedHost 400（与本任务无关）；其余请求无 5xx。
+
+### 8. 回滚点汇总
+- 整库：`/srv/backups/db/joybuy_preround2_20261202.sql.gz`（SHA256 见 §4，apply 前生成）。
+- 业务级：`/srv/backups/category_cleanup_round2_20261202.sql`（40,019 B，444 行，SHA256 `906804c172e4ed3231c977dbb23e56c682024e7d3bf66527f0e83e22888e3eab`）——覆盖 414 个 SPU 旧 local_category/merchant_category、被删 6 条 local_category 行与 6 条 category_mapping 行、5287 的旧 local_category 指向（INSERT/UPDATE 重灌）。注意：回滚 SQL 恢复 `local_category` 后，搜索文档仍指向目标类目，需按市场重跑文档重建（或整体用 dump 恢复）。
+- 代码：`git revert 415d868` / `2954469` 后无需重启（命令与测试不进运行时）。
+
+### 9. 坑（勿重踩）
+1. **smoke 断言里硬编码的树规模会随"正当删类目"变红**：S03 下限这次从 140 调到 130；以后再有意的动类目树，先查 smoke 里 children/roots 断言。
+2. **`/api/v1/products/<public_id>` 路由要求带连字符 UUID 且无尾斜杠**；映射文件里的 public_id 是 32 位无连字符，直接拼会 404。
+3. **搜索可见性验证用英文关键词**：`/api/v1/search` 的查询参数是 `q`（不是 `query`），且中文关键词（霍尔/经期内裤）命中 0——搜索文档标题按英文索引口径匹配。
+4. **0ed 的「产线没有 sexual-wellness」已过时**：本轮产线已有（id=80 性保健，美妆子级），21 个计生/经期商品已搬入；下次别拿旧记录当事实。
+5. **产线 mysql 是 ANSI_QUOTES 模式**：SQL 里字符串必须单引号；ssh 内嵌 SQL 转义易翻车，最佳做法是本地写 .sql 文件 `< file` 管道进去。
+6. journalctl grep traceback 会捞到外部扫描器噪音（api.inxy.io DisallowedHost），看上下文再定性。
+7. 产物路径：本地 `backend/var/category_cleanup_20261202/`（fresh 映射、round2 dry-run/apply/dryrun2 JSON、样例标题、postcheck SQL），服务器 `/tmp/prod_round2_*.json`、`/tmp/residual_dev_mapping_fresh.json`（tmp 重启即清）。
+
+**最终结论**：产线 6 个残留类目已搬空（414/414，逐 slug 分布与 dev 现归类一致）并删除，`category_mapping` 清零，5287 只清指向未删节点；`/api/v1/categories` 与 dev 类目树在这 6 个类目上已一致；幂等复跑 0 变更；冒烟全绿。
+
 ## 0ed. 类目清理 + 一级名统一上产线（2026-12-02，✅ 已部署 + 冒烟全绿）
 
 > **任务**：把 0e6~0ec 这批 dev 已完成、未 commit 的「类目删除防复活 + 商品移动 + 一级名统一」改动按既定方案上产线：拆 commit → 写幂等管理命令 → 本地验证 → 备份→pull→迁移→restart→dry-run→apply→校验→重建前端→smoke。
@@ -12310,3 +12371,95 @@ DC-04（品类页推荐区块去留）、DC-05（库存是否彻底不扣）、D
   → **改箭头可能无效**。验证方法：把该会话 `meta.nickname` 改成 `ZZTEST`，刷新 Inbox 看是否变化；不变化即证实。
 - 下一步（给用户）：在同一个 hook 里**再加 `session:removed` 与 `message:removed`**，然后测删单条 / 删整段，
   看 `fingerprint` 与 `session_id` 是否与我方数据对得上；并行仍可用 `snapshot.py --diff` 做 API 侧验证（不依赖 webhook）。
+
+**2026-12-02 13:30（删除事件实测完成：事件通了，但 fingerprint 对不上 → S-33 有前置缺口）**
+- 收到真实 `message:removed`：`{"event":"message:removed","data":{"fingerprint":256276714109031,
+  "website_id":"4c57c1c5-…","session_id":"session_caf058ae-b669-4c7e-a141-3fc4c6690a52"}}`
+  —— **不含正文**，符合"无痕"要求。
+- **删除会反映在 API**：删除后快照 `session_caf058ae…` 共 19 条，被删指纹 `256276714109031` **已不在其中**
+  → 可用"会话级 API 对账"作为漏事件兜底。
+- ⚠️ **关键缺口**：`MerchantChatMessage` 该线程 **17 条消息 `crisp_fingerprint` 全为 None**，
+  用被删指纹反查命中 0 → **出站（我方镜像）不回写 Crisp 指纹**，`message:removed` 定位不到我方消息。
+  → S-33 必须先补"出站回写 fingerprint"（优先查 `POST /conversation/{sid}/message` 响应是否含 fingerprint；
+  不含则发送后拉取最后一条取 fp），否则只能退化为按内容对齐（有误删风险）。
+- **附带发现**：同会话 Crisp 19 条 vs 我方 17 条 → **2 条消息未回写我方**（疑客服回复未同步），需单独立项排查。
+- 文档 07 升 **v2.8**，新增 S-34 记录上述实证结论。
+
+**2026-12-02 13:35（查清"差 2 条"：一条是 Crisp 合成消息，一条是你删掉的；无消息丢失）**
+
+用户问"是不是 `Conversation started` 没回到我们系统" → **是，但那是 Crisp 自造的会话开始标记**，
+比买家首条真实消息早 1 秒、无正文，镜像本就不发，不需要回写。
+
+**逐条对齐（会话 `caf058ae…`，线程 `bm:JYUEMCQ7O7FSN:JYM2XG3RN5AO0`）**
+- **粒度不同不能直接比数量**：我方一行 = 正文 + N 张图；Crisp 拆成 1 条 text + N 条 file。
+- Crisp 19 = text 10（1 条 `Conversation started` + 买家 2 + 商家 7）+ file 9
+- 我方 42~55 共 10 行 = 正文 10（买家 2 + 商家 8）+ 图 9
+- 差 2 = ①`Conversation started`（Crisp 合成）②**商家正文少 1 条**
+
+**第 ② 条查明了：就是你测试时删掉的那条，不是丢失**
+- `CrispMirrorLog` 显示 `message_id=51` 正文 08:10:53 `sent`、`51:img:0` 08:10:54 `sent` → 确实送到过。
+- 反算验证：`_numeric_fingerprint(thread_key, "51")` == 被删事件的 `256276714109031` → **完全一致**。
+- 即：你删的那条 = 我方 id=51 正文「发送消息的时候，没有上报crisp客服系统？」，所以快照里没了它。
+
+**顺带纠正我上一版两个错误结论（文档 v2.9 已作废原文）**
+1. ❌"`crisp_fingerprint` 为 None → S-33 定位不到，必须先回写指纹" → **错**。
+   指纹由 `sha256("thread_key:message_id")` 前 48bit **确定性**生成，可反算；
+   `message_id` 在 `CrispMirrorLog` 里。**S-33 无需改表结构**，首选"反算映射"（方案 C），回写只是可选优化。
+2. ❌"19 vs 17 → 2 条客服回复未回写" → **错，是粒度误算**。实际无任何消息丢失。
+
+**新增可复用脚本**：`var/crisp_hook_probe_20261202/resolve_fp.py`
+（`--fingerprint` + `--session-id` → 命中正文/某张图；`--list` 列全部键与指纹）。实测输出 `消息 id=51`。
+实现 S-33 时直接搬这段逻辑，**别另写哈希**。
+
+**2026-12-02 13:36（答问：不接 Plugin Hooks 怎么加密 → 只能做 capability URL + 报文校验 + 破坏半径）**
+
+**官方核实（`references/web-hooks/v1`）后必须先接受的现实**：
+- Website Hooks **不签名**；`X-Crisp-Signature` **仅 plugin hooks 才有**；
+- 文档**不提供任何静态出口 IP**，**无法做 IP 白名单**；
+- Website Hooks **失败不重试**；也**没有任何"如何校验 Website Hook"的官方指导**。
+→ **做不到密码学验签**。Crisp 只允许填一个 URL，**唯一能携带密钥的通道就是 URL 本身**（capability URL）。
+
+**方案（文档 v3.0，`32/33 共用：不接 Plugin Hooks 的加固方案` L1~L6）**
+- L1 TLS+HSTS（TLS 是唯一"加密"层，报文内容无法加密）。
+- L2 **URL path 里放 32 字节随机 token**（不要放 query）；**必须关掉该 location 的访问日志**（否则 token 明文进 log）；
+  dev/prod 分离；轮换流程「先并存新旧 → 改 Crisp URL → 观察 24h → 删旧」。
+- L3 报文校验（无需密钥，能挡绝大多数伪造）：`website_id` 白名单 / `event` 白名单 /
+  **`session_id` 必须能在 `CrispMirrorSession` 查到** / **`fingerprint` 必须反算命中投递键** /
+  timestamp ±5min / `(event,session_id,fingerprint)` 幂等 / 只收 POST JSON ≤32KB。
+- L4 **破坏半径（最关键，因为删除不可逆）**：单条处理；**60s 内删会话>3 或删消息>20 → 熔断转人工**；
+  延迟执行窗口 60–300s 可撤销；`CRISP_DELETE_SYNC_ENABLED` 总开关；端点只入队不进删除逻辑。
+- L5 可观测：记 token 指纹（不记原文）+ 来源 IP + 校验结果；告警（同 IP 5min>20 次 / 失败率>10% / 熔断 / website_id 不符）。
+- L6 残余风险：**证明不了来源**，但伪造者不知道真实 session_id/fingerprint 就删不到东西；
+  必须保留 5 分钟 diff 兜底（Website Hooks 丢事件不重试）。
+
+**设计思路转变（要跟业务方讲清）**：从"让伪造进不来"改成"**让伪造进来也删不掉东西、且炸不大**"。
+
+**顺带修掉文档一处结构问题**：S-32/S-33 的"32/33 共用"小节此前**整体重复了一份旧版**（旧版写"2 分钟 diff、待实测"），
+已删除 155 行旧副本，现仅保留"已按官方核实"的新版；通道设计里的安全建议也改为指向 L1~L6。
+
+**2026-12-02 13:40（决定走 Plugin Hooks；签名公式纠错 + 验签自测已通过）**
+
+**决策**：用户选 **Plugin Hooks**（放弃 Website Hooks 作生产方案），本人先去注册/绑定 Marketplace 账号。
+对 S-32/S-33 的影响（文档 v3.1）：
+- L2 的 URL token **降级为可选**（签名已是主凭据），但**路径仍别用可猜的名字、照旧关访问日志**。
+- **L3 报文校验全保留**：签名只证明"来自 Crisp"，不证明"这条 session 归属我们"，仍需
+  `session_id` 命中 `CrispMirrorSession` + `fingerprint` 反算命中 + `website_id` 白名单。
+- **L4 破坏半径全保留**：签名正确也可能是误删事件或我方 bug。
+- 5 分钟 diff **从"必须"降为"建议"**（Plugin Hooks 会重试；但重试全失败仍停投约 1 分钟）→ 15–30 分钟低频对账。
+
+**⚠️ 修正一个会导致"永远验签失败"的错误**
+- 文档与探针原写 `HMAC(secret, f"{timestamp};{raw_body}")` —— **漏了方括号**。
+- 正确待签串：**`[timestamp;body]`**，方括号为字面量（官方参考原文 "include the `[]` and `;` wrapping characters"；
+  `node-crisp-api` 的 `verifyHook` 亦为 `update("[" + timestamp + ";" + JSON.stringify(payload) + "]")`）。
+- 另修：`X-Crisp-Request-Timestamp` 可能为**秒**、payload `timestamp` 为**毫秒** → 按 `<1e12` 判单位，否则 skew 计算全错。
+
+**已落地并实测**
+- `var/crisp_hook_probe_20261202/server.mjs`：验签已按正确公式实现；错签**仍返回 200**（避免 Crisp 停投），但记录 `ok=false`。
+- 新增 `sign_test.mjs`：三条用例（valid / bad / skewed）。
+- 实测结果：`ok=true` / `ok=false` / `ok=true 且 skew=601s` —— **公式验证通过**。
+- 探针 README 补了 Plugin 模式用法。
+
+**用户注册时需带回的 6 项**（文档已列）：Plugin ID、私有 Install 链接、Development token（identifier+key）、
+Production token、**signing secret**、勾选的事件（`session:removed` + `message:removed`）。
+注意：Marketplace 账号与 Crisp 主账号不同；插件选 Private 免上架评审，但 **Production Web Hook 仍需人工审批**；
+Development / Production 是两个独立 URL。
