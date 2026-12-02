@@ -2,6 +2,57 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+## 0eh. 商品状态对齐 dev→prod（2026-12-02，用户拍板第 1 项，✅ 已部署 + 冒烟 21/21 全绿）
+
+> **任务**：把 dev 的 SPU 上下架状态（`spu.status`）按 public_id 全量同步到产线，使**共有 SPU** 的 status 完全一致（产线此前还挂着 dev 已下架的约 4.7k 商品）。红线：只改共有 SPU 的 status 及其级联（Offer `removed_by_platform`、搜索文档）；**禁止裸 UPDATE**，必须复用既有平台下架/上架链路；不新增/删任何 SPU 行（商品主数据同步 agent 的领域）、不动 local_category/翻译/类目。
+
+### 1. commit + 代码
+| commit | 内容 |
+| --- | --- |
+| `2244ca6` | 新增 `backend/catalog/management/commands/sync_spu_status_from_dev_20261202.py` + 单测 `catalog/tests/test_sync_spu_status_from_dev_20261202.py`（6 条，全部合成数据） |
+
+- **下架/上架链路复用说明（核心设计）**：`*→INACTIVE` 复用 `AdminProductPoolActionsView` unpublish 口径（ACTIVE Offer → INACTIVE + `removed_by_platform=True` + `removed_at=now` 级联留痕 → `spu.status` → `refresh_spu_search_documents` 删文档）；`*→ACTIVE` 直接调用 `merchant_ops.views_catalog._activate_offers_on_publish`（复活 DRAFT/removed_by_platform 的 Offer，商家接单中+已补折扣，价格快照保留）再置 status + 逐市场重建文档；`*→DRAFT` 纯 status + 文档刷新。无可激活报价时管理端接口是 400 中断，同步场景按任务口径仍置 status 并计入 `publish_without_activatable_offers` 如实记录。分批 atomic 300 SPU/批（本轮 17 批），幂等（已一致跳过），`--rollback-file` 记每个 SPU 旧 status + 每个 Offer 旧 status/removed_by_platform/removed_at。
+- 转移类型：本轮只有 ACTIVE→INACTIVE / DRAFT→ACTIVE / DRAFT→INACTIVE 三种（无 INACTIVE→ACTIVE、无 ACTIVE→DRAFT、无 INACTIVE→DRAFT，命令仍支持）。
+
+### 2. 差异矩阵（fresh 导出，闸门通过）
+- dev 23,329 SPU（ACTIVE 17,888 / DRAFT 419 / INACTIVE 5,022）；prod 22,975；交集 22,975（dev_only 354 = 商品同步 agent 领域，不碰）。
+- prod→dev 转移：**ACTIVE→INACTIVE 5,011**（预计 ~4.7k，偏差 +6.6% << 30% 闸门 ✓）/ **DRAFT→ACTIVE 13** / **DRAFT→INACTIVE 9**；合计 **5,033**；已一致 17,942。
+- 产物：`backend/var/status_sync_20261202/gap.json`、`dev_spu_status.tsv/.jsonl`、`prod_spu_status.jsonl/.jsonl(after)`、`prod_status_dryrun.json`、`prod_status_apply.json`、`prod_status_dryrun2.json`、`verify_diff_after.json`。
+
+### 3. 产线执行（备份→pull→dry-run 闸门→apply→幂等复跑）
+- **整库备份**：`/srv/backups/db/joybuy_prestatus_20261202.sql.gz`，**308,373,399 B**，SHA256 `02ceeb1cb371ab0e84a8bde1d7baf55ff2e4131e310bcaf77974f5d6f077354c`，gzip -t OK。
+- `git pull --ff-only` → `2244ca6`（顺带带入并行会话的 merchant-web/开店限制等提交；含 merchants 迁移 0014，**本轮未 migrate**，check 0 issue；属商品同步 agent 的部署动作）。
+- dry-run 闸门：planned 5,033 与本地 gap.json 完全一致；样例 10 条/转移肉眼核对（Smartwatch S2/USB-C 线下架、Felix/Dreamies 猫粮上架、Whiskas 下架，合理）。
+- **apply**：`--apply --rollback-file /srv/backups/status_sync_rollback_20261202.sql` → **applied = {ACTIVE→INACTIVE: 5,011, DRAFT→ACTIVE: 13, DRAFT→INACTIVE: 9}**、offer_cascade_removed=1,479、offers_restored=0、offer_activation_skipped=7、publish_without_activatable_offers=7（13 个 DRAFT→ACTIVE 里 7 个无可激活报价——prod 侧无/无资格 Offer，status 仍按 dev 置 ACTIVE，如实记录）、docs_deleted=836、spus_doc_rebuilt=13、batches=17。
+- **幂等复跑**：二次 dry-run planned_total=0，22,975 全部 already_consistent。
+- 错峰：apply 前确认 `ps aux | grep sync_products` 无进程（商品同步 agent 当时只跑过 dry-run，未开写）；全程无写冲突。
+
+### 4. 校验清单（6 项全过）
+1. **重算共有 SPU status 差异 = 0**（22,975/22,975 逐 public_id 一致，`verify_diff_after.json`）✓
+2. 产线共有集 status 分布 = dev 完全一致：ACTIVE 17,587 / INACTIVE 5,022 / DRAFT 366 ✓
+3. 3 个 wine/食品域下架样本（`8e2200d8…` Sparkling Wine / `84351944…` Pinot Grigio / `3f8ea20c…` Plum Wine）：PDP 全 404、`/api/v1/search?q=<标题词>` total=0 且 self_hit=False ✓
+4. 复活样本：本轮 **INACTIVE→ACTIVE=0**（n/a 如实记录）；改抽 DRAFT→ACTIVE 两例——`21d94f87…`（Felix Goody Bag）搜索第 1 位命中、`8cb34ec9…`（Dreamies Tuna）`q=Cat Treat Biscuits Tuna Flavour 60g` 唯一命中 ✓（插曲：q=Dreamies 搜不到是 `search_normalize` 把 `dreamies` 词干化成 `dreamy` 的**既有行为**，与本次同步无关）
+5. `/api/v1/categories`：200，149 节点 / 11 roots，与 0ef 基线一致无变化 ✓
+6. home-living 直属商品数：prod 4,153（ACTIVE 1,071）vs dev 4,156（1,074），差 3（0ef 时差 5，属 dev 侧继续微调/漂移，本任务不写 local_category，无异常）✓
+
+### 5. 冒烟（一次全绿）
+`npm run smoke`（产线 + `SMOKE_ADMIN_EMAIL=admin@joybuy.test` + `SMOKE_STAFF_EMAIL=123456789@joybuy.com`）：**21 passed / 0 failed / 0 skipped（2.6m）**。A05 管理端登录 + M04 商家深度用例带凭据真实通过（凭据来源 0dt 产线已验证对）。S03（roots≥11/children≥130）不受影响，通过——无需改断言。
+
+### 6. 回滚点汇总
+- 整库：`/srv/backups/db/joybuy_prestatus_20261202.sql.gz`（SHA256 见 §3，apply 前生成）。
+- 业务级：`/srv/backups/status_sync_rollback_20261202.sql`（**594,732 B**，SHA256 `62fcf2e053115c2f967a99141da127928e38d94115eaaa53c07cbde6f16ca9e2`）——5,033 个 SPU 旧 status UPDATE + 1,486 个 Offer 旧 status/removed_by_platform/removed_at UPDATE（1,479 级联 + 7 上架候选）。注意：回滚 SQL 恢复 status 后，搜索文档仍是被删/重建后的状态，需按市场重跑 `refresh_spu_search_documents`（或整体用 dump 恢复）。
+- 代码：`git revert 2244ca6` 后无需重启（命令与测试不进运行时）。
+
+### 7. 坑（勿重踩）
+1. **搜索结果条目的 id 键是 `spu_public_id`**（不是 `id`/`public_id`）——抽验 self_hit 时拿错键会永远 False，差点把「已可搜索」误判为不可搜。
+2. **`search_normalize` 会词干化**（dreamies→dreamy、复数→单数）：验证搜索可见性时挑不触发词干化的关键词（0ee 的坑 3「用英文关键词」要再补一句：用**标题里原样连续的词**）。
+3. `_activate_offers_on_publish` 在「无任何可激活 Offer」时抛 400（StaffApiError）——**封店商家-only 的报价也走这条**（候选被商家过滤后为空）；同步命令里捕获后仍置 status，且 `offer_activation_skipped` 要按快照候选数记（别写死 0）。
+4. Offer 唯一约束 `(merchant, sku, market, currency)`：同一 SKU 同商家同市场只能一条 Offer——合成数据里「平台下架 Offer + 商家自下架 Offer」必须分属两家商家。
+5. prod `manage.py shell -c` 里中文/引号易翻车：校验脚本用 heredoc `python - <<'PYEOF'`（裸 python 需 DJANGO_SETTINGS_MODULE，**要用 `manage.py shell`**）或本地写好后 scp；本任务 SSH 全程未断，后台 nohup + `kill -0 <pid>` 轮询是备用手段。
+6. 服务器 `/tmp/dev_spu_status.jsonl`（23,329 行）、`/tmp/prod_spu_status*.jsonl`、`/tmp/prod_status_*.json`（tmp 重启即清）；产物本地在 `backend/var/status_sync_20261202/`。
+
+**最终结论**：产线 22,975 个共有 SPU 的 status 与 dev **完全一致**（差异=0）；下架 5,020（含 9 个 DRAFT→INACTIVE）均走平台下架链路级联（1,479 个 ACTIVE Offer 留痕下架、836 个文档删除）；上架 13 个按既有上架链路处理并如实记录无 Offer 情况；未新增/删除任何 SPU 行、未动类目与翻译；幂等复跑 0 变更；冒烟 21/21 全绿。与商品主数据同步 agent 的行界：本任务只 UPDATE 既有共有 SPU/Offer 行的 status 字段族，dev-only 354 行的新增完全归该 agent。
+
 ## 0ef. 商品归类全量对齐 + 类目 HIDDEN 同步上产线（2026-12-02，方案一，✅ 已部署 + 冒烟全绿）
 
 > **任务**：2026-12-02 类目清理系列（0ed 方案 A → 0ee 方案 D）最终轮。用户拍板**方案一（完全跟 dev 一样）**：把产线与 dev 的商品归类分歧全量对齐（按 public_id 归一化交集里 local_category 不一致的 SPU），并把 dev 已 HIDDEN 的类目在产线同步 HIDDEN。红线：不删类目/行；只写 spu.local_category/merchant_category、搜索文档、local_category.status（仅 dev HIDDEN→prod HIDDEN 单向）；树结构 110 条漂移不动（待另拍板）。
