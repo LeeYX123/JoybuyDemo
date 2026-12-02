@@ -23,6 +23,7 @@ html[data-merchant] { overflow-wrap: anywhere; }
 [data-merchant] .shell-brand { gap: 9px; }
 [data-merchant] .shell-brand > div { display: flex; align-items: center; gap: 9px; }
 [data-merchant] .shell-brand b { font: 750 23px/1 system-ui,sans-serif; letter-spacing: -.055em; color: #242d3d; }
+[data-merchant] .shell-brand small:empty { display: none; }
 [data-merchant] .shell-brand small { font-size: 11px; font-weight: 650; color: #37465b; background: #edf0f5; padding: 3px 6px; border-radius: 4px; }
 [data-merchant] .shell-tools button { background: transparent; border-color: transparent; }
 [data-merchant] body > header:has(.merchant-shop-identity:not([hidden])) {

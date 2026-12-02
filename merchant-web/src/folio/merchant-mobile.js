@@ -32,9 +32,12 @@
   const mark = document.querySelector('.shell-mark');
   mark.innerHTML = '<svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M10 5v9.5a3.5 3.5 0 0 1-7 0M14 19V5h3.5a3.5 3.5 0 1 1 0 7H14" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   mark.setAttribute('aria-hidden', 'true');
-  document.querySelector('.shell-brand b').textContent = 'joyplay';
-  document.querySelector('.shell-brand small').textContent = '商家端';
-  document.title = 'joyplay · 商家端';
+  // 2026-12-02：手机壳品牌名与桌面保持一致，回到「Joybuy商家端」
+  // （S-25 把桌面左上角品牌移进顶栏时，手机壳还留着旧皮肤名 joyplay，
+  //  用户实测反馈「连 Joybuy商家端 都去掉了」）。副标题清空由 CSS :empty 隐藏。
+  document.querySelector('.shell-brand b').textContent = 'Joybuy商家端';
+  document.querySelector('.shell-brand small').textContent = '';
+  document.title = 'Joybuy商家端';
   for (const key of ['orders', 'exposure', 'categories']) periods[key] = 'week';
   header.querySelector('[data-sheet="more"]')?.remove();
   header.querySelector('.shell-tools [data-route="10"]')?.remove();

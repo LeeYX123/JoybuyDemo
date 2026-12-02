@@ -206,6 +206,34 @@
 2. sync 真跑会在产线 create 110 个类目（树漂移）——没用户拍板不要在产线跑非 dry-run 的 sync。
 3. 其余坑见 §2 末尾三条。
 
+## 0eg. 解绑 dev 账号 123456@joybuy.com 的店铺（2026-12-02，✅ 已执行，未 commit）
+
+> **背景**：该账号在商家端切换店铺时提示「平台清理：一个账号只能绑定一家店铺，如需开店请重新申请」。根因是 `MerchantMembership.staff` 唯一约束（2026-11-22 一账号一店），该 staff 仍绑定老店。
+
+> **账号与店铺**
+> - BuyerAccount 216 / StaffAccount 77（`123456@joybuy.com`，ACTIVE）。
+> - 老店 Merchant 800（`merchant-2`「测试商家」，STANDARD/ACTIVE，钱包 19867.44、保证金 5000）。
+> - 绑定：MerchantMembership 40（`merchant_owner`，ACTIVE）；开店申请 26 状态 **REJECTED**（「多多手机」，merchant_id 为空，可直接重新提交）。
+
+> **处理（软清：解绑 + 下线，保留历史订单）**
+> - 删除 membership 40 → 账号不再命中 `ACCOUNT_ALREADY_BOUND_SHOP` 前置校验，可重新申请。
+> - 老店置 `SUSPENDED`，`suspend_reason=平台清理：账号店铺解绑…`；19 条 ACTIVE 报价全部改 `INACTIVE`，16 个 SPU 重建 GB 搜索文档（仍有其它商家在售，`is_searchable=True`，价格取他家最低价）。
+> - **保留**：3 条历史子订单（merchant_order 173/174/175，对应订单 225-227）、1 条售后、5 条钱包流水、店铺记录本身——避免破坏订单/资金历史。
+
+> **验证**
+> - `MerchantMembership.objects.filter(staff=staff77).count()` = **0**；开店接口的 bound_staff 前置检查不再拦截。
+> - Merchant 800 = SUSPENDED；`Offer` 19 条全部 INACTIVE，ACTIVE 报价 **0**。
+> - 16 个 SPU 搜索文档已重建，全部仍可搜（其它商家在售）。
+
+> **回滚**
+> - 恢复绑定：`backend/var/shop_clear_20261202/membership_backup.sql`（INSERT 原 membership 行）。
+> - 恢复店铺/报价：`merchant_backup.sql`、`offer_backup.sql`，再把 19 条 offer 置回 ACTIVE 并重建 16 个 SPU 文档。
+
+> **遗留/可选**
+> - 老店仍在管理端「商家管理」里以**已封店**出现（无 owner、无在售商品）；若要把店铺记录彻底删掉，需连同 3 条子订单 + 1 条售后一起删，影响订单 225-227 的买家历史，未擅自做。
+
+
+
 ## 0ec. 家用电器根下的电视整机改归电子产品 > 电视机（2026-12-02，✅ 已改数，未 commit）
 
 > **背景**：商品池里【家用电器】是独立一级（不在电子产品下），根类目下积压 414 个商品；用户要求把其中的电视整机改到【电子产品】-【电视机】。用户确认范围=「电视整机」。
@@ -12596,3 +12624,24 @@ Development / Production 是两个独立 URL。
 - 8000 已由看护进程重启加载新代码（kill 后约 3s 自动拉起，PID 10440，`/api/v1/categories` 200）。
 
 **坑**：本机 8000 的看护进程 `kill` 后**会自动重启**（不是立即，约 3 秒），别再手工起第二个——否则会出现两个进程同时 LISTENING（见上一节的记录）。
+
+## S-25 回归修复：手机版顶栏错位 + 品牌名丢失（2026-12-02 15:5x，✅ 已提交）
+
+**现象（用户实测）**：「连【Joybuy商家端】都去掉了」；一并排查发现手机版顶栏多个块**叠在一起**。
+
+**根因（两个，叠在一起）**
+1. **S-25 的 grid 样式没有作用域**：`boot.css` 被桌面 `boot-desktop.js` 与手机 `boot.js` **共用**，`body > header{display:grid; grid-template-columns:1fr auto 1fr}` 把手机壳的 flex 顶栏一并覆盖。手机顶栏结构是 `.shell-brand + .shell-tools + .topright`（三组），被塞进三列后互相压叠（截图 `var/merchant_header_fix/diag_mobile.png` 修前：`joyplay` 与「通知/切换去商城/联系客服/中文」糊成一团）。
+2. **手机壳品牌名还是旧皮肤名 `joyplay`**：`merchant-mobile.js` 把 `.shell-brand b` 写成 `joyplay`、副标题 `商家端`。桌面 S-25 已把品牌移到顶栏，手机侧没跟着改 → 手机上既没有「Joybuy商家端」，aside 又被 S-25 清空（手机端 aside 本来 `display:none`），所以「品牌名彻底消失」。
+
+**改动**
+- `merchant-web/src/folio/boot.css`：S-25 全部 27 行选择器加 `html:not([data-merchant])` 作用域 ⇒ **grid 只作用于桌面文档**，手机壳回到自己的 flex 布局。
+- `merchant-web/src/folio/merchant-mobile.js`：`.shell-brand b` 改回 `Joybuy商家端`，副标题清空，`document.title` 同步。
+- `merchant-web/src/folio/merchant-mobile.css`：新增 `.shell-brand small:empty{display:none}`（空副标题不再留占位）。
+
+**验证（Playwright + 桩接口，dev 5174）**
+- 手机 390×844（mobile.html）：顶栏为 `[JP] Joybuy商家端 … 切换去商城 ｜ 中文`，**无重叠**（截图 `diag_mobile.png`）。
+- 桌面 1920/1600/1536/1440/1366/1280/1240/1100/1024/900/820/780 共 12 档：`.topbar-brand` 均存在、可见、文本 `Joybuy商家端`，`brand.right < topright.left` 无重叠（1240 以下按既定策略左对齐）。
+- `eslint merchant-mobile.js` 0 error；`vite build --outDir ../var/merchant_v07s25` exit 0。
+- 探针脚本：`var/merchant_header_fix/diag_brand.mjs`（桌面单档）、`diag_brand_widths.mjs`（12 档）、`diag_mobile_brand.mjs`（手机）。
+
+**注意**：`merchant-web/dist` 仍是 2026-12-01 18:22 的旧构建（本次未重建，避免触碰沙箱删除保护）；若某处是直接托管 `dist` 预览，需要重新 `npm run build` 才能看到修复。
