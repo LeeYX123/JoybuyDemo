@@ -68,6 +68,11 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--apply", action="store_true", help="真正写库（默认只预演）")
     ap.add_argument(
+        "--only-with-active-offers",
+        action="store_true",
+        help="只处理有在架(ACTIVE)商品的商家（产线 2026-12-02：补 769 家有在架商品的存量商家）",
+    )
+    ap.add_argument(
         "--since",
         default="",
         help="只处理 created_at >= 该日期（YYYY-MM-DD，含当天）。产线 2026-12-02 拍板：只补 2026-11-26 起的新商家",
@@ -76,6 +81,9 @@ def main() -> None:
     args = ap.parse_args()
 
     scope = Merchant.objects.all()
+    if args.only_with_active_offers:
+        scope = scope.filter(offers__status="ACTIVE").distinct()
+        print("过滤条件            : 仅有在架 ACTIVE 商品的商家")
     if args.since:
         scope = scope.filter(created_at__gte=args.since)
         print(f"过滤条件            : created_at >= {args.since}")

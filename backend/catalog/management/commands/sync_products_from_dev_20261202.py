@@ -420,7 +420,10 @@ def run_product_sync(
                 model_number=spu_data.get("model_number") or "",
                 gtin=spu_data.get("gtin") or "",
                 status=spu_data.get("status") or Spu.Status.DRAFT,
-                cost_price=_to_dec(spu_data.get("cost_price")),
+                # 2026-12-02（用户拍板）：**不搬 dev 的 cost_price**。
+                # 成本价必须由「目标环境的商家折扣」推导，否则两个环境折扣不同时，
+                # 同步会把 dev 的折扣结果写进产线，导致商家端成本与自身折扣不一致。
+                cost_price=None,
                 retail_price=_to_dec(spu_data.get("retail_price")),
                 is_activity=bool(spu_data.get("is_activity", False)),
                 merchant_category=spu_data.get("merchant_category") or "",
@@ -766,7 +769,8 @@ def run_product_sync(
                         local_inventory=int(offer_data.get("local_inventory", 9999)),
                         source_availability=offer_data.get("source_availability")
                         or Offer.SourceAvailability.UNKNOWN,
-                        cost_price=_to_dec(offer_data.get("cost_price")),
+                        # 同上：成本价留空，由同步结束后的 reprice 按目标环境折扣重算。
+                        cost_price=None,
                         listed_at=_to_dt(offer_data.get("listed_at")),
                         removed_at=_to_dt(offer_data.get("removed_at")),
                         removed_by_platform=bool(offer_data.get("removed_by_platform", False)),
@@ -914,6 +918,19 @@ class Command(BaseCommand):
             apply=apply,
             batch_size=options["batch_size"],
         )
+
+        # 2026-12-02：cost_price 不再从 dev 搬，改为按**目标环境**的商家折扣重算。
+        # 只重算本次新建的 SPU，避免把历史商品一起改写。
+        if apply:
+            from catalog.models import Spu  # noqa: PLC0415
+            from merchant_ops.services import reprice_listed_offers  # noqa: PLC0415
+
+            repriced = 0
+            for public_id in report.get("created_spu_public_ids") or []:
+                spu = Spu.objects.filter(public_id=public_id).first()
+                if spu is not None:
+                    repriced += reprice_listed_offers(spu=spu)
+            report["repriced_offers"] = repriced
 
         if options["report"]:
             report_path = Path(options["report"]).expanduser().resolve()
