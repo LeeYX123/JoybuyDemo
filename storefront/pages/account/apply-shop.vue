@@ -6,6 +6,7 @@ import { useBuyerAuth } from '../../composables/useBuyerAuth'
 import { useMobileView } from '../../composables/useMobileView'
 import { formCopy } from '../../utils/formCopy'
 import { noAutofill } from '../../utils/noAutofill'
+import { MAX_ADDRESS_LENGTH, MAX_NAME_LENGTH } from '../../utils/shopApplicationLimits'
 import {
   SHOP_PHONE_ERROR,
   SHOP_PHONE_MAX_LENGTH,
@@ -26,7 +27,14 @@ import ImageLightbox from '../../components/chat/ImageLightbox.vue'
 // 待审核-手机版.html）。业务逻辑与接口契约不变。
 const { t, locale } = useLocale()
 // C-01 手机号提示文案（随界面语言；{max} 用 30 代入）。
-const copy = computed(() => formCopy(locale.value, { max: SHOP_PHONE_MAX_LENGTH }))
+const copy = computed(() =>
+  formCopy(locale.value, {
+    max: SHOP_PHONE_MAX_LENGTH,
+    // 姓名/店名与地址的上限各自占位，避免与手机号的 {max} 混用。
+    nameMax: MAX_NAME_LENGTH,
+    addressMax: MAX_ADDRESS_LENGTH,
+  }),
+)
 
 const { isAuthenticated, refresh: refreshSession } = useBuyerAuth()
 // 2026-11-28（用户要求）：通过态不再给「进入/切换商家端」主 CTA，只保留通过说明
@@ -231,15 +239,23 @@ const mobileForm = computed(() => ({
 function validateForm() {
   const errors = {}
   if (!logoUrl.value) errors.logo = t('shopApply.errLogoRequired')
-  if (!userName.value.trim()) errors.userName = t('shopApply.errRequired')
-  if (!shopName.value.trim()) errors.shopName = t('shopApply.errRequired')
+  // 2026-12-02：姓名/店铺名 1–100、地址 1–500，均不限制字符集（只判非空与长度）。
+  const userNameValue = userName.value.trim()
+  const shopNameValue = shopName.value.trim()
+  const addressValue = residentialAddress.value.trim()
+  if (!userNameValue) errors.userName = t('shopApply.errRequired')
+  else if (userNameValue.length > MAX_NAME_LENGTH) errors.userName = copy.value.nameTooLong
+  if (!shopNameValue) errors.shopName = t('shopApply.errRequired')
+  else if (shopNameValue.length > MAX_NAME_LENGTH) errors.shopName = copy.value.nameTooLong
   // 迭代文档07 C-01：去首尾空格 → 必填 → 仅数字 → 1–30 位，提示逐项针对性。
   const phoneCheck = checkShopPhone(phone.value)
   if (phoneCheck.code === SHOP_PHONE_ERROR.EMPTY) errors.phone = copy.value.phoneRequired
   else if (phoneCheck.code === SHOP_PHONE_ERROR.NOT_DIGITS) errors.phone = copy.value.phoneDigitsOnly
   else if (phoneCheck.code === SHOP_PHONE_ERROR.TOO_LONG) errors.phone = copy.value.phoneTooLong
   if (!docUrl.value) errors.doc = t('shopApply.errDocRequired')
-  if (!residentialAddress.value.trim()) errors.residentialAddress = t('shopApply.errRequired')
+  if (!addressValue) errors.residentialAddress = t('shopApply.errRequired')
+  else if (addressValue.length > MAX_ADDRESS_LENGTH)
+    errors.residentialAddress = copy.value.addressTooLong
   return errors
 }
 
@@ -451,7 +467,7 @@ useHead({ title: t('shopApply.title') })
                 class="shop-apply__input"
                 type="text"
                 v-bind="noAutofill"
-                maxlength="60"
+                :maxlength="MAX_NAME_LENGTH"
                 required
                 aria-required="true"
               />
@@ -471,7 +487,7 @@ useHead({ title: t('shopApply.title') })
                 class="shop-apply__input"
                 type="text"
                 v-bind="noAutofill"
-                maxlength="60"
+                :maxlength="MAX_NAME_LENGTH"
                 required
                 aria-required="true"
               />
@@ -490,8 +506,9 @@ useHead({ title: t('shopApply.title') })
                 v-model="phone"
                 class="shop-apply__input"
                 type="tel"
+                inputmode="numeric"
                 v-bind="noAutofill"
-                maxlength="32"
+                :maxlength="SHOP_PHONE_MAX_LENGTH"
                 required
                 aria-required="true"
               />
@@ -610,7 +627,7 @@ useHead({ title: t('shopApply.title') })
                 class="shop-apply__input shop-apply__address"
                 v-bind="noAutofill"
                 rows="2"
-                maxlength="255"
+                :maxlength="MAX_ADDRESS_LENGTH"
                 required
                 aria-required="true"
               ></textarea>

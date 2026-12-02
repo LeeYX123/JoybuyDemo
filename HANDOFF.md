@@ -12573,3 +12573,26 @@ Development / Production 是两个独立 URL。
 - `eslint` 三个文件（页面、手机组件、messages.js）0 error。
 - `vitest run tests/mobile-apply-shop.test.js` → **14 passed**（原 12 + 新增 2：点 logo 缩略图/证件照缩略图后 `[data-testid=image-lightbox]` 出现且 `img[src]` 正确，关闭后卸载）。
 - 桌面端与手机端标记结构一致，未单独写页面级测试（该页依赖 useFetch + 会话，挂载成本高）。
+
+## 申请开店表单长度放宽（2026-12-02 15:4x，✅ 已提交）
+
+**用户口径**：文本输入框不限字符集，姓名/店铺名 1–100；手机号仅数字 1–30；居住地址 1–500。
+
+| 字段 | 改前 | 改后 |
+|---|---|---|
+| 用户名字 / 店铺名称 | 60 | **100**（不限字符集，仅判非空+长度） |
+| 个人居住地址 | 255 | **500**（同上） |
+| 手机号码 | `maxlength=32`、无 inputmode | **30**、`inputmode=numeric`（后端本就是仅数字 1–30） |
+
+**改动**
+- 后端：`views_shop_application.py` 三个常量 60/60/255 → 100/100/500；`merchants/models.py` 同步列宽 + 迁移 **`merchants/0014_widen_application_text_fields`**（AlterField 加宽，已 apply 到 dev）。
+- 前端：新增 `utils/shopApplicationLimits.js`（MAX_NAME_LENGTH=100 / MAX_ADDRESS_LENGTH=500，与后端同源口径）；桌面页与手机壳的 `maxlength` 改为绑常量；`validateForm` 增加超长分支；`formCopy.js` 新增 `nameTooLong`（`{nameMax}`）与 `addressTooLong`（`{addressMax}`）共 7 语种——**占位符必须与手机号的 `{max}` 分开**，否则会被 30 覆盖。
+- 未动：邀请码（32，格式固定）、证件类型。
+
+**验证（针对性）**
+- `manage.py test merchant_ops.tests.test_merchant_application --keepdb --noinput` → **37 tests OK**（新增/改写 4 条：店名 100 通过 101 拒；店名 `--- ### 123 $%^` 通过；地址 500 通过 501 拒；地址含 `#` `;` `---` 通过）。
+- `manage.py check` 0 issue；`makemigrations --check` 无漂移；迁移已 apply。
+- `eslint` 5 个文件 0 error；`vitest run tests/mobile-apply-shop.test.js` → **16 passed**（+2：maxlength 100/100/500、手机号 30 + inputmode numeric）。
+- 8000 已由看护进程重启加载新代码（kill 后约 3s 自动拉起，PID 10440，`/api/v1/categories` 200）。
+
+**坑**：本机 8000 的看护进程 `kill` 后**会自动重启**（不是立即，约 3 秒），别再手工起第二个——否则会出现两个进程同时 LISTENING（见上一节的记录）。

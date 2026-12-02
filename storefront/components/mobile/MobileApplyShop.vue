@@ -3,6 +3,8 @@ import { ref } from 'vue'
 
 import { useLocale } from '../../composables/useLocale'
 import { noAutofill } from '../../utils/noAutofill'
+import { MAX_ADDRESS_LENGTH, MAX_NAME_LENGTH } from '../../utils/shopApplicationLimits'
+import { SHOP_PHONE_MAX_LENGTH } from '../../utils/shopPhone'
 
 import ShopApplicationDetails from '../account/ShopApplicationDetails.vue'
 import ImageLightbox from '../chat/ImageLightbox.vue'
@@ -131,7 +133,7 @@ function onFile(kind, event) {
               class="m-apply__input"
               type="text"
               v-bind="noAutofill"
-              maxlength="60"
+              :maxlength="MAX_NAME_LENGTH"
               required
               aria-required="true"
               :value="form.userName"
@@ -152,7 +154,7 @@ function onFile(kind, event) {
               class="m-apply__input"
               type="text"
               v-bind="noAutofill"
-              maxlength="60"
+              :maxlength="MAX_NAME_LENGTH"
               required
               aria-required="true"
               :value="form.shopName"
@@ -172,8 +174,9 @@ function onFile(kind, event) {
               id="m-apply-phone"
               class="m-apply__input"
               type="tel"
+              inputmode="numeric"
               v-bind="noAutofill"
-              maxlength="32"
+              :maxlength="SHOP_PHONE_MAX_LENGTH"
               required
               aria-required="true"
               :value="form.phone"
@@ -290,7 +293,7 @@ function onFile(kind, event) {
               class="m-apply__input m-apply__address"
               v-bind="noAutofill"
               rows="2"
-              maxlength="255"
+              :maxlength="MAX_ADDRESS_LENGTH"
               required
               aria-required="true"
               :value="form.residentialAddress"

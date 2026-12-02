@@ -258,8 +258,8 @@ class MerchantApplication(models.Model):
         on_delete=models.CASCADE,
         related_name="merchant_application",
     )
-    user_name = models.CharField(max_length=60, blank=True, default="")
-    shop_name = models.CharField(max_length=60)
+    user_name = models.CharField(max_length=100, blank=True, default="")
+    shop_name = models.CharField(max_length=100)
     phone = models.CharField(max_length=32, blank=True, default="")
     legal_name = models.CharField(max_length=200, blank=True, default="")
     referrer_code = models.CharField(max_length=32, blank=True, default="")
@@ -268,7 +268,7 @@ class MerchantApplication(models.Model):
         choices=IdDocumentType.choices,
         default=IdDocumentType.ID_CARD,
     )
-    residential_address = models.CharField(max_length=255, blank=True, default="")
+    residential_address = models.CharField(max_length=500, blank=True, default="")
     # 本地上传的 /media/ 路径（买家侧上传接口落盘 MediaAsset 后回传）。
     # 证件照属敏感信息：仅本人提交、平台审核读取（dev 演示用途，不做额外加密）。
     logo_image_url = models.CharField(max_length=500, blank=True, default="")

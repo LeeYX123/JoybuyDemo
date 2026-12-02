@@ -34,9 +34,11 @@ from merchant_ops.api_utils import OpsAPIView, iso, paginate, parse_amount, pars
 from merchants.models import MerchantApplication, MerchantMembership, MerchantRole
 from merchants.services import create_merchant, review_admission
 
-MAX_SHOP_NAME_LENGTH = 60
-MAX_USER_NAME_LENGTH = 60
-MAX_ADDRESS_LENGTH = 255
+# 2026-12-02（用户实测反馈）：姓名/店铺名 60→100、居住地址 255→500，
+# 且**不限制字符集**（原来也只判非空，这里把上限按新口径统一）。
+MAX_SHOP_NAME_LENGTH = 100
+MAX_USER_NAME_LENGTH = 100
+MAX_ADDRESS_LENGTH = 500
 
 # C-01（迭代文档07，2026-12-02）：开店手机号规则收窄为「必填、仅数字、1–30 位」。
 # 不再吞掉内部横线/括号，也不再校验国家码与号段——只去首尾空格后按纯数字判断。

@@ -262,3 +262,20 @@ describe('MobileApplyShop image preview', () => {
     wrapper.unmount()
   })
 })
+
+// 2026-12-02：文本字段放宽（姓名/店铺名 1–100、地址 1–500、手机号仍 1–30 数字）。
+describe('MobileApplyShop field limits', () => {
+  it('caps name fields at 100 and the address at 500 characters', () => {
+    const wrapper = mountApply()
+    expect(wrapper.find('#m-apply-user-name').attributes('maxlength')).toBe('100')
+    expect(wrapper.find('#m-apply-shop-name').attributes('maxlength')).toBe('100')
+    expect(wrapper.find('#m-apply-address').attributes('maxlength')).toBe('500')
+  })
+
+  it('keeps the phone field numeric-only with a 30-digit cap', () => {
+    const wrapper = mountApply()
+    const phone = wrapper.find('#m-apply-phone')
+    expect(phone.attributes('maxlength')).toBe('30')
+    expect(phone.attributes('inputmode')).toBe('numeric')
+  })
+})

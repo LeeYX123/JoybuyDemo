@@ -181,11 +181,22 @@ class MerchantApplicationFlowTests(TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.json()["error"]["code"], "SHOP_NAME_REQUIRED")
 
-    def test_shop_name_too_long(self):
+    def test_shop_name_length_limits(self):
+        """2026-12-02：店铺名 1–100，不限字符集（60→100）。"""
+
         buyer = self._make_buyer()
-        response = self._submit(buyer, shop_name="铺" * 61)
+        response = self._submit(buyer, shop_name="铺" * 100)
+        self.assertEqual(response.status_code, 201)
+        MerchantApplication.objects.get(buyer=buyer).delete()
+
+        response = self._submit(buyer, shop_name="铺" * 101)
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.json()["error"]["code"], "SHOP_NAME_TOO_LONG")
+
+    def test_shop_name_accepts_any_characters(self):
+        buyer = self._make_buyer()
+        response = self._submit(buyer, shop_name="--- ### 123 $%^")
+        self.assertEqual(response.status_code, 201)
 
     def test_phone_required(self):
         buyer = self._make_buyer()
@@ -227,11 +238,22 @@ class MerchantApplicationFlowTests(TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.json()["error"]["code"], "RESIDENTIAL_ADDRESS_REQUIRED")
 
-    def test_residential_address_too_long(self):
+    def test_residential_address_length_limits(self):
+        """2026-12-02：居住地址 1–500，不限字符集（255→500）。"""
+
         buyer = self._make_buyer()
-        response = self._submit(buyer, residential_address="a" * 256)
+        response = self._submit(buyer, residential_address="地" * 500)
+        self.assertEqual(response.status_code, 201)
+        MerchantApplication.objects.get(buyer=buyer).delete()
+
+        response = self._submit(buyer, residential_address="地" * 501)
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.json()["error"]["code"], "RESIDENTIAL_ADDRESS_TOO_LONG")
+
+    def test_residential_address_accepts_any_characters(self):
+        buyer = self._make_buyer()
+        response = self._submit(buyer, residential_address="Apt 3/5, Block-B; near #7 ---")
+        self.assertEqual(response.status_code, 201)
 
     def test_id_document_type_enum(self):
         buyer = self._make_buyer()
