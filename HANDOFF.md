@@ -2,6 +2,156 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+> **铁律补充（2026-12-03，用户明确要求）**：登录/注册（含改密、重置密码）**不得让浏览器缓存或记住账号密码** —— 邮箱等身份字段必须 `autocomplete="off"` + `autocapitalize/autocorrect="off"` + `spellcheck="false"` + 表单级 `autocomplete="off"` + 客户端随机 `name`；密码框**永不渲染 `input[type=password]`**（用 `type="text"` + `-webkit-text-security: disc` 做圆点，`autocomplete="new-password"`），因为 Chrome 只对 `type=password` 触发整组凭证回填与「保存密码」气泡。任何页面新增密码输入必须走 `storefront/components/ui/PasswordField.vue`，不得自写 `type="password"`。
+
+## 0el. 「重要信息是真表格」商品精筛 + 重抓入库（2026-12-03，✅ 已写库 32 个 SPU，未 commit/未部署）
+
+> **任务**：用户点名上一轮 675 个「疑似表格型」误判多（`Dardoo` 标题、含地址、家居生活），要求先粗筛、再**逐个真站实测**「Important Information 区块里是否真有 `<table>`」，只对真有表的重抓详情、结构化成 `SpuDetail.important_info_tables` 入库，并证明重复导入不产生重复内容。
+> 产物目录：`var/pdp_important_info_20261203/`（脚本 + CSV + JSON 全部在 gitignore 的 `var/` 下）。
+
+### 1. 漏斗（数字全部来自实跑）
+| 步骤 | 数量 | 说明 |
+| --- | --- | --- |
+| 起点 | **675** | `active_table_like_675.csv`（0ej 的 DRY_RUN「全段落且 ≥7 块」+ ACTIVE） |
+| 粗筛 Tier A（4 个白名单根） | 125 | 见下「白名单」 |
+| 粗筛 Tier B（家居生活降级） | 49 | 没命中硬剔除原因，排最后处理 |
+| 粗筛 Tier D（剔除/降级） | 501 | 命中 ≥1 条硬原因或类目不在白名单 |
+| **真站实测（675 全量，不是取样）** | **36 有 `<table>`** | 639 页没有表；`risk_events=0`、`node_switches=0` |
+| 其中 A / B / D | 26 / **0** / 10 | 白名单命中率 20.8%，**家居生活 0/49**，非白名单 10/501=2.0% |
+| 入库成功 | **32** | 32 张表 / **619 行**，全部 ACTIVE |
+
+粗筛规则各自的命中数（一条可命中多条）：标题含 `dardoo` **94**、重要信息文本命中地址正则 **271**、类目不在白名单 **293**（其中 11 个本地类目为空）、家居生活降级 **114**。
+
+**关键结论**：
+- 用户的三个先验都被实测证实：视频/家居类基本不是表（Home & Living 0/49）；675 里只有 **5.3%** 是真表，上一轮 675 的误判率 94.7%。
+- 但**「地址」规则过宽**：真站规格表里常有 `Address` / `Registered Address` 这类**字段名**（如 LAWAKEN 智能眼镜、Logitech G502），按「文本含 address」直接丢会误杀真表（抽查 40 个 D 档行，5 个其实是真表）。因此最终对 675 全量做了真站校验，而不是只测粗筛后的 174 个；`info_address` 的 271 个里最终仍有 5 个是真表（已入库）。
+- 类目先验同样只是「大概率」：非白名单的 Pets / Beauty / Wearables 各捞到 1~4 个真表，已入库。
+
+### 2. 白名单类目（真实节点 id + 名称，`LocalCategory` 根节点）
+- `1 Electronics`（电子产品）
+- `17 Home Appliances`（家用电器）
+- `25 Computers & Accessories`（计算机与配件）
+- `50 Gaming & Accessories`（游戏与配件）
+- 降级（不硬剔除）：`2 Home & Living`（家居生活）
+
+### 3. 重抓与入库（走既有导入链路，不重建商品）
+- 脚本：`var/pdp_important_info_20261203/recrawl_detail.py`（`/dp/<spu_source_id>` → `parse_uk_product_detail` → `/dg/` `merge_mobile_detail` → `ingest_product_payload` → `import_staging_product` → `rebuild_search_document`；每条一个 `CrawlRun`，job 名 `重要信息表格重抓 20261203 joybuy_uk`）。
+- **32 个成功**（第一批 22 + 重试 3 + 第二批新增 7）；**31 个内容确有更新**（`content_changed`），只有 `10993` 与库内已回填数据逐字节一致（无变化 = 幂等样本）。
+- 2 个 SPU 价格被刷新（用户 2026-12-03 明确「重抓自然会更新价格」，未冻结）：`476` 34.99→35.99、`8529` 其中一个 Offer 199.00→**379.99**（页面现价/零售价本来就是 379.99，已核对页面 `current_price`）；其余 30 个价格无变化。
+- 32 个搜索文档全部重建成功（DB 里 32/32 有 `product_search_document`）。
+- **4 个没入库（原因）**：
+  1. `3620`（10040438 电池）、`24251`（101788180 内存盘）：`ImportSourceConflict` —— 源站改了规格轴名（`Style=AA/Pack Quantity=Pack of 20` → `Size=Pack of 20 AA`；`容量=24TB` → `Capacity=24TB`），导入器拒绝改绑既有 SKU 身份。**需要人工决定是否改绑**，本批未动。
+  2. `13339`（10524358）：真站的「表」只有 1 行 1 列，内容是公司地址（FeiXie Ningbo Tools, No. 282-284 Dehou Street…）→ 按「不是两列键值表」跳过。
+  3. `24189`（100825157）：真站的表是**单列**特性条目（10 行 × 1 单元格）→ 同上跳过（入库会渲染成畸形两列表）。
+
+### 4. 重复导入安全（用户最担心的点）
+- 3 个样本「抓前 → 重抓 → 抓后」（快照脚本 `snapshot.py`，指标含区块标题列表/规格表/重要信息表/画廊 `MediaUsage`/SKU/Offer/状态）：
+
+| SPU | 区块标题 | 重要信息表 | 画廊 usage/assets | SKU/Offer | 状态 |
+| --- | --- | --- | --- | --- | --- |
+| 10993 | 2 → 2（无重复） | 1 表/40 行 → 1 表/40 行 | 9/9 → 9/9 | 1/2 → 1/2 | ACTIVE → ACTIVE |
+| 11077 | 2 → 2 | 0 → **1 表/44 行** | 5/5 → 5/5 | 1/1 → 1/1 | ACTIVE → ACTIVE |
+| 4222 | 3 → 5（站上新版详情，标题无重复） | 0 → **1 表/9 行** | 9/9 → 9/9 | 1/2 → 1/2 | ACTIVE → ACTIVE |
+
+- 32 个入库后全量复核（`batch_after_full.json`）：**区块标题重复 0 个、`gallery_usage != gallery_assets` 0 个、重要信息表 >1 张 0 个**，状态全部仍 ACTIVE。
+- 32 个 dev PDP SSR 实测：`pdp-important-info__group` **恒为 1**（无「两个重要信息」），文本版同名字段已被前端抑制。
+- 浏览器逐页对行数（真实 `www` 渲染 DOM，穿透 shadow root）：`22412` 38 tr = 37 行 + 表头、`19782` 25=24+1、`19516` 21=20+1、`24106` 3=2+1（另 1 张单列表被过滤）、`437` 内层表 22 行 → **5/5 与库内一致**。
+- 与「当前真站页面重新解析」逐行比对（`verify_vs_live.py`）：**31/32 行数与首列标签完全一致**；唯一差异 `8536` 库内 19 行 vs 现在 16 行 —— 是该页表格在导入后又被卖家改过（现 4 个账号取到的都是 16 行），不是重复/解析错误。
+
+### 5. 全库现状 & 下一步
+- `SpuDetail.important_info_tables` 非空：**32 个 SPU / 32 张表 / 619 行**（本次前只有 0ej 的样本 `10993` 共 1 个）。
+- 下一步（未做，等用户）：
+  1. `3620`/`24251` 的 SKU 规格改版是否允许改绑（改绑会影响历史 SKU/Offer 归属，需产品确认）。
+  2. 若要继续扩大覆盖：`active_table_like_675` 之外的老数据（0ej 里 7,485 条含重要信息区块的 `SpuDetail`）只能重爬判断，建议按类目白名单分批（实测命中率：白名单 20.8% vs 非白名单 2.0%，先跑白名单最省流量）。
+  3. 32 个 SPU 全部未上架变更（仍是原状态 ACTIVE），未部署到产线；产线要等 dev 验收后按既有 dev→prod 流程同步 `SpuDetail.important_info_tables`。
+
+### 6. 改动文件
+- `crawler/joybuy_crawler/parsers/joybuy_uk.py`（**唯一业务代码改动**，`_parse_html_table` / `_important_info_tables_from_nodes` 三处修正，见「坑」2）：
+  - 新增 `_unwrap_wrapper_table`：真站 `437` 这类 `<table><tr><td colspan=2><table>…</table></td></tr></table>` 包装表先解包（原逻辑会解析出「一行 46 列」的垃圾）；
+  - 行 / 单元格改为**直接子节点**（`./thead/tr | ./tbody/tr | …`、`./th | ./td`），不再把嵌套表的单元格并进首行；
+  - 无 `<th>` 表头时 `header` 返回 `[]`（前端不渲染 thead），不再伪造 `Column 1..N`；
+  - `_important_info_tables_from_nodes` 跳过嵌套表（由外层解包后统一解析）。
+- `backend/crawler_control/tests/test_crawler_detail_extras.py`：新增 `test_important_information_wrapper_table_is_unwrapped`。
+- `HANDOFF.md`（本节）。
+- 新增脚本/产物（`var/pdp_important_info_20261203/`，gitignore）：`coarse_filter.py` + `coarse_filtered.csv`、`live_probe.py` + `live_probe.json`/`live_probe_full.json`（+`_summary`）、`fetch_pages.py` + `live_html/` + `pages_audit.json`、`playwright_check.py`、`snapshot.py` + `sample_before/after.json` + `batch_after*.json`、`recrawl_detail.py` + `recrawl_targets.json`/`recrawl_result.json`、`verify.py` + `global_stats.json`、`verify_vs_live.py` + `verify_vs_live.json`。
+- 库内数据：32 个 `SpuDetail.important_info_tables`、32 条 `product_search_document`、32 个 `CrawlRun`（job `重要信息表格重抓 20261203 joybuy_uk`）、2 条 Offer 价格、若干 `PriceSnapshot`。**未新建任何 SPU/SKU/Offer**（脚本断言 `outcome.spu.pk == 目标 spu.pk`，SKU/Offer 数前后一致）。
+
+### 7. 坑（勿重踩）
+1. **别用「文本含 address」当硬剔除**：真站规格表里有 `Address` 字段名（LAWAKEN 眼镜、Logitech 鼠标），一丢就误杀真表。要么放宽到「整段几乎只有地址」，要么真站实测。
+2. **有的「重要信息」是包装表**：`<table><tbody><tr><td colspan=2><table>…`，用 `css("tr")/css("th, td")`（后代选择）会把内层 39 个单元格并进首行 → 一行几十列的垃圾。必须直接子节点 + 解包。
+3. **同一 SPU 的 `/dp/<sku>` 内容可能按 SKU 不同**：`19516` 用 `bindable[0]`（另一变体）抓到 0 张表，换成 `spu_source_id`（探测时验证过的那个）才有 20 行。重抓一律用 `spu_source_id`。
+4. **别把库里的旧 `list_price` 直接塞进 payload**：页面现价一旦高于旧划线价，`import_offer_from_source` 抛 `MoneyValueInvalid`（`8529` 实测）→ 现价比较后才沿用旧 `list_price`。
+5. **并发导入会撞 `(1205) Lock wait timeout`**（`476` 实测）：已加退避重试一次；批量建议 `--workers 2~3`，不要更高。
+6. **真站表格会改**：`8536` 导入时 19 行、几分钟后再抓稳定 16 行；`verify_vs_live` 出现差异先按「站点改版」核对，不要当解析 bug。
+7. **`recrawl_detail.py` 每次不带 `--resume` 会覆盖 `recrawl_result.json`**：本次第一批 22 条的逐条 before/after 就被第二批覆盖了（只剩汇总 `recrawl_summary.json` 与样本快照）。以后跑重试务必 `--resume` 或单独 `--out`。
+8. `--out`/`--probe` 传文件名时脚本按 `HERE/` 解析（相对 `var/pdp_important_info_20261203/`），传绝对路径会 `FileNotFoundError`（已修成 `HERE / args.probe`）。
+
+### 8. 复跑 / 验证命令（按验证纪律只做针对性验证）
+```bash
+# 粗筛（只读）
+.venv/Scripts/python.exe -X utf8 -I var/pdp_important_info_20261203/coarse_filter.py
+# 真站逐页校验（全量 675；--tiers A,B,D；--out 指定输出）
+.venv/Scripts/python.exe -X utf8 -I var/pdp_important_info_20261203/live_probe.py --tiers A,B,D --out live_probe_full.json --resume --workers 3
+# 重抓入库（先 --limit 3 冒烟；--resume 续跑）
+.venv/Scripts/python.exe -X utf8 -I var/pdp_important_info_20261203/recrawl_detail.py --apply --probe live_probe_full.json --workers 2
+# 复核
+.venv/Scripts/python.exe -X utf8 -I var/pdp_important_info_20261203/snapshot.py --spus <id列表> --out after.json
+.venv/Scripts/python.exe -X utf8 -I var/pdp_important_info_20261203/verify_vs_live.py
+.venv/Scripts/python.exe -X utf8 -I var/pdp_important_info_20261203/verify.py --all
+# 单测（改了爬虫解析器）
+cd backend && DJANGO_DATABASE_ENGINE=sqlite DJANGO_CACHE_BACKEND=locmem ../.venv/Scripts/python.exe -X utf8 manage.py test crawler_control.tests.test_crawler_detail_extras crawler_control.tests.test_crawler_detail_persistence --keepdb   # 26/26 OK
+# 前端组件（消费本字段的表格组件）
+npx vitest run --config storefront/vitest.config.js PdpImportantInfoTable.test.js   # 3/3 passed
+# lint（只查本次改的两个文件）
+.venv/Scripts/python.exe -m ruff check crawler/joybuy_crawler/parsers/joybuy_uk.py backend/crawler_control/tests/test_crawler_detail_extras.py   # All checks passed
+```
+未跑全量后端测试 / 全量组件测试 / e2e（按验证纪律，本次只改解析器 + 数据）。
+
+## 0ek. 登录/注册无痕化（铁律）+ 聊天未读角标（客服/按商家）+ 商品缺主图清单（2026-12-03，✅ 已改，未 commit）
+
+> **任务**：①登录/注册邮箱框仍被浏览器缓存、密码可被回填、提交后弹「保存密码」；②平台客服 Crisp 回复后右下角【客服】无红标；③【联系商家】角标跨商家串号；④商品主图缺失先出清单（不回填假图）。
+
+### 1. 登录/注册：不让浏览器缓存/记住（根因 → 改法）
+- **根因**：`ui/PasswordField.vue` 渲染真 `input[type=password]`（`:type` 随小眼睛在 password/text 间切），这是 Chrome 密码管理器识别「登录表单」的唯一触发条件 —— 它据此回填整组凭证、并在登录跳转后弹「保存密码」；邮箱框此前用 `noAutofill`（`autocomplete="new-password"`）反而把字段标成"密码上下文"，更容易被配对。
+- **改法**：`utils/noAutofill.js` 新增 `noAutofillIdentity`（`autocomplete="off"`，专用于身份字段）；`ui/PasswordField.vue` 改成**永远 `type="text"` + `-webkit-text-security: disc`**（视觉仍是圆点，`data-role="password"` / `data-masked` 保留语义），小眼睛只切遮罩类；`components/AuthForm.vue` 三步容器由 `<div>` 改为 `<form autocomplete="off" novalidate @submit.prevent>`，身份输入改用 `noAutofillIdentity`，登录/注册成功跳转前调用 `scrubPasswordDom()` 清空密码框 DOM 值并失焦；`plugins/no-autofill.client.js` 为非 WebKit 内核（Firefox）按 `data-masked` 属性在 `password`/`text` 间回退。
+- **验证**：`node var/storefront_batch4/probe_auth_no_autofill.mjs`（真机 dev，Chromium）→ 两个页面：表单 `FORM/autocomplete=off`、邮箱 `autocomplete=off · autocapitalize=off · autocorrect=off · spellcheck=false · name=f_xxxxxxx`、密码 `type=text · autocomplete=new-password · text-security=disc`、**`input[type=password]` 数量 = 0**、小眼睛 `disc → none → disc` 且值不变（输出 `probe_auth_no_autofill.json`，截图 `auth_login_step1/step2.png`、`auth_login_password_plain.png`、`auth_register_*`）。
+- 单测：`tests/auth-form.test.js`（14，新增「无痕化」describe 3 条）、`tests/password-rules.test.js`（9，PasswordField 属性/遮罩断言）。
+
+### 2. 【客服】红标：面板关闭时也要亮
+- **根因**：未读聚合接口只读库；而 Crisp 人工回复只有被"拉"过才落库，拉取原先只挂在打开面板的 `GET messages` 上 → 面板关着时 `buyer_unread` 恒为 0，红标永远不亮。
+- **改法**：`backend/accounts_buyers/views_chat_unread.py` 支持 `?sync=1`：先对当前主体的客服线程 + 近 7 天（≤5 条）商家线程各做一次 `crisp_inbound.pull_support_chat/pull_merchant_chat`（线程 5s 节流 + 2s 预算 + 异常吞掉），再聚合；**只追加、不清零**。前端 `composables/useChatUnread.js` 轮询统一走 `?sync=1`；`SupportChatLauncher.vue` 红标在面板打开时不显示（打开即读）。
+- **验证**：`accounts_buyers.tests.test_chat_unread` **18/18 OK**（新增 sync 拉取/不拉取/拉取异常仍 200）；真机探针 `probe_chat_badges.mjs` → 关闭时角标 `3` 可见、打开面板后角标消失（`badge_support_closed.png` / `badge_support_open.png`）。
+
+### 3. 【联系商家】角标按商家维度
+- **根因**：`useChatUnread.merchantUnread` 是**全局总和**，`MerchantChatPanel` 把它挂到任意 PDP 的 `[data-testid=pdp-contact-seller]` 上 → 商家 A 的未读串到商家 B 的详情页。
+- **改法**：接口新增 `merchant_unreads: {slug: n}`（一次 `select_related` + 内存分组，0 值不入表）；`useChatUnread` 新增 `merchantBySlug` / `merchantUnreadFor(slug)` / `markMerchantRead(slug)`（只清当前商家）；`MerchantChatPanel.vue` 只按 `props.merchant.slug` 计算并写 `data-unread`（watch slug 变化重画）；`pages/p/[id].vue` 的 `aria-label` 同源改用 `merchantUnreadFor`。
+- **验证**：`components/MerchantChatPanel.test.js` **15/15**（新增 2 条：只显示有未读的商家、切商家/切回不串号）、`tests/chat-unread.test.js` **9/9**；真机探针（真实登录态 + 真实两个商家 PDP，仅未读数字打桩）：商家 A 角标 `4` + `aria-label="Contact seller, 4 unread"`；切到商家 B → 无角标；切回 A（已读）→ 仍无角标（`badge_merchant_a.png` / `badge_merchant_b.png`）。
+
+### 4. 商品主图缺失：只出清单，不回填假图
+- 脚本 `var/storefront_batch4/audit_missing_main_image.py`（口径：`Spu.image_urls` 空 **且** 无 MediaUsage(gallery/card) **且** 变体档案 `gallery_manifest` 全空 **且** `spec_options` 无 `image_url`）。
+- **结果（dev 全站 23,329 SPU）**：**缺主图 390 个**（INACTIVE 378 / ACTIVE 10 / DRAFT 2）；两个已知 URL（`0da0450e…`、`5219252c…`）均在列且都是 ACTIVE。类目 Top：美妆 25、家居生活 20、维生素&补充剂 20、手柄 14、牙齿护理 14。来源批次：未知来源 372，其余 18 个可追到 `数据抓取0x-*` 批次（`missing_by_batch` 见 summary）。
+- 产出：`var/storefront_batch4/missing_main_image.csv`（390 行）、`missing_main_image_spare_images.csv`（**59 个** SPU 本地有详情长图可当备用，明细含可用图数量）、`missing_main_image_summary.json`。
+- 前端兜底未改（`product-placeholder.svg`）：真机探针 `probe_pdp_placeholder.mjs` → 两个 URL 桌面 585×585 / 移动 358×358 均渲染占位图，`brokenImages=0`、`thumbs=0`（截图 `pdp_desktop_*.png` / `pdp_mobile_*.png`）。**没有**用详情长图伪造主图。
+
+### 4.5 验收发现的两个问题（2026-12-03 收掉，未 commit）
+- **A) 密码框 `autocomplete` 去掉凭证语义**：`ui/PasswordField.vue` 由 `new-password` 改 `off`（`plugins/no-autofill.client.js` 的 Firefox 回退同样改 `off`）。理由：`new-password` / `current-password` 都会被 Chromium 标成"密码上下文"，仍可能触发保存提示。复验：`input[type=password]` = **0**、邮箱/密码 `autocomplete=off`、`text-security=disc`、小眼睛 `disc→none→disc`、`?email=sleeper@example.test` 回填成功且 `activeElement=auth-password`（`probe_auth_no_autofill.json` / `auth_login_email_prefill.png`）。
+- **B) PDP 面板打开态 key 维度化**：`pages/p/[id].vue` 的 `joybuy-pdp-chat-open` → `joybuy-pdp-chat-open:<spu_public_id>:<merchant_slug>`，且维度变化时强制 `chatOpen=false`（同一标签内换商品/换商家不沿用打开态）；**不再在卸载时删 key**（切走再切回同一家店的同一商品仍打开，用户手动关掉才清）。真 bug 证据：验收 `var/verify_store4/badge_carry_open_to_B.png`（B 页面自动开面板 → 立刻 markMerchantRead(B) 吃掉 B 的角标）。复验 `probe_chat_open_dimension.mjs`：A 关→`data-unread=4`；开 A→面板开、key 带维度、A 角标清；进 B→**面板不开**、`data-unread=2` 保留；回 A→面板恢复打开、无角标（`badge_open_A.png`/`badge_open_to_B.png`）。另有 `probe_chat_open_refresh.mjs`：同 PDP 整页刷新仍恢复打开（`panelOpen=true`）。
+- 测试：13 个文件 **142/142 passed**（PasswordField/autocomplete 断言改 `off`）；eslint 改动文件 exit 0。
+
+### 5. 范围纪律（用户 2026-12-03 补拍板）
+- **本轮不部署产线**：未 ssh `joybuy-do`、未在产线 `git pull`/重启服务/重建前端产物；代码改完 + 本地验证通过即停手，由主 agent 统一提交 GitHub。
+- 第 4 项缺图统计有两份，**别混用**：
+  - **产线口径（用户要的口径）**：`var/storefront_batch4/missing_main_image_prod.csv` + `missing_main_image_prod_summary.json` + `missing_main_image_prod_spare_images.csv`。来源 **PROD MySQL**（DO managed，`/srv/joybuy/.env` 的 `MYSQL_*`，走 `ssh joybuy-do` 执行同一脚本、`AUDIT_BACKEND/AUDIT_OUT_DIR` 覆盖路径），**严格只读**（只有 SELECT，未写表/未重启服务/未动前端产物）；时间点 2026-12-03 02:18 本地（产线 2026-12-02 18:18 UTC）。产线 23,329 SPU / **缺主图 19**（INACTIVE 7 / ACTIVE 10 / DRAFT 2）/ 备选 2 条。
+  - **dev 口径（近似，保留备查）**：`missing_main_image.csv`（390 个）+ `missing_main_image_summary.json`；来源本地 dev MySQL（`127.0.0.1:33060/joybuy`），2026-12-03 02:08。
+  - **dev 的 19 条与产线完全重合（19 ⊂ 390），多出的 371 条经产线只读核对：全部存在且全是 INACTIVE，且产线这 371 条 100% 有 MediaUsage（dev 侧没有）** —— 即 dev 库丢了这些 INACTIVE 商品的媒体引用，dev 口径是**高估**（390 vs 真实 19）。清单以产线版为准，dev 版仅作对照。核对脚本 `var/storefront_batch4/_prod_diff.py`/`_prod_check_devonly.py`（只读）。
+- dev 后端 8000 的 kill→keepalive 重启只发生在 **dev 本机**（为加载 `?sync=1` 新代码），与产线无关。
+
+### 6. 验证命令（按验证纪律只做针对性验证）
+- `npm test`：`cd storefront && node ../node_modules/vitest/vitest.mjs run tests/auth-form.test.js tests/password-rules.test.js tests/chat-unread.test.js tests/supportChatLauncher.test.js tests/change-password-modal.test.js tests/password-reset-page.test.js tests/iteration07-chat-delete-sync.test.js tests/messages-parity.test.js components/MerchantChatPanel.test.js` → **94/94 passed**。
+- 后端：`DJANGO_DATABASE_ENGINE=sqlite DJANGO_CACHE_BACKEND=locmem manage.py test accounts_buyers.tests.test_chat_unread` → **18/18 OK**；`ruff check` 两个改动文件 → All checks passed。
+- `eslint` 全部改动前端文件 → exit 0。
+- dev 后端已按 keepalive 方式重启（kill 8000 → 自动起新进程），`GET /api/v1/account/chat/unread?sync=1` 实测 200 且带 `merchant_unreads`（匿名/游客均 200 全 0）。
+
 ## 0ej. PDP「重要信息」改为真站两列表格 + 结构化字段（2026-12-03，✅ 样本已修，未 commit/未部署）
 
 > **任务**：把 PDP 的「Important Information」从一段拍平纯文本改成真站那样的两列表格；数据层存结构化键值（后端/爬虫解析原始 DOM 表格），不是前端拆文本。样本 SPU `10993`（`public_id=6c00516a-33c7-45b2-b67f-bfffa5a9a211`，`SpuDetail.id=10638`，源 `source_id=100028275562523`）。
@@ -161,6 +311,31 @@
 6. 服务器 `/tmp/dev_spu_status.jsonl`（23,329 行）、`/tmp/prod_spu_status*.jsonl`、`/tmp/prod_status_*.json`（tmp 重启即清）；产物本地在 `backend/var/status_sync_20261202/`。
 
 **最终结论**：产线 22,975 个共有 SPU 的 status 与 dev **完全一致**（差异=0）；下架 5,020（含 9 个 DRAFT→INACTIVE）均走平台下架链路级联（1,479 个 ACTIVE Offer 留痕下架、836 个文档删除）；上架 13 个按既有上架链路处理并如实记录无 Offer 情况；未新增/删除任何 SPU 行、未动类目与翻译；幂等复跑 0 变更；冒烟 21/21 全绿。与商品主数据同步 agent 的行界：本任务只 UPDATE 既有共有 SPU/Offer 行的 status 字段族，dev-only 354 行的新增完全归该 agent。
+
+## 0ej. PDP 多容量商品标题/描述不随规格切换 + 规格卡共用同图（2026-12-02，✅ 已修前端，未 commit）
+
+> **现象**（用户报 SPU `01a68f7b-d537-4f16-bf5f-df17bdfed6bd` ASUS Ascent GX10）：规格卡 2TB/4TB 看起来一样；选 4TB 后标题/详情仍写 2TB。
+
+> **根因**
+> - 该 SPU 是 2TB 源商品（`100028920552530`）导入的；4TB（`100028940343473`）作为 SKU 并进来，但**没有 `SpuVariantArchive` 档案**（`spu_variant_archive` 该 SPU 0 行），PDP 的 `displayTitle`/详情只能沿用保留 SPU（2TB）的内容。
+> - `spu_detail.spec_options` 里 2TB/4TB **两个值共用同一张 96×96 图**（`/media/.../bad54a...png`，实为 4TB 的 variant 图），前端按 `some(image_url)` 判定 `has_image=true` → 两张规格卡图片完全一样。
+
+> **修复（显示层，通用，不改数据）**
+> - `storefront/utils/variantArchive.js` 新增 `withSelectedCapacity(text, axisName, values, selected)`：仅对 Capacity/Storage/容量/存储 轴，把文本里其它容量值替换成当前选中值。
+> - `storefront/pages/p/[id].vue`：
+>   - `displayTitle`（无变体档案标题时）、`displayDescription`、`contentSections`、`specificationTables`、`importantInfoTables` 全部走容量替换（递归处理嵌套 blocks/rows），选 4TB 时标题/描述/重要信息都变 4TB；
+>   - 规格轴 `has_image` 改为「至少 2 张不同图」才渲染图片卡；所有值共用一张图时退化为文字胶囊（2TB/4TB 不再显示两张相同图）。
+> - 变体档案自带标题（`share_metadata=false`）时仍以档案为准，不做替换。
+
+> **验证（针对性）**
+> - `vitest --config storefront/vitest.config.js storefront/tests/variantArchive.test.js` → **21 passed**（新增 3 条容量替换用例）。
+> - `eslint` 三个改动文件 0 报错；`pnpm --filter @joybuy/storefront build` **成功**（首次因 WorkBuddy safe-delete shim 删不掉 `.output` 失败，`rm -rf storefront/.output` 后重跑通过，属环境坑）。
+> - 浏览器实测（原 URL，Playwright）：切 4TB 后 H1/面包屑/描述/重要信息均为 4TB，规格卡渲染为 **无图的 2TB/4TB 胶囊**；页面仅剩 1 处 “2TB” = 2TB 选项本身。
+> - 截图：`var/pdp_spec_fixed_4tb.png`。
+
+> **未做/遗留**
+> - 数据未动：API（含移动端/其它消费方）仍返回 2TB 标题与共用图；彻底修法是给 4TB SKU 补 `SpuVariantArchive`（需 4TB 源 SPU 的详情，当前库里没有）或拆成独立 SPU。
+> - 用户给的 URL 里 `offer=4a7b94ba...` 实际属于 **SPU 10993**（ASUS ProArt 笔记本），所以页面顶部出现「该商家不提供所选规格」提示；这是外部链接带错 offer，与本 bug 无关，未改。
 
 ## 0ei. 彻底删除 123456@joybuy.com 的店铺（旧店 800 + 新店 1064）并重置申请（2026-12-02，✅ 已执行，未 commit）
 
@@ -13530,3 +13705,32 @@ CRISP_ALLOW_UNSIGNED=1                    # ⚠️ 过渡开关，切完 Plugin 
 - 全量审计 88 条会话：**unresolved 且 0 条 operator 回复的 = 0 条**，确认没有其它误标（`crisp_sync_conversation_states` 的判定是"至少一条 operator 回复"，不会误伤）。
 
 **教训**：在生产 Crisp 上做状态类验证，必须挑一条自己造的测试会话，或验证后立即回滚；状态改动在 Inbox 里是直接可见的。
+
+## 批次4（24 项）开发完成 + 三端独立验收通过（2026-12-03 02:5x，✅ 已提交，**未部署**）
+
+> 用户指令：验收通过后提交 GitHub，**先别部署**（他明天自己验收）。产线 HEAD 仍是 `3c0f9c2`，未 pull、未重启、未重建产物。
+
+### 提交
+| commit | 范围 |
+|---|---|
+| `6e7d049` | 购物端：登录无痕 / 客服红标 / 联系商家角标按商家 / 缺图兜底 |
+| `52a7de1` | 商家端：漏译补齐 / 输入区图片位置 / 切会话一次性渲染 / 通知红标轮询 / 回复滚动与草稿 / 活动标签 |
+| `1ece456` | 管理端：流水状态按业务取词 / 分类筛选 / 通知搜索 / 去返佣勾选 / 改价同步 / 时间窗曝光 |
+
+### 三端验收结论（独立 agent，自写探针，不采信实现方自述）
+- **管理端 7/7 通过**：流水分类型状态（提现 待审核×2/转账成功×2/转账失败×2；订单 已发货/已完成；充值 已入账；无上游 20 条「—」）；分类筛选几何与商品池完全同参（容器 `13px 14px`/gap 9/select 160×34）；两 tab 一级+二级联动（派对装饰品 全部 87 / 活动 43，交集 40）；订单搜索支持父单号+商品名、已推送单给提示；三页签支持商家 ID；创建页 checkbox=0 且 payload 无 `is_referral`；改价实测 3 个 SPU + 1 对照，**还原 mismatch 0/0/0/0**；曝光活动 slices 间隔 133~533s（18 种）。
+- **商家端 9/9 通过**：缩略图底边 801 = 输入框顶 801（按钮 top 880→880）；切会话 40ms 采样只有「骨架→12 条」无中间态；停在别的页面 17.2s 内红标 0→2；长回复上传 scrollTop 4325→4423 gap=0；关详情重开 textarea 空/图 0/计数 0/9；参与时间 joined_at `2026-11-05`、英文 `05/11/2026`；活动徽标在商品图右上角 10px。
+- **购物端 4/4 通过**：`input[type=password]` 全程 **0**、`autocomplete=off`、眼睛切换值不变、`?email=` 回填+聚焦正常；客服红标关闭亮/打开清零；联系商家角标 A4/B无/切回 A 恢复；两个缺图 PDP 占位图 `naturalWidth=800`、`brokenImages=0`。
+- 验收中额外修掉：密码框 `new-password` → `off`（Chromium 仍视作密码上下文）；PDP 面板打开态 key 加 `:spu:merchant` 维度（原来在 A 店开面板进 B 店会把 B 的未读角标**静默吃掉**）；封店提现弹窗英文词条；手机底栏徽标 aria 跟随数字。
+
+### 需要用户明天决定
+1. **缺主图清单（产线口径）**：全站 23,329 SPU，**缺主图 19 个**（ACTIVE 10 / INACTIVE 7 / DRAFT 2），CSV `var/storefront_batch4/missing_main_image_prod.csv`，其中 2 条本地有详情长图可当备选。**未回填真图**（用户要求先出清单）。
+2. **流水「—」20 条**：这些行 idempotency_key 里的 UUID 在订单/提现单里查不到（上游单据已被删或本就是 demo 数据），`backfill_wallet_entry_links` dry-run = 待回填 0 / 跳过 21。是否要换更显眼的文案（如「上游已删除」）待定。
+3. **商品池改价口径**：现逻辑是「单规格/同价整品跟随；多档价只让等于旧零售价的跟随」。若业务上希望"改 SPU 价=全规格统一价"，需另说。
+4. **并行工作流**：工作区还有另一个任务在改 `storefront/pages/p/[id].vue`、`MobilePDP.vue`、新增 `PdpImportantInfoTable.vue` + `catalog` 迁移 + 爬虫解析器（「重要信息表格」）。本批只摘出属于自己的 hunk 提交，**没有把对方半成品带入 commit**，也未改动其文件。
+
+### 遗留（dev 数据，非代码问题）
+- dev 库有本轮自测残留：活动 1 条 ENDED、GrowthCampaign #2 TERMINATED（#1 已终止，避免继续给橙子店加曝光）、3 条 `PRODUCT_OFFER_PRICES_SYNCED` 审计、merchant-batch4 造的 1 条 staff session 与 2 张测试图（dev 侧，可随时删）。
+
+### 铁律新增
+- **登录/注册页禁止任何浏览器缓存与密码保存提示**：密码框不得是 `input[type=password]`，`autocomplete` 只能是 `off`，提交后清洗 DOM 值。CI/回归禁止把它改回 `current-password`/`new-password`。
