@@ -113,6 +113,26 @@
 
 **最终结论**：产线 22,975 个共有 SPU 的 status 与 dev **完全一致**（差异=0）；下架 5,020（含 9 个 DRAFT→INACTIVE）均走平台下架链路级联（1,479 个 ACTIVE Offer 留痕下架、836 个文档删除）；上架 13 个按既有上架链路处理并如实记录无 Offer 情况；未新增/删除任何 SPU 行、未动类目与翻译；幂等复跑 0 变更；冒烟 21/21 全绿。与商品主数据同步 agent 的行界：本任务只 UPDATE 既有共有 SPU/Offer 行的 status 字段族，dev-only 354 行的新增完全归该 agent。
 
+## 0ei. 彻底删除 123456@joybuy.com 的店铺（旧店 800 + 新店 1064）并重置申请（2026-12-02，✅ 已执行，未 commit）
+
+> **背景**：用户要求删店后重新申请。执行时发现账号状态已变化：
+> - 旧店 Merchant 800（`merchant-2`「测试商家」，JYMSAHELWJBZT）在上一条 0eg 只做了「解绑+封店+下架」，记录仍在；
+> - 账号在 15:47（07:47 UTC）已通过申请 26 开通了**新店 Merchant 1064**（`merchant-4`「多多手机」，JYM9DRTUX3FU6），membership 110 绑定 staff 77——即用户已重新申请过一次。
+> 两条都要删，否则账号仍绑着 1064，无法再申请。
+
+> **删除范围（含订单，均为 demo 数据）**
+> - 旧店 800 关联：3 条子订单（173/174/175 → 买家订单 225/226/227，买家 `demo@joybuy.test`，各仅含该店 1 件商品）、order_item 3、shipment 2、after_sale 1（+1 事件）、merchant_wallet_entry 5（+6 财务节点）、deposit 1、daily_stat 1、activity 1、chat_thread 1、support_conversation 2（+5 消息）、merchant_referral 1（推荐给 merchant 7）+ referral_commission 1、offer 19、inventory_ledger 2、variant_family_member 3、notifications 3。
+> - 新店 1064：仅 membership 110、support_conversation 1，无商品/订单/资金。
+> - 申请 26：`APPROVED/merchant=1064` → **REJECTED / merchant=NULL**（reviewed_at/by 清空），保留原填资料，可直接重新提交。
+
+> **结果**
+> - Merchant 800、1064 均不存在；staff 77 memberships = **0**；application 26 = REJECTED、merchant 为 NULL。
+> - 买家订单 225-227 已随旧店删除（demo 买家历史不再有这 3 单）——这是删店的必要连带，已备份。
+> - 商家 1042（`JYM2XG3RN5AO0` 电子星星，0eh 的冷却对象）未受影响。
+> - 16 个 SPU 搜索文档在报价下架后已重建，均有其它商家在售、仍可搜。
+
+> **备份/回滚**：`backend/var/shop_delete_20261202/`（merchant 800/1064、membership 40/110、application 26、offer、订单及子表、钱包/保证金/推荐、库存台账等逐表 INSERT）。回滚需按 FK 顺序重灌，且 1064 的行已含 APPROVED 状态。
+
 ## 0eh. 清除商家 JYM2XG3RN5AO0 的解封冷却（2026-12-02，✅ 已执行，未 commit）
 
 > **口径**：用户说「封店冷却时间清掉」= 清 `Merchant.unsuspended_at`（解封后 24h 内跳过自动封店的计时起点），不是解封店铺。
@@ -325,7 +345,7 @@
 2. sync 真跑会在产线 create 110 个类目（树漂移）——没用户拍板不要在产线跑非 dry-run 的 sync。
 3. 其余坑见 §2 末尾三条。
 
-## 0eg. 解绑 dev 账号 123456@joybuy.com 的店铺（2026-12-02，✅ 已执行，未 commit）
+## 0eg. 解绑 dev 账号 123456@joybuy.com 的店铺（2026-12-02，✅ 已执行，**已被 0ei 取代：最终彻底删除**）
 
 > **背景**：该账号在商家端切换店铺时提示「平台清理：一个账号只能绑定一家店铺，如需开店请重新申请」。根因是 `MerchantMembership.staff` 唯一约束（2026-11-22 一账号一店），该 staff 仍绑定老店。
 
@@ -12849,3 +12869,41 @@ Development / Production 是两个独立 URL。
 - `manage.py check` 0 issue、`makemigrations --check` 无漂移；8000 已重启（kill 后 watchdog 约 7s 拉起，单监听）。
 - Playwright 探针 `var/probe_chain_address.mjs`：输入框 `placeholder=""`、`maxlength="1000"`；填入「这不是地址 只是文本 ### 123」+ 金额 10 → **通过前端校验并进入钱包密码确认弹窗**（不再报地址格式错误）。
 - `eslint base-3.js` 89 error = HEAD 基线（零新增）；`vite build --outDir ../var/merchant_chain1000` exit 0。
+
+## 用户实测第三批（16 项）修复（2026-12-02 18:2x，✅ 已提交 3 个 commit）
+
+### commit `ffdc56b` 购物端
+1. **游客收不到客服回复**：根因是 `crisp_inbound._resolve_target` 只认 `bp:` / `bm:` / `merchant:`，而游客线程键是 **`bpg:<guest_id>`**（`crisp_mirror.py` 生成）→ 落到 `return None`，`pull_thread` 恒 skipped，**客服在 Crisp 的回复从来没被拉过**。补 `bpg` 分支（按 guest_id + buyer__isnull）。测试 `test_crisp_inbound` 35 OK（新增 2 条；顺带修正 3 条写死 2026-11-23 时间戳、已落到 72h 首拉窗口外误失败的老用例）。
+2. **登录/注册密码框小眼睛**：统一用 `components/ui/PasswordField.vue`，不再手写第二份。
+3. **已注册邮箱提示 + 去登录**：`该邮箱已注册，请直接登录。` + 右侧【去登录】→ `/auth/login?email=…`（回填邮箱、聚焦密码框），7 语种（`formCopy.emailRegistered/goToSignIn`）。
+4. **C-02 语言写回账号**：新增 `planLocaleSync` / `syncLocaleOnLogin` —— **有 cookie 以 cookie 为准并回写账号；无 cookie 用账号值初始化**。这样"商家端切中文 → 购物端跟着中文"与"账号持久化"同时成立（上一版只做了账号→cookie，从不回写）。
+5. **/p/0da0450e 主图空**：三层图片源全空（`spu.image_urls=[]`、`MediaUsage(gallery)=0`、`Offer.image=None`），根因是爬虫该页 `flight productMainImageFloor` 缺失且 DOM/JSON-LD 兜底未命中 → `payload.image_urls=[]`，导入侧只吃这个字段。**不是渲染 bug**；已加"全空/404 时本地 SVG 占位"（`public/images/product-placeholder.svg`，MobilePDP 同步）。补图只能重爬 source 100632277。
+
+### commit `df4e275` 管理端
+6. 评论图片上传 1MB → **10MB**（仅推送新建这一处）。
+7. **上传进度恒 0%**：根因是 `reactive([])` push 后拿到的是 Proxy，但 `run()` 改的是 **raw 对象**，Vue 收集不到依赖，下一次 push 触发数组变更才一次性回填（＝"第二张上传时第一张才恢复"）。抽 `useChatImageComposer`，`run(items[items.length-1])`，通知回复与客服中心共用；旧实现对照必挂 1 条。
+8. **图片查看器对齐商家端**：根因同购物端——只在根节点 `@click.self`，stage 铺满导致点空白关不掉。重写为点遮罩关、点图片/操作条不关、拖动 >4px 不误关，遮罩 92% + 图 92vw/86vh + 胶囊条 + ✕ 入条。
+9. **好评通知回复署名**：`Role` 新增 `BUYER`（迁移 `notifications/0005`，仅 choices）；**仅 REVIEW 通知**的管理端回复落 `BUYER` + 买家昵称，其它通知仍 `PLATFORM` + 管理员名；历史数据不动。接口实测 `{"role":"BUYER","author":"user8219urvy"}`。
+10. **A-01 一键下单搜索**：实测本来就通（`q=iphone 18` 与 `iphone18` 同 153 条、集合一致），只补回归测试 `test_admin_picker_search.py`，后端逻辑零改动。
+
+### commit `0e7afe7` 商家端
+11. **S-09 实时**：真因不是 4403，而是 **WS 握手被代理挂住时 readyState 永停 0**——既无 open 也无 close，`chat-ws` 卡在 `connecting`，`degraded` 永不触发 → 10s 轮询根本没起来。改：6s 握手超时 + 降级只提示一次；轮询启停绑路由；轮询时局部重绘列表、数据未变不整页 render（避免打断中文输入）；上滚不跳。探针：进入会话后 10.9s 第 3 次轮询更新气泡与左侧预览，切走 12s 内请求数不变。
+12. **S-23 好评通知字段**：后端 `_notification_payload` 只回 title/quantity/unit_price，且 `specification` 是对象 → 前端渲染成 `[object Object]`。补商品图（`MediaUsage` 主图 + card 派生，整页 2 条 SQL）、规格拼串（`Colour: X · Size: Y`）、金额，兼容三代快照字段；前端规格空则整行不渲染、缩略图可点开大图。
+13. **文本被清空**：弹窗上传成功后 `modal()` 整块重写 `#overlay.innerHTML` → textarea 空了。在统一弹窗包装加草稿捕获/回填（按控件 id + 光标 + 焦点，"发送成功"时显式清空不会误回填）。**全站排查**：消息中心买家/客服会话（原本就有草稿影子副本）无问题；通知回复、售后处理说明有问题已修。
+14. **署名**：前端原来只判 `role==='MERCHANT'`，其余一律"平台回复"。改按 role 精确映射，未知兜底"买家回复"。
+15. **邀请码**：`referral_code__iexact`（先原样再大写），手填小写/带首尾空格不再静默不绑定；邀请人弹窗每次打开静默重拉。
+16. **活动中心**：标题左侧图标其实是**弹窗标题图标**（页面标题 DOM 里没有图标），用 `__JOYBUY_MODAL_NO_ICON__` 对"活动详情/推荐入驻"两个弹窗整节点不创建；【已记录参与意向】改为 4s 一次性提示，刷新不残留。
+17. **（我补的）通知中心 tab 红标**：agent 只做了「切 tab 拉数据」，**首屏不拉 counts**，三个 tab 仍然全空。补 30s 节流的前置加载，实测 tab 显示 `全部通知3 / 已读2 / 未读1`，切 tab 请求数 2→3。
+
+### 验证汇总
+- 后端 `test_crisp_inbound + test_merchant_application + test_doc05_admin_ops` → **114 OK**（MySQL `--keepdb`）。
+- `test_merchant_modules` → 13 failures + 3 errors，与迭代前提交 `a259412` 上复跑的**同一批**（CatalogListingTests 11F+3E、MerchantOrderTests 结算 2F），属既有红。
+- 购物端 `vitest`：`auth-form / locale-account-sync / form-copy / locale-priority` → **24 passed**。
+- 管理端 `eslint src` 0 error、`vite build` 成功、单测 54 passed / 3 failed（既有 LoginView + router）。
+- 商家端 `eslint api.js/chat-ws.js/joybuy-ui.js` 0 error、`vite build` 成功且产物含全部引擎脚本；`base-2=29 / base-3=89 / base-1=31` 与 HEAD 同基线。
+- 截图/探针：`var/storefront_fix3/`、`var/admin_fix3/`、`var/merchant_fix3/`；tab 复验脚本 `var/check_notice_tabs.mjs`。
+
+### 仍未做 / 需环境
+- **真 WS 联调**：dev `CHAT_WS_ENABLED=False` 且 8000 是 runserver(WSGI)，4401/4403/「重连先 REST 补拉」只能在 daphne 环境验证；本轮只证明了「通道不可用 → 10s 轮询生效」主链路。
+- 该 SPU 主图需**重爬**才能有真图（占位图已兜底）。
+- 售后/评价回复上传仍是每图整弹窗重绘（草稿已保住，滚动/焦点只部分保留）。
