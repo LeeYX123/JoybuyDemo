@@ -13134,3 +13134,77 @@ C-13 空输入提示 + 去掉结果页标题／C-14【关注商家】／C-15 关
 ### ⚠️ 待你决定（产线数据）
 - 产线 **963 家商家里 951 家 `discount_rate` 仍为 NULL**（dev 已补齐 20%/30%）。不补的话：商家端成本价列全部显示「待补折扣」（S-35 的预期降级，不会算出假成本价），但**上架成本价与结算口径会一直缺值**。
 - 补的话要跑 `scripts/pricing/set_default_discounts.py` + `reprice_listed_offers()`，会**改动在架商品的成本快照**（影响商家结算展示）。**等你点头再执行**，我会先 dry-run 出「原值→新值」清单。
+
+**2026-12-02 21:31（删除事件实测：一个通、一个卡住 → 修正 S-33 定位方案）**
+
+**两个事件都到了，验签都 ok=true**
+| 时间 | 事件 | 关键字段 |
+|------|------|----------|
+| 21:28:52 | `message:removed` | `session_id=session_09a1e2e0-…`、`fingerprint=257528977407078` |
+| 21:29:00 | `session:removed` | `session_id=session_e2cf442a-…` |
+
+payload 极简、不含正文，符合"无痕"要求。
+
+**定位实测结果（关键）**
+- `session:removed` → 查 `CrispMirrorSession` → **命中 `bp:JYURFJS9UBOSS`** ✅
+- `message:removed` → 用其 `session_id` 查映射 → **不存在**（整个库所有带 session 字段的表都查过，0 命中）→
+  **反算 `fingerprint` 无从下手** ❌
+
+**根因（重要，推翻 v2.9 的一个结论）**
+`fingerprint = sha256("<thread_key>:<message_id>")` 前 48bit，**反算必须先有 `thread_key`**，
+而 `thread_key` 只能靠 `session_id` 反查映射得到。会话不在映射表 → 反算失效。
+所以 **"回写 `crisp_fingerprint`" 不是可选优化，而是兜底必需**（可直接按 fp 查我方消息，不需要 thread_key）。
+
+**S-33 最终方案（文档 S-35 已写）**
+1. 主路径：`session_id → thread_key → 反算命中`（覆盖多数，零改表）；
+2. 兜底：出站发送成功后**回写 `crisp_fingerprint`**；
+3. 双不命中：记 `unknown_session` / `unmapped_fingerprint` 告警，**禁止按正文/时间猜删**。
+
+**另**：`session:removed` 处理完必须**同时删掉该 `CrispMirrorSession` 映射**，否则下次发消息会往已删会话发（S-31）。
+实测中发现 `bp:JYURFJS9UBOSS` 只有映射、**没有本地 SupportChatThread**（0 条），是此前测试删数据留下的不一致，正式环境要注意"映射有、线程无"的情况也要能容错。
+
+**2026-12-02 21:33（Crisp 删除同步：全部结论已收敛进文档07 第九章，交开发 Agent 开工）**
+
+**用户决定**：实现交给另一个专职开发 Agent，本会话不再改代码。
+→ **文档 07 第九章「实施交接：Crisp 删除同步」是唯一事实源**（v3.9，13 小节，可直接开工，不必回看对话）。
+
+**第九章包含**：分期(P0/P1/P2)、环境与凭据、接口契约、验签（方括号/毫秒/错签也返 200）、
+真实事件样例、定位算法（反算主 + 回写兜底 + 不中告警）、删除范围与顺序、在途竞态与孤儿容错、
+安全防炸（熔断/延迟窗口/总开关/幂等）、可观测、验收 8 条、禁止事项 7 条、参考资产、待补 3 项。
+
+**给开发 Agent 的三个硬约束（重复强调）**
+1. **先断链路再删数据最后清映射**；`session:removed` 只删数据不删 `CrispMirrorSession` → 下次发消息往死会话发。
+2. **验签待签串是 `[timestamp;body]`，方括号是字面量**；`X-Crisp-Request-Timestamp` 是**毫秒**；错签必须**返 200**（否则 Crisp 停投）。
+3. **镜像回调前必须校验消息行是否还存在**（现状 `_run()` 没做），否则删完会"复活"一个只含 1 条消息的新会话。
+
+**联调环境（会随本会话结束而消失，开发 Agent 需自行重建）**
+```bash
+# 1) 起接收端点（secret 从 Marketplace → 插件 → Tokens → Signing Secret 取，勿入库）
+CRISP_WEBHOOK_SECRET=<secret> node var/crisp_hook_probe_20261202/server.mjs
+# 2) 起临时公网 HTTPS（地址每次不同，需回 Marketplace 改 Web Hook URL）
+cd var/crisp_hook_probe_20261202 && ./cloudflared.exe tunnel --url http://127.0.0.1:8899 --no-autoupdate
+# 3) 验签自测
+CRISP_WEBHOOK_SECRET=<secret> node var/crisp_hook_probe_20261202/sign_test.mjs
+# 4) 指纹反查
+cd backend && ../.venv/Scripts/python.exe ../var/crisp_hook_probe_20261202/resolve_fp.py --fingerprint <fp> --session-id <sid>
+```
+
+**已验证事实（不要再重复验证）**：Plugin Hooks 可用且能验签；**插件未激活也能收 development 事件**；
+两个 `*:removed` 事件都不含正文；`session:removed` 可按 session 定位到 `thread_key`；
+`message:removed` 在**会话未映射**时无法反算（故必须补 `crisp_fingerprint` 回写）。
+
+**未做**：P0 代码实现（按用户决定交接给开发 Agent）；secret 未做轮换（已建议用户 Re-create）。
+
+### 产线折扣补默认值：按用户口径只补新商家（2026-12-02 21:4x，✅ 已执行）
+
+**用户口径**：产线 963 家里**只补 `created_at >= 2026-11-26`** 的（更早的多数是历史导入、无上架商品、非本人创建）；"大于 11-25 号"按 **11-26 起**执行。
+
+- 脚本加 `--since YYYY-MM-DD`（只处理该日期起的商家），并把 `reprice_listed_offers()` 改为**逐商家调用**，避免全量重算改写别人的成本快照。
+- 产线实测：范围内 **52 家、缺折扣 42 家** → `--apply` 后普通/活动折扣各补 42 家，成本重算 **127 条 ACTIVE Offer**；范围内缺折扣现为 **0**。
+- 未动：其余 **909 家**仍为 NULL（符合口径）。
+- 备份：`/srv/joybuy/var/pricing_20261202/discounts_backup.csv`（仅含这 42 家原值，可回滚）。
+- 抽查：`DYLON` 售价 28.99 → 成本 **23.20**（28.99×0.8=23.192，向上取整到分）。
+- 冒烟（商家端 + 购物端）：**15 passed / 1 skipped / 0 failed**。
+
+**问答（重要，别再重复解释）**：**日常改折扣是立即生效的**——管理端改折扣保存时 `views_merchants.py:352-363` 会立刻 `reprice_listed_offers(merchant=merchant)` 并把 `repriced_offers` 返给前端；`activity_discount_rate` 改动同样触发。
+**只有「折扣为 NULL 的历史存量」才需要跑补数据脚本**（从无到有）。例外：**直接改 DB / 脚本改库不会自动重算**，必须手动调 `reprice_listed_offers(merchant=…)`。
