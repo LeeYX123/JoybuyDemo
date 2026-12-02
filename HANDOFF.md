@@ -13073,3 +13073,64 @@ C-13 空输入提示 + 去掉结果页标题／C-14【关注商家】／C-15 关
 2. **A-05 的定时入账**要挂 cron/定时任务跑 `apply_growth_slices`（默认 6 分钟一次），否则活动不会自动推进。
 3. **真 WS 联调**仍需 `CHAT_WS_ENABLED=1` + daphne + Nginx（dev 无 ASGI）。
 4. `S-34` 文档里"审计仅剩 1 条无内容记录"与 S-32 正文"不留任何痕迹"有冲突，实现按**不留痕**做（用户拍板口径优先）。
+
+**2026-12-02 21:10（Plugin Hooks 联调环境已恢复，等用户拿 signing secret）**
+
+- 用户已注册 Crisp Marketplace 账号，准备按 Plugin Hooks 流程配置。
+- 上一轮进程全部掉了（本地 8899 返回 000、隧道 530），已重启：
+  - 探针：`node var/crisp_hook_probe_20261202/server.mjs`（后台任务 `Rc3Ucb`），**当前未启用验签**（先看原始事件）。
+  - 隧道：cloudflared quick tunnel（后台任务 `XVqaQG`），**新地址**
+    `https://rides-edwards-extraordinary-practical.trycloudflare.com`（旧的 `others-controversy-…` 已失效）。
+  - 公网 `/health` = 200。
+- **待用户提供**：Plugin ID / 私有 Install 链接 / Development token / **signing secret** / 勾选的事件。
+- 拿到 secret 后：`taskkill` 掉当前探针 → 用 `CRISP_WEBHOOK_SECRET=<secret>` 重启 → 跑 `sign_test.mjs` 自测
+  （valid=ok / bad=ok=false / skewed=ok 且 skew>300s）→ 再做真实删事件验证。
+- 我方 website_id（用于校验 payload）：`4c57c1c5-7246-46d3-b9db-b925c93eee3b`。
+- ⚠️ quick tunnel **进程停或机器重启就换地址**，改一次要同步改 Marketplace 里的 URL；不要写死进任何配置。
+
+**2026-12-02 21:28（Plugin Hooks 打通：事件到达 + 验签通过）**
+
+- 插件：`Joybuy Sync`，Plugin ID `af6fa7c6-2bd2-4731-889c-346b083a375b`，URN `urn:crisp:8:joybuysync:8`，Private。
+- Trusted Workspace = `4c57c1c5-7246-46d3-b9db-b925c93eee3b`（**正好是我方 website_id**，已核对）。
+- 21:27 收到 `message:received`（客服回复"是吗？"）：
+  - 头带 `x-crisp-signature`、`x-crisp-request-timestamp`（**毫秒**，1796218022666）；服务端 `ok=true` → **待签串 `[timestamp;body]` 正确**（方括号必须带）。
+  - payload：`website_id` 一致；`data.session_id=session_69ff1765…`、`data.fingerprint=179621802132169`、`data.from=operator`、`inbox_id=null`。
+  - 结构与 Website Hooks **完全一致**，之前写的解析逻辑可直接复用。
+- **重要结论：插件未激活也能收 development 事件**。`Install Plugin on Workspace` 灰着不影响联调（官方："development hooks only work on the trusted workspace"）。
+  因此不必再纠结激活 → **不要为激活去填 Listing / 提交审核**。
+- 当前探针：`CRISP_WEBHOOK_SECRET=<用户提供>` 运行中（PID 40064），验签已启用；隧道
+  `https://rides-edwards-extraordinary-practical.trycloudflare.com`（200）。
+- **下一步**：插件 Settings → 编辑 Web Hook → **补勾 `session:removed` + `message:removed`** → 删一条测试消息验 `message:removed`，
+  再删一个测试会话验 `session:removed`；随后用 `resolve_fp.py` 把 fingerprint 反查回我方消息，确认 S-33 定位链路成立。
+- ⚠️ 用户截图里 token key 与 signing secret 曾明文出现，已建议其 Re-create；若重置，需同步换探针环境变量。
+
+## v3.6 上产线 + A-05 抖动 + C-17 执行（2026-12-02 21:0x，✅ 已部署 + 冒烟 19/0/2）
+
+### 1. A-05 分摊时刻改为「随机抖动」（用户反馈：6 分钟固定节拍太规律）
+- `growth_services._schedule_with_jitter`：每片在自身槽位内前后浮动 **≤40% 片长**，`random.Random(seed ^ 0x5EED5EED)` 保证**同 seed 同结果**；严格递增、不越过 `end`。
+- **最后一片钉在 `end`**：否则会「结束前 1 秒就已满额」，与 A-05 验收「不早于结束时间到达」冲突（原来测试直接抓住了这点）。
+- 入账命令改为**每分钟**跑（`* * * * *`），片长仍 6 分钟但实际入账时刻不规则 → 商家端看到的是随机增长。
+- 测试：新增「间隔不全相同 / 单调 / 同 seed 可复现」，半窗片数放宽为 9~11（抖动导致 ±1）。`test_growth_slices` **17 OK**。
+
+### 2. C-17 已售重跑（dev + 产线，seed 20261202）
+| 环境 | affected | 幂等二次 | CSV |
+|---|---|---|---|
+| dev | 454 | 0 | `var/c17_sold_reroll_seed20261202_*.csv` |
+| 产线 | **957** | **0** | `/srv/joybuy/var/c17_sold_reroll_seed20261202_132724.csv` |
+- 口径确认：字段是 `SpuDetail.sale_amount`（**不是** `Spu.sold_count`），评分 `rating_average/rating_count`。
+- dev 复核：纯数字 <10 的已 **0 条**；剩 533 条空值（无原值可改）+ 19620 条已是 `1.2k+` 这类营销文案。
+
+### 3. 产线部署（`joybuy-do` / 18.x）
+1. **备份**：`/srv/backups/db/joybuy_predeploy_20261202_1311.sql.gz`（310,380,263 B，`gzip -t` OK）
+2. `git pull --ff-only` → **`ab6b946`**（含本轮 6 个提交）
+3. `migrate`：`catalog.0029`（删 CHECK 约束）、`merchants.0014/0015`、`merchant_ops.0017/0018`、`notifications.0005` —— 全部 OK
+4. 三端构建：storefront `npm run build`、merchant `npm run build`、**admin 必须 `vite build --base=/admin18vm6u4b83sf/`**
+   - **踩坑（本轮新）**：admin 直接用 `npm run build`（无 base）→ `index.html` 引用 `/assets/...`，而 nginx 把 `/admin18vm6u4b83sf/` alias 到 `dist/` → **A01/A02 冒烟直接红（/assets/index-*.js 404）**。必须带 base 重建，重建后 4/4 通过。
+5. `systemctl restart joybuy-api joybuy-storefront`（admin/merchant 是静态，不用重启）
+6. **`npm run smoke`**（本地跑：`node node_modules/@playwright/test/cli.js test --config playwright.smoke.config.js`；**`npm run smoke` 会走 npx → 触发 wsl.exe 安全拦截**）→ **19 passed / 2 skipped / 0 failed**（A05、M04 因无凭据跳过）
+7. 产线实抽：`/api/v1/webhooks/crisp` 正确 `website_id` → 200、缺 `website_id` → 403；`/merchants/bloom-beyond` 页面已出现 `Follow`、`No reviews`、`sold`。
+8. A-05 定时任务已装：`* * * * * cd /srv/joybuy/backend && /srv/joybuy/venv/bin/python manage.py apply_growth_slices >> /var/log/joybuy_growth.log 2>&1`；手动跑一次输出 `campaigns:0`（正常，无活动）。
+
+### ⚠️ 待你决定（产线数据）
+- 产线 **963 家商家里 951 家 `discount_rate` 仍为 NULL**（dev 已补齐 20%/30%）。不补的话：商家端成本价列全部显示「待补折扣」（S-35 的预期降级，不会算出假成本价），但**上架成本价与结算口径会一直缺值**。
+- 补的话要跑 `scripts/pricing/set_default_discounts.py` + `reprice_listed_offers()`，会**改动在架商品的成本快照**（影响商家结算展示）。**等你点头再执行**，我会先 dry-run 出「原值→新值」清单。
