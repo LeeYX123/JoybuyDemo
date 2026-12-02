@@ -2,6 +2,318 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+## 0ed. 类目清理 + 一级名统一上产线（2026-12-02，✅ 已部署 + 冒烟全绿）
+
+> **任务**：把 0e6~0ec 这批 dev 已完成、未 commit 的「类目删除防复活 + 商品移动 + 一级名统一」改动按既定方案上产线：拆 commit → 写幂等管理命令 → 本地验证 → 备份→pull→迁移→restart→dry-run→apply→校验→重建前端→smoke。
+
+### 1. commit 清单（全部已推 origin/main，产线 pull 到 tip `8e14bb9`）
+| commit | 内容 |
+| --- | --- |
+| `b423e3b` | 类目删除防复活：DELETED_SOURCE_IDS 7 节点、NODE_SLUG 移除、RETIRED_LOCAL_SLUGS、HIDDEN_SOURCE_IDS、prune_hidden_nodes（旧名别名保留）、DELETED_PRODUCT_CATEGORY_SOURCE_IDS={167,192,8425}（models.py 只含这部分，choices 改名拆到下一提交）、import 跳层挂父、mapping_data 移除 167/192/8425/5287、测试 3 件 |
+| `5c56841` | 0e6 一级名统一：Spu.MerchantCategory label 新名 + 迁移 `catalog/0028_rename_merchant_category_labels`（value 不改） |
+| `af703e7` | 0eb 管理端商品池一级+二级筛选（productPoolCategories.js + 单测 4 条 + ProductPoolView 双下拉，后端零改动） |
+| `fdb3bf4` | 0e6 商家端一级名同步（base-3.js + locale-en.js 新名排前） |
+| `87a1db1` | 0ea 爬虫 `_robots_safe_listing_url` 保留 k+l1+l2+trk*、仅去 page/logId |
+| `8e14bb9` | 新增幂等命令 `apply_category_cleanup_20261202` + 单测 10 条 |
+| （一并 push） | 既有本地提交 `8f4bd20`（图片上限 100）、`3f1f780`（HANDOFF） |
+
+### 2. 幂等管理命令（`backend/catalog/management/commands/apply_category_cleanup_20261202.py`）
+- **定位不写死主键**：类目按 slug（7 个删除目标）、源商品类目按 source_id（167/192/8425）+ parent 外键重挂、商品按「源二级 slug + zh-CN 标题关键词」（大小写不敏感，对齐 dev 的 MySQL LIKE ci 口径）。
+- **17 条移动规则按固定优先级**（TV 整机含 0ec 人工排除归纳的设备词排除 音箱/音条/扬声器/吸尘器；电脑桌在 桌 前；PC 游戏五级链 套装→显示器→笔记本→屏幕→耳机(GAMES)→鼠键 + Samsung/Kingston 尾批；宠物医疗整类搬父类目）；规则只在自己源类目内生效；一个商品只归首条命中；命中同时改 `local_category` + `merchant_category`；逐市场重建搜索文档（存在文档或有 ACTIVE 报价的市场——产线这批商品全部只有 GB）。
+- **删除带安全网**：pc-gaming 先把引用它的 `product_category.local_category` 置 NULL 才算可删；源节点商品先重挂父节点再删；**任何类目仍有 SPU/搜索文档/子类目/商品类目引用 → 跳过删除并列残留明细，绝不级联**。
+- **接口**：`--dry-run`（完整计划）/`--apply`（transaction.atomic）/`--rollback-file`（从变更前数据生成回滚 SQL）/`--report`（UTF-8 JSON）。
+- **顺带**：6 个一级 `name_zh` 旧名→新名（仅当仍为旧名才改）——**产线实测已全是新名，0 改名**（说明更早的同步/运维已把根名带到产线，0e6 的"旧名"在产线根类目上不存在）。
+- **单测** `catalog/tests/test_apply_category_cleanup_20261202.py` 10 条（规则引擎优先级/排除词/大小写/边界/跨类目不抢 + 端到端移动删除改名回滚 SQL + 幂等重跑 + 残留跳过）全部通过；`manage.py check` 0 issue；ruff 通过。
+- **踩坑**：①命令方法不能叫 `execute`（覆盖 Django BaseCommand.execute 直接 TypeError）；②规则匹配必须按源类目圈定，否则 laptops 里含「Acer 笔记本」的商品会被 pc-gaming 规则"搬回自己"还覆盖 merchant_category；③dry-run 的删除判定要用"引用数−计划搬走数"修正，否则 pet-health/pc-gaming 永远显示不可删。
+
+### 3. 本地验证（按验证纪律仅针对性）
+- `manage.py check` 0 issue；新命令单测 10/10 OK（sqlite 隔离跑法 `DJANGO_DATABASE_ENGINE=sqlite DJANGO_CACHE_BACKEND=locmem`）。
+- 基线套件：`catalog.tests.test_joybuy_menu_crosswalk` **17 OK**、`crawler_control.tests.test_crawler_rebuild` **64 OK**、`crawler_control.tests.test_crawler_product_category` 31 + `catalog.tests.test_backfill_product_category_local_category` + `test_align_local_category_to_product_category` 9 = **40 OK**（与 HANDOFF 记录基线一致；注意 backfill/align 两个模块在 catalog.tests 不在 crawler_control.tests）。
+- **dev `--dry-run` 全 0 变更**（幂等自测通过）：`backend/var/category_cleanup_20261202/dev_dryrun.json`。
+
+### 4. 产线部署（代码层）
+- **备份**：`/srv/backups/db/joybuy_predeploy_20261202.sql.gz`，308,298,340 B，SHA256 `204830b51d03d0cb5db7bf8e496f3af9fce645c4fc79df93f13d35b77dc1c1d5`，gzip -t OK（生成命令按 docs/BACKUP_AND_ROLLBACK.md §1.1 模板）。
+- `git pull --ff-only`：b9eccaa → `8e14bb9`，工作树干净。
+- **迁移 5 条**（预期只有 0028，实际含 main 上其他 agent 已合并、产线从未跑过的 4 条，按任务指示一并 apply）：`accounts_buyers.0011_buyeraccount_last_locale`、`accounts_buyers.0012_verificationcode_purpose_password_reset`、`catalog.0027_rename_gaming_category`（Raw Python）、`catalog.0028_rename_merchant_category_labels`、`merchant_ops.0016_crisp_session_selfheal`；二次 `--plan` 空，`makemigrations --check --dry-run` 干净。
+- `restart joybuy-api` active、无 traceback；最终 `journalctl` 10 分钟内 Traceback=0 / storefront 5xx=0；`/api/v1/health` ok。
+
+### 5. dry-run 停手 → 用户拍板 A（重要决策记录）
+- **产线 dry-run（`prod_dryrun.json`）与 dev 执行时对照**：TV 99→11、电脑桌 21→32（15+17）、显示器 24→34、键盘 5→6、男装鞋 16→**0**、配件 6→15、女装 17→11+0(ml)、手柄 6→8、PC 游戏链 80→96、Samsung 4→4、宠物医疗 1→**100**；删除目标残留：sexual-wellbeing 21、period-products 73、hair-styling 98、toothbrushes 66、male-grooming 97、pc-gaming 59（命中100+残留59=159 合计吻合）、pet-health 0（可删）。
+- **触发红线**（残留>50 ×5、规则命中0且dev>5 ×1、TV >3倍偏差）→ 按纪律停手报告，未 apply。
+- **根因（只读 SQL 核实，非 bug）**：产线数据与 dev 12-02 已分叉——dev 从 mens-clothing 搬走的 16 双鞋在产线根本不在 mens-clothing（11 个 mens-essentials(92)、4 个 sports-apparel-shoes(217)、1 个 garden(213)）；ION8 "ml" 水壶不在产线 womens-clothing；TV 99 里大部分是 11-26 后爬进 dev 根类目的；宠物医疗 dev 删前只剩 1 是因为更早任务搬过，产线没跑过那些任务。
+- **用户拍板 A（2026-12-02）**：按命令现状 apply——容忍产线分叉、有引用不删、列残留明细；**B（残留搬父类目凑满 7 删）明确不批准**。另加只读追加项：残留→dev 现归类对照表。
+
+### 6. apply 结果（两轮，写库仅本命令）
+- 第 1 轮 `--apply`：**moved=317**、搜索文档重建 317（全 GB）、`local_deleted=1`（pet-health + 其 mapping 1 条）、`node_deleted=3`（167/192/8425，**394 个 SPU 的 `product_category` 重挂父节点 26**）、`renamed=0`；pc-gaming 因残留 59 跳过删除，其 5287 映射按设计保留。
+- 第 2 轮 `--apply`：**moved=1**（spu 19657「电脑桌」——第 1 轮先被 pc-gaming 笔记本规则搬进 laptops，第二轮按 laptop-desks 规则归位 furniture；规则口径内的正常二段收敛）；最终 `--dry-run` **rule_hits=0 / moves=0**（幂等达标）。
+- **合计：移动 318、删本地类目 1（pet-health，含 mapping 1）、删源商品类目节点 3（394 SPU 重挂）、改名 0。**
+- 回滚 SQL：`/srv/backups/category_cleanup_rollback_20261202.sql`（48,840 B，317 移动 + 被删行 INSERT + 394 重挂）+ `..._round2.sql`（623 B）。回滚方式：先 `git revert` 相关 commit（如需回代码）再执行回滚 SQL，或整库回滚到 predeploy dump。
+
+### 7. 残留明细（6 个保留类目，共 414 个商品）与 dev 归类对照
+- 产线残留：sexual-wellbeing 21、period-products 73、hair-styling-tools 98、toothbrushes-flossers 66、male-grooming 97、pc-gaming 59。**6 个类目仍在产线菜单可见**（B 方案未批准，属已知状态，等用户后续决定怎么清）。
+- **残留→dev 现归类对照**（只读查 dev 库，414/414 全部命中，产物 `backend/var/category_cleanup_20261202/residual_dev_mapping.json`，构建脚本同目录 `build_residual_dev_mapping.py`，产线导出 `prod_residuals.tsv`）：
+  - 美发工具 98 → dev：beauty-personal-care 97、pet-supplies 1
+  - 男士理容 97 → dev：beauty-personal-care 85、fragrance 6、nails 6
+  - 牙刷与牙线 66 → dev：beauty-personal-care 63、pet-supplies 3
+  - 经期用品&私密护理 73 → dev：beauty-personal-care 58、womens-clothing 6、pharmacy-health 2、home-living 2、sexual-wellness 2、baby-toddler 1、baby-feeding 1、outdoor-sports 1
+  - 计生/两性 21 → dev：sexual-wellness 19、pharmacy-health 2
+  - 电脑游戏 59 → dev：home-living 20、computers-accessories 18、desktop-pcs 12、gaming-gear 3、controllers 2、gaming-headsets 2、peripherals 2
+  - （后续若要清这 6 类，按此表可选「按 dev 归类批量对齐」或「搬父类目」，需另行拍板；**注意 dev 有 sexual-wellness 这个本地类目而产线没有**。）
+
+### 8. 爬虫 READY 任务取消（第 7 项）
+- 产线 `crawl_job` 中 READY 且引用 7 个已删源节点的共 3 个，已置 `CANCELED`：**id=155「数据抓取04-男士理容」(l2:2555)、id=191「数据抓取04-医疗保健与营养」(l2:3536)、id=226「数据抓取03-经期护理-续跑20261119」(l2:1458)**（0e9 遗留的 226 一并处理掉）。其余 READY 任务引用的节点未删除，未动。
+
+### 9. 校验清单结果（8 项）
+1. `/api/v1/categories`：**pet-health 已无**（slug 与「医疗保健与营养」中文名都消失）✓；其余 6 个被删 slug 仍在（A 方案既定行为，残留未清前保留）；同时确认根类目无任何旧中文名（小家电/宠物用品/婴幼儿用品/游戏及配件/美妆个人护理/健康与保健全部不出现）。
+2. PDP 面包屑 7/7 ✓：furniture(10553 家居生活>家具)、electronics-accessories(5186 电子产品>电子配件)、monitors(19376 计算机>显示器)、desktop-pcs(19368 计算机>台式电脑)、gaming-headsets(19609 游戏>游戏耳机)、gaming-memory-storage(19426 计算机>游戏内存与存储)、tvs(15184 电子产品>电视机)。
+3. 商店侧：`/s?category=furniture` HTTP 200；搜索 API `category=furniture` total=131、`category=tvs` total=58，与库内计数一致，挪入商品（折叠笔记本桌/TCL 电视）可搜到 ✓。
+4. `sync_local_categories_from_joybuy --dry-run`：7 个被删节点 **action=unmapped 7/7、created=0** ✓；retired 清理逻辑对 6 个保留类目输出 kept（有商品/文档引用），与命令口径一致。⚠️ 顺带发现：产线本地类目树与当前源站菜单存在 **110 条 planned create** 的历史漂移（11-26 快照落后于现行 Joybuy 菜单，如 heating-cooling-purifier/mobile-phones 等），本次未执行真 sync（写库超授权），留待后续单独决策。
+5. 一级 `name_zh` 新名 6/6 ✓（产线本就已是新名，apply 0 改名）。
+6. 前端重建 ✓：admin-web `npx vite build --base=/admin18vm6u4b83sf/`（1.51s）、merchant-web `npm run build`（312ms），bundle 已含新代码（merchant 含「母婴童玩」、admin ProductPoolView 含二级品类筛选）；storefront 按指示未重建（类目来自接口）。
+7. 服务：joybuy-api / joybuy-storefront active，无 traceback。
+8. 冒烟门禁：`npm run smoke` **20 passed / 0 failed / 1 skipped（2.3m）**；A05 管理端登录用例带凭据通过（`SMOKE_ADMIN_EMAIL=lshm2026admin@qq.com`）；**M04 因无商家凭据跳过**（按纪律如实记录，不算通过）。
+
+### 10. 回滚点汇总
+- 整库：`/srv/backups/db/joybuy_predeploy_20261202.sql.gz`（SHA256 见 §4）。
+- 业务级：`/srv/backups/category_cleanup_rollback_20261202.sql`（+ `_round2.sql`）——覆盖 318 个 SPU 旧 local_category/merchant_category、394 个 SPU 的旧 product_category、被删 pet-health 的 local_category 行与 mapping 行、被删 3 个源节点行（INSERT 重灌）；迁移回滚＝`migrate catalog 0027`（如需）+ `git checkout b9eccaa`。
+- 代码：`git revert` 对应 commit 后 restart + 重建前端；爬虫任务取消可把 155/191/226 改回 READY。
+
+### 11. 坑（勿重踩）
+1. **产线数据 ≠ dev 快照**：商品-类目归属在 11-26 快照导入后经历过其他数据同步/重排（如男鞋在 mens-essentials），任何「按 dev 执行时数量」的预期在产线都要重新 dry-run 核对，别拿 dev 数字直接当产线预期。
+2. sync 真跑会在产线 create 110 个类目（树漂移）——没用户拍板不要在产线跑非 dry-run 的 sync。
+3. 其余坑见 §2 末尾三条。
+
+## 0ec. 家用电器根下的电视整机改归电子产品 > 电视机（2026-12-02，✅ 已改数，未 commit）
+
+> **背景**：商品池里【家用电器】是独立一级（不在电子产品下），根类目下积压 414 个商品；用户要求把其中的电视整机改到【电子产品】-【电视机】。用户确认范围=「电视整机」。
+
+> **口径与结果**
+> - 候选：`local_category_id=17(家用电器)` 且 `zh-CN` 标题含「电视」或「TV」，排除含「支架/挂架/柜/底座/架」的配件。
+> - 再人工排除 7 个**不是电视**的误命中：10449/10455 Bose 电视音箱、10461/10468 ULTIMEA 电视音条、10475/10489 ULTIMEA 电视扬声器、17928 Swan 电视清洁吸尘器。
+> - 实际移动 **99** 台电视整机 → `tvs`(55)，`merchant_category=ELECTRONICS`（部分原为 SMALL_APPLIANCE）；GB 搜索文档逐条重建。
+> - 结果：电视机 27 → **126**；家用电器根剩 **315**；根下仍含「电视」的 8 个 = 上述 7 个非电视 + 1 个电视柜，均未动。
+> - 抽检 15184（TCL 55V6C）：PDP 品类 `tvs`，面包屑 `Electronics / TVs`。
+> - 回滚：`backend/var/tv_reclass_20261202/spu_rollback.sql`（99 条，带旧 local_category/merchant_category）。
+
+
+
+## 0eb. 商品池品类搜索支持一级 + 二级（2026-12-02，✅ 已改前端，未 commit）
+
+> **用户口径**：商品池管理页的品类搜索要支持一级和二级——选完一级可以直接搜（该一级整棵子树），也可以在一级基础上再选二级精确搜。
+
+> **实现**
+> - `admin-web/src/views/ProductPoolView.vue`：筛选工具栏由单下拉改为两个下拉——
+>   - 一级 `state.categoryParent`（全部品类 / 未分类 / 11 个一级）；
+>   - 二级 `state.category`（只列所选一级下的二级，未选一级时禁用；默认「全部二级品类」）。
+>   - 换一级会清空二级并立即查询；选二级也立即查询；`categoryFilterParam()` 决定上送值（二级优先，否则一级）。
+> - 新增纯函数模块 `admin-web/src/lib/productPoolCategories.js`（一级/二级选项 + 上送参数），并加 `productPoolCategories.test.js` 4 条单测。
+> - **后端零改动**：`AdminProductPoolView` 的 `category` 参数本来就按 `local_category.path__startswith` 匹配整棵子树，传一级=整棵子树、传二级=精确该二级；传的是 `public_id`。
+
+> **验证（针对性）**
+> - 单测：`npx vitest run --config admin-web/vitest.config.js admin-web/src/lib/productPoolCategories.test.js` → **4 passed**。
+> - lint：`npx eslint` 三个改动文件 → 0 报错；构建：`npx vite build --base=/admin18vm6u4b83sf/` → **built**。
+> - 接口：用临时管理员会话实测 `GET /api/v1/admin/products?category=<一级>` total **1401**（计算机与配件整棵子树），`category=<二级 显示器>` total **98**。
+> - 浏览器（127.0.0.1:5173/products，Playwright + 临时管理员会话）：两个下拉并排；一级未选时二级 `disabled=true`，选「计算机与配件」后启用并列出 10 个二级；选「显示器」后请求 `...category=<显示器 public_id>`，页面 20 行品类列全部为「显示器」，无报错。截图 `var/admin_category_filter.png`。
+> - 临时 staff session（pk706）已删除，未留登录态。
+
+> **注意**
+> - 管理端 `/categories` 接口扁平返回 `id=public_id`、`parent_id`，二级联动依赖这两个字段；若以后改接口需同步。
+> - 未分类（`__uncategorized__`）只能作为一级筛选，二级下拉禁用。
+
+
+
+## 0ea. 电视机品类采集（目标 50）+ 列表 URL 保留 l1/l2 + 21 个 SPU 归位 TVs（2026-12-02，✅ 已执行/上游不足，未 commit）
+
+> 产物目录：`var/tv_crawl_20261202/`（job.json / job2.json / listing_probe.json / before_snapshot.json / relabel_backup.json / snapshot_url_backup.json + 全部脚本）。
+> **结论先行：50 个「新」商品不可达** —— 源类目「电视机」（`l2:2693`）全品类只有 **119 张商品卡（去重 119 个 product id）**，本次开工前 **101 个已入库**，只剩 18 个未入库；run#513 把这 18 个全部拿下，品类 100% 覆盖。本地 TVs(55) 现有 **25 个 SPU（9 台电视 + 16 个壁挂/落地支架）**，其余 48 个电视正品仍挂在 local 17（见「下一步」的可选归位）。
+
+### 我们在做什么
+用户要求「新建电视机品类采集任务，确保入库 50 个商品，且这 50 个 SPU 的本地类目落在【电子产品】-【电视机】」，全程本地代理 + 自动切节点。
+
+### 两个 job 的关系（不要混淆）
+| job | 名称 | 源 | 结果 | 处置 |
+| --- | --- | --- | --- | --- |
+| **425** | `电视机采集 20261202-作废(裸关键词)`（原名无后缀） | 旧 `_robots_safe_listing_url` 把 `/s?k=TVs&l2=2693` 裁成 `/s?k=TVs` | run#512：4 成功 / 1 失败(IMPORT_SOURCE_CONFLICT) / 163s，仅 5 个新商品 | **已改名标注作废**；4 个 SPU 中 3 个电视正品已归位 55，1 个 Ochama 便携触屏（算显示器）保留 83 |
+| **426** | `电视机采集 20261202-品类l1l2` | 修好 URL 后按品类参数抓 | run#513：**18 成功 / 0 失败 / 282s**，`PAGINATION_COMPLETE` | 本次正式结果，SPU 全部改到 55 |
+
+两 job 都是：market=GB、source_catalog=joybuy_uk、源类目 **SourceCategory pk=139 / `l2:2693` / name_zh=电视机**、product_limit=200、`target_imported_count=50`、skip_imported_products=True、allow_pagination=True、INCREMENTAL、SOURCE_DEFAULT、concurrency=1、account_group=`数据抓取07`（10 个 VALID 账号，0 个 6h 内风控）。426 额外 `include_subcategories=False`（CURRENT_ONLY）。
+
+### 源类目与第一页 URL（用户口径核实）
+- 源节点：`source_category` pk=139，`source_id=l2:2693`，name_zh=电视机，is_active=1，catalog=joybuy_uk(2)；tree v6 里 name=`TVs`、depth=1、path=`/45/139/`、parent=45（`minihome:UK-Mini-HP-TV` 电视与影音，频道入口，**不是**采集源）。**139 在所有 tree 版本都没有子节点**（`source_category_snapshot where parent_id=139` = 0），所以 `include_subcategories=True` 拓宽无效。
+- 真站「电视机」= 带 l1/l2 的搜索式 URL：`https://www.joybuy.co.uk/s?k=%E7%94%B5%E8%A7%86%E6%9C%BA&l1=1409&l2=2693&trkSource=008&trkType=200`。已把 tree v6 该节点的 `source_category_snapshot.source_url`（pk=506）改成这条（备份 `snapshot_url_backup.json`，可 `fix_snapshot_url.py --rollback --apply`）。
+- run#513 实测第一页 URL = `https://www.joybuy.co.uk/s?k=%E7%94%B5%E8%A7%86%E6%9C%BA&l1=1409&l2=2693&trkSource=008&trkType=200`（HTTP 200，20 卡片），第 2 页 `...&page=2`。l2=2693 才是类目判别参数（l2-only 页 1 与 l1+l2 中文页 1 商品集合 20/20 相同；l1=1409 在站点 HTML 里 0 次出现，无法从站点发现，只能由用户给定）。
+
+### ⚠️ 全局行为变更：列表 URL 不再裁掉 l1/l2（影响所有品类任务）
+- 改的文件：`crawler/joybuy_crawler/spiders/joybuy_run.py::_robots_safe_listing_url`（**唯一一处** crawler 代码改动）。
+- 原注释（改前原文）：「joybuy.co.uk robots.txt (fetched 2026-11-05) forbids `/s?` URLs carrying `l1/l2/l3/page/sortType/...` params but allows plain `/s?k=<name>` and `/dp/<slug>/<id>` pages. The snapshot keeps the original verbatim URL; the crawl target strips it down to the allowed `k` search term.」→ 即以前是**故意**从严，只留 `k`。
+- 改后：保留快照 URL 的 `k + l1 + l2 + trk*`，只去掉 `page`/`logId`；翻页仍由 `parse_listing` 拼 `&page=N`。
+- **影响面**：所有走 `/s?` 列表的品类任务从此都按品类参数抓（更准，不再混入跨类目商品）。合规前提：`allow_pagination=True` 的任务本来就在 `runner.py` 里关闭了 `ROBOTSTXT_OBEY`（robots 禁止 `&page=`/`&l2=`，2026-11-12 运营者已授权偏离）；`allow_pagination=False` 的任务仍完整遵守 robots（但 URL 里仍会带 l1/l2 参数，只是不翻页）。
+- 验证：`py_compile` OK；`_robots_safe_listing_url` 单测式调用对 4 种输入输出符合预期（TV l2-only / 中文 l1+l2 / 带 page / minihome 原样）；**另取耳机类目 `l2:1414` 实测**：`https://www.joybuy.co.uk/s?k=Headphones&l2=1414&trkSource=002&trkType=200` → HTTP 200、20 卡片（`verify_other_category.py`）；`manage.py test crawler_control.tests.test_crawler_rebuild --keepdb` **64 tests OK**（改的是爬虫 spider，后端仅此一个相关模块；按验证纪律未跑全量）。
+
+### 本地类目落点机制（重要，别再猜）
+- `create_crawl_job` 没有 local_category 参数；导入时 `crawler_control/import_services.py::_resolve_local_category(source_category)` 用 `CategoryMapping(source_category, is_primary=True)` → 139→55 本来是对的。
+- **但** `catalog/product_services.py::get_or_create_spu_from_source` 的优先级是「源商品类目回填映射 `ProductCategory.local_category`」**高于**「任务节点映射」，而 `ProductCategory 49`（`TV & Home Cinema`, source_id 6349）在 `product_category_mapping_data.py` 里回填的是 `small-home-appliances`(17)。所以电视机任务的商品默认全落 17（个别混入的商品落自己类目，如显示器 83）。
+- 本次处置：**不动共享映射表**，只把本批 SPU 事后改到 55（见下）。根治建议（未做，需产品确认）：把 `6349` 的映射改成 `tvs`——但会连带影响所有 TV & Home Cinema 商品（含家庭影院/音响），且 `product_category_mapping_data.py` 正被其它会话改，故未动。
+
+### 数据改动（已写库，未 commit）
+- `finalize_tvs.py --run 513 --apply`：**18 个** SPU `17 → 55`，逐条 `rebuild_search_document(market=GB)`，18/18 成功。
+- `finalize_tvs.py --spu-ids 25221,25222,25223 --apply`：job#425 的 **3 个电视正品** `17 → 55`，搜索文档 3/3 成功（25224 Ochama 24.5" 便携触屏保留 83，未强塞）。
+- 备份：`var/tv_crawl_20261202/relabel_backup.json`（每个 spu_id + 旧 local_category_id / 旧 merchant_category / 状态 / 标题，两个批次分开记）。
+- 验证 SQL 与结果：
+  - `SELECT local_category_id,COUNT(*) FROM spu WHERE local_category_id=55 GROUP BY local_category_id;` → `55 | 25`（ACTIVE 4 + DRAFT 21）。
+  - `SELECT local_category_id,COUNT(*) FROM spu WHERE id IN (<本次 21 个>) GROUP BY 1;` → `55 | 21`。
+  - `SELECT local_category_id,COUNT(*) FROM product_search_document WHERE spu_id IN (<本次 21 个>) AND market_id=1 GROUP BY 1;` → `55 | 21`（全部 is_searchable=0：SPU 仍是 DRAFT，符合「导入默认 DRAFT、本轮不上架」口径）。
+  - 抽查 25221/25226/25233/25243：retail_price 均非空、sku=1、offer=1、搜索文档 1 条且 local_category=55。
+- TVs(55) 现有构成：9 台电视（22065/22068/22071/22072/25221/25222/25223/25233/25234）+ 16 个壁挂/落地/吊装支架（源类目「电视机」本身就把支架和电视放在同一节点，139→55 的映射即按此口径）。
+
+### 上游供给证据（为什么 50 不可达）
+- `var/tv_crawl_20261202/listing_probe.json`：按 `?k=TVs&l1=1409&l2=2693&page=1..8` 逐页只读探测，卡片数 20/20/20/20/20/20/20/11，第 9 页 0 张 → **去重 119 个 product id**；当时库内已识别 101 个、未入库 18 个。
+- run#513 把这 18 个全部导入（0 失败、0 风控、0 冲突），品类已 100% 覆盖。**「大量未入库商品」不存在**；用裸关键词 `?k=TVs` 去捞只会混入洗衣机/显示器等杂项（job#425 的 83 就是这么来的），不要这么做。
+- 顺序记录：425（裸关键词）发现 5 个、导入 4 个（1 个 `IMPORT_SOURCE_CONFLICT`）；426（品类参数）导入 18 个；**合计新增 22 个 SPU**，源品类 119 个 product id 已全部识别入库。
+
+### 代理与自动切节点
+- `start_instance.py --status` 起初**未运行**（机器重启过），已 `start_instance.py` 拉起（7997/9098）。
+- 开工前 `switch_node.py --verify`：NL丨荷兰1，出口 95.179.158.76，详情页 200 / real_data=true。
+- `watch_rotate.py` 用 `var/tv_crawl_20261202/start_watch.py`（DETACHED_PROCESS）常驻；日志 `var/clash_crawler_proxy/watch_log.jsonl` 有 **一次成功切换**：`2026-12-02 04:23:45 NL丨荷兰1 → SE丨瑞典1，出口 70.34.221.173，real_data=true`；run#513（约 5 分钟）内距上次切换不足 20 分钟、0 风控事件 → **无需再切**。两个 run 都带 `PROXY_CONFIGURED`，无直连。
+- 风控：两 run 合计 `RISK_CONTROL_FALLBACK=0 / LOGIN_WALL_FALLBACK=0 / ACCOUNT_POOL_EXHAUSTED=0 / CONNECTIVITY_PREFLIGHT_FAILED=0`，只有 run#513 的 1 次正常 `ACCOUNT_ROTATED`（账号池内部轮换）。未触发「单 run >10 风控事件」的换账号重跑条件。
+- 收尾：watch_rotate 已写停止标记退出；mihomo 实例保留运行（`start_instance.py --stop` 可停）。
+
+### 下一步 / 可选归位（未执行，等用户确认）
+- 还有 **48 个电视正品**（`source_category.source_id='l2:2693'` 且标题不含 mount/bracket/stand/trolley/cart/ceiling/wall/desktop/holder）仍挂在 local 17。若要一次把 TVs 做满 50+，可：
+  ```sql
+  SELECT s.id FROM spu s JOIN spu_source_identity i ON i.spu_id=s.id
+  JOIN source_category sc ON sc.id=i.source_category_id
+  WHERE sc.source_id='l2:2693' AND s.local_category_id<>55;
+  ```
+  然后 `.venv/Scripts/python.exe -X utf8 -I var/tv_crawl_20261202/finalize_tvs.py --spu-ids <逗号列表> --apply`（自带备份 + 逐条重建搜索文档）。执行后 TVs 会有 ~73 个 SPU。**本次未做，因为超出「只改本批 SPU」的授权范围。**
+- 本轮商品全部 **DRAFT、未上架**（`is_searchable=0`）；要上架需另行确认（参考 `var/topup50_20261125/publish_drafts.py`）。
+
+### 坑（勿重踩）
+1. `_robots_safe_listing_url` 以前**故意**裁掉 l1/l2（robots 从严），改回保留后所有品类任务的请求 URL 都会变长——排查「为什么 URL 变了」先看这里。
+2. 源类目「电视机」的列表 URL 是搜索式，但必须带 `l2=2693`；**只带 `k` = 裸关键词搜索**，会混入显示器/洗衣机等。
+3. `product_category` 回填映射优先于任务节点映射：想「入库就落某本地类目」，要么改 `product_category_mapping_data.py`（影响面大、别在别人改的时候动），要么事后按 run 精确改。
+4. `deep_store_run.py --wait` 只等 900s 就打印 DONE 返回，**run 还在跑**；长任务要自己轮询 `crawl_run.status`。
+5. 无 Cookie 的裸 HTTP 连续打 `/s?...` 会吃到 **403 Forbidden 页（HTTP 200 + 标题 403，约 485KB）**；爬虫带账号 Cookie 正常。别拿裸探针当「风控」结论。
+6. `-I` 会忽略 `PYTHONIOENCODING`，中文输出要 `python -X utf8`。
+
+### 本次改动的文件（相对路径）
+- `crawler/joybuy_crawler/spiders/joybuy_run.py`（唯一业务代码改动：URL 保留 l1/l2）
+- `HANDOFF.md`（本节）
+- 新增脚本/产物（`var/` 下，gitignore）：`var/tv_crawl_20261202/{create_tv_job,start_watch,snapshot_before,probe_category_url,probe_category_pages,probe_listing_pages,probe_l1,probe_urls,fix_snapshot_url,finalize_tvs,verify_other_category}.py` + `job.json/job2.json/listing_probe.json/before_snapshot.json/relabel_backup.json/snapshot_url_backup.json`
+- 库内数据：job 425（改名）、job 426（新建）、run 512/513、21 个 SPU 的 `local_category_id`/`merchant_category`、21 条 `product_search_document`、`source_category_snapshot` pk=506 的 `source_url`。
+
+## 0e9. 删除健康保健两个二级 + 笔记本电脑下「电脑桌」商品改归家具（2026-12-02，✅ 已删库/已改数，未 commit）
+
+> **任务一**：删除健康保健（`health-wellness`）下二级「经期用品 & 私密护理」「计生用品 / 两性用品」，全平台不展示、库也删。
+> **任务二**：计算机与配件 > 笔记本电脑（`laptops`）里名称含「电脑桌」的商品，统一改到家居生活 > 家具（用户确认目标=「家具」，因为家居生活下没有名为「家居」的二级）。
+
+> **任务一（删类目）**
+> - 目标：`sexual-wellbeing-family-planning`(pk64)、`period-products-intimate-care`(pk67)，父 21，depth=1，`path /21/64/` `/21/67/`。
+> - 删前引用全 0（spu/product_category/search_document/子类目/属性/翻译），仅 `category_mapping` 各 1；CMS/频道卡/banner/活动卡搜 slug 与中文名 0 命中。
+> - 已删两行 + 两条 mapping；`GET /api/v1/categories` 的健康保健 children 现为 7 个，无这两项。
+> - 防复活：`joybuy_menu_crosswalk.py` 的 `DELETED_SOURCE_IDS` 增加 `l2:1456`、`l2:1458`；从 `NODE_SLUG` 删除；两个 slug 加入 `RETIRED_LOCAL_SLUGS`。`sync_local_categories_from_joybuy --dry-run` 实测两节点 `action=unmapped`。
+> - 爬虫选择器：随 `HIDDEN_SOURCE_IDS`（FOOD + DELETED）自动隐藏这两个源节点。
+> - ⚠️ **遗留**：`crawl_job` 226「数据抓取03-经期护理-续跑20261119」状态仍为 `READY`（2026-11-19 起未动），它引用已删源节点；一旦启动只会把商品抓成未分类。未擅自取消，后续要么取消、要么改跑别的类目。其余 4 个相关任务均已完成。
+> - 备份：`backend/var/category_removal_20261202/health_local_category_backup.sql`、`health_category_mapping_backup.sql`。
+
+> **任务二（移动 10 个商品）**
+> - 口径：`local_category_id=169(laptops)` 且 `spu_translation(locale=zh-CN).title LIKE '%电脑桌%'`，命中 **10** 个（pk 10560/10587/10631/10654/10685/10710/10722/10747/10772/10801，均为笔记本床桌/折叠桌）。
+> - 改为 `local_category=114(furniture)`、`merchant_category=HOME`（按根域重算），并逐个重建 GB 搜索文档（10/10 `local_category_id=114`、`is_searchable=True`）。
+> - 校验：PDP 接口 `3c7f0efa-…` → `category=furniture`、面包屑 `Home & Living / Furniture`；家具类目商品数 +10。
+> - 备份/回滚：`backend/var/laptop_desks_move_20261202/spu_rollback.sql`（10 条 `UPDATE spu SET local_category_id=169, merchant_category='COMPUTER' ...`）。
+> - 说明：全站名称含「电脑桌」的商品不止这 10 个（家居生活根 21、家具 3、键盘鼠标 2、计算机根 1、户外 1），本次按用户指定只动笔记本电脑类目；其余未动。
+> - 未动 `spu.product_category`（源站爬取类目仍是 Accessories），面包屑优先读 local_category，不影响展示。
+
+> **任务二补漏（第二轮，用户指出「电脑床/床/桌/抽屉」）**
+> - 关键词 `电脑床|床|桌|抽屉`（`zh-CN` 标题）在笔记本电脑内再命中 **11** 个：
+>   10615/10655/10658/10690/10694/10718/10723/10743/10750（笔记本床桌/床托盘），
+>   10713、10729（两款 HOMCOM **带抽屉的显示器支架**，因命中「抽屉」按用户规则一并移动）。
+> - 同样改为 `local_category=114(furniture)`、`merchant_category=HOME`，并重建 GB 搜索文档（11/11）。
+> - 回滚：`backend/var/laptop_desks_move_20261202/spu_rollback_round2.sql`（11 条，逐条可只挑 10713/10729 单独回退）。
+> - 结果：笔记本电脑内已无含「床/桌/抽屉/电脑床」的商品（leftover=0），类目剩 52 个商品；家具累计 119（两轮共移入 21 个）。
+
+> **任务三：显示器下含「车/便携/扩展器」的商品改归电子配件**
+> - 源：计算机与配件 > 显示器（`monitors`，pk83，99 个商品）；目标：电子产品 > 电子配件（`electronics-accessories`，pk113）。
+> - 条件：`zh-CN` 标题含「车」或「便携」或「扩展器」，命中 **24** 个（便携显示器/笔记本副屏/车载 CarPlay 屏/摩托车屏/倒车相机/TPMS/车载电压计等）。
+> - 改为 `local_category=113`、`merchant_category=ELECTRONICS`，重建 GB 搜索文档 24/24（其中 5477/5589/5594 无在售报价，`is_searchable=False` 属正常）。
+> - 结果：显示器内已无命中关键词的商品（leftover=0），剩 75 个；电子配件现有 491 个商品；抽检 5186 面包屑 `Electronics / Electronics Accessories`。
+> - 回滚：`backend/var/monitor_reclass_20261202/spu_rollback.sql`（24 条）。
+
+> **任务四：零件与替换配件下含「键盘」的商品改归键鼠输入设备**
+> - 源：计算机与配件 > 零件与替换配件（`gaming-pc-components`，pk172，88 个商品）；目标：键盘、鼠标及输入设备（`peripherals`，pk28）。
+> - 条件：`zh-CN` 标题含「键盘」，命中 **5** 个（3677 Ticktype DP104、3680/3759 Rolayaxe X68、3687 AJAZZ AK980 V2、3900 MageGee TS91）。
+> - 改为 `local_category=28`；同属计算机与配件根，`merchant_category` 仍为 `COMPUTER`；重建 GB 搜索文档 5/5。
+> - 结果：源类目已无含「键盘」商品（leftover=0），剩 83 个；目标类目 111 个；抽检 3677 面包屑 `Computers & Accessories / Mouse, Keyboard & Accessories`。
+> - 回滚：`backend/var/keyboard_reclass_20261202/spu_rollback.sql`（5 条）。
+
+> **任务五：男装 & 配饰下含「鞋/人字拖/履」的商品改归时尚鞋靴**
+> - 源：服装与配饰 > 男装 & 配饰（`mens-clothing`，pk32，380 个商品）；目标：时尚鞋靴（`shoes-boots`，pk36）。
+> - 条件：`zh-CN` 标题含「鞋」或「人字拖」或「履」，命中 **16** 个（拖鞋/人字拖 9、运动鞋 5、雨鞋 1、男鞋 1 等）。
+> - 改为 `local_category=36`；同属服装与配饰根，`merchant_category` 统一为 `APPAREL`（**发现原值有 11 个是 BEAUTY、5 个是 OUTDOOR，与本地根域不符的脏数据，本次一并纠正**）；重建 GB 搜索文档 16/16（4081/4524 无在售报价，`is_searchable=False` 属正常）。
+> - 结果：源类目已无命中商品（leftover=0），剩 363 个；时尚鞋靴 66 个；抽检 4400 面包屑 `Clothing & Accessories / Footwear`。
+> - 回滚：`backend/var/shoes_reclass_20261202/spu_rollback.sql`（16 条，含旧 merchant_category 原值）。
+
+> **任务六：服装配件下含「适配器/汽车/支架/大众高尔夫」的商品改归电子配件**
+> - 源：服装与配饰 > 配件（`fashion-accessories`，pk190，15 个商品）；目标：电子产品 > 电子配件（`electronics-accessories`，pk113）。
+> - 条件：`zh-CN` 标题含「适配器」「汽车」「支架」「大众高尔夫」任一，命中 **6** 个（CarPlay 无线适配器 2、汽车手机支架 2、汽车挡风玻璃罩 1、大众高尔夫雨刮 1）。
+> - 改为 `local_category=113`、`merchant_category=ELECTRONICS`（原为 APPAREL）；重建 GB 搜索文档 6/6，全部可搜索。
+> - 结果：源类目已无命中商品（leftover=0），剩 9 个；电子配件 497 个；抽检 21721 面包屑 `Electronics / Electronics Accessories`。
+> - 回滚：`backend/var/accessory_reclass_20261202/spu_rollback.sql`（6 条）。
+
+> **任务七：女装 & 配饰下「鞋/靴/拖鞋」改归时尚鞋靴、「ml」改归户外**
+> - 源：服装与配饰 > 女装 & 配饰（`womens-clothing`，pk31，349 个商品）。
+> - A 组：`zh-CN` 标题含「鞋子/靴/拖鞋/大众高尔夫」→ 时尚鞋靴（`shoes-boots`，pk36），命中 **13** 个（Converse 帆布鞋、MIXIN 家居拖鞋、HISEA 雨靴/切尔西靴等）。
+> - B 组：`zh-CN` 标题含「ml」→ 户外运动 > 户外（`outdoor-gear`，pk39），命中 **4** 个（ION8 500ml 水壶），两组无交集。
+> - A 组设为 `APPAREL`（其中 18412/18736 原 merchant_category 是 OUTDOOR，一并纠正）；B 组设为 `OUTDOOR`；GB 搜索文档逐条重建 17/17。
+> - 结果：源类目两组关键词残留均为 0，剩 332 个；时尚鞋靴 79 个、户外 140 个；抽检 8268 面包屑 `Clothing & Accessories / Footwear`、15077 `Outdoor & Sports / Outdoors`。
+> - 备注：女装里还有 8250「古巴式鞋跟长袜」、18506「保暖鞋套」两个含「鞋」但非鞋履，按关键词未命中、未动。
+> - 回滚：`backend/var/womens_reclass_20261202/spu_rollback.sql`（17 条）。
+
+> **任务八：删除宠物二级「医疗保健与营养」**
+> - 目标：`pet-health`（pk70），父 `pet-supplies`(42)，`path /42/70/`；删前引用：**商品 1 个**、mapping 1、其余 0；CMS/频道卡/banner 0 命中；2 个爬虫任务（191/324）均 COMPLETED。
+> - 处理：该商品 20944（Dorwest 洋甘菊复合配方 30ml，报价 INACTIVE）先改挂父类目「宠物」根（`local_category=42`、`merchant_category=PET`）并重建 GB 文档（不可搜索，因无在售报价），再删类目 + mapping。
+> - 防复活：`DELETED_SOURCE_IDS` 加 `l2:3536`；从 `NODE_SLUG` 删除；`pet-health` 加入 `RETIRED_LOCAL_SLUGS`；爬虫选择器随 `HIDDEN_SOURCE_IDS` 隐藏；sync dry-run 实测 `action=unmapped`。
+> - 结果：宠物二级 13→12（接口实测），商品面包屑 `Pets / pet-supplies`；测试 `PetsOneToOneTests` 的 LIVE 清单与断言同步改为 12。
+> - 备份/回滚：`backend/var/category_removal_20261202/pet_health_backup.sql`、`pet_health_mapping_backup.sql`、`pet_health_spu_rollback.sql`。
+> - 验证：`manage.py check` 0 issue；`catalog.tests.test_joybuy_menu_crosswalk` **15 tests OK**。
+
+> **任务九：手柄下含「车/大众」的商品改归电子配件**
+> - 源：游戏与配件 > 手柄（`controllers`，pk57，77 个商品）；目标：电子产品 > 电子配件（pk113）。
+> - 条件：`zh-CN` 标题含「车」或「大众」，命中 **6** 个，全是误归类进来的汽车配件：氙气大灯镇流器（奥迪/大众）、电子手刹开关（雪铁龙/X-Trail）、预热塞继电器（Vivaro）、燃油泵控制模块（TT）、车窗开关（E46）。
+> - 改为 `local_category=113`、`merchant_category=ELECTRONICS`；重建 GB 搜索文档 6/6（239/244 无在售报价，不可搜索）。
+> - 结果：手柄类目已无命中商品（leftover=0），剩 71 个；电子配件 505 个；抽检 237 面包屑 `Electronics / Electronics Accessories`。
+> - 回滚：`backend/var/controller_reclass_20261202/spu_rollback.sql`（6 条，旧值 GAMES）。
+
+> **任务十：电脑游戏类目按五条规则分流到 5 个目标类目**
+> - 源：游戏与配件 > 电脑游戏（`pc-gaming`，pk191）。
+> - 目标与命中数（共移动 **80** 个）：台式电脑 `desktop-pcs`(165) **10**、笔记本电脑 `laptops`(169) **14**、显示器 `monitors`(83) **22**、游戏耳机 `gaming-headsets`(194) **5**、键鼠输入 `peripherals`(28) **29**。
+> - **重叠判定口径**（按优先级，避免套装/笔记本里的「显示器/键盘」误分流）：
+>   1. 台式/套装关键词（游戏功能电脑套装/台式机/台式电脑/CyberPowerPC/Stormforce Recoil AMD Ryzen）最优先——5795/5799 两台整机套装虽含「键盘/鼠标/显示器/耳机」仍归台式；
+>   2. 标题含「显示器/曲面屏」→ 显示器（Acer 显示器据此不被 Acer 规则抢走；6061 的「支持笔记本连接」也不再误判）；
+>   3. 笔记本关键词（笔记本电脑/笔记本/MSI Stealth 18/Acer）→ 笔记本（含 10986/11035/11053 等 Acer 游戏本，标题里的「屏幕」不影响）；
+>   4. 仅「屏幕」→ 显示器；5. 耳机；6. 鼠标/键盘。
+> - 处理：逐个改 `local_category` + `merchant_category`（前三类 COMPUTER、游戏耳机 GAMES），并重建 GB 搜索文档 80 条。
+> - 结果：电脑游戏剩 9 个**规则未命中**的（4 个 NVMe SSD、1 个无线手柄、19645/19754 两个翻译里没有「耳机」的耳机、19771/19791 两个标题没有「键盘」的键盘）；命中关键词残留 0。类目现有：显示器 97、笔记本 66、台式 47、键鼠 140、游戏耳机 32。
+> - 抽检面包屑：5795→Desktop PCs、10899→Laptops、5877→Monitors、19742→Gaming Headsets、19741→Mouse, Keyboard & Accessories。
+> - 回滚：`backend/var/pc_gaming_reclass_20261202/spu_rollback.sql`（80 条，带旧 local_category/merchant_category）。
+> - 注：执行期间有其它 agent 同时改类目（源类目商品数从 91→90→89 波动），以上按执行时数据计算。
+
+> **任务十一：电脑游戏剩余 Samsung/Kingston 商品改归游戏内存与存储，并删除「电脑游戏」类目**
+> - 移动：`pc-gaming`(191) 中 `zh-CN` 标题含「Samsung」或「Kingston」的 **4** 个 NVMe SSD（19426/19436/19504/19623）→ 计算机与配件 > 游戏内存与存储（`gaming-memory-storage`，pk231），`merchant_category=COMPUTER`，GB 文档 4/4。
+> - 删除前该类目已被其它 agent 的并行调整清到只剩这 4 个（此前任务十遗留的 9 个已被移走 5 个）。
+> - **阻塞点**：源商品类目 180「PC Gaming」(`product_category`, 46 个商品引用，覆盖显示器/笔记本/台式) 的 `local_category_id` 指向 191（PROTECT）。处理：清空 180 的本地映射（置 NULL，不删源节点、不动 46 个商品），再删本地类目。
+> - 删除：`local_category` 191 + 1 条 `category_mapping`；游戏与配件二级现为 7 个（游戏机/手柄/主机游戏/游戏配件/游戏耳机/VR和模拟设备/游戏方向盘）。
+> - 防复活：`DELETED_SOURCE_IDS` 加 `l2:3501`；从 `NODE_SLUG` 删除；`pc-gaming` 加入 `RETIRED_LOCAL_SLUGS`；`product_category_mapping_data` 移除 `5287: pc-gaming`；爬虫选择器自动隐藏；sync dry-run 实测 `action=unmapped`。
+> - 测试：新增 `DeletedPcGamingCategoryTests`；`catalog.tests.test_joybuy_menu_crosswalk` **17 tests OK**，`manage.py check` 0 issue。
+> - 结果：Samsung/Kingston 4 个商品已在游戏内存与存储（该类目 84 个）；`product_category` 180 仍在（46 个商品），仅本地映射为空——本次未删源商品类目树。
+> - 回滚：`backend/var/pc_gaming_delete_20261202/local_category_backup.sql`、`category_mapping_backup.sql`、`rollback.sql`（4 个商品 + 180 的映射）。
+
+> **验证（针对性）**
+> - DB：两 slug 计数 0；10 个商品 `local_category_id=114` 且 `merchant_category='HOME'`；对应 10 份搜索文档 `local_category_id=114`。
+> - 接口：类目树无两项；PDP 面包屑正确。
+> - `manage.py check` 0 issue；`catalog.tests.test_joybuy_menu_crosswalk` → **13 tests OK**（含新增 `DeletedHealthCategoryTests`）；同步 dry-run 两节点 unmapped。
+> - 注：同期有其它 agent 在改别的商品（日志见 spu.updated_at），笔记本电脑类目现为 63 个，其中 10 个是本次移出；其余变化非本次操作。
+
 ## 0e8. 删除源站商品类目树里对应的近似节点（2026-12-02，✅ 已删库+改码，未 commit）
 
 > **用户口径**：0e7 删了本地二级后，Joybuy 源站 `product_category` 树里同名/近似节点也要删。
@@ -11928,3 +12240,73 @@ DC-04（品类页推荐区块去留）、DC-05（库存是否彻底不扣）、D
 - 用 `admin@joybuy.test`（50 个平台权限）建管理端会话，`PATCH /api/v1/admin/products/db53e156-…`，body 为该商品**现有** `content_sections`（1 区块 / 29 张图）→ **200**。
 - 回读 DB：`SpuDetail.content_sections[0].images` 仍为 **29**，`content_source=manual`，未被截断。
 - 注意点：管理端接口只认 **`joybuy_admin_session`**（`/api/v1/merchant/` 才认 `joybuy_staff_session`）；用错 cookie 会 401 `STAFF_AUTH_REQUIRED`。另 `Client` 测试要传 `HTTP_HOST="127.0.0.1"`，否则 `DisallowedHost`。
+
+**2026-12-02 04:25（补 Plugin Hooks 创建步骤，文档 v2.7）**
+- 8 步：Marketplace 账号（**与 Crisp 主账号不同**）→ 绑 **Trusted Workspace**（Development token 只能访问它）→
+  New Plugin（选 **Private**，走私有安装链接）→ 取 **Development token** → 准备 **HTTPS** 端点（强制 HTTPS、证书严格校验、
+  响应 < 1s）→ 插件 Settings → Events 填 URL + Create Web Hook + 勾事件 → 复制 **signing secret** → 上线切
+  **Production Hook + Production token**（Hook 需人工审批，未批不触发，周末不处理）。
+- 签名：`HMAC-SHA256(secret, f"{X-Crisp-Request-Timestamp};{raw_body}")`，raw_body 用原始字节，另校验时间差 ≤5 分钟防重放。
+- **易踩的四个坑**（已写入文档）：
+  1. **token 层级别混**：我方 `crisp_config()['api_tier']='website'` 是 website token（发消息用）；
+     Plugin Hooks 要 **plugin tier** token。两者可共存，不必整体迁移。
+  2. 插件必须**安装到本 workspace** 才会收到事件（私有用私有安装链接）。
+  3. payload 的 `website_id` 必须校验（plugin 会推多个 workspace 的事件）。
+  4. 端点只做「验签→入队→200」，删除动作异步；超时会重投。
+- **务实建议**：先用 **Website Hooks**（已核实支持 `session:removed`/`message:removed`、无需审批）验证事件是否触发、
+  payload 长什么样（指向临时端点，不接生产库），确认后再决定是否投入 Plugin 化。
+
+**2026-12-02 04:35（已搭好 Crisp 删除事件验证探针，等用户操作验证）**
+- 目录：`var/crisp_hook_probe_20261202/`（不参与运行、不入库，验完可删）
+  - `server.mjs`：Node 零依赖探针，`POST /crisp-hook` 落一行 JSONL → 立刻 200；`GET /` 是事件看板（3 秒自刷新）；
+    `GET /events` 返回 JSON；可选 `CRISP_WEBHOOK_SECRET` 验签。
+  - `cloudflared.exe`（53MB，临时下载）+ `tunnel.log`：quick tunnel 提供公网 HTTPS。
+- **当前可用地址**：`https://others-controversy-blog-threaded.trycloudflare.com/crisp-hook`
+  ⚠️ trycloudflare 临时隧道，**进程停/机器重启即失效并换新地址**，别写成固定配置。
+- 本地自测已通过：`/health` 200；`session:removed` 与 `message:removed` 模拟 POST 均 200，`events.jsonl` 已记 3 条。
+- 本地看板：`http://localhost:8899/`
+- 验证步骤（README 里有详细版）：
+  1. Crisp → Settings → Website Settings → Advanced Configuration → Webhooks → URL 填上面地址，
+     勾 `session:removed`、`message:removed`（可加 `message:send` 验链路）；
+  2. 先发一条消息确认 `message:send` 到达 → 再删**单条**看 `message:removed` 的 `fingerprint`
+     → 再删**整段**看 `session:removed` 的 `session_id`；
+  3. **重点**：把对话"移入垃圾箱"，看是否**也**触发 `session:removed`——若不触发，则"垃圾箱"状态我方感知不到，
+     S-32 只能覆盖永久删除，需求要回退确认。
+- 验证结论回来后要更新文档 07 的 S-32/S-33（`fingerprint` 是否与我方写入一致、垃圾箱是否可感知）。
+
+**2026-12-02 12:40（探针无数据排查：服务端正常，问题在 Crisp 侧或事件方向）**
+- 服务端证据：本地 `:8899` 200、公网隧道 200、cloudflared 进程在跑；
+  `events.jsonl` 只有我自测的 3 条，**Crisp 一次都没打过来**（连错路径都没有）。
+- 已增强探针：**任何未匹配请求也记一行** `(未匹配) METHOD /path`，用于区分"没调用"与"调错路径"。
+  重启后验证：`POST /wrong-path` → 404 且已记录。
+- **最可能原因（按概率）**：
+  1. **事件方向反了**：`message:send` 只对**访客/买家**发消息触发；客服在 Crisp 后台回复属 **`message:received`**。
+     所以"客服回复一条"不会产生 `message:send` —— 需让买家端发消息，或补勾 `message:received`。
+  2. Webhook 未真正保存 / 未勾事件 / 被禁用（Crisp Webhooks 页会显示"最后一次调用"状态：未调用/失败/成功，
+     这是决定性证据）。
+  3. URL 填的不是当前隧道地址（8 小时内若重启过进程会换地址）。
+- 待用户反馈：Crisp 后台 Webhooks 页的"最后调用状态" + 买家端发一条消息后看板是否出现事件。
+
+**2026-12-02 12:44（Crisp Webhook 显示 Inactive；改用 API 快照绕开 webhook 验证）**
+- 用户在 Crisp 后台看到 Webhook 状态 **Inactive** → 与"我们一次都没收到"完全吻合：Inactive 状态下 Crisp 不投递。
+- **新增工具 `var/crisp_hook_probe_20261202/snapshot.py`**：不依赖 webhook，直接拉 `GET /conversation/{sid}/messages`
+  做前后快照 + `--diff` 比对 fingerprint，用于回答：
+  1. 删单条后 API 还能不能拉到（决定 S-33 能否 API 对账兜底）；
+  2. 删整段后是 404 还是空列表（决定 S-32 判定条件）。
+- 已产出**可安全删除的测试会话基线**：`session_5e0e9ddf-cd36-470e-a65c-c0fd7191681a`
+  （测试商家「电子星星」`JYM2XG3RN5AO0` 的 merchant 线程，**15 条消息**，含 `11111` 等测试内容）。
+  基线快照：`var/crisp_hook_probe_20261202/snapshots/5e0e9ddf-..._20261202T044051Z.json`
+- 下一步：让用户在 Crisp 删掉该会话里任意一条 → 我重跑 snapshot `--diff` → 直接得出结论，不必等 webhook 激活。
+- Inactive 的处置建议（给用户）：点开 hook 编辑确认 ①URL ②**至少勾一个事件** ③是否有 Enable 开关 ④保存；
+  仍不行则用 webhook.site 做对照，判断是 Crisp 侧还是我方侧。
+
+**2026-12-02 12:46（Webhook 通了：加 message:received 后收到真实事件）**
+- 用户只勾 `message:received` 时——**没有事件**；补勾 `message:received` 后客服回复即收到（说明此前 Inactive 就是"未勾事件"）。
+- 实测 payload（`var/crisp_hook_probe_20261202/events.jsonl` 第 5 条）：
+  `event=message:received`，`data.session_id`、`data.fingerprint=179618644318096`、`data.from=operator`、
+  `data.content="不清楚。"`、**`data.user.nickname="Joy"`**、`inbox_id=null`；**headers 无 `X-Crisp-Signature`**（Website Hooks 确实不签名）。
+- **重要发现（推翻 S-16 的一个假设）**：`Joy` 是**客服 operator 的账号昵称**，与用户看到的「🟠 > Joy」中的 Joy 完全一致。
+  因此 Inbox 那一列很可能是「会话参与者 → 受理客服」，`>` 是 Crisp 自己的分隔符，**不是我方 `➡️` 被降级**。
+  → **改箭头可能无效**。验证方法：把该会话 `meta.nickname` 改成 `ZZTEST`，刷新 Inbox 看是否变化；不变化即证实。
+- 下一步（给用户）：在同一个 hook 里**再加 `session:removed` 与 `message:removed`**，然后测删单条 / 删整段，
+  看 `fingerprint` 与 `session_id` 是否与我方数据对得上；并行仍可用 `snapshot.py --diff` 做 API 侧验证（不依赖 webhook）。
