@@ -3706,6 +3706,8 @@ function installDoc05() {
 
   async function loadNotices(tab = noticeType) {
     const stateParam = NOTICE_STATE_OF_TAB[tab] || 'ALL'
+    // 与 ensureNoticesLoaded 共用时间戳：避免"路由刷新 + 首屏补齐"各拉一次。
+    noticeLastLoadedAt = Date.now()
     noticeLoading = true
     refreshNoticesView()
     const payload = await safe(apiRequest(`/merchant/notifications?state=${stateParam}&${pageQuery(50)}`), null)
