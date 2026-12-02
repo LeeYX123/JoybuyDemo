@@ -13387,3 +13387,26 @@ CRISP_ALLOW_UNSIGNED=1                    # ⚠️ 过渡开关，切完 Plugin 
 **验证**：`--quiet` 后日志只剩真实删除行（空轮不再刷）；`test_crisp_webhook_plugin + test_crisp_delete_sync` **47 OK**；全量冒烟 **19 passed / 2 skipped / 0 failed**。
 
 **现在的端到端时延**：Crisp 删除 → ≤5s 入队到期 → ≤5s 执行 → ≤10s 前端轮询 ⇒ **通常 10~20 秒内商家端气泡消失**。
+
+## 消息中心：会话结束文案精简 + 「客服中心发消息报会话不存在」（2026-12-03 00:1x，✅ 已部署）
+
+### 1) 文案
+- 空态副文案：「该会话已在 Crisp 中删除，请从左侧选择其他会话。」→ **「请从左侧选择其他会话。」**（`api.js` `chatPageDoc05` 的 chat-ended-pane）。保留标题「该会话已结束」。
+- 英文词表 `locale-en.js` 补 3 条：`该会话已结束 → This conversation has ended`、`请从左侧选择其他会话。 → Please select another conversation on the left.`、`会话不存在或不属于当前店铺。 → Conversation not found for this store.`（最后一条是后端 404 兜底文案，切英文时不再露中文）。
+- 探针实测：zh → `该会话已结束 请从左侧选择其他会话。`；en → `This conversation has ended Please select another conversation on the left.`
+
+### 2) 切 tab 回消息中心，客服中心发消息报「会话不存在或不属于当前店铺」
+**根因**（两层，都不是"会话真没了"）
+1. 客服会话（`SupportConversation`）在 Crisp 里被删过之后，后端 `_ensure_support_conversation` 会**重建一条**（`public_id` 变了）；而前端 `state.supportConvId` **只在首屏 bootstrap 赋一次**（`buildConversations()` 里遇到 PLATFORM_SUPPORT 直接 `continue`，从不回写），切 tab 回来还是旧 id → `POST /merchant/conversations/<旧id>/messages` → 404 `CONVERSATION_NOT_FOUND`。
+2. `populateGlobals()` 每次都会把 `activeConversation` 设成 `-1`（默认选中客服中心），所以用户一进来就是"正在给一个已不存在的会话发消息"。
+
+**改动**
+- `buildConversations()` 开头清空 `state.supportConvId`，遇到 `PLATFORM_SUPPORT` 行时按列表赋值 → **每次重建列表都同步最新 id**（切 tab / 轮询都会走这里）。
+- 真正生效的 `sendChat`（`api.js:4996` 的 fix6 版，前面 2427 那份是死代码）在客服会话分支加 **404 自愈**：静默重拉 `/merchant/conversations` 拿新 id 再发一次；买家 THREAD 不重试（真没了就该报错）。
+- 新增模块级 `refreshSupportConversationId()`（放在 `pageQuery` 旁，`safe/apiRequest/num/state` 都在模块作用域）。
+
+**验证**（`var/probe_support_send_i18n.mjs`，桩数据）
+- id 漂移场景：`POST 顺序 ["conv-old","conv-new"]`（先 404 再重试）→ 气泡 `["你好","重试成功的消息"]`、**无错误 toast**、输入框已清空。
+- 同时验证了"纯靠列表刷新"那条路：切 tab 回来 `buildConversations` 已把 id 换成新的，直接一次 POST 成功。
+- `eslint api.js` 0 error、`base-3.js` 89（基线不变）、`vite build` ✓。
+- 产线重建后线上 `/assets/i18n-*.js`：新文案 2 处命中、旧文案 0、英文词条 1；全量冒烟 **19 passed / 2 skipped / 0 failed**。
