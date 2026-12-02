@@ -79,7 +79,7 @@ const NAV = [
       { to: '/aftersales', label: '售后处理', icon: 'service', module: 'aftersales' },
       { to: '/activities', label: '平台活动与返佣', icon: 'flag', module: 'activities' },
       { to: '/activity-products', label: '活动商品管理', icon: 'flag', module: 'catalog.pool' },
-      { to: '/banners', label: '首页轮播图', icon: 'image', module: 'cms.banners' },
+      // A-09（2026-12-02）：【首页轮播图】模块已下线，侧栏入口移除（路由同页重定向回落地页）。
       { to: '/campaign-cards', label: '活动卡片', icon: 'grid', module: 'cms.campaign' },
       { to: '/activity-pages', label: '活动页 / 店铺页', icon: 'grid', module: 'cms.campaign' },
       { to: '/notifications', label: '平台通知推送', icon: 'bell', module: 'notifications' },

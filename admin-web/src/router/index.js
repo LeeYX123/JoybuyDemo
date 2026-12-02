@@ -13,6 +13,8 @@ import ReviewsView from '@/views/ReviewsView.vue'
 // 默认落地页：进入第一个有权限的模块（A01「登录后进入第一个有权限模块」）。
 const LANDING_CANDIDATES = [
   { path: '/merchants', module: 'merchants' },
+  // A-06：只授「用户端管理」的账号必须能落到 /buyers（按菜单顺序排在商家管理之后）。
+  { path: '/buyers', module: 'buyers' },
   { path: '/products', module: 'catalog.pool' },
   { path: '/listings', module: 'catalog.listings' },
   { path: '/orders', module: 'orders' },
@@ -21,9 +23,7 @@ const LANDING_CANDIDATES = [
   { path: '/deposits', module: 'deposits' },
   { path: '/aftersales', module: 'aftersales' },
   { path: '/activities', module: 'activities' },
-  { path: '/banners', module: 'cms.banners' },
   { path: '/notifications', module: 'notifications' },
-  { path: '/buyers', module: 'buyers' },
   { path: '/growth', module: 'merchants.growth' },
   { path: '/staff', module: 'staff.roles' },
   { path: '/audit-logs', module: 'audit.logs' },
@@ -135,10 +135,18 @@ const router = createRouter({
           meta: { title: '活动页 / 店铺页', module: 'cms.campaign' },
         },
         {
+          // A-09（2026-12-02）：【首页轮播图】模块下线。侧栏入口已移除，旧书签/直链
+          // 也不可达：beforeEnter 跳到首个有权限模块（与 support 同一做法）。
+          // BannersView.vue 与 Banner 数据保留，恢复时把 component 指回组件并删掉
+          // 该 beforeEnter 即可。
           path: 'banners',
           name: 'banners',
-          component: () => import('@/views/BannersView.vue'),
-          meta: { title: '商城首页轮播图', module: 'cms.banners' },
+          beforeEnter: async () => {
+            const { loaded, loadSession, canView } = useStaffAuth()
+            if (!loaded.value) await loadSession()
+            const target = LANDING_CANDIDATES.find((item) => canView(item.module))
+            return target ? target.path : '/no-access'
+          },
         },
         {
           path: 'notifications',
@@ -206,7 +214,9 @@ const router = createRouter({
           path: 'buyers',
           name: 'buyers',
           component: BuyersView,
-          meta: { title: '买家与订单', module: 'staff.roles' },
+          // A-06：模块码与权限码/菜单统一为 buyers（原为 staff.roles 导致
+          // 「只给用户端管理」的账号被守卫拒绝、回落到商家管理）。
+          meta: { title: '用户端管理', module: 'buyers' },
         },
       ],
     },

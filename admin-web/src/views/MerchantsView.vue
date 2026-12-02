@@ -115,7 +115,10 @@ function openModal(kind, merchant) {
   modal.busy = false
   modal.error = ''
   form.approved = true
-  form.require_deposit = Boolean(merchant?.deposit_enabled)
+  // A-10：入驻审核弹窗的【需要缴纳保证金】每次打开/切换商家都重置为未勾选，
+  // 不读商家当前值、也不记忆上次勾选（避免误收保证金）；编辑弹窗保持原值以便修改。
+  form.require_deposit =
+    kind === 'review' ? false : Boolean(merchant?.deposit_enabled)
   form.deposit_required = merchant?.deposit_required || '500.00'
   form.ban_after_days = merchant?.ban_after_days || 4
   form.name = merchant?.name || ''
@@ -445,7 +448,8 @@ async function loadApplications(resetPage = false) {
 const appModal = reactive({ open: false, application: null, busy: false, error: '' })
 const appForm = reactive({
   approved: true,
-  require_deposit: true,
+  // A-10：入驻申请审核弹窗同样默认不勾选保证金（每次打开重置，不记忆上次）。
+  require_deposit: false,
   deposit_amount: '500.00',
   ban_after_days: 4,
   reason: '',
@@ -464,7 +468,8 @@ function openAppModal(application) {
   appModal.error = ''
   appBox.open = false
   appForm.approved = true
-  appForm.require_deposit = true
+  // A-10：每次打开（含切换申请）都重置为未勾选。
+  appForm.require_deposit = false
   appForm.deposit_amount = '500.00'
   appForm.ban_after_days = 4
   appForm.reason = ''

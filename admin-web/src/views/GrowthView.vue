@@ -129,8 +129,122 @@ function goPage(page) {
   load()
 }
 
+// ===== A-05（2026-12-02）：时间窗内随机分摊活动 =====
+// 后端 /admin/growth/campaigns：新建即生成分摊计划，命令 apply_growth_slices 按片入账。
+const CAMPAIGN_STATUS = {
+  SCHEDULED: '待开始',
+  RUNNING: '进行中',
+  DONE: '已完成',
+  TERMINATED: '已终止',
+}
+const METRIC_LABEL = { EXPOSURE: '曝光量', FOLLOWER: '关注量' }
+
+const campaigns = reactive({ items: [], loading: false, error: '' })
+const createOpen = ref(false)
+const createBusy = ref(false)
+const createError = ref('')
+const createForm = reactive({
+  merchant: '',
+  metric: 'EXPOSURE',
+  target_total: '',
+  window_hours: '',
+  start_at: '',
+  seed: '',
+})
+const detail = reactive({ open: false, row: null, slices: [], loading: false, error: '' })
+const terminating = ref(null)
+const terminateBusy = ref(false)
+const terminateError = ref('')
+
+async function loadCampaigns() {
+  campaigns.loading = true
+  campaigns.error = ''
+  try {
+    const payload = await apiRequest('/growth/campaigns?page=1&page_size=20')
+    campaigns.items = payload.items || []
+  } catch (error) {
+    campaigns.error = error.message
+  } finally {
+    campaigns.loading = false
+  }
+}
+
+function openCreate() {
+  createForm.merchant = ''
+  createForm.metric = 'EXPOSURE'
+  createForm.target_total = ''
+  createForm.window_hours = ''
+  createForm.start_at = ''
+  createForm.seed = ''
+  createError.value = ''
+  createOpen.value = true
+}
+
+async function submitCreate() {
+  createBusy.value = true
+  createError.value = ''
+  try {
+    const payload = {
+      merchant: createForm.merchant,
+      metric: createForm.metric,
+      target_total: Number(createForm.target_total),
+      window_hours: Number(createForm.window_hours),
+    }
+    if (createForm.start_at) payload.start_at = createForm.start_at.replace('T', ' ')
+    if (createForm.seed !== '') payload.seed = Number(createForm.seed)
+    await adminWrite('/growth/campaigns', payload)
+    createOpen.value = false
+    state.notice = '分摊活动已创建，按片自动入账；商家端曲线会逐步上升。'
+    await loadCampaigns()
+  } catch (error) {
+    createError.value = error.message
+  } finally {
+    createBusy.value = false
+  }
+}
+
+async function openDetail(row) {
+  detail.open = true
+  detail.row = row
+  detail.slices = []
+  detail.error = ''
+  detail.loading = true
+  try {
+    const payload = await apiRequest(`/growth/campaigns/${row.id}`)
+    detail.slices = payload.slices || []
+    detail.row = { ...row, ...payload.campaign }
+  } catch (error) {
+    detail.error = error.message
+  } finally {
+    detail.loading = false
+  }
+}
+
+async function confirmTerminate() {
+  if (!terminating.value) return
+  terminateBusy.value = true
+  terminateError.value = ''
+  try {
+    await adminWrite(`/growth/campaigns/${terminating.value.id}/actions`, { action: 'terminate' })
+    terminating.value = null
+    state.notice = '活动已终止；已发放部分不回滚，后续不再增长。'
+    await loadCampaigns()
+  } catch (error) {
+    terminateError.value = error.message
+  } finally {
+    terminateBusy.value = false
+  }
+}
+
+function progressOf(row) {
+  const total = Number(row.target_total) || 0
+  if (!total) return '0%'
+  return `${Math.min(100, Math.round((Number(row.applied_total) / total) * 100))}%`
+}
+
 onMounted(() => {
   load()
+  loadCampaigns()
 })
 </script>
 
@@ -301,6 +415,170 @@ onMounted(() => {
         </span>
       </div>
     </AppModal>
+
+    <!-- A-05：时间窗分摊活动 -->
+    <div class="panel" style="margin-top: 18px">
+      <div class="panel__head">
+        <div>
+          <h2 class="panel__title">时间窗分摊活动</h2>
+          <p class="panel__hint">
+            设定「目标量 + 时间窗」，系统按随机权重切到多个时间片逐步入账；累计单调不减、不超过目标量，重复执行不重复加。
+          </p>
+        </div>
+        <button type="button" class="btn btn--primary" @click="openCreate">新建分摊活动</button>
+      </div>
+
+      <p v-if="campaigns.error" class="notice notice--error">{{ campaigns.error }}</p>
+      <p v-else-if="campaigns.loading" class="inline-loading">加载中…</p>
+      <div v-else class="data-table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>商家</th>
+              <th>指标</th>
+              <th>目标量</th>
+              <th>时间窗</th>
+              <th>已发放</th>
+              <th>进度</th>
+              <th>状态</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="row in campaigns.items" :key="row.id">
+              <td>
+                <b>{{ row.merchant?.name }}</b>
+                <span class="cell-sub">{{ row.merchant?.id }}</span>
+              </td>
+              <td>{{ METRIC_LABEL[row.metric] || row.metric }}</td>
+              <td class="num">{{ row.target_total }}</td>
+              <td class="num">{{ Number(row.window_hours) }} 小时 / {{ row.slices_total }} 片</td>
+              <td class="num">{{ row.applied_total }}</td>
+              <td class="num">{{ progressOf(row) }}</td>
+              <td>
+                <span class="tag" :class="row.status === 'RUNNING' ? 'tag--ok' : 'tag--gray'">
+                  {{ CAMPAIGN_STATUS[row.status] || row.status }}
+                </span>
+              </td>
+              <td>
+                <div class="row-actions">
+                  <button type="button" class="btn btn--sm" @click="openDetail(row)">分摊明细</button>
+                  <button
+                    v-if="row.status === 'RUNNING' || row.status === 'SCHEDULED'"
+                    type="button"
+                    class="btn btn--sm"
+                    @click="terminating = row; terminateError = ''"
+                  >
+                    终止
+                  </button>
+                </div>
+              </td>
+            </tr>
+            <tr v-if="campaigns.items.length === 0">
+              <td colspan="8" class="data-table__empty">还没有分摊活动。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <AppModal
+      v-if="createOpen"
+      title="新建分摊活动"
+      confirm-text="创建"
+      :busy="createBusy"
+      @cancel="createOpen = false"
+      @confirm="submitCreate"
+    >
+      <p v-if="createError" class="notice notice--error">{{ createError }}</p>
+      <div class="field">
+        <label for="campaign-merchant">商家</label>
+        <AppPicker
+          id="campaign-merchant"
+          v-model="createForm.merchant"
+          :fetcher="fetchGrowthMerchantOptions"
+          placeholder="搜索商家（名称 / 编号）"
+          :option-meta="(option) => `关注 ${option.followers}`"
+        />
+      </div>
+      <div class="field">
+        <label for="campaign-metric">指标</label>
+        <select id="campaign-metric" v-model="createForm.metric">
+          <option value="EXPOSURE">曝光量</option>
+          <option value="FOLLOWER">关注量</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="campaign-target">目标量</label>
+        <input id="campaign-target" v-model="createForm.target_total" type="number" min="1" step="1" />
+        <span class="field__hint">时间窗结束后累计恰好等于该值。</span>
+      </div>
+      <div class="field">
+        <label for="campaign-window">时间窗（小时）</label>
+        <input id="campaign-window" v-model="createForm.window_hours" type="number" min="1" step="1" />
+        <span class="field__hint">按「时间窗 / 20」切片（2 小时 → 6 分钟/片）。</span>
+      </div>
+      <div class="field">
+        <label for="campaign-start">开始时间（留空 = 立即）</label>
+        <input id="campaign-start" v-model="createForm.start_at" type="datetime-local" />
+      </div>
+      <div class="field">
+        <label for="campaign-seed">随机种子（留空 = 按时间戳）</label>
+        <input id="campaign-seed" v-model="createForm.seed" type="number" step="1" />
+        <span class="field__hint">填固定值便于复现同一套分摊曲线（测试/验收用）。</span>
+      </div>
+    </AppModal>
+
+    <AppModal
+      v-if="terminating"
+      title="终止分摊活动"
+      confirm-text="终止"
+      :busy="terminateBusy"
+      @cancel="terminating = null"
+      @confirm="confirmTerminate"
+    >
+      <p v-if="terminateError" class="notice notice--error">{{ terminateError }}</p>
+      <p>
+        将立即停止「{{ terminating.merchant?.name }}」后续时间片的发放。<b>已发放部分不回滚</b>，可继续观察已有数据。
+      </p>
+    </AppModal>
+
+    <AppDrawer
+      :open="detail.open"
+      :title="`分摊明细 · ${detail.row?.merchant?.name || ''}`"
+      @close="detail.open = false"
+    >
+      <p v-if="detail.loading" class="inline-loading">加载中…</p>
+      <p v-else-if="detail.error" class="notice notice--error">{{ detail.error }}</p>
+      <template v-else>
+        <p class="cell-sub" style="margin-bottom: 10px">
+          目标 {{ detail.row?.target_total }} · 已发放 {{ detail.row?.applied_total }} ·
+          共 {{ detail.slices.length }} 片
+        </p>
+        <div class="data-table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>计划量</th>
+                <th>计划时间</th>
+                <th>已入账</th>
+                <th>入账时间</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="slice in detail.slices" :key="slice.index">
+                <td class="num">{{ slice.index + 1 }}</td>
+                <td class="num">{{ slice.planned }}</td>
+                <td>{{ formatTime(slice.scheduled_at) }}</td>
+                <td>{{ slice.applied ? '是' : '否' }}</td>
+                <td>{{ formatTime(slice.applied_at) }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </template>
+    </AppDrawer>
   </section>
 </template>
 

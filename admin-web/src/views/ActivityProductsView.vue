@@ -4,9 +4,11 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import AppDrawer from '@/components/AppDrawer.vue'
 import AppPager from '@/components/AppPager.vue'
 import AppPicker from '@/components/AppPicker.vue'
+import CategoryLevelFilter from '@/components/CategoryLevelFilter.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import { adminWrite } from '@/composables/useAdminApi'
 import { apiRequest } from '@/lib/api'
+import { categoryFilterParam } from '@/lib/productPoolCategories'
 
 // 活动商品管理（WP-42，文档「二、管理端 → 平台运营管理 → 活动商品管理」）：
 // 把商品打上/取消【活动商品】标记。该标记不改变商品原品类，
@@ -30,11 +32,17 @@ const state = reactive({
   notice: '',
   q: '',
   view: 'activity',
+  // A-08：一级/二级分类，两个 tab 共用同一份筛选条件（切 tab 不清空）。
+  categoryParent: '',
+  category: '',
   items: [],
   meta: {},
   page: 1,
   busyId: '',
 })
+
+// 分类下拉的数据源与商品池一致（/categories：depth=0 一级、depth=1 二级）。
+const categories = ref([])
 
 const columns = computed(() =>
   state.view === 'activity' ? '当前活动商品' : '全部商品（可打活动标记）',
@@ -66,6 +74,9 @@ async function load(resetPage = false) {
     })
     // A-01：关键字原样上送（去空格归一化由后端统一处理）；空串即无关键词。
     if (state.q) params.set('q', state.q)
+    // A-08：与活动、关键词为交集；选了二级用二级，否则用一级（后端按子树匹配）。
+    const categoryParam = categoryFilterParam(state.categoryParent, state.category)
+    if (categoryParam) params.set('category', categoryParam)
     if (state.view !== 'activity') params.delete('activity')
     const payload = await apiRequest(`/products?${params}`)
     state.items = payload.items
@@ -78,7 +89,51 @@ async function load(resetPage = false) {
 }
 
 function switchView(view) {
+  // A-08：切 tab 只换 activity 条件，分类/关键词等筛选条件保留。
   state.view = view
+  load(true)
+}
+
+async function loadCategories() {
+  try {
+    const payload = await apiRequest('/categories')
+    categories.value = payload.items || []
+  } catch {
+    categories.value = []
+  }
+}
+
+// 任一分类变化都回第 1 页（与关键词、活动条件取交集）。
+function onCategoryChange() {
+  load(true)
+}
+
+const selectedParent = computed(
+  () => categories.value.find((item) => item.id === state.categoryParent) || null,
+)
+const selectedChild = computed(
+  () => categories.value.find((item) => item.id === state.category) || null,
+)
+
+function categoryName(item) {
+  return item?.name_zh || item?.name_en || item?.name || ''
+}
+
+// 已选条件逐条展示、单独清除（DC-02：不提供「清除筛选」一键按钮）。
+function clearKeyword() {
+  state.q = ''
+  productPicker.value?.reset()
+  load(true)
+}
+
+function clearParentCategory() {
+  state.categoryParent = ''
+  state.category = ''
+  load(true)
+}
+
+function clearChildCategory() {
+  state.category = ''
   load(true)
 }
 
@@ -167,7 +222,10 @@ function categoryLabel(category) {
   return category.name_zh || category.name_en || category.name
 }
 
-onMounted(() => load())
+onMounted(() => {
+  loadCategories()
+  load()
+})
 </script>
 
 <template>
@@ -223,6 +281,32 @@ onMounted(() => load())
             {{ searching || state.loading ? '查询中…' : '查询' }}
           </button>
         </div>
+      </div>
+
+      <!-- A-08：一级 + 二级分类联动（两个 tab 共用同一套条件）。 -->
+      <div class="filter-bar">
+        <CategoryLevelFilter
+          v-model:parent="state.categoryParent"
+          v-model:child="state.category"
+          :categories="categories"
+          @change="onCategoryChange"
+        />
+      </div>
+
+      <!-- 已选条件可见、可单独清除；按 DC-02 不提供「清除筛选」一键按钮。 -->
+      <div v-if="state.q || selectedParent || selectedChild" class="filter-chips">
+        <span v-if="state.q" class="filter-chip">
+          关键词：{{ state.q }}
+          <button type="button" aria-label="清除关键词" @click="clearKeyword">×</button>
+        </span>
+        <span v-if="selectedParent" class="filter-chip">
+          一级分类：{{ categoryName(selectedParent) }}
+          <button type="button" aria-label="清除一级分类" @click="clearParentCategory">×</button>
+        </span>
+        <span v-if="selectedChild" class="filter-chip">
+          二级分类：{{ categoryName(selectedChild) }}
+          <button type="button" aria-label="清除二级分类" @click="clearChildCategory">×</button>
+        </span>
       </div>
 
       <p v-if="state.loading" class="inline-loading">加载中…</p>
@@ -408,6 +492,45 @@ onMounted(() => load())
 .toolbar__search :deep(.app-picker) {
   flex: 0 1 250px;
   min-width: 210px;
+}
+
+/* A-08：分类筛选行与已选条件 chips。 */
+.filter-bar {
+  margin-bottom: 12px;
+}
+
+.filter-chips {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border: 1px solid #dce4ef;
+  border-radius: 4px;
+  background: #f4f7fb;
+  color: #3d5573;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.filter-chip button {
+  border: 0;
+  background: transparent;
+  color: #7b899f;
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1;
+  padding: 0 2px;
+}
+
+.filter-chip button:hover {
+  color: #c63f51;
 }
 
 /* 共用的 AppPager 在 390 窄屏下按钮不换行，会把整页撑出横向滚动条，
