@@ -4,7 +4,7 @@ import { navigateTo, useHead, useRoute, useState } from '#imports'
 import { useLocale } from '../composables/useLocale'
 import { useMarketLocale } from '../composables/useMarketLocale'
 import { useBuyerAuth } from '../composables/useBuyerAuth'
-import { noAutofill } from '../utils/noAutofill'
+import { noAutofillIdentity } from '../utils/noAutofill'
 import { formCopy } from '../utils/formCopy'
 import PasswordField from './ui/PasswordField.vue'
 
@@ -219,6 +219,21 @@ function goSignIn() {
   navigateTo({ path: '/auth/login', query })
 }
 
+/**
+ * 2026-12-03（无痕化铁律）：跳转前把密码框的 **DOM 值**也清掉并失焦。
+ *
+ * PasswordField 已不再渲染 `type="password"`（改成 text + `-webkit-text-security`），
+ * 主流浏览器不会再把这页当登录表单去回填/提示保存。这条是兜底：仍有少数密码管理器
+ * 与浏览器扩展按「文本 + 遮罩」猜测凭证字段，导航发生时读到空值就不会记忆/回填。
+ */
+function scrubPasswordDom() {
+  if (typeof document === 'undefined') return
+  document.querySelectorAll('input[data-role="password"]').forEach((el) => {
+    el.value = ''
+    el.blur?.()
+  })
+}
+
 /** 进入密码步后把光标放到密码框（?email= 回填的场景用户只需输密码）。 */
 async function focusPasswordInput() {
   await nextTick()
@@ -291,8 +306,9 @@ async function submitPassword() {
       applyBackendError(response, 'auth.error.generic')
       return
     }
-    // 保存密码气泡的另一道防线：跳转前清空密码值。
+    // 保存密码气泡的另一道防线：跳转前清空密码值（状态 + DOM）。
     password.value = ''
+    scrubPasswordDom()
     await syncLocaleWithAccount()
     navigateTo(nextPath.value)
   } finally {
@@ -317,6 +333,7 @@ async function submitRegister() {
       return
     }
     password.value = ''
+    scrubPasswordDom()
     await syncLocaleWithAccount()
     navigateTo(nextPath.value)
   } finally {
@@ -404,7 +421,16 @@ useHead({ title: () => title.value })
       </p>
 
       <!-- 第一屏：只收邮箱/手机号 -->
-      <div v-if="step === 'identifier'" class="auth-form">
+      <!-- 表单级 autocomplete="off"（2026-12-03 无痕化铁律）：容器本身不提交，
+           novalidate + @submit.prevent 只为了拦住浏览器"回车即提交/记表单"。 -->
+      <form
+        v-if="step === 'identifier'"
+        class="auth-form"
+        autocomplete="off"
+        novalidate
+        data-testid="auth-form-identifier"
+        @submit.prevent
+      >
         <div class="auth-field">
           <label class="auth-field__label" for="auth-identifier">
             {{ t('auth.identifierLabel') }}
@@ -414,7 +440,7 @@ useHead({ title: () => title.value })
               id="auth-identifier"
               v-model="identifier"
               type="text"
-              v-bind="noAutofill"
+              v-bind="noAutofillIdentity"
               :placeholder="t('auth.identifierPlaceholder')"
               @keydown.enter.prevent="submitIdentifier"
             />
@@ -437,7 +463,7 @@ useHead({ title: () => title.value })
           <span v-if="submitting" class="auth-submit__spinner" aria-hidden="true" />
           {{ submitting ? t('auth.submitting') : t('auth.continue') }}
         </button>
-      </div>
+      </form>
 
       <!-- 批次 CA：删除迎新横幅后保留注册入口（需求：注册路径不能丢） -->
       <p v-if="step === 'identifier'" class="auth-switch">
@@ -520,7 +546,14 @@ useHead({ title: () => title.value })
       </template>
 
       <!-- 第二屏：已有账号 → 密码 -->
-      <div v-if="step === 'password'" class="auth-form">
+      <form
+        v-if="step === 'password'"
+        class="auth-form"
+        autocomplete="off"
+        novalidate
+        data-testid="auth-form-password"
+        @submit.prevent
+      >
         <div class="auth-field">
           <label class="auth-field__label" for="auth-locked-identifier">
             {{ t('auth.identifierLabel') }}
@@ -532,7 +565,7 @@ useHead({ title: () => title.value })
               type="text"
               readonly
               aria-readonly="true"
-              v-bind="noAutofill"
+              v-bind="noAutofillIdentity"
             />
             <button
               class="auth-field__edit"
@@ -585,10 +618,17 @@ useHead({ title: () => title.value })
           <span v-if="submitting" class="auth-submit__spinner" aria-hidden="true" />
           {{ submitting ? t('auth.submitting') : t('auth.submitSignIn') }}
         </button>
-      </div>
+      </form>
 
       <!-- 第三屏：新账号 → 创建账户 -->
-      <div v-if="step === 'register'" class="auth-form">
+      <form
+        v-if="step === 'register'"
+        class="auth-form"
+        autocomplete="off"
+        novalidate
+        data-testid="auth-form-register"
+        @submit.prevent
+      >
         <div class="auth-field">
           <label class="auth-field__label" for="auth-register-email">
             {{ t('auth.emailLabel') }}
@@ -601,7 +641,7 @@ useHead({ title: () => title.value })
               id="auth-register-email"
               v-model="identifier"
               type="email"
-              v-bind="noAutofill"
+              v-bind="noAutofillIdentity"
               :readonly="emailLocked"
               :aria-readonly="emailLocked ? 'true' : 'false'"
               @keydown.enter.prevent="submitRegister"
@@ -668,7 +708,7 @@ useHead({ title: () => title.value })
           <span v-if="submitting" class="auth-submit__spinner" aria-hidden="true" />
           {{ submitting ? t('auth.submitting') : t('auth.submitCreateAccount') }}
         </button>
-      </div>
+      </form>
 
       <!-- C03：密码态左侧【返回上一页】、右侧【修改密码】；情绪入口仍居中。
            非密码态两侧按钮不渲染，意见反馈保持居中。 -->

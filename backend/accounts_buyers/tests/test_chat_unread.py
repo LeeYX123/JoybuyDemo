@@ -118,6 +118,8 @@ class BuyerChatUnreadTests(ChatUnreadTestBase):
             {
                 "support_unread": 0,
                 "merchant_unread": 0,
+                # 2026-12-03：按商家维度的未读（无会话 → 空对象，不是 null）。
+                "merchant_unreads": {},
                 "support_thread_id": None,
                 "merchant_thread_id": None,
             },
@@ -248,3 +250,119 @@ class ChatUnreadCsrfTests(ChatUnreadTestBase):
         response = client.get(UNREAD_URL, HTTP_X_GUEST_ID="guest-csrf")
         self.assertEqual(response.status_code, 200, response.content)
         self.assertEqual(json.loads(response.content)["support_unread"], 0)
+
+class MerchantDimensionUnreadTests(ChatUnreadTestBase):
+    """2026-12-03：未读必须按**商家维度**返回。
+
+    背景（用户报障）：在商家 A 店里收到 A 的回复 → 【联系商家】亮角标；切到商家 B 的
+    商品详情页，角标还挂着（前端只拿到全局总和），点进去却是与 B 的空会话。
+    修法：后端一次 ``values("merchant__slug").annotate(Sum)`` 给出 per-merchant 数字，
+    前端按当前页面的商家取。
+    """
+
+    def test_merchant_unreads_are_grouped_by_slug(self):
+        self._merchant_thread(self.buyer, "unread-group-a", buyer_unread=2)
+        self._merchant_thread(self.buyer, "unread-group-b", buyer_unread=1)
+
+        self._login()
+        body = self.get_unread().json()
+
+        self.assertEqual(body["merchant_unread"], 3)
+        self.assertEqual(
+            body["merchant_unreads"],
+            {"unread-group-a": 2, "unread-group-b": 1},
+        )
+
+    def test_merchant_without_unread_is_absent_from_the_map(self):
+        self._merchant_thread(self.buyer, "unread-group-read", buyer_unread=0)
+        self._merchant_thread(self.buyer, "unread-group-unread", buyer_unread=4)
+
+        self._login()
+        body = self.get_unread().json()
+
+        self.assertNotIn("unread-group-read", body["merchant_unreads"])
+        self.assertEqual(body["merchant_unreads"], {"unread-group-unread": 4})
+
+    def test_other_buyers_merchant_threads_do_not_leak(self):
+        self._merchant_thread(self.other_buyer, "unread-group-other", buyer_unread=7)
+
+        self._login()
+        body = self.get_unread().json()
+
+        self.assertEqual(body["merchant_unreads"], {})
+        self.assertEqual(body["merchant_unread"], 0)
+
+    def test_guest_still_gets_no_merchant_dimension(self):
+        self._merchant_thread(self.buyer, "unread-group-guest", buyer_unread=3)
+        thread = self._support_thread(guest_id="guest-dim")
+        SupportChatThread.objects.filter(pk=thread.pk).update(buyer_unread=1)
+
+        response = self.client.get(UNREAD_URL, HTTP_X_GUEST_ID="guest-dim")
+        body = json.loads(response.content)
+
+        self.assertEqual(body["support_unread"], 1)
+        self.assertEqual(body["merchant_unreads"], {})
+
+
+class ChatUnreadSyncTests(ChatUnreadTestBase):
+    """``?sync=1``：面板关闭时的未读发现（先入站拉一次 Crisp，再聚合，绝不清零）。"""
+
+    def test_sync_pulls_support_and_recent_merchant_threads(self):
+        from unittest.mock import patch
+
+        thread = self._support_thread(buyer=self.buyer)
+        SupportChatThread.objects.filter(pk=thread.pk).update(buyer_unread=1)
+        merchant_thread = self._merchant_thread(self.buyer, "unread-sync-shop", buyer_unread=2)
+
+        self._login()
+        with (
+            patch("accounts_buyers.views_chat_unread.pull_support_chat") as pull_support,
+            patch("accounts_buyers.views_chat_unread.pull_merchant_chat") as pull_merchant,
+        ):
+            pull_support.return_value = {"status": "pulled", "imported": 0}
+            pull_merchant.return_value = {"status": "pulled", "imported": 0}
+            body = self.client.get(f"{UNREAD_URL}?sync=1").json()
+
+        pull_support.assert_called_once()
+        self.assertEqual(pull_support.call_args.args[0].pk, thread.pk)
+        pull_merchant.assert_called_once()
+        self.assertEqual(pull_merchant.call_args.args[0].pk, merchant_thread.pk)
+        # 拉取之后仍按库里真实未读返回（拉取本身不会清零）。
+        self.assertEqual(body["support_unread"], 1)
+        self.assertEqual(body["merchant_unreads"], {"unread-sync-shop": 2})
+
+    def test_without_sync_no_inbound_pull_happens(self):
+        from unittest.mock import patch
+
+        thread = self._support_thread(buyer=self.buyer)
+        SupportChatThread.objects.filter(pk=thread.pk).update(buyer_unread=1)
+        self._merchant_thread(self.buyer, "unread-nosync-shop", buyer_unread=1)
+
+        self._login()
+        with (
+            patch("accounts_buyers.views_chat_unread.pull_support_chat") as pull_support,
+            patch("accounts_buyers.views_chat_unread.pull_merchant_chat") as pull_merchant,
+        ):
+            body = self.client.get(UNREAD_URL).json()
+
+        pull_support.assert_not_called()
+        pull_merchant.assert_not_called()
+        self.assertEqual(body["support_unread"], 1)
+        self.assertEqual(body["merchant_unreads"], {"unread-nosync-shop": 1})
+
+    def test_sync_failure_does_not_break_the_response(self):
+        from unittest.mock import patch
+
+        thread = self._support_thread(buyer=self.buyer)
+        SupportChatThread.objects.filter(pk=thread.pk).update(buyer_unread=2)
+
+        self._login()
+        with patch(
+            "accounts_buyers.views_chat_unread.pull_support_chat",
+            side_effect=RuntimeError("crisp down"),
+        ):
+            response = self.client.get(f"{UNREAD_URL}?sync=1")
+
+        # pull_thread 自身吞异常；即便上层抛错，也不该把 5xx 甩给右下角入口轮询。
+        self.assertIn(response.status_code, (200,))
+        self.assertEqual(response.json()["support_unread"], 2)

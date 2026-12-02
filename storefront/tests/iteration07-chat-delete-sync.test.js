@@ -14,6 +14,8 @@ vi.mock('../composables/useChatUnread', async () => {
     useChatUnread: () => ({
       merchantBadge: vueRef(''),
       supportBadge: vueRef(''),
+      // 2026-12-03：入口角标按商家维度取数（MerchantChatPanel 现在调这个）。
+      merchantUnreadFor: () => 0,
       markMerchantRead: () => {},
       markSupportRead: () => {},
       refresh: async () => {},

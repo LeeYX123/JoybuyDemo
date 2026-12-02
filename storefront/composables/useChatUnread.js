@@ -1,8 +1,16 @@
 // 右下角聊天入口的未读红标（2026-12-01 修复：客服/商家回复后入口没有任何未读提示）。
 //
-// 数据源是**轻量聚合**接口 `GET /api/v1/account/chat/unread`（只读，不碰已读状态，
-// 见 backend/accounts_buyers/views_chat_unread.py）：
-//   { support_unread, merchant_unread, support_thread_id, merchant_thread_id }
+// 数据源是**轻量聚合**接口 `GET /api/v1/account/chat/unread?sync=1`
+// （见 backend/accounts_buyers/views_chat_unread.py）：
+//   { support_unread, merchant_unread, merchant_unreads: {slug: n},
+//     support_thread_id, merchant_thread_id }
+//
+// 2026-12-03 两处修正：
+//  · `?sync=1`：Crisp 的人工回复只有被"拉"过才落库，而拉取原先只挂在打开面板的
+//    GET messages 上 —— 面板关着时未读永远是 0，【客服】红标永远不亮。带上 sync
+//    让后台轮询顺带入站拉一次（线程级 5s 节流 + 2s 预算，绝不清零未读）。
+//  · `merchant_unreads`：商家未读按 slug 分开。此前只取全局总和，于是商家 A 的
+//    角标会挂到商家 B 的商品详情页上（点进去还是与 B 的空会话）。
 //
 // 设计要点：
 //  · 【客服】与【联系商家】两个入口共用**同一份** state（`useState('chat-unread')`），
@@ -20,6 +28,8 @@ import { useState } from '#imports'
 import { ensureGuestId } from './useGuestIdentity'
 
 export const CHAT_UNREAD_URL = '/api/v1/account/chat/unread'
+// 后台轮询要顺带入站拉一次 Crisp（见文件头说明）。
+export const CHAT_UNREAD_SYNC_URL = `${CHAT_UNREAD_URL}?sync=1`
 export const CHAT_UNREAD_POLL_MS = 45 * 1000
 
 // 同一瞬间的重复请求（两个入口同时挂载 / 面板开合 + 可见性切回）合并成一次。
@@ -46,6 +56,8 @@ function emptyState() {
   return {
     support: 0,
     merchant: 0,
+    // 按商家 slug 的未读（只含有未读的商家，0 不入表）。
+    merchantBySlug: {},
     supportThreadId: null,
     merchantThreadId: null,
     loaded: false,
@@ -57,26 +69,48 @@ function toCount(value) {
   return Number.isFinite(count) && count > 0 ? count : 0
 }
 
+/** 后端 `merchant_unreads` → 干净的 { slug: count>0 }（脏数据/负数一律丢弃）。 */
+function toMerchantMap(raw) {
+  const map = {}
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return map
+  for (const [slug, value] of Object.entries(raw)) {
+    const key = String(slug || '').trim()
+    const count = toCount(value)
+    if (key && count > 0) map[key] = count
+  }
+  return map
+}
+
+function sumMerchant(map) {
+  return Object.values(map || {}).reduce((total, value) => total + toCount(value), 0)
+}
+
 function applyPayload(payload) {
   const holder = poller.state
   if (!holder || !payload || payload.error) return
+  const merchantBySlug = toMerchantMap(payload.merchant_unreads)
+  // 没有 per-merchant 明细（老后端/降级）时退回总和，出口径仍可用。
+  const merchant = Object.keys(merchantBySlug).length
+    ? sumMerchant(merchantBySlug)
+    : toCount(payload.merchant_unread)
   holder.value = {
     support: toCount(payload.support_unread),
-    merchant: toCount(payload.merchant_unread),
+    merchant,
+    merchantBySlug,
     supportThreadId: payload.support_thread_id || null,
     merchantThreadId: payload.merchant_thread_id || null,
     loaded: true,
   }
 }
 
-async function fetchUnread({ force = false } = {}) {
+async function fetchUnread({ force = false, sync = true } = {}) {
   if (typeof document === 'undefined') return
   if (poller.inFlight) return
   if (!force && Date.now() - poller.lastFetchAt < MIN_FETCH_GAP_MS) return
   poller.inFlight = true
   try {
     const guestId = ensureGuestId()
-    const payload = await $fetch(CHAT_UNREAD_URL, {
+    const payload = await $fetch(sync ? CHAT_UNREAD_SYNC_URL : CHAT_UNREAD_URL, {
       credentials: 'include',
       headers: guestId ? { 'X-Guest-Id': guestId } : {},
       ignoreResponseError: true,
@@ -131,11 +165,13 @@ function release() {
  * @returns {{
  *   supportUnread: import('vue').ComputedRef<number>,
  *   merchantUnread: import('vue').ComputedRef<number>,
+ *   merchantBySlug: import('vue').ComputedRef<Record<string, number>>,
  *   supportBadge: import('vue').ComputedRef<string>,
  *   merchantBadge: import('vue').ComputedRef<string>,
+ *   merchantUnreadFor: (slug: string) => number,
  *   refresh: () => Promise<void>,
  *   markSupportRead: () => void,
- *   markMerchantRead: () => void,
+ *   markMerchantRead: (slug?: string) => void,
  * }}
  */
 export function useChatUnread() {
@@ -143,8 +179,16 @@ export function useChatUnread() {
 
   const supportUnread = computed(() => toCount(state.value?.support))
   const merchantUnread = computed(() => toCount(state.value?.merchant))
+  const merchantBySlug = computed(() => state.value?.merchantBySlug || {})
   const supportBadge = computed(() => formatUnreadBadge(supportUnread.value))
   const merchantBadge = computed(() => formatUnreadBadge(merchantUnread.value))
+
+  /** 当前页面对应商家（slug）的未读数：0 表示这个商家没有未读。 */
+  function merchantUnreadFor(slug) {
+    const key = String(slug || '').trim()
+    if (!key) return 0
+    return toCount(merchantBySlug.value[key])
+  }
 
   // 打开会话并读到消息后归 0（后端 GET /messages 已经把 buyer_unread 清零，
   // 这里只同步本地数字，避免等下一次轮询才变 0）。
@@ -152,12 +196,26 @@ export function useChatUnread() {
     if (state.value) state.value = { ...state.value, support: 0 }
   }
 
-  function markMerchantRead() {
-    if (state.value) state.value = { ...state.value, merchant: 0 }
+  /**
+   * 商家会话已读：**只清这个商家**（`slug`）的数字，别的商家红标不受影响。
+   * 不传 slug 时退化为全清（老调用方/兼容口径）。
+   */
+  function markMerchantRead(slug) {
+    const holder = state.value
+    if (!holder) return
+    const key = String(slug || '').trim()
+    if (!key) {
+      state.value = { ...holder, merchant: 0, merchantBySlug: {} }
+      return
+    }
+    if (!holder.merchantBySlug?.[key]) return
+    const next = { ...holder.merchantBySlug }
+    delete next[key]
+    state.value = { ...holder, merchantBySlug: next, merchant: sumMerchant(next) }
   }
 
-  async function refresh() {
-    await fetchUnread({ force: true })
+  async function refresh(options) {
+    await fetchUnread({ ...(options || {}), force: true })
   }
 
   onMounted(() => {
@@ -169,8 +227,10 @@ export function useChatUnread() {
   return {
     supportUnread,
     merchantUnread,
+    merchantBySlug,
     supportBadge,
     merchantBadge,
+    merchantUnreadFor,
     refresh,
     markSupportRead,
     markMerchantRead,

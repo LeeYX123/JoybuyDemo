@@ -8,8 +8,8 @@ import { PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH } from '../../utils/password'
 //
 // 「设置登录密码 / 修改密码 / 重置密码」三处共用，规则见 utils/password.js：
 // 8–30 位、不限字符、空格提交前剔除。这里只负责**输入与明暗切换**：
-//   * 默认密文（type=password，配合 noAutofill 抑制 Chrome 保存密码气泡）；
-//   * 点小眼睛切明文/密文，切换只改 type，**不动已输入内容**（也不重渲染值）；
+//   * 默认密文（type="text" + `-webkit-text-security: disc`，见下）；
+//   * 点小眼睛切明文/密文，切换只改遮罩类，**不动已输入内容**（也不重渲染值）；
 //   * 长度提示由父级 error 传入，组件本身不做校验，避免两套口径。
 const props = defineProps({
   modelValue: { type: String, default: '' },
@@ -28,7 +28,15 @@ const props = defineProps({
 const emit = defineEmits(['update:modelValue', 'enter'])
 
 const revealed = ref(false)
-const inputType = computed(() => (revealed.value ? 'text' : 'password'))
+// 2026-12-03（用户铁律：不要让浏览器缓存/记住密码）：**永不渲染 type="password"**，
+// 也**不带任何凭证语义的 autocomplete 令牌**。
+// Chrome/Edge 只在检测到 `input[type=password]` 时才把输入框当凭证处理——它会给密码框
+// 自动回填、并在提交导航后弹「保存密码」。改成 type="text" + CSS
+// `-webkit-text-security: disc`（视觉仍是圆点），浏览器侧就只是一段普通文本。
+// autocomplete 用 `off`：`new-password` / `current-password` 都会把字段标成"密码上下文"
+// （Chrome 的密码管理器据此配对表单并可能提示保存），与"不要记住"直接冲突。
+// 明文/密文切换只切遮罩类，不动输入值。不支持 `-webkit-text-security` 的内核（Firefox）
+// 由 plugins/no-autofill.client.js 按 data-role="password" 回退成 type="password"。
 const eyeLabel = computed(() => (revealed.value ? props.hideLabel : props.showLabel))
 
 function onInput(event) {
@@ -46,19 +54,23 @@ function toggle() {
     <span class="pwd-field__box" :class="{ 'pwd-field__box--error': error }">
       <input
         :id="id"
-        :type="inputType"
+        type="text"
+        class="pwd-field__input"
+        :class="{ 'pwd-field__input--masked': !revealed }"
         :value="modelValue"
         :placeholder="placeholder"
         :disabled="disabled"
         :required="required"
         :aria-required="required ? 'true' : 'false'"
         :aria-invalid="error ? 'true' : 'false'"
+        :aria-label="label || undefined"
         :data-testid="testid || undefined"
         data-role="password"
+        :data-masked="revealed ? 'false' : 'true'"
         :minlength="PASSWORD_MIN_LENGTH"
         :maxlength="PASSWORD_MAX_LENGTH + 10"
-        data-1p-ignore="true"
         v-bind="noAutofill"
+        autocomplete="off"
         @input="onInput"
         @keydown.enter.prevent="emit('enter')"
       />
@@ -135,6 +147,12 @@ function toggle() {
   color: inherit;
   font: inherit;
   outline: none;
+}
+
+/* 密文态：type="text" 仍按圆点显示（见脚本区说明），切换明文只去掉这个类。 */
+.pwd-field__box input.pwd-field__input--masked {
+  -webkit-text-security: disc;
+  text-security: disc;
 }
 
 .pwd-field__eye {

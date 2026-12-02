@@ -66,7 +66,10 @@ describe('PasswordField (C-08 小眼睛)', () => {
   it('renders masked by default and toggles plain text without touching the value', async () => {
     const wrapper = mountField()
     const input = wrapper.find('input[data-role="password"]')
-    expect(input.attributes('type')).toBe('password')
+    // 2026-12-03 铁律：永远不渲染 type="password"（它是 Chrome 回填/保存密码气泡的触发条件）。
+    expect(input.attributes('type')).toBe('text')
+    expect(input.classes()).toContain('pwd-field__input--masked')
+    expect(input.attributes('data-masked')).toBe('true')
     expect(input.element.value).toBe('abc')
 
     const eye = wrapper.find('[data-testid="pwd-eye"]')
@@ -74,12 +77,28 @@ describe('PasswordField (C-08 小眼睛)', () => {
 
     await eye.trigger('click')
     expect(wrapper.find('input').attributes('type')).toBe('text')
+    expect(wrapper.find('input').classes()).not.toContain('pwd-field__input--masked')
+    expect(wrapper.find('input').attributes('data-masked')).toBe('false')
     expect(wrapper.find('input').element.value).toBe('abc')
     expect(wrapper.find('[data-testid="pwd-eye"]').attributes('aria-label')).toBe('Hide password')
 
     await wrapper.find('[data-testid="pwd-eye"]').trigger('click')
-    expect(wrapper.find('input').attributes('type')).toBe('password')
+    expect(wrapper.find('input').classes()).toContain('pwd-field__input--masked')
     expect(wrapper.find('input').element.value).toBe('abc')
+  })
+
+  // 2026-12-03 铁律：密码框本身 + 浏览器侧属性必须是"不要缓存、不要记住"的一套。
+  it('asks the browser neither to remember nor to autofill the password', () => {
+    const wrapper = mountField({ label: 'Password' })
+    const input = wrapper.find('input[data-role="password"]')
+    expect(input.attributes('autocomplete')).toBe('off')
+    expect(input.attributes('autocapitalize')).toBe('off')
+    expect(input.attributes('autocorrect')).toBe('off')
+    expect(input.attributes('spellcheck')).toBe('false')
+    expect(input.attributes('data-1p-ignore')).toBe('true')
+    expect(input.attributes('data-lpignore')).toBe('true')
+    // SSR 模板不带 name（客户端插件补随机 name，避免命中表单历史）。
+    expect(input.attributes('name')).toBeUndefined()
   })
 
   it('emits every keystroke (spaces included) so the parent can normalise on submit', async () => {

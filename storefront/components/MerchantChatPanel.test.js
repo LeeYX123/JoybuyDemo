@@ -13,10 +13,14 @@ const MESSAGES_URL = `${BASE}/threads/thread-1/messages`
 const UNREAD_URL = '/api/v1/account/chat/unread'
 
 // 2026-12-01：入口未读红标的轻量聚合接口响应。
-function unreadPayload({ support = 0, merchant = 0 } = {}) {
+// 2026-12-03：新增 per-merchant 明细（`merchant_unreads`）——红标按商家维度判断，
+// 不给明细就等于"这个商家没有未读"。
+function unreadPayload({ support = 0, merchant = 0, byMerchant } = {}) {
+  const map = byMerchant || (merchant ? { [MERCHANT.slug]: merchant } : {})
   return {
     support_unread: support,
     merchant_unread: merchant,
+    merchant_unreads: map,
     support_thread_id: support ? 'thread-1' : null,
     merchant_thread_id: merchant ? 'thread-1' : null,
   }
@@ -37,6 +41,10 @@ function createFetchMock(overrides = {}) {
     const key = `${method} ${url}`
     const custom = overrides[key]
     if (custom) return custom(options)
+    // 2026-12-03：未读接口改为 `?sync=1`（面板关闭时也要发现新回复），
+    // 因此 overrides 里按不带参数的 key 声明，这里做前缀兜底。
+    const unreadOverride = url.startsWith(UNREAD_URL) ? overrides[`GET ${UNREAD_URL}`] : null
+    if (unreadOverride) return unreadOverride(options)
     if (url === '/api/v1/auth/buyer/session') return { csrf_token: 'csrf-token' }
     if (key === `POST ${BASE}/threads`) return { thread: { id: 'thread-1' } }
     if (key === `GET ${MESSAGES_URL}`) {
@@ -45,7 +53,7 @@ function createFetchMock(overrides = {}) {
         messages: [message(1, 'merchant', 'Hello from the shop', '2026-11-22T10:00:00+00:00')],
       }
     }
-    if (key === `GET ${UNREAD_URL}`) return unreadPayload()
+    if (url.startsWith(UNREAD_URL)) return unreadPayload()
     if (key === `POST ${MESSAGES_URL}`) {
       const body = JSON.parse(options.body).body
       return {
@@ -372,6 +380,88 @@ describe('MerchantChatPanel', () => {
       await new Promise((resolve) => setTimeout(resolve, 0))
       await flushPromises()
 
+      expect(entry.hasAttribute('data-unread')).toBe(false)
+    } finally {
+      entry.remove()
+    }
+  })
+})
+
+// ---- 2026-12-03 修复：角标必须按商家维度（切商家要清零，切回恢复） ----
+describe('MerchantChatPanel 按商家维度的入口角标', () => {
+  function makeEntry() {
+    const entry = document.createElement('button')
+    entry.setAttribute('data-testid', 'pdp-contact-seller')
+    document.body.appendChild(entry)
+    return entry
+  }
+
+  it('shows the badge only for the merchant that has unread', async () => {
+    const entry = makeEntry()
+    try {
+      fetchMock = createFetchMock({
+        [`GET ${UNREAD_URL}`]: () =>
+          unreadPayload({ merchant: 5, byMerchant: { 'demo-shop': 5, 'other-shop': 2 } }),
+      })
+      globalThis.$fetch = fetchMock
+      // 当前页面是 other-shop：只该显示 other-shop 自己的 2。
+      await mountPanel({ open: false, merchant: { slug: 'other-shop', display_name: 'Other' } })
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      await flushPromises()
+      expect(entry.getAttribute('data-unread')).toBe('2')
+
+      // 切到第三个商家（没有未读）：角标必须消失，而不是继续挂 demo-shop 的 5。
+      await wrapper.setProps({ merchant: { slug: 'quiet-shop', display_name: 'Quiet' } })
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      await flushPromises()
+      expect(entry.hasAttribute('data-unread')).toBe(false)
+    } finally {
+      entry.remove()
+    }
+  })
+
+  it('clears only the current merchant after reading, and restores it when switching back', async () => {
+    const entry = makeEntry()
+    try {
+      // 后端语义：GET /messages 会把 buyer_unread 清零 → 之后的未读轮询返回 0。
+      // 这里用一个可变变量模拟这个服务端状态，避免"读过了但还是 3"。
+      let demoUnread = 3
+      fetchMock = createFetchMock({
+        [`GET ${UNREAD_URL}`]: () =>
+          unreadPayload({
+            merchant: demoUnread + 2,
+            byMerchant: { 'demo-shop': demoUnread, 'other-shop': 2 },
+          }),
+        [`GET ${MESSAGES_URL}`]: () => {
+          demoUnread = 0
+          return {
+            thread: { id: 'thread-1' },
+            messages: [message(1, 'merchant', 'Hello', '2026-11-22T10:00:00+00:00')],
+          }
+        },
+      })
+      globalThis.$fetch = fetchMock
+      await mountPanel({ open: false, merchant: { slug: 'demo-shop', display_name: 'Demo' } })
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      await flushPromises()
+      expect(entry.getAttribute('data-unread')).toBe('3')
+
+      // 打开 A 的会话（读到消息）→ 只清 A；切到 B 仍显示 B 的 2。
+      await wrapper.setProps({ open: true })
+      await flushPromises()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      await flushPromises()
+      expect(entry.hasAttribute('data-unread')).toBe(false)
+
+      await wrapper.setProps({ open: false, merchant: { slug: 'other-shop', display_name: 'O' } })
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      await flushPromises()
+      expect(entry.getAttribute('data-unread')).toBe('2')
+
+      // 切回 A：A 已被读过 → 不再显示（不是"恢复旧数字"）。
+      await wrapper.setProps({ merchant: { slug: 'demo-shop', display_name: 'Demo' } })
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      await flushPromises()
       expect(entry.hasAttribute('data-unread')).toBe(false)
     } finally {
       entry.remove()

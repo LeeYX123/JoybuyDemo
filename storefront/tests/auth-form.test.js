@@ -125,15 +125,18 @@ describe('AuthForm email-first', () => {
     expect(wrapper.find('#auth-password').exists()).toBe(true)
     const pwd = wrapper.find('#auth-password')
     // 2026-12-02（问题 2）：密码框改用 ui/PasswordField —— 默认密文 + 小眼睛切换。
-    expect(pwd.attributes('type')).toBe('password')
+    // 2026-12-03（铁律）：密文不再靠 type="password"，改 text + 遮罩类，
+    // 浏览器侧就不会把它当凭证字段（不回填、不弹"保存密码"）。
+    expect(pwd.attributes('type')).toBe('text')
     expect(pwd.attributes('data-role')).toBe('password')
-    expect(pwd.attributes('autocomplete')).toBe('new-password')
-    // 点小眼睛 → 明文；再点 → 回到密文（切换只改 type，不动已输入内容）。
+    expect(pwd.attributes('autocomplete')).toBe('off')
+    expect(pwd.classes()).toContain('pwd-field__input--masked')
+    // 点小眼睛 → 明文；再点 → 回到密文（切换只改遮罩，不动已输入内容）。
     await wrapper.find('[data-testid="pwd-eye"]').trigger('click')
-    expect(wrapper.find('#auth-password').attributes('type')).toBe('text')
+    expect(wrapper.find('#auth-password').classes()).not.toContain('pwd-field__input--masked')
     expect(wrapper.find('#auth-password').element.value).toBe('')
     await wrapper.find('[data-testid="pwd-eye"]').trigger('click')
-    expect(wrapper.find('#auth-password').attributes('type')).toBe('password')
+    expect(wrapper.find('#auth-password').classes()).toContain('pwd-field__input--masked')
     // name 由 plugins/no-autofill.client.js 在客户端补随机值，SSR 模板不输出。
     expect(wrapper.find('#auth-locked-identifier').attributes('readonly')).toBeDefined()
     expect(wrapper.text()).toContain('Sign in')
@@ -149,11 +152,13 @@ describe('AuthForm email-first', () => {
     expect(wrapper.find('#auth-register-email').exists()).toBe(true)
     expect(wrapper.find('#auth-register-password').exists()).toBe(true)
     const pwd = wrapper.find('#auth-register-password')
-    expect(pwd.attributes('type')).toBe('password')
+    expect(pwd.attributes('type')).toBe('text')
     expect(pwd.attributes('data-role')).toBe('password')
-    expect(pwd.attributes('autocomplete')).toBe('new-password')
+    expect(pwd.attributes('autocomplete')).toBe('off')
     await wrapper.find('[data-testid="pwd-eye"]').trigger('click')
-    expect(wrapper.find('#auth-register-password').attributes('type')).toBe('text')
+    expect(wrapper.find('#auth-register-password').classes()).not.toContain(
+      'pwd-field__input--masked',
+    )
     expect(wrapper.text()).toContain('Create account')
   })
 
@@ -269,5 +274,58 @@ describe('AuthForm email-first', () => {
     const wrapper = mountForm()
 
     expect(wrapper.find('[role="alert"]').text()).toContain('disabled')
+  })
+})
+
+
+// 2026-12-03（用户铁律：登录/注册不要让浏览器缓存或记住账号密码）。
+// 验收口径全部落在 DOM 上：能断言的属性 + 表单级 off + 无 type="password"。
+describe('AuthForm 无痕化（不缓存 / 不记住 / 不弹保存密码）', () => {
+  it('renders the identifier step as a non-remembering form', () => {
+    const wrapper = mountForm()
+    const form = wrapper.get('[data-testid="auth-form-identifier"]')
+    expect(form.element.tagName).toBe('FORM')
+    expect(form.attributes('autocomplete')).toBe('off')
+    const input = wrapper.get('#auth-identifier')
+    expect(input.attributes('autocomplete')).toBe('off')
+    expect(input.attributes('autocapitalize')).toBe('off')
+    expect(input.attributes('autocorrect')).toBe('off')
+    expect(input.attributes('spellcheck')).toBe('false')
+    // 随机 name 由客户端插件补，SSR 不带（否则 Chrome 按 name 命中表单历史）。
+    expect(input.attributes('name')).toBeUndefined()
+  })
+
+  it('keeps the password step attribute-clean and free of type="password"', async () => {
+    auth.lookupIdentifier.mockResolvedValue({ kind: 'EMAIL', exists: true })
+    const wrapper = mountForm()
+
+    await submitIdentifier(wrapper)
+
+    const form = wrapper.get('[data-testid="auth-form-password"]')
+    expect(form.attributes('autocomplete')).toBe('off')
+    const locked = wrapper.get('#auth-locked-identifier')
+    expect(locked.attributes('autocomplete')).toBe('off')
+    expect(locked.attributes('spellcheck')).toBe('false')
+    const pwd = wrapper.get('#auth-password')
+    expect(pwd.attributes('type')).toBe('text')
+    expect(pwd.attributes('autocomplete')).toBe('off')
+    expect(wrapper.html()).not.toContain('type="password"')
+  })
+
+  it('keeps the register step attribute-clean and free of type="password"', async () => {
+    auth.lookupIdentifier.mockResolvedValue({ kind: 'EMAIL', exists: false })
+    const wrapper = mountForm()
+
+    await submitIdentifier(wrapper)
+
+    const form = wrapper.get('[data-testid="auth-form-register"]')
+    expect(form.attributes('autocomplete')).toBe('off')
+    const email = wrapper.get('#auth-register-email')
+    expect(email.attributes('autocomplete')).toBe('off')
+    expect(email.attributes('autocapitalize')).toBe('off')
+    expect(email.attributes('autocorrect')).toBe('off')
+    expect(email.attributes('spellcheck')).toBe('false')
+    expect(wrapper.get('#auth-register-password').attributes('autocomplete')).toBe('off')
+    expect(wrapper.html()).not.toContain('type="password"')
   })
 })

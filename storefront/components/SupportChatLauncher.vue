@@ -701,11 +701,14 @@ onBeforeUnmount(() => {
         />
       </svg>
       <span class="support-chat__label">{{ t('support.launcher') }}</span>
-      <!-- 2026-12-01：客服/商家回复后的未读红标（0 不渲染，>99 显示 99+）。 -->
+      <!-- 2026-12-01：客服/商家回复后的未读红标（0 不渲染，>99 显示 99+）。
+           2026-12-03：面板开着时不再挂红标 —— 打开即读（markSupportRead），
+           此时再显示数字会自相矛盾（会话都摊在眼前了还提示未读）。 -->
       <span
-        v-if="supportBadge"
+        v-if="supportBadge && !open"
         class="support-chat__badge"
         data-testid="support-chat-unread-badge"
+        :aria-label="supportBadge"
         >{{ supportBadge }}</span
       >
     </button>

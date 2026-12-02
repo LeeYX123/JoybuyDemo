@@ -41,7 +41,14 @@ const { show: showToast } = useUiToast()
 
 // 2026-12-01 修复：商家/客服回复后【联系商家】入口要显示未读数红标。
 // 与【客服】入口共用同一份未读数据与同一个轮询（composables/useChatUnread）。
-const { merchantBadge, markMerchantRead, refresh: refreshUnread } = useChatUnread()
+//
+// 2026-12-03 修正：红标必须**按商家维度**。此前用全局总和，导致在商家 A 店内收到
+// A 的回复后，切到商家 B 的商品详情页角标还挂着，点进去却是与 B 的空会话。
+// 现在只认 `merchantUnreadFor(当前商家 slug)`；已读也只清自己的那一条。
+const { merchantUnreadFor, markMerchantRead, refresh: refreshUnread } = useChatUnread()
+
+/** 当前面板对应的商家 slug（PDP 传进来的 chatMerchant.slug）。 */
+const merchantSlug = computed(() => String(props.merchant?.slug || ''))
 
 const MAX_LENGTH = 2000
 const POLL_INTERVAL_MS = 5000
@@ -349,7 +356,8 @@ async function init() {
     }
     messages.value = (payload?.messages || []).map(serverMessage)
     // 打开会话即已读（后端 GET /messages 已清零 buyer_unread）：红标同步归 0。
-    markMerchantRead()
+    // 只清当前商家（别的商家未读不受影响，切回去仍各自显示）。
+    markMerchantRead(merchantSlug.value)
     // C2-11：商家会话**不按时间自动清理**，只应用「用户手动清除」的软隐藏标记。
     clearedAt.value = readClearedAt(clearStorageKey())
     clearNotice.value = ''
@@ -523,7 +531,7 @@ async function poll() {
     }
     if (mergeMessages(payload?.messages || [])) {
       // 面板开着就是"看过了"：后端也随 GET /messages 清零了未读。
-      markMerchantRead()
+      markMerchantRead(merchantSlug.value)
       await scrollToBottom()
     }
     await reconcile()
@@ -688,9 +696,11 @@ function applyEntryBadge() {
   if (typeof document === 'undefined') return
   const entry = document.querySelector(ENTRY_SELECTOR)
   if (!entry) return
-  const text = merchantBadge.value
-  if (text) {
-    entry.setAttribute('data-unread', text)
+  // 只取当前页面商家的未读：切到别的商家 → 0 → 角标消失；切回 A → 恢复 A 的数字。
+  // （无障碍文案由 PDP 自己的 computed 渲染，这里不重复写 aria-label，避免双写打架。）
+  const count = merchantUnreadFor(merchantSlug.value)
+  if (count > 0) {
+    entry.setAttribute('data-unread', count > 99 ? '99+' : String(count))
   } else {
     entry.removeAttribute('data-unread')
   }
@@ -702,7 +712,8 @@ function scheduleEntryBadgeSync() {
   entrySyncTimer = setTimeout(applyEntryBadge, 0)
 }
 
-watch(merchantBadge, scheduleEntryBadgeSync)
+// 未读数字变了、或者页面换到另一个商家（slug 变化）都要重画一次角标。
+watch([() => merchantUnreadFor(merchantSlug.value), merchantSlug], scheduleEntryBadgeSync)
 
 // 入口随商品详情异步出现（`v-if="canContactSeller"`）→ 监听 body 新增节点补齐；
 // 只观察 childList（不观察 attributes），设置属性不会引发回调死循环。

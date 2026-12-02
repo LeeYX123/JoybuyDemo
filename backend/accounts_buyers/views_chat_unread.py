@@ -12,9 +12,16 @@
     {
       "support_unread": 0,          # 平台客服会话的 buyer_unread（无会话 → 0）
       "merchant_unread": 0,         # 该买家所有商家会话 buyer_unread 之和（无会话 → 0）
+      "merchant_unreads": {"<merchant_slug>": 0},  # 按商家维度的未读（2026-12-03）
       "support_thread_id": "…|null",   # 客服线程 public_id（前端仅作标识，无会话 → null）
       "merchant_thread_id": "…|null"   # 最近活跃的商家线程 public_id（无会话 → null）
     }
+
+``?sync=1``（2026-12-03，面板关闭时的未读发现）：先对「当前主体的客服线程」与
+「该买家近 7 天有动静的商家线程（≤5 条）」各做一次 Crisp 入站拉取
+（``merchant_ops.crisp_inbound.pull_*``，线程级 5s 节流 + 2s 墙钟预算 + 失败静默），
+再聚合未读。**只追加对方的新消息，绝不清零任何未读数**——所以仍然是"读一眼不会
+把红标吃掉"。不带该参数时行为与以前完全一致（纯只读）。
 
 约束（验收硬要求）：
 
@@ -30,15 +37,25 @@
 会让"打开会话后红标立刻归 0"延迟可见，并让测试互相串味。
 """
 
-from django.db.models import Q, Sum
+from datetime import timedelta
+
+from django.db.models import Q
+from django.utils import timezone
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from merchant_ops.crisp_inbound import pull_merchant_chat, pull_support_chat
 from merchant_ops.models import MerchantChatThread, SupportChatThread
 
 # 与 ``views_support_chat._guest_id`` 同口径：请求头 ``X-Guest-Id``，最长 64。
 GUEST_ID_MAX = 64
+
+# ``?sync=1`` 的入站拉取范围（2026-12-03）：只看最近 7 天有消息的商家线程，最多 5 条。
+# 买家日常会话数很少；设上限是为了让每次轮询的 Crisp 请求数有硬上限（单次拉取
+# 还有 2s 墙钟预算），后台入口轮询永远是"轻量"的。
+SYNC_MERCHANT_WINDOW_DAYS = 7
+SYNC_MERCHANT_MAX_THREADS = 5
 
 
 def _guest_id(request) -> str:
@@ -46,6 +63,12 @@ def _guest_id(request) -> str:
     if not raw:
         raw = request.query_params.get("guest_id")
     return str(raw or "").strip()[:GUEST_ID_MAX]
+
+
+def _fresh(thread, horizon) -> bool:
+    """商家线程是否落在本次入站拉取的时间窗内（无消息时按 updated_at 兜底）。"""
+    moment = thread.last_message_at or thread.updated_at
+    return bool(moment and moment >= horizon)
 
 
 class BuyerChatUnreadView(APIView):
@@ -59,11 +82,17 @@ class BuyerChatUnreadView(APIView):
     def get(self, request):
         buyer = getattr(request, "buyer_account", None)
         guest_id = _guest_id(request)
+        want_sync = str(request.query_params.get("sync") or "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
 
         support_unread = 0
         support_thread_id = None
         merchant_unread = 0
         merchant_thread_id = None
+        merchant_unreads = {}
 
         # fix6（2026-12-01 问题 3）未读口径修正：客服线程按「登录买家 **或**
         # 请求携带的 X-Guest-Id」取并集。此前只按 buyer 找，导致「游客身份建的
@@ -76,34 +105,76 @@ class BuyerChatUnreadView(APIView):
             support_q |= Q(buyer=buyer)
         if guest_id:
             support_q |= Q(guest_id=guest_id)
-        if support_q:
-            threads = SupportChatThread.objects.filter(support_q).only(
-                "public_id", "buyer_unread", "last_message_at"
-            )
-            total = threads.aggregate(total=Sum("buyer_unread"))["total"]
-            support_unread = int(total or 0)
-            latest = (
-                threads.order_by("-last_message_at", "-pk")
-                .values_list("public_id", flat=True)
-                .first()
-            )
-            support_thread_id = str(latest) if latest else None
-
+        support_threads = list(SupportChatThread.objects.filter(support_q)) if support_q else []
+        merchant_threads = []
         if buyer is not None:
-            threads = MerchantChatThread.objects.filter(buyer=buyer)
-            total = threads.aggregate(total=Sum("buyer_unread"))["total"]
-            merchant_unread = int(total or 0)
-            latest_id = (
-                threads.order_by("-last_message_at", "-pk")
-                .values_list("public_id", flat=True)
-                .first()
+            merchant_threads = list(
+                MerchantChatThread.objects.filter(buyer=buyer).select_related("buyer", "merchant")
             )
-            merchant_thread_id = str(latest_id) if latest_id else None
+
+        # 面板关闭时也要能发现"客服刚回的那条"：Crisp 的人工回复只有被"拉"过才落库，
+        # 而拉取原先只挂在 GET messages（= 打开面板）上，于是关着面板时未读永远是 0。
+        # 这里按需（sync=1）先入站拉一次，再聚合；拉取失败静默、只影响本次数字。
+        if want_sync:
+            # pull_thread 自己会吞掉网络/Crisp 异常；这里再兜一层，保证"拉取出意外"
+            # 也不会把 5xx 甩给右下角入口的定时轮询（红标宁可晚一拍，不能报错）。
+            for thread in support_threads:
+                try:
+                    pull_support_chat(thread)
+                except Exception:  # noqa: BLE001 - 轮询路径必须永远 200
+                    continue
+            horizon = timezone.now() - timedelta(days=SYNC_MERCHANT_WINDOW_DAYS)
+            # 从没发过消息的线程用 updated_at 兜底（否则永远进不了拉取窗口）。
+            recent = sorted(
+                (t for t in merchant_threads if _fresh(t, horizon)),
+                key=lambda t: t.last_message_at or t.updated_at,
+                reverse=True,
+            )[:SYNC_MERCHANT_MAX_THREADS]
+            for thread in recent:
+                try:
+                    pull_merchant_chat(thread)
+                except Exception:  # noqa: BLE001 - 同上
+                    continue
+            # 拉取可能改写了未读/最后消息时间 → 重新取一次（仍只有 1~2 条查询）。
+            if support_q:
+                support_threads = list(SupportChatThread.objects.filter(support_q))
+            if buyer is not None:
+                merchant_threads = list(
+                    MerchantChatThread.objects.filter(buyer=buyer).select_related(
+                        "buyer", "merchant"
+                    )
+                )
+
+        if support_threads:
+            support_unread = sum(int(t.buyer_unread or 0) for t in support_threads)
+            latest = max(
+                support_threads,
+                key=lambda t: (t.last_message_at or t.created_at, t.pk),
+            )
+            support_thread_id = str(latest.public_id)
+
+        if merchant_threads:
+            merchant_unread = sum(int(t.buyer_unread or 0) for t in merchant_threads)
+            for thread in merchant_threads:
+                slug = thread.merchant.slug if thread.merchant_id else ""
+                count = int(thread.buyer_unread or 0)
+                # 只回有未读的商家：前端据此判断"当前页面的商家有没有红标"，
+                # 0 值条目没有意义、还会让 payload 随会话数无限膨胀。
+                if slug and count > 0:
+                    merchant_unreads[slug] = merchant_unreads.get(slug, 0) + count
+            latest_thread = max(
+                merchant_threads,
+                key=lambda t: (t.last_message_at or t.created_at, t.pk),
+            )
+            merchant_thread_id = str(latest_thread.public_id)
 
         return Response(
             {
                 "support_unread": support_unread,
                 "merchant_unread": merchant_unread,
+                # 2026-12-03：未读按商家维度返回，前端切商家时只认自己那条
+                # （否则 A 店的角标会挂到 B 店的【联系商家】上）。
+                "merchant_unreads": merchant_unreads,
                 "support_thread_id": support_thread_id,
                 "merchant_thread_id": merchant_thread_id,
             }

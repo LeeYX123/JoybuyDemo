@@ -324,37 +324,6 @@ const displayTitle = computed(() => variantTitleText(variantArchive.value, data.
 const chatOpen = ref(false)
 const chatBlocked = ref(false)
 
-// fix6（2026-12-01 问题 2 加固）：任何原因的整页刷新（vite full-reload、dev 代理
-// 闪断后手动刷新等）都不应把打开着的聊天框「闪掉」。chatOpen 持久化到
-// sessionStorage（tab 级）：挂载时恢复、离开页面时清除——只对「刷新发生在同一
-// PDP」生效，不会跨页面/跨标签残留。加载图片只影响消息气泡区域，面板本身
-// 不因消息/图片加载而卸载或关闭。
-const CHAT_OPEN_STORAGE_KEY = 'joybuy-pdp-chat-open'
-
-watch(chatOpen, (value) => {
-  try {
-    if (value) sessionStorage.setItem(CHAT_OPEN_STORAGE_KEY, '1')
-    else sessionStorage.removeItem(CHAT_OPEN_STORAGE_KEY)
-  } catch {
-    // 隐私模式/禁用存储：退化为内存态（刷新后聊天框关闭，可接受）。
-  }
-})
-
-onMounted(() => {
-  try {
-    if (sessionStorage.getItem(CHAT_OPEN_STORAGE_KEY) === '1') chatOpen.value = true
-  } catch {
-    // ignore
-  }
-})
-
-onBeforeUnmount(() => {
-  try {
-    sessionStorage.removeItem(CHAT_OPEN_STORAGE_KEY)
-  } catch {
-    // ignore
-  }
-})
 const contactMerchant = computed(
   () => requestedOffer.value?.merchant || merchantContext.value || null,
 )
@@ -372,13 +341,67 @@ const chatMerchant = computed(() => ({
   avatar_url: contactMerchant.value?.avatar_url || '',
 }))
 
+// fix6（2026-12-01 问题 2 加固）：任何原因的整页刷新（vite full-reload、dev 代理
+// 闪断后手动刷新等）都不应把打开着的聊天框「闪掉」。chatOpen 持久化到
+// sessionStorage（tab 级）。
+//
+// 2026-12-03 真 bug 修复：key 必须带**维度**（商品 + 商家）。此前是全局
+// `joybuy-pdp-chat-open`，于是「在商家 A 的商品页开着面板 → 点进商家 B 的商品页」
+// 时 B 页面挂载就恢复了 open=true，面板 init(B) 立刻 markMerchantRead(B)，
+// **把 B 的未读角标静默吃掉**（验收复现：var/verify_store4/badge_carry_open_to_B.png）。
+// 现在只有「同一个 SPU + 同一个商家」才恢复打开态；换到别的商品/商家一律不自动
+// 打开、不标记已读。也**不在卸载时删除**：切走再切回同一家店的同一商品，面板
+// 仍是打开的（与"刷新不掉面板"同一语义）；用户自己关掉才清 key。
+const CHAT_OPEN_STORAGE_PREFIX = 'joybuy-pdp-chat-open'
+const chatOpenDimension = computed(() => {
+  const spu = String(publicId.value || '')
+  const slug = String(contactMerchant.value?.slug || '')
+  return spu && slug ? `${CHAT_OPEN_STORAGE_PREFIX}:${spu}:${slug}` : ''
+})
+const chatOpenRestoredFor = ref('')
+
+watch(chatOpen, (value) => {
+  const key = chatOpenDimension.value
+  if (!key) return
+  try {
+    if (value) sessionStorage.setItem(key, '1')
+    else sessionStorage.removeItem(key)
+  } catch {
+    // 隐私模式/禁用存储：退化为内存态（刷新后聊天框关闭，可接受）。
+  }
+})
+
+watch(
+  chatOpenDimension,
+  (key) => {
+    if (!key) return
+    if (!chatOpenRestoredFor.value) {
+      // 首屏（含整页刷新）：只有"同一商品 + 同一商家"留下的打开态才恢复。
+      chatOpenRestoredFor.value = key
+      try {
+        if (sessionStorage.getItem(key) === '1') chatOpen.value = true
+      } catch {
+        // ignore
+      }
+      return
+    }
+    if (key === chatOpenRestoredFor.value) return
+    // 维度变了（同标签内换商品/换商家）：绝不沿用上一个维度的打开态与已读。
+    chatOpenRestoredFor.value = key
+    chatOpen.value = false
+  },
+  { immediate: true },
+)
+
 // 未读红标的无障碍文案（2026-12-01）：角标数字只有视觉，读屏靠 aria-label
 // 念出「联系商家，N 条未读」；0 条时保持原按钮文案。数据与角标同源
 // （composables/useChatUnread 的共享状态，MerchantChatPanel 用同一份）。
-const { merchantUnread } = useChatUnread()
+// 2026-12-03：只读**当前商家**的未读（merchantUnreadFor），不再用全局总和——
+// 商家 A 的未读不该报在商家 B 的商品页上。
+const { merchantUnreadFor } = useChatUnread()
 const contactSellerLabel = computed(() => {
   const base = t('chat.contactSeller')
-  const count = merchantUnread.value
+  const count = merchantUnreadFor(contactMerchant.value?.slug)
   if (!count) return base
   return locale.value === 'zh' ? `${base}，${count} 条未读` : `${base}, ${count} unread`
 })
