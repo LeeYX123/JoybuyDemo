@@ -7,6 +7,11 @@
 
 键是 `ProductCategory.source_id`（纯数字，catalog=joybuy_uk）；值是本地
 `LocalCategory.slug`。由 `backfill_product_category_local_category` 消费。
+
+2026-12-02：用户要求删除家用电器三个二级（美发工具/牙刷与牙线/男士理容）后，
+源站商品类目树里的对应节点 167 / 192 / 8425 也已删除，本表同步移除这三条；
+同日删除本地「电脑游戏」类目后，源商品类目 5287「PC Gaming」的本地映射已清空，
+本表同步移除 5287。
 """
 
 LOCAL_CATEGORY_BY_SOURCE_ID = {
@@ -14,10 +19,8 @@ LOCAL_CATEGORY_BY_SOURCE_ID = {
     "5": "makeup",  # Makeup | Beauty
     "59": "beauty-personal-care",  # Skin Care | Beauty
     "159": "beauty-personal-care",  # Personal Care Devices | root
-    "167": "beauty-personal-care",  # Dental Care Appliances | Personal Care Devices
     "183": "home-living",  # Decorative Accents | Home Décor
     "187": "beauty-personal-care",  # Beauty Appliances | Personal Care Devices
-    "192": "beauty-personal-care",  # Hair Care Appliances | Personal Care Devices
     "199": "small-home-appliances",  # Home Appliances | root
     "200": "small-home-appliances",  # Cleaning Appliances | Home Appliances
     "253": "small-home-appliances",  # Ironing Appliances | Home Appliances
@@ -136,7 +139,6 @@ LOCAL_CATEGORY_BY_SOURCE_ID = {
     "5202": "mobile-phones",  # Phones | Electronics
     "5205": "tablets",  # Tablets | Electronics
     "5224": "electronics",  # Audio & Hi-Fi | Electronics
-    "5287": "pc-gaming",  # PC Gaming | Gaming
     "5313": "games-accessories",  # Components | Gaming
     "5349": "outdoor-sports",  # DIY & Tools | root
     "5363": "outdoor-sports",  # Electrical | DIY & Tools
@@ -172,7 +174,6 @@ LOCAL_CATEGORY_BY_SOURCE_ID = {
     "8341": "beauty-personal-care",  # Gifts and Special Editions | Personal Care
     "8346": "beauty-personal-care",  # Travel Sizes and Minis | Personal Care
     "8372": "outdoor-sports",  # Tools | DIY & Tools
-    "8425": "beauty-personal-care",  # Male Grooming Appliances | Personal Care Devices
     "8433": "beauty-personal-care",  # Female Hair Removal Appliances | Personal Care Devices
     "8440": "beauty-personal-care",  # Electrical Health & Diagnostics | Personal Care Devices
     "8468": "beauty-personal-care",  # Electrical Wellbeing | Personal Care Devices

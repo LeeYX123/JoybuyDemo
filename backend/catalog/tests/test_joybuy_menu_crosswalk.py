@@ -287,10 +287,10 @@ class DeepNodeRetirementTests(TestCase):
 
 
 class PetsOneToOneTests(TestCase):
-    """宠物用品 13 个二级与 Joybuy 现网一对一（2026-11-11 补齐 5 个新节点）。"""
+    """宠物用品 12 个二级与 Joybuy 现网一对一（2026-12-02 删除医疗保健与营养）。"""
 
     PETS_CH = "minihome:UK-Mini-HP-Pets"
-    # 现网菜单顺序（2026-11-11 实测）：13 个二级，含 5 个新增节点。
+    # 现网菜单顺序（2026-11-11 实测 13 个；2026-12-02 用户删除 l2:3536 后剩 12 个）。
     LIVE = [
         ("l2:1363", "Cat Food", "猫粮"),
         ("l2:4707", "Cat Litter", "猫砂"),
@@ -303,7 +303,6 @@ class PetsOneToOneTests(TestCase):
         ("l2:1365", "Small Animals", "小宠用品"),
         ("l2:3534", "Other Animals", "其他动物用品"),
         ("l2:3542", "Pet Supplies & Accesories", "宠物用品与配件"),
-        ("l2:3536", "Healthcare & Wellness", "医疗保健与营养"),
         ("l2:3538", "Pet Grooming", "宠物美容护理"),
     ]
 
@@ -345,7 +344,7 @@ class PetsOneToOneTests(TestCase):
         children = list(
             LocalCategory.objects.filter(parent=pets).order_by("sort_order", "id")
         )
-        self.assertEqual(len(children), 13)
+        self.assertEqual(len(children), 12)
         self.assertEqual([c.name_zh for c in children], [zh for _, _, zh in self.LIVE])
         # 每个现网节点各自一对一映射到自己的本地二级。
         for sid, _en, _zh in self.LIVE:
@@ -405,3 +404,141 @@ class EscapedAmpersandNormalizationTests(TestCase):
         self.assertEqual(kitchen.name_zh, "厨房 & 餐厅用品")
         self.assertNotIn("u0026", kitchen.name_zh)
         self.assertFalse(LocalCategory.objects.filter(name_zh__contains="u0026").exists())
+
+
+class DeletedHomeApplianceChildrenTests(TestCase):
+    """2026-12-02 用户口径：家用电器下三个二级全平台删除（含数据库）。
+
+    源节点保留在 Joybuy 树里，但同步命令不得再创建本地二级；对应历史 slug
+    进入 RETIRED_LOCAL_SLUGS，由同步命令在无引用时清理。
+    """
+
+    source_ids = ("l2:2551", "l2:2553", "l2:2555")
+    slugs = frozenset({"hair-styling-tools", "toothbrushes-flossers", "male-grooming"})
+
+    def test_resolve_node_returns_none_for_deleted_categories(self):
+        from catalog.joybuy_menu_crosswalk import resolve_node
+
+        for source_id in self.source_ids:
+            self.assertIsNone(
+                resolve_node(
+                    source_id=source_id,
+                    channel_id="minihome:UK-Mini-HP-Home-Appliances",
+                    name_zh="测试",
+                    name_en="Test",
+                    sort_order=0,
+                )
+            )
+
+    def test_slugs_are_retired_and_not_recreated(self):
+        from catalog.joybuy_menu_crosswalk import (
+            DELETED_SOURCE_IDS,
+            HIDDEN_SOURCE_IDS,
+            NODE_SLUG,
+            RETIRED_LOCAL_SLUGS,
+        )
+
+        self.assertTrue(set(self.source_ids) <= DELETED_SOURCE_IDS)
+        self.assertTrue(set(self.source_ids) <= HIDDEN_SOURCE_IDS)
+        self.assertTrue(self.slugs <= RETIRED_LOCAL_SLUGS)
+        self.assertFalse(self.slugs & set(NODE_SLUG.values()))
+
+
+class DeletedHealthCategoryTests(TestCase):
+    """2026-12-02 用户口径：健康保健下两个二级全平台删除。"""
+
+    source_ids = ("l2:1456", "l2:1458")
+    slugs = frozenset({"sexual-wellbeing-family-planning", "period-products-intimate-care"})
+
+    def test_resolve_node_returns_none_for_deleted_categories(self):
+        from catalog.joybuy_menu_crosswalk import resolve_node
+
+        for source_id in self.source_ids:
+            self.assertIsNone(
+                resolve_node(
+                    source_id=source_id,
+                    channel_id="minihome:UK-Mini-HP-Health-and-Wellness",
+                    name_zh="测试",
+                    name_en="Test",
+                    sort_order=0,
+                )
+            )
+
+    def test_slugs_are_retired_and_not_recreated(self):
+        from catalog.joybuy_menu_crosswalk import (
+            DELETED_SOURCE_IDS,
+            HIDDEN_SOURCE_IDS,
+            NODE_SLUG,
+            RETIRED_LOCAL_SLUGS,
+        )
+
+        self.assertTrue(set(self.source_ids) <= DELETED_SOURCE_IDS)
+        self.assertTrue(set(self.source_ids) <= HIDDEN_SOURCE_IDS)
+        self.assertTrue(self.slugs <= RETIRED_LOCAL_SLUGS)
+        self.assertFalse(self.slugs & set(NODE_SLUG.values()))
+
+
+class DeletedPetHealthCategoryTests(TestCase):
+    """2026-12-02 用户口径：宠物下「医疗保健与营养」全平台删除。"""
+
+    source_id = "l2:3536"
+    slug = "pet-health"
+
+    def test_resolve_node_returns_none_for_deleted_category(self):
+        from catalog.joybuy_menu_crosswalk import resolve_node
+
+        self.assertIsNone(
+            resolve_node(
+                source_id=self.source_id,
+                channel_id="minihome:UK-Mini-HP-Pets",
+                name_zh="医疗保健与营养",
+                name_en="Healthcare & Wellness",
+                sort_order=0,
+            )
+        )
+
+    def test_slug_is_retired_and_not_recreated(self):
+        from catalog.joybuy_menu_crosswalk import (
+            DELETED_SOURCE_IDS,
+            HIDDEN_SOURCE_IDS,
+            NODE_SLUG,
+            RETIRED_LOCAL_SLUGS,
+        )
+
+        self.assertIn(self.source_id, DELETED_SOURCE_IDS)
+        self.assertIn(self.source_id, HIDDEN_SOURCE_IDS)
+        self.assertIn(self.slug, RETIRED_LOCAL_SLUGS)
+        self.assertNotIn(self.slug, set(NODE_SLUG.values()))
+
+
+class DeletedPcGamingCategoryTests(TestCase):
+    """2026-12-02 用户口径：游戏与配件下「电脑游戏」类目全平台删除。"""
+
+    source_id = "l2:3501"
+    slug = "pc-gaming"
+
+    def test_resolve_node_returns_none_for_deleted_category(self):
+        from catalog.joybuy_menu_crosswalk import resolve_node
+
+        self.assertIsNone(
+            resolve_node(
+                source_id=self.source_id,
+                channel_id="minihome:UK-Mini-HP-Gaming",
+                name_zh="电脑游戏",
+                name_en="PC Gaming",
+                sort_order=0,
+            )
+        )
+
+    def test_slug_is_retired_and_not_recreated(self):
+        from catalog.joybuy_menu_crosswalk import (
+            DELETED_SOURCE_IDS,
+            HIDDEN_SOURCE_IDS,
+            NODE_SLUG,
+            RETIRED_LOCAL_SLUGS,
+        )
+
+        self.assertIn(self.source_id, DELETED_SOURCE_IDS)
+        self.assertIn(self.source_id, HIDDEN_SOURCE_IDS)
+        self.assertIn(self.slug, RETIRED_LOCAL_SLUGS)
+        self.assertNotIn(self.slug, set(NODE_SLUG.values()))

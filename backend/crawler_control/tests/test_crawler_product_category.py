@@ -208,6 +208,21 @@ class ProductCategoryImportTests(CrawlerControlTestBase):
 
         self.assertFalse(outcome.spu.is_activity)
 
+    def test_deleted_product_category_nodes_are_not_recreated(self):
+        """2026-12-02：已删除的源商品类目（男士理容）导入时不再写回，挂到父节点。"""
+        payload = self._payload()
+        payload["source_id"] = "grooming-1"
+        payload["skus"][0]["source_id"] = "grooming-1"
+        payload["product_category_path"] = [
+            {"id": "159", "name": "Personal Care Devices", "depth": 0},
+            {"id": "8425", "name": "Male Grooming Appliances", "depth": 1},
+        ]
+
+        outcome = self._import(payload)
+
+        self.assertFalse(ProductCategory.objects.filter(source_id="8425").exists())
+        self.assertEqual(outcome.spu.product_category.source_id, "159")
+
     def test_reimport_is_idempotent(self):
         self._import()
         self._import()

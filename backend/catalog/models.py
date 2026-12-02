@@ -147,6 +147,16 @@ LOCAL_PARENT_MERCHANT_CATEGORY = {
     "games-accessories": "GAMES",
 }
 
+#: 2026-12-02 用户口径：家用电器下三个二级（美发工具 / 牙刷与牙线 / 男士理容）
+#: 全平台删除后，Joybuy 源站商品类目树（``ProductCategory``）里对应的近似节点
+#: 一并删除，爬虫导入**不得再写回**（否则下次抓取又会出现）。
+#: 命中时导入跳过该层、商品挂到它的父节点（Personal Care Devices）。
+DELETED_PRODUCT_CATEGORY_SOURCE_IDS = frozenset({
+    "167",  # Dental Care Appliances（牙刷与牙线）
+    "192",  # Hair Care Appliances（美发工具）
+    "8425",  # Male Grooming Appliances（男士理容）
+})
+
 
 class LocalCategory(models.Model):
     class Status(models.TextChoices):

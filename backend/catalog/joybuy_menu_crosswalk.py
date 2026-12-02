@@ -163,6 +163,21 @@ FOOD_SOURCE_IDS = frozenset({
 #:   （旧抓取把它们当二级抓了下来），但**现网分类下拉里不出现**。我们只做
 #:   两级，用户能看到的二级集合以「下拉面板」为准，因此这些不再作为本地
 #:   二级（对应旧本地二级在 ``RETIRED_LOCAL_SLUGS`` 里一并退役）。
+#: 2026-12-02 用户口径：以下二级全平台删除（含数据库），同步不再创建、
+#: 管理端爬虫品类树选择器也不再展示；对应本地二级在 ``RETIRED_LOCAL_SLUGS``
+#: 里一并退役：
+#: * 家用电器：美发工具 / 牙刷与牙线 / 男士理容；
+#: * 健康保健：计生用品 / 两性用品、经期用品 & 私密护理。
+DELETED_SOURCE_IDS = frozenset({
+    "l2:2551",  # 美发工具
+    "l2:2553",  # 牙刷与牙线
+    "l2:2555",  # 男士理容
+    "l2:1456",  # 计生用品 / 两性用品（健康保健，2026-12-02 删除）
+    "l2:1458",  # 经期用品 & 私密护理（健康保健，2026-12-02 删除）
+    "l2:3536",  # 医疗保健与营养（宠物，2026-12-02 删除）
+    "l2:3501",  # PC 游戏 / 电脑游戏（游戏与配件，2026-12-02 删除）
+})
+
 NODE_UNMAPPED = {
     "l2:3902",  # 洗车及保养工具
     "l2:3904",  # 汽车配件
@@ -185,7 +200,11 @@ NODE_UNMAPPED = {
     "l3:1531",  # 厨房用纸（现网并入同上）
     "l3:1523",  # 虫害防治
     "l3:3121",  # 浇水和园艺工具（现网有「花园」区块）
-} | FOOD_SOURCE_IDS
+} | FOOD_SOURCE_IDS | DELETED_SOURCE_IDS
+
+#: 管理端爬虫品类树选择器要隐藏的源节点：食品（2026-11-25）+ 已删除品类
+#: （2026-12-02）。隐藏只影响选择器 payload，历史任务读冻结快照不受影响。
+HIDDEN_SOURCE_IDS = FOOD_SOURCE_IDS | DELETED_SOURCE_IDS
 
 #: 「活动商品」不是类目，是 Spu.is_activity 标记（见 catalog.models.Spu 注释）。
 #: 节庆装饰品不建本地二级；抓取/导入时直接标成活动商品。
@@ -248,10 +267,7 @@ NODE_SLUG = {
     "l2:1397": "blenders-food-processors",
     "l2:2700": "washing-machines",
     "l2:2547": "tabletop-cooking",
-    "l2:2551": "hair-styling-tools",
     "l2:2543": "air-fryers",
-    "l2:2553": "toothbrushes-flossers",
-    "l2:2555": "male-grooming",
     "l2:1399": "ironing",
     "l2:2557": "female-hair-removal",
     "l2:2544": "microwaves-ovens",
@@ -305,8 +321,6 @@ NODE_SLUG = {
     "l2:2755": "nails",
     # 健康与保健
     "l2:1454": "weight-management",
-    "l2:1456": "sexual-wellbeing-family-planning",
-    "l2:1458": "period-products-intimate-care",
     "l2:1460": "sports-nutrition-performance",
     "l2:1464": "pharmacy-health",
     "l2:2569": "electronic-therapy",
@@ -329,7 +343,6 @@ NODE_SLUG = {
     "l2:1363": "cat-food",  # 猫粮 Cat Food
     "l2:3532": "cat-treats",  # 猫零食 Cat Treats
     "l2:3540": "cat-toys",  # 猫玩具 Cat Toys
-    "l2:3536": "pet-health",
     "l2:3534": "other-animals",
     "l2:3542": "pet-accessories",
     # 2026-11-11 现网菜单新增（8 → 13）
@@ -398,7 +411,6 @@ NODE_SLUG = {
     # 游戏及配件
     "l2:1423": "gaming-gear",  # 游戏配件 Gaming Accessories
     "l2:3499": "gaming-headsets",  # 游戏耳机 Gaming Headsets
-    "l2:3501": "pc-gaming",  # PC 游戏 PC Gaming
     "l2:3503": "vr-simulation",  # Virtual Reality & Simulation（现网暂无中文名）
     # 小家电
     "l2:2705": "dishwashers",  # 洗碗机 Dishwashers
@@ -474,6 +486,17 @@ RETIRED_LOCAL_SLUGS = {
     # 里不出现（对应源节点进了 NODE_UNMAPPED）。0 商品时可安全清理。
     "tv-audio-accessories",  # ← l3:1500
     "consoles-tv-audio",  # ← l3:1430
+    # 2026-12-02 用户要求删除的家用电器二级（对应源节点进 DELETED_SOURCE_IDS）。
+    "hair-styling-tools",
+    "toothbrushes-flossers",
+    "male-grooming",
+    # 2026-12-02 用户要求删除的健康保健二级（源节点 l2:1456 / l2:1458）。
+    "sexual-wellbeing-family-planning",
+    "period-products-intimate-care",
+    # 2026-12-02 用户要求删除的宠物二级（源节点 l2:3536）。
+    "pet-health",
+    # 2026-12-02 用户要求删除的游戏与配件二级（源节点 l2:3501）。
+    "pc-gaming",
     "gaming-keyboards",  # ← l3:5116
     "gaming-mice",  # ← l3:5117
     "gaming-monitors",  # ← l3:1437

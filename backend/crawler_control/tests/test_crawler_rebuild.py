@@ -139,6 +139,45 @@ class TreeSyncTests(CrawlerControlTestBase):
             ],
         )
 
+    def test_prune_hidden_nodes_hides_deleted_appliance_children(self):
+        """2026-12-02：家用电器下已删除的三个二级不再出现在爬虫选择器。"""
+        from crawler_control.tree_sync import (
+            MenuNode,
+            latest_published_tree,
+            prune_hidden_nodes,
+            sync_category_tree,
+            tree_to_payload,
+        )
+
+        catalog = self._catalog()
+        sync_category_tree(
+            catalog,
+            [
+                MenuNode(
+                    "Home Appliances",
+                    "minihome:UK-Mini-HP-Home-Appliances",
+                    children=[
+                        MenuNode("Hair Styling Tools", "l2:2551"),
+                        MenuNode("Toothbrushes & Flossers", "l2:2553"),
+                        MenuNode("Male Grooming", "l2:2555"),
+                        MenuNode("Air Fryers", "l2:2543"),
+                    ],
+                ),
+            ],
+            publish=True,
+        )
+
+        payload = prune_hidden_nodes(tree_to_payload(latest_published_tree(catalog)))
+        child_ids = [
+            child["source_id"]
+            for root in payload["categories"]
+            for child in root.get("children", [])
+        ]
+        self.assertNotIn("l2:2551", child_ids)
+        self.assertNotIn("l2:2553", child_ids)
+        self.assertNotIn("l2:2555", child_ids)
+        self.assertIn("l2:2543", child_ids)
+
     def test_sync_reports_removed_ids_against_previous_version(self):
         from crawler_control.tree_sync import MenuNode, sync_category_tree
 

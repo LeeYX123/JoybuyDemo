@@ -31,6 +31,7 @@ from catalog.domain import ProductSourceIdentityInvalid
 from catalog.models import (
     Brand,
     CategoryMapping,
+    DELETED_PRODUCT_CATEGORY_SOURCE_IDS,
     ProductCategory,
     SkuSourceIdentity,
     SourceCatalog,
@@ -293,6 +294,10 @@ def _sync_product_categories(payload: dict, *, source_system: str, staging=None)
     path_parts = []
     for depth, node in enumerate(nodes):
         path_parts.append(node["source_id"])
+        # 2026-12-02：已删除的商品类目节点（家用电器三个二级的源站近似节点）
+        # 不再写回，商品挂到它的父节点；否则每次重抓都会把删掉的节点建回来。
+        if node["source_id"] in DELETED_PRODUCT_CATEGORY_SOURCE_IDS:
+            continue
         existing = (
             ProductCategory.objects.select_related("parent")
             .filter(catalog=catalog, source_id=node["source_id"])

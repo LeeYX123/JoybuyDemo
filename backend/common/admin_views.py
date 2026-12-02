@@ -739,7 +739,7 @@ class AdminCrawlerSourceTreeView(StaffCsrfAPIView):
         from catalog.models import SourceCatalog
         from crawler_control.tree_sync import (
             latest_published_tree,
-            prune_food_nodes,
+            prune_hidden_nodes,
             tree_to_payload,
         )
 
@@ -751,7 +751,8 @@ class AdminCrawlerSourceTreeView(StaffCsrfAPIView):
             return Response({"version": None, "categories": []})
         # 2026-11-25：食品节点不再可勾选（商城已下架全部食品商品并撤出导航），
         # 子节点被剔空的食品频道（Joymart / World-Foods）整棵隐藏。
-        payload = prune_food_nodes(tree_to_payload(tree_version))
+        # 2026-12-02：家用电器下已删除的二级（美发工具/牙刷与牙线/男士理容）同样隐藏。
+        payload = prune_hidden_nodes(tree_to_payload(tree_version))
         return Response({"version": payload["version_key"], **payload})
 
 
