@@ -468,23 +468,29 @@ class Spu(models.Model):
         INACTIVE = "INACTIVE", "Inactive"
 
     class MerchantCategory(models.TextChoices):
-        """商家端 12 个固定品类（WP-42，文档 M03 §3）。
+        """商家端 11 个固定品类（WP-42，文档 M03 §3）。
 
         「活动商品」不是品类：它是 is_activity 标记，不改变原品类，
         在商家端以独立的【活动商品】筛选呈现。
+
+        2026-12-02 用户口径：全平台品类名统一以购物端一级品类为准，
+        label 与 ``LocalCategory`` 根类目的 ``name_zh`` 保持一致
+        （小家电→家用电器、美妆个人护理→美妆、健康与保健→健康保健、
+        宠物用品→宠物、婴幼儿用品→母婴童玩、游戏及配件→游戏与配件）。
+        value 是不落库的中性代码，**不要随改名调整**（SPU 数据靠它存储）。
         """
 
         HOME = "HOME", "家居生活"
         ELECTRONICS = "ELECTRONICS", "电子产品"
-        BEAUTY = "BEAUTY", "美妆个人护理"
-        SMALL_APPLIANCE = "SMALL_APPLIANCE", "小家电"
-        HEALTH = "HEALTH", "健康与保健"
+        BEAUTY = "BEAUTY", "美妆"
+        SMALL_APPLIANCE = "SMALL_APPLIANCE", "家用电器"
+        HEALTH = "HEALTH", "健康保健"
         COMPUTER = "COMPUTER", "计算机与配件"
         APPAREL = "APPAREL", "服装与配饰"
         OUTDOOR = "OUTDOOR", "户外运动"
-        PET = "PET", "宠物用品"
-        BABY = "BABY", "婴幼儿用品"
-        GAMES = "GAMES", "游戏及配件"
+        PET = "PET", "宠物"
+        BABY = "BABY", "母婴童玩"
+        GAMES = "GAMES", "游戏与配件"
 
     @classmethod
     def merchant_category_label(cls, value: str) -> str:
