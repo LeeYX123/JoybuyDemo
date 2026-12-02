@@ -581,3 +581,139 @@ class ResidualRound2Tests(TestCase):
         by_slug = {e["slug"]: e for e in report["deletions"]["local_categories"]}
         self.assertEqual(by_slug["pc-gaming"]["action"], "skip")
         self.assertEqual(by_slug["pc-gaming"]["reason"], "residual_references")
+
+
+class FullAlignPhase3Tests(TestCase):
+    """第三阶段（方案一，--full-map）：全量对齐 / 目标缺失跳过 / HIDDEN 同步 / 幂等。"""
+
+    @classmethod
+    def setUpTestData(cls):
+        def mk_category(slug, name_zh, parent=None, depth=0, status=LocalCategory.Status.ACTIVE):
+            path = f"/{parent.pk}/{slug}/" if parent else f"/{slug}/"
+            return LocalCategory.objects.create(
+                slug=slug,
+                name=slug,
+                name_zh=name_zh,
+                name_en=slug,
+                parent=parent,
+                depth=depth,
+                path=path,
+                status=status,
+            )
+
+        cls.home_living = mk_category("home-living", "家居生活")
+        cls.electronics = mk_category("electronics", "电子产品")
+        cls.elec_acc = mk_category("electronics-accessories", "电子配件", cls.electronics, 1)
+        cls.mobile = mk_category("mobile-phones", "手机", cls.electronics, 1)
+        cls.wine = mk_category("wine", "葡萄酒", cls.home_living, 1, LocalCategory.Status.ACTIVE)
+        cls.already_hidden = mk_category(
+            "tins-cans", "罐头", cls.home_living, 1, LocalCategory.Status.HIDDEN
+        )
+        cls.reverse_hidden = mk_category(
+            "legacy-hidden", "旧隐藏", cls.home_living, 1, LocalCategory.Status.HIDDEN
+        )
+
+        cls.spu_move = Spu.objects.create(local_category=cls.mobile, merchant_category="ELECTRONICS")
+        cls.spu_null = Spu.objects.create(local_category=None, merchant_category="")
+        cls.spu_skip = Spu.objects.create(local_category=cls.mobile, merchant_category="ELECTRONICS")
+
+        currency = Currency.objects.create(code="TST", name="Test", symbol="T")
+        cls.market = Market.objects.create(
+            code="TST",
+            name="Test Market",
+            default_locale="zh-CN",
+            time_zone="UTC",
+            default_currency=currency,
+        )
+        cls.doc_move = ProductSearchDocument.objects.create(
+            spu=cls.spu_move, market=cls.market, local_category=cls.mobile, title="phone mount"
+        )
+        cls.tmpdir = Path(tempfile.mkdtemp(prefix="full_align_test_"))
+
+    @staticmethod
+    def _fake_rebuild(spu, *, market, locale_code=None):
+        ProductSearchDocument.objects.update_or_create(
+            spu=spu,
+            market=market,
+            defaults={"local_category": spu.local_category},
+        )
+
+    def _run(self, map_path: Path, mode: str = "dry-run", rollback: str = "", report: str = ""):
+        args = ["apply_category_cleanup_20261202", f"--{mode}", "--full-map", str(map_path)]
+        if rollback:
+            args += ["--rollback-file", rollback]
+        if report:
+            args += ["--report", report]
+        with patch(
+            "catalog.search_services.rebuild_search_document",
+            side_effect=self._fake_rebuild,
+        ):
+            call_command(*args, stdout=StringIO())
+
+    def test_full_align_move_hidden_sync_rollback_and_idempotent(self):
+        map_path = self.tmpdir / "full_map.json"
+        map_path.write_text(
+            json.dumps(
+                {
+                    "moves": {
+                        str(self.spu_move.public_id).replace("-", ""): "electronics-accessories",
+                        str(self.spu_null.public_id).replace("-", ""): "home-living",
+                        str(self.spu_skip.public_id).replace("-", ""): "nonexistent-slug",
+                    },
+                    "dev_category_status": {
+                        "wine": "HIDDEN",
+                        "tins-cans": "HIDDEN",
+                        "legacy-hidden": "ACTIVE",  # 反向：只报告不改
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        rollback_path = self.tmpdir / "rollback_full.sql"
+        report_path = self.tmpdir / "apply_full.json"
+
+        self._run(map_path, mode="apply", rollback=str(rollback_path), report=str(report_path))
+
+        # 搬迁成功 + merchant_category 重算 + 搜索文档重建
+        self.spu_move.refresh_from_db()
+        self.spu_null.refresh_from_db()
+        self.spu_skip.refresh_from_db()
+        self.doc_move.refresh_from_db()
+        self.assertEqual(self.spu_move.local_category_id, self.elec_acc.pk)
+        self.assertEqual(self.spu_move.merchant_category, "ELECTRONICS")
+        self.assertEqual(self.doc_move.local_category_id, self.elec_acc.pk)
+        self.assertEqual(self.spu_null.local_category_id, self.home_living.pk)
+        self.assertEqual(self.spu_null.merchant_category, "HOME")
+        # 目标缺失跳过
+        self.assertEqual(self.spu_skip.local_category_id, self.mobile.pk)
+
+        # HIDDEN 同步：wine 变 HIDDEN；reverse_hidden 保持 HIDDEN 不改；不删任何类目
+        self.wine.refresh_from_db()
+        self.reverse_hidden.refresh_from_db()
+        self.assertEqual(self.wine.status, LocalCategory.Status.HIDDEN)
+        self.assertEqual(self.reverse_hidden.status, LocalCategory.Status.HIDDEN)
+        self.assertTrue(LocalCategory.objects.filter(slug="wine").exists())
+
+        # 回滚 SQL：含 SPU 旧值（含 NULL）+ HIDDEN 类目旧状态
+        sql = rollback_path.read_text(encoding="utf-8")
+        self.assertIn(f"UPDATE spu SET local_category_id={self.mobile.pk}", sql)
+        self.assertIn(f"UPDATE spu SET local_category_id=NULL, merchant_category='' WHERE id={self.spu_null.pk};", sql)
+        self.assertIn(f"UPDATE local_category SET status='ACTIVE' WHERE id={self.wine.pk};", sql)
+
+        # 报告核对
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        self.assertEqual(report["totals"]["spu_moves_planned"], 2)
+        self.assertEqual(report["totals"]["skipped"], 1)
+        self.assertEqual(report["totals"]["categories_to_hide"], 1)
+        self.assertEqual(report["totals"]["reverse_status_diff"], 1)
+        self.assertEqual(report["result"]["moved"], 2)
+        self.assertEqual(report["result"]["hidden_count"], 1)
+
+        # 幂等复跑：第二次 dry-run 0 变更
+        report2_path = self.tmpdir / "dryrun2.json"
+        self._run(map_path, mode="dry-run", report=str(report2_path))
+        report2 = json.loads(report2_path.read_text(encoding="utf-8"))
+        self.assertEqual(report2["totals"]["spu_moves_planned"], 0)
+        self.assertEqual(report2["totals"]["already_aligned"], 2)
+        self.assertEqual(report2["totals"]["categories_to_hide"], 0)
+

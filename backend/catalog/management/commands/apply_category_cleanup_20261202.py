@@ -98,7 +98,9 @@ RESIDUAL_SOURCE_SLUGS = (
 #: 列明细（不猜商家品类）。
 ROOT_MERCHANT_CATEGORY = {
     "home-living": "HOME",
+    "electronics": "ELECTRONICS",
     "beauty-personal-care": "BEAUTY",
+    "small-home-appliances": "SMALL_APPLIANCE",
     "computers-accessories": "COMPUTER",
     "games-accessories": "GAMES",
     "pet-supplies": "PET",
@@ -107,6 +109,9 @@ ROOT_MERCHANT_CATEGORY = {
     "outdoor-sports": "OUTDOOR",
     "baby-toddler": "BABY",
 }
+
+#: 第三阶段（--full-map）分批事务大小（每批 500 SPU，可断点续跑、幂等）。
+FULL_ALIGN_BATCH_SIZE = 500
 
 #: 一级类目 name_zh 统一：仅当当前值 == 旧名才改成新名（别的一律不动并报告）。
 ROOT_NAME_RENAMES = (
@@ -347,6 +352,26 @@ def load_residual_map(path: str) -> list[dict]:
     return items
 
 
+def load_full_map(path: str) -> tuple[dict[str, str], dict[str, str]]:
+    """读 ``--full-map`` JSON（``full_align_map_fresh.json`` 格式）。
+
+    支持两种格式：
+    - 结构化：``{"moves": {public_id: dev_slug}, "dev_category_status": {slug: status}}``
+    - 扁平映射：``{public_id: dev_slug}``
+    """
+
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if isinstance(data, dict) and "moves" in data:
+        moves = {
+            str(pid).replace("-", ""): slug
+            for pid, slug in (data.get("moves") or {}).items()
+        }
+        dev_cat_status = dict(data.get("dev_category_status") or {})
+        return moves, dev_cat_status
+    moves = {str(pid).replace("-", ""): slug for pid, slug in data.items()}
+    return moves, {}
+
+
 def sql_str(value) -> str:
     """把值写成 MySQL 字面量（None→NULL；转义反斜杠/单引号/换行）。"""
 
@@ -379,6 +404,11 @@ class Command(BaseCommand):
             "--residual-map",
             default="",
             help="第二轮（方案 D）：按 dev 现归类 JSON 搬空 6 个残留类目后删除（路径）",
+        )
+        parser.add_argument(
+            "--full-map",
+            default="",
+            help="第三轮（方案一）：全量对齐 SPU 归类 + 同步 dev HIDDEN 类目（不删类目，分批 500 SPU 事务）",
         )
 
     # ------------------------------------------------------------------ utils
@@ -609,6 +639,221 @@ class Command(BaseCommand):
             "by_target": by_target,
             "missing_sources": missing_sources,
             "missing_targets": missing_targets,
+        }
+
+    # ---------------------------------------------------- full align (Phase 3)
+
+    def plan_full_align(
+        self, moves_map: dict[str, str], dev_category_status: dict[str, str]
+    ) -> dict:
+        """第三阶段（方案一）计划：全量对齐 SPU 归类 + 同步 dev=HIDDEN 类目。
+
+        不删任何类目；目标 slug 解析不到 / dev=NULLCAT / 未知根域 → 跳过列明细；
+        已在目标类目 → already_aligned（幂等）。
+        类目状态仅单向同步 dev=HIDDEN 且 prod=ACTIVE → HIDDEN；反向只报告不改。
+        """
+
+        unique_targets = sorted(
+            {slug for slug in moves_map.values() if slug and slug != "NULLCAT"}
+        )
+        targets: dict[str, LocalCategory | None] = {
+            slug: self._local_category(slug) for slug in unique_targets
+        }
+        missing_targets = sorted(slug for slug, cat in targets.items() if cat is None)
+
+        # 预计算每个有效目标类目的根域与 merchant_category
+        target_merchant: dict[str, str | None] = {}
+        for slug, cat in targets.items():
+            if cat is None:
+                continue
+            root_slug = self._root_slug(cat)
+            target_merchant[slug] = ROOT_MERCHANT_CATEGORY.get(root_slug) if root_slug else None
+
+        # 批量加载 SPU（分块 1000，避免逐条查询）
+        pids = list(moves_map.keys())
+        spu_by_pid: dict[str, Spu] = {}
+        for i in range(0, len(pids), 1000):
+            chunk = pids[i : i + 1000]
+            for spu in Spu.objects.filter(public_id__in=chunk).only(
+                "id", "public_id", "local_category_id", "merchant_category"
+            ):
+                spu_by_pid[str(spu.public_id).replace("-", "")] = spu
+
+        moves_by_spu: dict[int, dict] = {}
+        by_status: dict[str, int] = {}
+        by_target: dict[str, int] = {}
+        skips: list[dict] = []
+        samples: list[dict] = []
+
+        for pid, target_slug in moves_map.items():
+            if not target_slug or target_slug == "NULLCAT":
+                status = "nullcat_target"
+                skips.append({"public_id": pid, "target_slug": target_slug, "status": status})
+            else:
+                spu = spu_by_pid.get(pid)
+                if spu is None:
+                    status = "spu_not_found"
+                    skips.append({"public_id": pid, "target_slug": target_slug, "status": status})
+                elif targets.get(target_slug) is None:
+                    status = "unresolved_target"
+                    skips.append({"public_id": pid, "target_slug": target_slug, "status": status})
+                else:
+                    target_cat = targets[target_slug]
+                    merchant = target_merchant.get(target_slug)
+                    if spu.local_category_id == target_cat.pk:
+                        status = "already_aligned"
+                    elif not merchant:
+                        status = "unknown_root"
+                        skips.append(
+                            {"public_id": pid, "target_slug": target_slug, "status": status}
+                        )
+                    else:
+                        status = "planned"
+                        moves_by_spu[spu.pk] = {
+                            "public_id": pid,
+                            "target_pk": target_cat.pk,
+                            "target_slug": target_cat.slug,
+                            "merchant_category": merchant,
+                        }
+                        by_target[target_cat.slug] = by_target.get(target_cat.slug, 0) + 1
+                        if len(samples) < 20:
+                            samples.append(
+                                {
+                                    "spu_id": spu.pk,
+                                    "public_id": pid,
+                                    "target_slug": target_cat.slug,
+                                    "merchant_category": merchant,
+                                }
+                            )
+            by_status[status] = by_status.get(status, 0) + 1
+
+        # 类目状态同步：仅 dev=HIDDEN & prod=ACTIVE -> HIDDEN；反向只报告不改
+        to_hide: list[dict] = []
+        reverse_diff: list[dict] = []
+        if dev_category_status:
+            prod_cats = {
+                c.slug: c
+                for c in LocalCategory.objects.filter(slug__in=list(dev_category_status.keys()))
+            }
+            for slug, dev_status in sorted(dev_category_status.items()):
+                cat = prod_cats.get(slug)
+                if cat is None:
+                    continue
+                if dev_status == LocalCategory.Status.HIDDEN and cat.status == LocalCategory.Status.ACTIVE:
+                    to_hide.append(
+                        {
+                            "slug": slug,
+                            "pk": cat.pk,
+                            "old_status": cat.status,
+                            "new_status": LocalCategory.Status.HIDDEN,
+                        }
+                    )
+                elif dev_status == LocalCategory.Status.ACTIVE and cat.status == LocalCategory.Status.HIDDEN:
+                    reverse_diff.append(
+                        {
+                            "slug": slug,
+                            "pk": cat.pk,
+                            "prod_status": cat.status,
+                            "dev_status": dev_status,
+                        }
+                    )
+
+        return {
+            "moves_by_spu": moves_by_spu,
+            "by_status": by_status,
+            "by_target": by_target,
+            "skips": skips,
+            "samples": samples,
+            "missing_targets": missing_targets,
+            "to_hide": to_hide,
+            "reverse_status_diff": reverse_diff,
+        }
+
+    def apply_full_align(self, full_plan: dict) -> dict:
+        """第三阶段写库：分批 transaction.atomic（500 SPU/批）+ HIDDEN 同步。"""
+
+        from catalog.search_services import rebuild_search_document
+        from offers.models import Market, Offer
+
+        rollback = {
+            "spu_local_category": [],
+            "spu_product_category": [],
+            "product_category_mapping_clear": [],
+            "local_category_rows": [],
+            "category_mapping_rows": [],
+            "product_category_rows": [],
+            "root_renames": [],
+            "local_category_status": [],
+        }
+
+        all_markets = list(Market.objects.filter(is_active=True).order_by("pk"))
+        items = list(full_plan["moves_by_spu"].items())
+        total_batches = (len(items) + FULL_ALIGN_BATCH_SIZE - 1) // FULL_ALIGN_BATCH_SIZE
+
+        moved = 0
+        docs_rebuilt = 0
+        markets_by_market: dict[str, int] = {}
+
+        for batch_idx in range(total_batches):
+            batch = items[
+                batch_idx * FULL_ALIGN_BATCH_SIZE : (batch_idx + 1) * FULL_ALIGN_BATCH_SIZE
+            ]
+            with transaction.atomic():
+                for spu_id, move in batch:
+                    spu = Spu.objects.get(pk=spu_id)
+                    old_local_id = spu.local_category_id
+                    old_mc = spu.merchant_category
+                    if (
+                        old_local_id == move["target_pk"]
+                        and old_mc == move["merchant_category"]
+                    ):
+                        continue
+                    spu.local_category_id = move["target_pk"]
+                    spu.merchant_category = move["merchant_category"]
+                    spu.save(
+                        update_fields=["local_category", "merchant_category", "updated_at"]
+                    )
+                    rollback["spu_local_category"].append((spu.pk, old_local_id, old_mc))
+                    moved += 1
+                    for market in all_markets:
+                        has_doc = ProductSearchDocument.objects.filter(
+                            spu=spu, market=market
+                        ).exists()
+                        has_offer = Offer.objects.filter(
+                            sku__spu=spu, market=market, status=Offer.Status.ACTIVE
+                        ).exists()
+                        if has_doc or has_offer:
+                            rebuild_search_document(spu, market=market)
+                            docs_rebuilt += 1
+                            markets_by_market[market.code] = (
+                                markets_by_market.get(market.code, 0) + 1
+                            )
+            self.stdout.write(
+                f"[full-align] batch {batch_idx + 1}/{total_batches} done "
+                f"(moved={moved}, docs_rebuilt={docs_rebuilt})"
+            )
+
+        hidden_count = 0
+        if full_plan["to_hide"]:
+            with transaction.atomic():
+                for entry in full_plan["to_hide"]:
+                    cat = LocalCategory.objects.get(pk=entry["pk"])
+                    if cat.status == LocalCategory.Status.HIDDEN:
+                        continue
+                    old_status = cat.status
+                    cat.status = LocalCategory.Status.HIDDEN
+                    cat.save(update_fields=["status", "updated_at"])
+                    rollback["local_category_status"].append((cat.pk, old_status))
+                    hidden_count += 1
+
+        return {
+            "rollback": rollback,
+            "moved": moved,
+            "docs_rebuilt": docs_rebuilt,
+            "markets_by_market": markets_by_market,
+            "hidden_count": hidden_count,
+            "batches": total_batches,
+            "batch_size": FULL_ALIGN_BATCH_SIZE,
         }
 
     # -------------------------------------------------------------- deletions
@@ -1014,8 +1259,9 @@ class Command(BaseCommand):
             "# 1) 被移动 SPU 的旧 local_category / merchant_category",
         ]
         for spu_id, old_local, old_mc in rb["spu_local_category"]:
+            old_local_sql = "NULL" if old_local is None else str(old_local)
             lines.append(
-                f"UPDATE spu SET local_category_id={old_local}, "
+                f"UPDATE spu SET local_category_id={old_local_sql}, "
                 f"merchant_category={sql_str(old_mc)} WHERE id={spu_id};"
             )
         lines.append("")
@@ -1095,14 +1341,89 @@ class Command(BaseCommand):
         for pk, old_name in rb["root_renames"]:
             lines.append(f"UPDATE local_category SET name_zh={sql_str(old_name)} WHERE id={pk};")
         lines.append("")
+        if rb.get("local_category_status"):
+            lines.append("# 8) local_category.status 还原（第三阶段 HIDDEN 同步）")
+            for pk, old_status in rb["local_category_status"]:
+                lines.append(
+                    f"UPDATE local_category SET status={sql_str(old_status)} WHERE id={pk};"
+                )
+            lines.append("")
         return "\n".join(lines)
 
     # ------------------------------------------------------------------ entry
+
+    def _handle_full_align(self, full_map_path: str, dry_run: bool, rollback_file: str) -> None:
+        """第三阶段（方案一）：全量对齐 SPU 归类 + 同步 dev HIDDEN（不删类目）。"""
+
+        self.stdout.write("== category cleanup 2026-12-02 (phase 3: full-align) ==")
+        moves_map, dev_cat_status = load_full_map(full_map_path)
+        self.stdout.write(
+            f"[full-map] {full_map_path} (moves={len(moves_map)}, "
+            f"dev_cat_status={len(dev_cat_status)})"
+        )
+        full_plan = self.plan_full_align(moves_map, dev_cat_status)
+        report = {
+            "command": "apply_category_cleanup_20261202",
+            "phase": "full_align",
+            "mode": "dry-run" if dry_run else "apply",
+            "totals": {
+                "input_moves": len(moves_map),
+                "spu_moves_planned": len(full_plan["moves_by_spu"]),
+                "skipped": len(full_plan["skips"]),
+                "already_aligned": full_plan["by_status"].get("already_aligned", 0),
+                "categories_to_hide": len(full_plan["to_hide"]),
+                "reverse_status_diff": len(full_plan["reverse_status_diff"]),
+            },
+            "by_status": full_plan["by_status"],
+            "by_target_slug": full_plan["by_target"],
+            "missing_targets": full_plan["missing_targets"],
+            "skips": full_plan["skips"],
+            "samples": full_plan["samples"],
+            "to_hide": full_plan["to_hide"],
+            "reverse_status_diff": full_plan["reverse_status_diff"],
+        }
+
+        self.stdout.write(f"[mode] {'dry-run' if dry_run else 'apply'}")
+        self.stdout.write(f"[full-align] by_status={full_plan['by_status']}")
+        self.stdout.write(f"[full-align] missing_targets={full_plan['missing_targets']}")
+        self.stdout.write(
+            f"[full-align] to_hide={len(full_plan['to_hide'])} "
+            f"reverse_status_diff={len(full_plan['reverse_status_diff'])}"
+        )
+        for entry in full_plan["to_hide"]:
+            self.stdout.write(f"  hide-category {entry['slug']} (pk={entry['pk']})")
+        self.stdout.write(f"[totals] {report['totals']}")
+
+        if dry_run:
+            self.write_report(report)
+            self.stdout.write("[done] dry-run only, nothing written")
+            return
+
+        result = self.apply_full_align(full_plan)
+        report["result"] = {k: v for k, v in result.items() if k != "rollback"}
+        self.stdout.write(f"[apply] {report['result']}")
+
+        rb = result["rollback"]
+        has_changes = bool(rb["spu_local_category"] or rb["local_category_status"])
+        if rollback_file and has_changes:
+            path = Path(rollback_file)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(self.render_rollback_sql(rb), encoding="utf-8")
+            self.stdout.write(f"[rollback-sql] written -> {path} ({path.stat().st_size} bytes)")
+        elif rollback_file:
+            self.stdout.write("[rollback-sql] no changes, nothing to write (idempotent run)")
+        self.write_report(report)
+        self.stdout.write("[done] applied")
 
     def handle(self, *args, **options):
         self._report_path = options["report"]
         dry_run = bool(options["dry_run"])
         residual_map_path = options["residual_map"]
+        full_map_path = options["full_map"]
+
+        if full_map_path:
+            self._handle_full_align(full_map_path, dry_run, options["rollback_file"])
+            return
 
         self.stdout.write("== category cleanup 2026-12-02 ==")
         plan_moves = self.plan_moves()
