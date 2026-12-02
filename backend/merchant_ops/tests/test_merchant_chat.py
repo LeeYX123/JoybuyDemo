@@ -296,6 +296,28 @@ class MerchantChatSideTests(MerchantChatTestBase):
         self.assertEqual(other_payload["total"], 1)
         self.assertEqual(other_payload["items"][0]["id"], str(foreign.public_id))
 
+    def test_empty_thread_hidden_until_first_message(self):
+        """2026-12-03：买家只「打开面板」建的空线程不在商家端列表出现。
+
+        Crisp 删掉整段会话后，买家面板一刷新就会 get_or_create 把空线程建回来；
+        不过滤的话商家端会出现「（暂无消息）」的僵尸会话（名称/商品上下文还是旧的）。
+        """
+
+        empty = self._create_thread()
+        self.assertEqual(MerchantChatMessage.objects.count(), 0)
+
+        self._login_staff()
+        payload = self._get(MERCHANT_CHATS_URL, merchant=self.shop).json()
+        self.assertEqual(payload["total"], 0, "零消息线程不该出现在商家端列表")
+
+        # 买家真发了第一条消息 → 立刻出现
+        self._login_buyer()
+        self._send_buyer_message(empty, "在吗")
+        self._login_staff()
+        payload = self._get(MERCHANT_CHATS_URL, merchant=self.shop).json()
+        self.assertEqual(payload["total"], 1)
+        self.assertEqual(payload["items"][0]["id"], str(empty.public_id))
+
     def test_other_merchant_cannot_read_thread(self):
         thread = self._create_thread()
         self._send_buyer_message(thread, "只给本店")
@@ -482,6 +504,10 @@ class ChatProductContextTests(MerchantChatTestBase):
         self.assertEqual(thread.context_spu_public_id, str(spu.public_id))
         self.assertTrue(thread.context_snapshot.get("name", "").startswith("SPU "))
 
+        # 2026-12-03：商家端列表只展示「至少有一条消息」的会话，
+        # 所以这里先让买家发一条，再验证商品上下文随行下发。
+        self._login_buyer()
+        self._post_json(messages_url(thread), {"body": "这个多少钱"})
         self._login_staff()
         listed = self._get(MERCHANT_CHATS_URL, merchant=self.shop)
         self.assertEqual(listed.status_code, 200, listed.content)

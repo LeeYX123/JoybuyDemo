@@ -14,7 +14,7 @@
 from datetime import UTC, datetime
 
 from django.core.exceptions import ValidationError
-from django.db.models import F
+from django.db.models import Count, F
 from django.utils import timezone
 from rest_framework.response import Response
 
@@ -488,8 +488,16 @@ class MerchantChatThreadsView(MerchantAPIView):
     permission_any = ("merchant.messages.use",)
 
     def get(self, request):
+        # 2026-12-03（用户实测）：买家端「打开面板」就 `POST /account/merchant-chat/threads`
+        # 做 get_or_create，所以一条**还没发过任何消息**的线程也会存在库里；Crisp 删掉整段
+        # 会话后买家面板一刷新又把这个空线程建回来 → 商家端列表出现「（暂无消息）」、
+        # 名字和商品上下文还是旧的僵尸行。列表直接过滤掉零消息线程：
+        # 买家真发了第一条消息它才会出现，删掉后自然消失。
         threads = list(
-            MerchantChatThread.objects.select_related("buyer").filter(merchant=request.merchant)
+            MerchantChatThread.objects.select_related("buyer")
+            .filter(merchant=request.merchant)
+            .annotate(_message_count=Count("messages"))
+            .filter(_message_count__gt=0)
         )
         # 商品上下文标题按请求语言本地化：一次 IN 查询批量取，不逐线程查译文。
         locale = request_locale(request)
