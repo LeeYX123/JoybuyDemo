@@ -143,7 +143,14 @@ const addLabel = computed(() =>
           :src="currentImage"
           :alt="data?.title || ''"
         />
-        <div v-else class="m-pdp__img-placeholder" aria-hidden="true"></div>
+        <!-- 2026-12-02（问题 5）：所有图片源都为空时不再留灰块，展示本地占位 SVG。 -->
+        <img
+          v-else
+          class="m-pdp__img-placeholder"
+          src="/images/product-placeholder.svg"
+          :alt="data?.title || ''"
+          aria-hidden="true"
+        />
         <div v-if="mediaImages.length > 1" class="m-pdp__dots">
           <button
             v-for="(item, index) in mediaImages"
@@ -441,8 +448,10 @@ const addLabel = computed(() =>
 }
 
 .m-pdp__img-placeholder {
+  display: block;
   width: 100%;
   aspect-ratio: 1 / 1;
+  object-fit: cover;
   background: #eceef1;
 }
 

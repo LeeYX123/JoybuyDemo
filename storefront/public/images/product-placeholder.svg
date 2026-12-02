@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="800" viewBox="0 0 800 800" role="img" aria-label="Product image unavailable">
+  <rect width="800" height="800" fill="#F5F6FA"/>
+  <g fill="none" stroke="#C2C4CC" stroke-width="10" stroke-linejoin="round" stroke-linecap="round">
+    <rect x="250" y="250" width="300" height="300" rx="24"/>
+    <path d="M250 470l80-80 70 70 60-60 90 90"/>
+    <circle cx="455" cy="345" r="26"/>
+  </g>
+  <g fill="#C2C4CC" font-family="system-ui, -apple-system, 'Segoe UI', Arial, sans-serif" text-anchor="middle">
+    <text x="400" y="612" font-size="26" letter-spacing="1">No product photo</text>
+  </g>
+</svg>

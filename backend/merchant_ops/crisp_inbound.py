@@ -21,8 +21,8 @@
 - **去重**：Crisp ``fingerprint``（number）落到消息表 ``crisp_fingerprint``，
   ``(thread, crisp_fingerprint)`` 唯一，重复拉取不产生重复消息。
 
-范围：``bp:``（买家 ↔ 平台）、``merchant:``（商家 ↔ 平台）、``bm:``（买家 ↔ 商家）
-三条线程都回填。``bm:`` 的人工回复落成 ``MerchantChatMessage(sender_kind=support)``，
+范围：``bp:``（买家 ↔ 平台）、``bpg:``（**游客** ↔ 平台）、``merchant:``（商家 ↔ 平台）、
+``bm:``（买家 ↔ 商家）四条线程都回填。``bm:`` 的人工回复落成 ``MerchantChatMessage(sender_kind=support)``，
 买家面板与商家端消息中心都显示成"客服回复"（区别于商家本人）。
 """
 
@@ -103,6 +103,15 @@ def _resolve_target(thread_key: str) -> ThreadTarget | None:
             thread = SupportChatThread.objects.filter(buyer__public_id=rest).first()
         except (ValidationError, ValueError):
             return None
+        return ThreadTarget("bp", thread) if thread is not None else None
+    if prefix == "bpg":
+        # 迭代05 C2-03 游客 ↔ 平台客服线程（``bpg:{guest_id}``）。
+        # 2026-12-02 修复：之前只认 ``bp``/``merchant``/``bm``，游客线程的
+        # thread_key 落到这里直接返回 None → pull 恒为 skipped，客服在 Crisp
+        # 回复游客后前端永远收不到。游客线程 buyer 为空、只有 guest_id。
+        thread = (
+            SupportChatThread.objects.filter(guest_id=rest, buyer__isnull=True).first()
+        )
         return ThreadTarget("bp", thread) if thread is not None else None
     if prefix == "merchant":
         try:

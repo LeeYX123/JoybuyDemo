@@ -6,9 +6,10 @@ import { messages } from '../locales/messages'
 // 登录页状态机（docs/17）：identifier → lookup → password / register。
 // 组件只依赖三个 composable，测试把它们整体 mock，出网为零。
 const route = vi.hoisted(() => ({ query: {} }))
+const navigateTo = vi.hoisted(() => vi.fn())
 
 vi.mock('#imports', () => ({
-  navigateTo: vi.fn(),
+  navigateTo,
   useHead: vi.fn(),
   useRoute: () => ({ query: route.query }),
   // C03：登录页与 SupportChatLauncher 共享 useState 的 open 状态；测试里用可写
@@ -44,12 +45,19 @@ vi.mock('../composables/useBuyerAuth', async () => {
   }
 })
 
-vi.mock('../composables/useLocale', () => ({
-  useLocale: () => ({
-    t: (key) => messages.en[key] ?? key,
-    locale: 'en',
-  }),
-}))
+vi.mock('../composables/useLocale', async () => {
+  const { ref } = await import('vue')
+  return {
+    useLocale: () => ({
+      t: (key) => messages.en[key] ?? key,
+      // C-02：AuthForm 用 locale 取 formCopy（7 语种密码/已注册文案）。
+      locale: ref('en'),
+      localeCode: ref('en-GB'),
+      accountLocaleCode: ref(''),
+      setLocale: vi.fn(),
+    }),
+  }
+})
 
 const setMarketLocale = vi.fn()
 vi.mock('../composables/useMarketLocale', () => ({
@@ -63,14 +71,16 @@ vi.mock('../composables/useMarketLocale', () => ({
 
 const AuthForm = (await import('../components/AuthForm.vue')).default
 
-function mountForm(mode = 'login', providers = []) {
+function mountForm(mode = 'login', providers = [], options = {}) {
   return mount(AuthForm, {
     props: { mode, providers },
+    ...options,
     // 批次 CA：登录页新增 <NuxtLink> 注册入口；测试里用轻量 stub 保持输出干净。
     global: {
       stubs: {
         NuxtLink: { props: ['to'], template: '<a :href="to"><slot /></a>' },
       },
+      ...(options.global || {}),
     },
   })
 }
@@ -114,10 +124,16 @@ describe('AuthForm email-first', () => {
     expect(auth.lookupIdentifier).toHaveBeenCalledWith('buyer@example.test')
     expect(wrapper.find('#auth-password').exists()).toBe(true)
     const pwd = wrapper.find('#auth-password')
-    // 2026-11-29：密码框 type=text + text-security，避免 Chrome 保存密码气泡。
-    expect(pwd.attributes('type')).toBe('text')
+    // 2026-12-02（问题 2）：密码框改用 ui/PasswordField —— 默认密文 + 小眼睛切换。
+    expect(pwd.attributes('type')).toBe('password')
     expect(pwd.attributes('data-role')).toBe('password')
     expect(pwd.attributes('autocomplete')).toBe('new-password')
+    // 点小眼睛 → 明文；再点 → 回到密文（切换只改 type，不动已输入内容）。
+    await wrapper.find('[data-testid="pwd-eye"]').trigger('click')
+    expect(wrapper.find('#auth-password').attributes('type')).toBe('text')
+    expect(wrapper.find('#auth-password').element.value).toBe('')
+    await wrapper.find('[data-testid="pwd-eye"]').trigger('click')
+    expect(wrapper.find('#auth-password').attributes('type')).toBe('password')
     // name 由 plugins/no-autofill.client.js 在客户端补随机值，SSR 模板不输出。
     expect(wrapper.find('#auth-locked-identifier').attributes('readonly')).toBeDefined()
     expect(wrapper.text()).toContain('Sign in')
@@ -133,10 +149,60 @@ describe('AuthForm email-first', () => {
     expect(wrapper.find('#auth-register-email').exists()).toBe(true)
     expect(wrapper.find('#auth-register-password').exists()).toBe(true)
     const pwd = wrapper.find('#auth-register-password')
-    expect(pwd.attributes('type')).toBe('text')
+    expect(pwd.attributes('type')).toBe('password')
     expect(pwd.attributes('data-role')).toBe('password')
     expect(pwd.attributes('autocomplete')).toBe('new-password')
+    await wrapper.find('[data-testid="pwd-eye"]').trigger('click')
+    expect(wrapper.find('#auth-register-password').attributes('type')).toBe('text')
     expect(wrapper.text()).toContain('Create account')
+  })
+
+  it('asks the user to sign in with the email when it is already registered', async () => {
+    auth.lookupIdentifier.mockResolvedValue({ kind: 'EMAIL', exists: false })
+    auth.registerEmail.mockResolvedValue({
+      error: { code: 'BUYER_ACCOUNT_EXISTS', message: 'already registered' },
+    })
+    const wrapper = mountForm()
+
+    await submitIdentifier(wrapper, 'taken@example.test')
+    await wrapper.find('#auth-register-password').setValue('Passw0rd!')
+    await wrapper.find('[data-testid="auth-submit-register"]').trigger('click')
+    await flushPromises()
+
+    // 提示文案（en 语种）与右侧【去登录】。
+    expect(wrapper.find('[data-testid="auth-register-error"]').text()).toContain(
+      'This email is already registered',
+    )
+    const goSignIn = wrapper.find('[data-testid="auth-go-signin"]')
+    expect(goSignIn.exists()).toBe(true)
+    expect(goSignIn.text()).toBe('Sign in')
+
+    navigateTo.mockClear()
+    await goSignIn.trigger('click')
+    // 跳登录页并带上该邮箱（登录页据此回填 + 光标进密码框）。
+    expect(navigateTo).toHaveBeenCalledWith({
+      path: '/auth/login',
+      query: { email: 'taken@example.test' },
+    })
+  })
+
+  it('prefills the email from ?email= and lands on the password step', async () => {
+    route.query = { email: 'back@example.test' }
+    auth.lookupIdentifier.mockResolvedValue({ kind: 'EMAIL', exists: true })
+    // focus() 只对真实挂在文档上的元素生效，所以这里 attachTo。
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const wrapper = mountForm('login', [], { attachTo: host })
+
+    await flushPromises()
+
+    expect(auth.lookupIdentifier).toHaveBeenCalledWith('back@example.test')
+    expect(wrapper.find('#auth-password').exists()).toBe(true)
+    expect(wrapper.find('#auth-locked-identifier').element.value).toBe('back@example.test')
+    // 光标已在密码框（用户只需输密码）。
+    expect(document.activeElement?.id).toBe('auth-password')
+    wrapper.unmount()
+    host.remove()
   })
 
   it('refuses an unregistered mobile number with a pointer to email signup', async () => {

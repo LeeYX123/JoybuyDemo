@@ -3,7 +3,7 @@ import { useCookie, useState } from '#imports'
 
 import { messages, pickName } from '../locales/messages'
 
-// 迭代文档07 C-11 / C-02：语言优先级链（2026-12-02 修正）
+// 迭代文档07 C-11 / C-02：语言优先级链（2026-12-02 修正，第二轮）
 //   **cookie（本机最近一次显式选择）> 账号 last_locale > 默认 en**
 // 1) 未登录/首次访问：无 cookie、无账号、无 ?lang= 时强制 en-GB，绝不读
 //    浏览器语言（本文件与全站都不读浏览器语言：既不看请求头，也不看浏览器 API）；
@@ -12,7 +12,12 @@ import { messages, pickName } from '../locales/messages'
 //    点过」的事实**（商家端 i18n.js 的 setLang() 写的也是这个同域 cookie），账号
 //    字段用于**新设备/清缓存/换浏览器后的初始值**。若反过来让账号盖 cookie，
 //    商家端切中文后购物端永远读不到（账号里存的仍是旧的 en），两端就互相失效。
-// 4) 切换语言时仍**同时**写 cookie + 写回账号（跨设备按账号记住），契约不变。
+// 4) 但账号必须**同步**，否则 C-02（跨设备记住语言）等于失效：
+//    - 手动切语言：``setLocale`` 立刻写 cookie + 立刻写账号（已登录时）——
+//      见 ``persistAccountLocale``；
+//    - **登录成功后**：本机有 cookie → 以 cookie 为准并把 cookie **写回账号**；
+//      本机没 cookie → 用账号值初始化 cookie。口径集中在 ``planLocaleSync``，
+//      useBuyerAuth 只负责执行（见 ``syncLocaleOnLogin``）。
 // SSR 与客户端读同一份时序：cookie 在服务端由 useCookie 从请求头读取，两端一致，
 // 不会水合后闪回（本文件在服务端不碰 localStorage）。
 export const LOCALE_COOKIE_NAME = 'joybuy-locale'
@@ -72,7 +77,8 @@ function accountLocaleOf(session) {
 // 白名单），不接受 `fr-FR` 这种带地区的写法。
 // 失败（未登录 400 / 接口未上线 404 / CSRF 过期 / 网络抖动）一律静默——语言切换
 // 的即时效果已由 cookie + 本地状态保证，绝不能因为持久化失败卡住用户。
-async function persistAccountLocale(code, csrfToken) {
+// 导出给 useBuyerAuth 复用（登录后把 cookie 对齐写回账号），避免两套请求口径。
+export async function persistAccountLocale(code, csrfToken) {
   const send = (token) =>
     $fetch('/api/v1/account/locale', {
       method: 'POST',
@@ -101,6 +107,52 @@ async function persistAccountLocale(code, csrfToken) {
 // cookie 缺失（undefined / 空串 / 非法值）才轮到账号，账号也为空则回默认。
 export function resolveLocaleCode({ cookie, account } = {}) {
   return normalizeLocaleCode(cookie) || normalizeLocaleCode(account) || DEFAULT_LOCALE_CODE
+}
+
+/**
+ * 登录成功后的语言对齐计划（C-02，纯函数，便于单测四种组合）。
+ *
+ * | cookie | 账号 last_locale | 结果 |
+ * |--------|------------------|------|
+ * | 有     | 空/不同         | 以 cookie 为准，**写回账号**（商家端切中文后登录 → 账号也变中文） |
+ * | 有     | 相同             | 什么都不写（幂等，避免每次登录都发请求） |
+ * | 无     | 有               | 用账号值**初始化 cookie**（账号已是该值，无需回写） |
+ * | 无     | 空               | 保持默认 en-GB，不动账号（用户从未选过） |
+ *
+ * @returns {{ code: string, writeCookie: boolean, writeAccount: boolean }}
+ */
+export function planLocaleSync({ cookie, account } = {}) {
+  const cookieCode = normalizeLocaleCode(cookie)
+  const accountCode = normalizeLocaleCode(account)
+  if (cookieCode) {
+    return {
+      code: cookieCode,
+      writeCookie: false,
+      writeAccount: accountCode !== cookieCode,
+    }
+  }
+  if (accountCode) {
+    return { code: accountCode, writeCookie: true, writeAccount: false }
+  }
+  return { code: '', writeCookie: false, writeAccount: false }
+}
+
+/**
+ * 执行登录后的语言对齐（写入动作由调用方注入，方便单测断言"会不会写账号"）。
+ * @param {{ cookie?: string, account?: string,
+ *           writeCookie?: (code: string) => void,
+ *           writeAccount?: (code: string) => Promise<unknown>|unknown }} options
+ */
+export async function syncLocaleOnLogin({
+  cookie,
+  account,
+  writeCookie,
+  writeAccount,
+} = {}) {
+  const plan = planLocaleSync({ cookie, account })
+  if (plan.writeCookie) writeCookie?.(plan.code)
+  if (plan.writeAccount) await writeAccount?.(plan.code)
+  return plan
 }
 
 export function useLocale() {

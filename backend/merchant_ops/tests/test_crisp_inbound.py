@@ -63,6 +63,17 @@ SESSION_ID = "session-abc"
 OPERATOR_UUID = "61b9b8df-41b1-43c1-bf89-84966f49a745"
 
 
+def now_ms(offset_seconds=0):
+    """当前时刻的毫秒戳：断言"游标推进"的用例必须用**近期**时间戳。
+
+    首次拉取只回看 ``FIRST_PULL_WINDOW_HOURS``（72h），写死的历史时间戳会落在
+    窗口之外 → ``advanced > after_ms`` 不成立、游标不推进（2026-12-02 日期漂移后
+    这几个用例开始假失败）。
+    """
+
+    return int((timezone.now() - timedelta(seconds=offset_seconds)).timestamp() * 1000)
+
+
 def operator_reply(fingerprint=85823551556041, when=1795425803438, content="人工回复"):
     """Crisp Inbox 里人工客服回复的真实形态（实测 A1/A5）。"""
 
@@ -280,10 +291,11 @@ class CrispInboundPullTests(CrispInboundBase):
 
     @override_settings(**CONFIGURED)
     def test_cursor_advances_to_latest_timestamp(self):
-        with self._mock_get([operator_reply(fingerprint=11, when=1795425800000)]):
+        stamp = now_ms()
+        with self._mock_get([operator_reply(fingerprint=11, when=stamp)]):
             pull_thread(self.buyer_key)
         self.thread.refresh_from_db()
-        self.assertEqual(self.thread.inbound_cursor_ms, 1795425800000)
+        self.assertEqual(self.thread.inbound_cursor_ms, stamp)
 
         SupportChatThread.objects.filter(pk=self.thread.pk).update(
             last_inbound_at=timezone.now() - timedelta(seconds=30)
@@ -291,7 +303,7 @@ class CrispInboundPullTests(CrispInboundBase):
         with self._mock_get([]) as http:
             pull_thread(self.buyer_key)
 
-        self.assertEqual(http.call_args.args[1], 1795425800000)
+        self.assertEqual(http.call_args.args[1], stamp)
 
     @override_settings(**CONFIGURED)
     def test_buyer_unread_and_last_message_are_updated(self):
@@ -306,7 +318,8 @@ class CrispInboundPullTests(CrispInboundBase):
     def test_one_http_request_per_pull(self):
         """配额口径：每次拉取只发 1 个 HTTP（5s 节流 → 单线程 ≤12 次/分钟）。"""
 
-        batch = [operator_reply(fingerprint=31, when=1795425800000)]
+        stamp = now_ms()
+        batch = [operator_reply(fingerprint=31, when=stamp)]
         with self._mock_get(batch) as http:
             result = pull_thread(self.buyer_key, budget_seconds=2.0)
 
@@ -314,7 +327,7 @@ class CrispInboundPullTests(CrispInboundBase):
         self.assertEqual(http.call_count, 1)
         self.assertEqual(SupportChatMessage.objects.count(), 1)
         self.thread.refresh_from_db()
-        self.assertEqual(self.thread.inbound_cursor_ms, 1795425800000)
+        self.assertEqual(self.thread.inbound_cursor_ms, stamp)
 
     @override_settings(**CONFIGURED)
     def test_http_failure_degrades_and_still_holds_throttle(self):
@@ -358,7 +371,9 @@ class CrispInboundMerchantChatTests(CrispInboundBase):
     @override_settings(**CONFIGURED)
     def test_bm_reply_lands_as_support_message(self):
         thread = self._bm_thread()
-        with self._mock_get([operator_reply(fingerprint=71, content="客服介入这条会话")]):
+        with self._mock_get(
+            [operator_reply(fingerprint=71, content="客服介入这条会话", when=now_ms())]
+        ):
             result = pull_merchant_chat(thread)
 
         self.assertEqual(result["imported"], 1)
@@ -486,6 +501,54 @@ class CrispInboundViewWiringTests(CrispInboundBase):
         self.assertEqual(http.call_count, 1)
         texts = [row["text"] for row in response.json()["conversation"]["messages"]]
         self.assertIn("商家能看到这条", texts)
+
+    @override_settings(**CONFIGURED)
+    def test_guest_messages_get_triggers_pull(self):
+        """C2-03 游客（``bpg:``）：客服在 Crisp 回复后，未登录端的轮询必须能取到。
+
+        2026-12-02 回归：``_resolve_target`` 之前只认 ``bp``/``merchant``/``bm``，
+        ``bpg:`` 直接返回 None → pull 恒 skipped，游客永远看不到客服回复。
+        """
+
+        thread = SupportChatThread.objects.create(guest_id="guest-inbound-0001")
+        key = crisp_mirror.thread_key_for_support_chat(thread)
+        self.assertEqual(key, "bpg:guest-inbound-0001")
+        CrispMirrorSession.objects.create(thread_key=key, session_id="session-guest")
+
+        with self._mock_get(
+            [operator_reply(fingerprint=71, content="游客也能看到这条", when=now_ms())]
+        ) as http:
+            result = pull_thread(key)
+        self.assertEqual(result["status"], STATUS_PULLED)
+        self.assertEqual(result["imported"], 1)
+        self.assertEqual(http.call_count, 1)
+        # 未读与时间戳随落库刷新，游客端红标才能亮。
+        thread.refresh_from_db()
+        self.assertEqual(thread.buyer_unread, 1)
+        self.assertIsNotNone(thread.last_message_at)
+
+        # 游客轮询同一接口：能取到这条客服回复（读后清零未读）。
+        with self._mock_get([]):
+            response = self.client.get(
+                "/api/v1/account/support-chat/messages",
+                HTTP_X_GUEST_ID="guest-inbound-0001",
+            )
+
+        self.assertEqual(response.status_code, 200, response.content)
+        rows = response.json()["messages"]
+        self.assertIn("游客也能看到这条", [row["body"] for row in rows])
+        self.assertEqual([row["sender_kind"] for row in rows], ["support"])
+        thread.refresh_from_db()
+        self.assertEqual(thread.buyer_unread, 0)
+
+    @override_settings(**CONFIGURED)
+    def test_guest_thread_without_crisp_session_is_skipped(self):
+        thread = SupportChatThread.objects.create(guest_id="guest-inbound-0002")
+        with self._mock_get([operator_reply()]) as http:
+            result = pull_thread(crisp_mirror.thread_key_for_support_chat(thread))
+
+        self.assertEqual(result["status"], STATUS_SKIPPED)
+        http.assert_not_called()
 
     @override_settings(**CONFIGURED)
     def test_pull_failure_never_breaks_buyer_request(self):

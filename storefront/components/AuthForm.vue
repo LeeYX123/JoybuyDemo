@@ -5,6 +5,8 @@ import { useLocale } from '../composables/useLocale'
 import { useMarketLocale } from '../composables/useMarketLocale'
 import { useBuyerAuth } from '../composables/useBuyerAuth'
 import { noAutofill } from '../utils/noAutofill'
+import { formCopy } from '../utils/formCopy'
+import PasswordField from './ui/PasswordField.vue'
 
 // 登录/注册页：1:1 复刻 joybuy.co.uk（实测见 var/auth_page_20261124/，方案见 docs/17）。
 // 三态状态机，对应真站 email-first：
@@ -24,15 +26,20 @@ const props = defineProps({
   },
 })
 
-const { t, accountLocaleCode, setLocale } = useLocale()
+const { t, locale, accountLocaleCode, setLocale } = useLocale()
 const { availableLocales, localeCode, setMarketLocale } = useMarketLocale()
 const route = useRoute()
 const { login, registerEmail, isAuthenticated, lookupIdentifier } = useBuyerAuth()
 
+// 迭代07 C-08：密码框统一用 ui/PasswordField（带"小眼睛"明暗切换），
+// 明眼/暗眼的无障碍文案与长度提示走 formCopy（7 语种），不在这里手写第二份。
+const copy = computed(() => formCopy(locale.value))
+
 // 迭代文档07 C-02：登录/注册成功后，账号 last_locale 只是**初始值**——
-// 语言优先级是 cookie > 账号（见 useLocale），本机 cookie 已存在时不会被动摇；
-// 账号还没有 last_locale（首次登录/新注册）时，把当前界面语言写回账号，
-// 这样换设备登录也回到同一语言。
+// 语言优先级是 cookie > 账号（见 useLocale）。真正的一次性对齐在
+// useBuyerAuth.syncLocaleCookie（本机有 cookie → 写回账号；没 cookie → 用账号值
+// 初始化 cookie）。这里只兜一种情况：账号从未有 last_locale（首次登录/新注册）
+// 且本机也没有 cookie 时，把当前界面语言写进账号，这样换设备登录也回到同一语言。
 async function syncLocaleWithAccount() {
   if (accountLocaleCode.value) return
   setLocale(localeCode.value)
@@ -48,6 +55,11 @@ const submitting = ref(false)
 const formError = ref('')
 const identifierError = ref('')
 const passwordError = ref('')
+// 2026-12-02：注册时邮箱已存在 → 提示「该邮箱已注册，请直接登录。」并在右侧给
+// 【去登录】（带 ?email= 回填，用户只需再输密码）。
+const emailRegistered = ref(false)
+// `?email=…` 只处理一次（onMounted → 路由 query 可能随后被清掉）。
+let queryEmailApplied = false
 
 // 需求 C03：密码态的【返回上一页】【修改密码】。修改密码不走自助表单（真站
 // 口径：联系客服），弹框里的【联系客服】直接唤起右下角同一个
@@ -177,6 +189,13 @@ function validatePassword({ creating }) {
 
 function applyBackendError(response, fallbackKey) {
   const code = response?.error?.code || ''
+  if (code === 'BUYER_ACCOUNT_EXISTS') {
+    // 已注册邮箱：文案统一成「该邮箱已注册，请直接登录。」（7 语种见 formCopy），
+    // 右侧同时给出【去登录】（useSignInWithEmail 会带上 ?email=…）。
+    emailRegistered.value = true
+    formError.value = copy.value.emailRegistered
+    return
+  }
   const key = ERROR_MESSAGE_KEYS[code]
   formError.value = key ? t(key) : response?.error?.message || t(fallbackKey)
 }
@@ -185,6 +204,26 @@ function resetErrors() {
   formError.value = ''
   identifierError.value = ''
   passwordError.value = ''
+  emailRegistered.value = false
+}
+
+/** 【去登录】：跳到登录页并带上当前邮箱（登录页回填邮箱、光标直接落在密码框）。 */
+function goSignIn() {
+  const email = identifier.value.trim()
+  const query = {}
+  if (email) query.email = email
+  const next = route.query.next
+  if (typeof next === 'string' && next.startsWith('/') && !next.startsWith('//')) {
+    query.next = next
+  }
+  navigateTo({ path: '/auth/login', query })
+}
+
+/** 进入密码步后把光标放到密码框（?email= 回填的场景用户只需输密码）。 */
+async function focusPasswordInput() {
+  await nextTick()
+  if (typeof document === 'undefined') return
+  document.getElementById('auth-password')?.focus?.()
 }
 
 /** 第一屏：问后端这个标识是否已注册，决定进密码步还是注册步。 */
@@ -210,9 +249,34 @@ async function submitIdentifier() {
     emailLocked.value = true
     password.value = ''
     step.value = response?.exists ? 'password' : 'register'
+    if (step.value === 'password') await focusPasswordInput()
   } finally {
     submitting.value = false
   }
+}
+
+/**
+ * `?email=…` 回填（注册页【去登录】跳过来时）：预填邮箱 → 查一次是否已注册 →
+ * 直接进密码步并把光标放到密码框，用户只需输密码。
+ * 只在浏览器侧跑（SSR 拿不到 CSRF 令牌，lookupIdentifier 在服务端直接返回 null）。
+ */
+async function applyEmailFromQuery() {
+  if (props.mode !== 'login' || queryEmailApplied) return
+  queryEmailApplied = true
+  const raw = route.query.email
+  const email = typeof raw === 'string' ? raw.trim() : ''
+  if (!email || !EMAIL_PATTERN.test(email)) return
+  identifier.value = email
+  emailLocked.value = true
+  const response = await lookupIdentifier(email)
+  if (response?.error || response?.exists === false) {
+    // 查不到（或接口失败）：停在第一屏，邮箱已填好，用户点【继续】即可。
+    return
+  }
+  identifier.value = email
+  password.value = ''
+  step.value = 'password'
+  await focusPasswordInput()
 }
 
 async function submitPassword() {
@@ -307,6 +371,8 @@ watch(changePasswordOpen, async (value) => {
 
 onMounted(() => {
   if (typeof document !== 'undefined') document.addEventListener('keydown', onDialogKeydown)
+  // 从注册页【去登录】带来的 ?email=：回填并直接进密码步。
+  void applyEmailFromQuery()
 })
 
 onBeforeUnmount(() => {
@@ -488,21 +554,16 @@ useHead({ title: () => title.value })
         </div>
 
         <div class="auth-field">
-          <label class="auth-field__label" for="auth-password">
-            {{ t('auth.passwordLabel') }}
-          </label>
-          <div class="auth-field__box auth-field__box--outline">
-            <input
-              id="auth-password"
-              v-model="password"
-              type="text"
-              class="auth-password-input"
-              data-role="password"
-              v-bind="noAutofill"
-              @keydown.enter.prevent="submitPassword"
-            />
-          </div>
-          <p v-if="passwordError" class="auth-field__error" role="alert">{{ passwordError }}</p>
+          <!-- C-08：带小眼睛的密码框（默认密文，点眼睛切明文）。 -->
+          <PasswordField
+            id="auth-password"
+            v-model="password"
+            :label="t('auth.passwordLabel')"
+            :show-label="copy.showPassword"
+            :hide-label="copy.hidePassword"
+            :error="passwordError"
+            @enter="submitPassword"
+          />
           <!-- 迭代07 C-08：重置密码（忘记密码）入口。 -->
           <p class="auth-forgot">
             <NuxtLink to="/auth/forgot-password" data-testid="auth-forgot-password">
@@ -569,24 +630,32 @@ useHead({ title: () => title.value })
         </div>
 
         <div class="auth-field">
-          <label class="auth-field__label" for="auth-register-password">
-            {{ t('auth.passwordCreateLabel') }}
-          </label>
-          <div class="auth-field__box auth-field__box--outline">
-            <input
-              id="auth-register-password"
-              v-model="password"
-              type="text"
-              class="auth-password-input"
-              data-role="password"
-              v-bind="noAutofill"
-              @keydown.enter.prevent="submitRegister"
-            />
-          </div>
-          <p v-if="passwordError" class="auth-field__error" role="alert">{{ passwordError }}</p>
+          <PasswordField
+            id="auth-register-password"
+            v-model="password"
+            :label="t('auth.passwordCreateLabel')"
+            :show-label="copy.showPassword"
+            :hide-label="copy.hidePassword"
+            :error="passwordError"
+            @enter="submitRegister"
+          />
         </div>
 
-        <p v-if="formError" class="auth-form-error" role="alert">{{ formError }}</p>
+        <!-- 邮箱已注册：提示「…请直接登录。」+ 右侧【去登录】（带上该邮箱）。 -->
+        <div v-if="formError" class="auth-form-error-row">
+          <p class="auth-form-error" role="alert" data-testid="auth-register-error">
+            {{ formError }}
+          </p>
+          <button
+            v-if="emailRegistered"
+            class="auth-side-link auth-form-error-row__action"
+            type="button"
+            data-testid="auth-go-signin"
+            @click="goSignIn"
+          >
+            {{ copy.goToSignIn }}
+          </button>
+        </div>
 
         <button
           class="auth-submit"
@@ -836,6 +905,22 @@ useHead({ title: () => title.value })
   color: #e1251b;
   font-size: 13px;
   line-height: 18px;
+}
+
+/* 已注册邮箱：左侧提示、右侧【去登录】（文字按钮，右对齐）。 */
+.auth-form-error-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.auth-form-error-row__action {
+  flex: none;
+  color: #1a1a1a;
+  font-size: 13px;
+  line-height: 18px;
+  white-space: nowrap;
 }
 
 .auth-submit {

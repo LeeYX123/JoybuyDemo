@@ -140,7 +140,8 @@ def _account_payload(account: BuyerAccount) -> dict:
         # 这里只把真实余额透出给购物端结账页展示（与商家钱包是两套独立账户）。
         "balance": str(account.balance),
         # C-02（迭代文档07）：账号语言偏好（短码，空串 = 从未选择）。
-        # 前端优先级：last_locale > cookie > 默认 en；后端只存与下发。
+        # 前端优先级：cookie（本机最近一次显式选择）> last_locale > 默认 en；
+        # 后端只存与下发，不参与「谁盖谁」的判定（2026-12-02 修正，之前写反了）。
         "last_locale": account.last_locale or "",
         # 需求 12.2：申请店铺状态 + 已开通店铺 id（无申请时均为 None）。
         **_merchant_application_brief(account),

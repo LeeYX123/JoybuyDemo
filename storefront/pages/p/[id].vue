@@ -551,23 +551,39 @@ const gallery = computed(() => variantGallery(galleryArchive.value, baseGallery.
 // variant_archives 都是 0 条，Silver 的 spec_options.image_url 为空。
 const spuMainImage = computed(() => gallery.value[0]?.url || '')
 
+// 2026-12-02（问题 5）：缺图降级。站内 SVG（public/images/product-placeholder.svg），
+// 不引 CDN、不依赖媒体库。命中条件：SPU 画廊 + 规格档案都为空（mediaItems 里没有
+// 任何图片），或主图 404。有图时行为完全不变。
+const PRODUCT_PLACEHOLDER = '/images/product-placeholder.svg'
+
+function onMainImageError(event) {
+  const img = event?.target
+  // 占位图自己也失败时不再回退（避免无限循环）。
+  if (!img || img.dataset?.placeholder === '1') return
+  img.dataset.placeholder = '1'
+  img.src = PRODUCT_PLACEHOLDER
+}
+
 // 规格卡图片：规格自带图优先，缺图回退 SPU 主图（绝不渲染成空图框）。
 function specValueImage(value) {
   const own = typeof value?.image_url === 'string' ? value.image_url : ''
   return own || spuMainImage.value
 }
 
-// 图 404 再回退一次到 SPU 主图；主图也失败就藏图（不留裂图图标）。
+// 图 404 再回退一次到 SPU 主图；主图也失败/为空就换成占位图（不留裂图图标）。
 function onSpecImageError(event) {
   const img = event?.target
   if (!img) return
   const fallback = spuMainImage.value
+  if (img.dataset?.placeholder === '1') return
   if (fallback && img.dataset.mainImageFallback !== '1') {
     img.dataset.mainImageFallback = '1'
     img.src = fallback
     return
   }
-  img.classList.add('detail__variant-image--broken')
+  // 主图也为空 → 直接换占位图（不再只是加 broken 类留空框）。
+  img.dataset.placeholder = '1'
+  img.src = PRODUCT_PLACEHOLDER
 }
 const videos = computed(() => (Array.isArray(data.value?.videos) ? data.value.videos : []))
 
@@ -1098,8 +1114,21 @@ useHead(() => ({ title: displayTitle.value || 'Product' }))
             >
               Your browser does not support embedded video.
             </video>
-            <img v-else-if="currentImage" :src="currentImage" :alt="displayTitle" />
-            <BaseSkeleton v-else variant="block" class="detail__image-placeholder" />
+            <img
+              v-else-if="currentImage"
+              :src="currentImage"
+              :alt="displayTitle"
+              @error="onMainImageError"
+            />
+            <!-- 2026-12-02（问题 5）：所有图片源都为空时不再留空白块/Skeleton，
+                 统一展示本地占位图（站内 SVG，不引 CDN）。 -->
+            <img
+              v-else
+              class="detail__image-fallback"
+              :src="PRODUCT_PLACEHOLDER"
+              :alt="displayTitle"
+              data-placeholder="1"
+            />
             <!-- Blue dotted selection mask over the hovered region (real site). -->
             <div
               v-if="zoomVisible && currentImage"
@@ -1218,11 +1247,12 @@ useHead(() => ({ title: displayTitle.value || 'Product' }))
                   @click="selectVariant(axis.name, value)"
                 >
                   <!-- 文档07 C-04：规格图缺失时回退 SPU 主图（specValueImage），
-                       加载失败再回退一次，不留空白/裂图。 -->
+                       加载失败再回退一次，不留空白/裂图；两者都空 → 本地占位图。 -->
                   <img
-                    v-if="axis.has_image && specValueImage(value)"
+                    v-if="axis.has_image"
                     class="detail__variant-image"
-                    :src="specValueImage(value)"
+                    :src="specValueImage(value) || PRODUCT_PLACEHOLDER"
+                    :data-placeholder="specValueImage(value) ? undefined : '1'"
                     alt=""
                     @error="onSpecImageError"
                   />
@@ -1877,6 +1907,12 @@ useHead(() => ({ title: displayTitle.value || 'Product' }))
 
 .detail__image-placeholder {
   aspect-ratio: 1;
+}
+
+/* 缺图占位：与主图同尺寸、同圆角，不依赖媒体库/CDN。 */
+.detail__image-fallback {
+  background: #f5f6fa;
+  object-fit: contain;
 }
 
 /* Buy panel: price, variants, stepper, dual CTA, guarantee rows. */
