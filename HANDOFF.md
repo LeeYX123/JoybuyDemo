@@ -2,6 +2,68 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+## 0ef. 商品归类全量对齐 + 类目 HIDDEN 同步上产线（2026-12-02，方案一，✅ 已部署 + 冒烟全绿）
+
+> **任务**：2026-12-02 类目清理系列（0ed 方案 A → 0ee 方案 D）最终轮。用户拍板**方案一（完全跟 dev 一样）**：把产线与 dev 的商品归类分歧全量对齐（按 public_id 归一化交集里 local_category 不一致的 SPU），并把 dev 已 HIDDEN 的类目在产线同步 HIDDEN。红线：不删类目/行；只写 spu.local_category/merchant_category、搜索文档、local_category.status（仅 dev HIDDEN→prod HIDDEN 单向）；树结构 110 条漂移不动（待另拍板）。
+
+### 1. commit（已推 origin/main，产线 pull 到 tip `d91105e`）
+| commit | 内容 |
+| --- | --- |
+| `d91105e` | `apply_category_cleanup_20261202` 增加第三阶段 `--full-map`（全量 SPU 归类搬迁 + merchant_category 按目标根域重算 + 逐市场重建搜索文档 + dev HIDDEN 单向同步 + 分批 atomic 500 SPU/批 + 回滚 SQL 含 status 还原；单测 13→14 条，新增 `FullAlignPhase3Tests`） |
+
+- **事务策略调整（有意，写明）**：早期「单事务」要求改为**分批 atomic（500 SPU/批，本轮 14 批）**——6,969×多市场重建太大，分批可断点续跑（幂等保证已批不重做）。
+- `ROOT_MERCHANT_CATEGORY` 补 2 个根：`electronics→ELECTRONICS`、`small-home-appliances→SMALL_APPLIANCE`（此前 9 个根覆盖不到本轮目标域，未收录会跳过）。
+
+### 2. fresh 映射（闸门通过）
+- 产线 pull 后重新导出两侧 public_id→slug：prod Django `str(public_id).replace("-","")` 导出 22,975 条；dev mysql 裸导（32hex）23,329 条；交集 22,975。
+- **不一致 6,996 个**（对账基线 6,969，漂移 0.39% << 10% 闸门）；dev=NULLCAT 0 个；prod=NULLCAT 但 dev 有类目 27 个（一并搬，反向补挂）。
+- 目标 slug 分布 Top：home-living 4,033 / beauty-personal-care 641 / outdoor-sports 393 / small-home-appliances 241 / nutrition-supplements 239 / computers-accessories 198 / sports-apparel-shoes 118 …（与主 agent 对账的食品域→home-living 4,033、electronic-therapy→beauty、batteries→computers（隐藏根）、手机支架→electronics-accessories 57 口径吻合）。
+- **`motorcycle-riding-gear` 在产线解析不到（11 个 SPU）** → 按红线跳过列明细不猜；`tobacco-alternatives` 根域不在 ROOT_MERCHANT_CATEGORY（1 个）→ 跳过。用户例证 `f8771b1d468d4f56befc11d0deb7045f`（摩托车手机支架）目标 electronics-accessories，解析正常。
+- 产物：`backend/var/category_cleanup_20261202/full_align_map_fresh.json`（含 `moves` + `dev_category_status` 两段）；导出件 `prod_fresh_export.json` / `dev_fresh_spus.tsv` / `dev_fresh_cats.tsv` 同目录。
+
+### 3. 类目 HIDDEN 同步：0 条（与预期不同，已核实非故障）
+- fresh 导出时 dev 与 prod 的 local_category status **完全一致**（ACTIVE 149/149、HIDDEN 51 vs 49——dev 多出的 2 个 HIDDEN 是 prod 不存在的 slug，不在同步范围）。
+- 即 **dev=HIDDEN 且 prod=ACTIVE 的类目 = 0**，`categories_to_hide=0`；反向 diff（dev ACTIVE、prod HIDDEN）也是 0，只报告不改的逻辑未被触发。
+- 含义：0ed/0ee 两轮已把 prod 类目状态带到与 dev 一致（或 prod 的 HIDDEN 类目 dev 也 HIDDEN）；命令的 HIDDEN 同步能力有单测覆盖（`FullAlignPhase3Tests` 用 wine HIDDEN 场景验证），本轮是「无事可做」而非「没做」。
+
+### 4. 本地验证（按验证纪律仅针对性）
+- `manage.py check` 0 issue；单测 **14/14 OK**（含新 `FullAlignPhase3Tests`：搬迁+根域重算+搜索文档重建 / 目标缺失跳过 / HIDDEN 单向同步+反向只报告 / NULL 旧值回滚 SQL / 幂等复跑 0 变更）；ruff 通过。
+- 原计划的「dev 上 --full-map dry-run 0 变更」**跳过未跑**：用 prod 的映射对 dev 跑本来就是错的（映射方向是 prod→dev 目标）；幂等性由单测与产线二次 dry-run 覆盖（如实记录）。
+
+### 5. 产线执行（备份→pull→dry-run 闸门→apply→幂等复跑）
+- **备份**：`/srv/backups/db/joybuy_prefullalign_20261202.sql.gz`，308,318,593 B，SHA256 `b3da28bed8bcb41a64a1ba3c40d97dd6a820552df02ebadcb71abce19a0fbd84`，gzip -t OK。
+- `git pull --ff-only`：2b364e8 → `d91105e`（同时带入他人已合并的 storefront 订单详情改动，与本轮命令无关）。
+- **dry-run 闸门核对**（`prod_fullalign_dryrun.json`）：planned=6,984 / skips=12（11 unresolved_target + 1 unknown_root）/ missing_targets=[motorcycle-riding-gear]；抽 10 条样例肉眼核对标题↔目标 slug 全部合理（Deuter 登山包→outdoor-sports、Costa 拿铁→home-living、蔓越莓片→nutrition-supplements、狗拖车→pet-supplies 等）。
+- **apply**：`--apply --full-map /tmp/full_align_map_fresh.json --rollback-file /srv/backups/full_align_rollback_20261202.sql` → **moved=6,984、docs_rebuilt=3,843（全部 GB 市场；其余 SPU 无文档也无 ACTIVE 报价故不重建）、batches=14×500、hidden_count=0**。ssh 中途断连一次（远端重置），远端进程未死继续跑完——分批设计按预期工作。
+- **幂等复跑**：二次 dry-run 0 变更（6,984 全 `already_aligned`，planned=0，to_hide=0）。
+- **未重启 joybuy-api**：本轮代码变更只有管理命令与测试（无运行时影响）；数据变更即时生效（搜索文档已逐市场重建），apply 后 health 200。
+
+### 6. 校验清单（6 项全过）
+1. **全量对账**：重导 prod 与 dev 对比，22,975 交集里不一致从 6,996 → **12**，且全部是已知跳过项（11 motorcycle-riding-gear + 1 tobacco-alternatives，红线要求不猜）✓
+2. `/api/v1/categories`：树 149 节点；wine/tins-cans/beer/biscuits/chocolate/tea-coffee/cereals/thai/world-foods 等 dev HIDDEN 类目 **0 泄漏** ✓
+3. **用户例证 `f8771b1d468d4f56befc11d0deb7045f`（摩托车手机支架）**：PDP `category_slug=electronics-accessories`，面包屑 `Electronics / Electronics Accessories` ✓（带连字符 UUID 无尾斜杠路由）
+4. 抽跨目标商品（apply 样本 5 个不同目标）：outdoor-sports / home-living / nutrition-supplements / pet-supplies / skincare 的 PDP slug+面包屑全部=目标类目，且 `/api/v1/search?category=<目标>&q=<标题词>` 全部可见（search_total 1~61）✓
+5. **home-living 直属商品数 4,151 vs dev 4,156**（差 5：12 个跳过项里有归属 home-living 的 + dev 当日继续微调，在漂移范围内）✓
+6. `sync_local_categories_from_joybuy --dry-run`：**新建 0**、未映射 72 节点不变（含 l2:3501 电脑游戏、l2:1297 罐头食品等本轮涉及节点）、更新 4 为既有口径内字段、无退役清理 → 不回退 ✓
+
+### 7. 冒烟（一次全绿）
+`npm run smoke`（产线 + admin 凭据）：**20 passed / 0 failed / 1 skipped（2.1m）**。M04 因无商家凭据跳过（如实记录，不算通过）。S03 阈值（roots≥11/children≥130）不受本轮影响，通过。
+
+### 8. 回滚点汇总
+- 整库：`/srv/backups/db/joybuy_prefullalign_20261202.sql.gz`（SHA256 见 §5，apply 前生成）。
+- 业务级：`/srv/backups/full_align_rollback_20261202.sql`（558,623 B，7,001 行，SHA256 `955397c057479357eba4316a66494e2b3cc853712299d42f682f854221dd888b`）——6,984 个 SPU 的旧 local_category（含 NULL 值场景）+merchant_category 的 UPDATE + HIDDEN 类目旧 status UPDATE 段（本轮 0 行）。注意：回滚 SQL 恢复 spu 指向后，搜索文档仍指向目标类目，需按市场重跑文档重建（或整体用 dump 恢复）。
+- 代码：`git revert d91105e` 后无需重启（命令与测试不进运行时）。
+
+### 9. 坑（勿重踩）
+1. **长任务别绑死一条 ssh**：apply 跑到约 2 分钟时 ssh 断连（Connection closed by remote），远端进程继续跑完——用后台/轮询 `kill -0 <pid>` 判断进程死活，不要假设 ssh 断=任务死。
+2. **服务器本机 curl `https://www.joybuy.store` 返回 000**（本机解析/回环问题），API 校验走 `http://127.0.0.1:8000` + 服务器 venv python；本地 Windows python 直连产线 HTTPS 会 SSL EOF，同样走 ssh。
+3. **`/api/v1/categories` 响应结构是 `{market, locale, categories:[...]}`**，根列表在 `categories` 键；别拿 `items/results` 猜。
+4. **status 一致性要先 fresh 导出再下结论**：0ef 计划里「预计 wine/tins-cans 一批要 HIDDEN」基于昨天快照，fresh 导出后发现 prod/dev status 已一致（前两轮顺带完成），`to_hide=0` 是正确结果而非漏跑。
+5. 产物路径：本地 `backend/var/category_cleanup_20261202/`（full_align_map_fresh.json、prod_fullalign_dryrun/apply/dryrun2.json、prod_after_spus.json、fresh 导出件）；服务器 `/tmp/full_align_map_fresh.json`、`/tmp/prod_fullalign_*.json`（tmp 重启即清）。
+6. 残余差异（本轮授权范围外，如实记录待拍板）：①12 个 SPU 目标类目产线不存在/根域未收录（11 motorcycle-riding-gear + 1 tobacco-alternatives）；②27 个 prod=NULLCAT 的 SPU 已按映射补挂 dev 类目（含在 6,984 内）；③类目树 110 条结构漂移（l2 节点挂父不同）是另一件待拍板的事，本轮未动。
+
+**最终结论**：产线商品归类与 dev **完全一致**（22,975 个共有 SPU 逐 public_id 对比，除 12 个红线要求跳过的不可解析目标外 0 差异）；类目 status 两侧已一致（无需要同步的 HIDDEN）；未删任何类目/行；幂等复跑 0 变更；冒烟全绿。
+
 ## 0ee. 类目清理方案 D 收尾：6 残留类目按 dev 现归类搬空并删除（2026-12-02，✅ 已部署 + 冒烟全绿）
 
 > **任务**：0ed 方案 A 的收尾轮（用户拍板方案 D）——把产线 6 个残留类目里的 414 个商品按「dev 现归类」搬走，然后删掉这 6 个类目，使产线类目树与 dev 一致。红线：带残留删除绝对禁止；dev 目标 slug 解析不到 → 跳过列明细；5287 源节点只清 `product_category.local_category` 指向不删。
