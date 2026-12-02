@@ -834,45 +834,11 @@ function syncPageNumbers() {
 }
 
 // ---------------------------------------------------------------------------
-// S-35 / S-36（迭代 07，2026-12-02）：成本价展示口径 + 待补折扣 + 活动商品标记
+// S-36（迭代 07，2026-12-02）：活动商品标记。
 //
-// 成本价口径（DC-13 v2，已锁定，勿改数据）：
-//   成本价 = 零售价(crossOffPrice) × (1 − 折扣%)，向上取整到分；
-//   普通商品按普通折扣（存量补默认 20%）、活动商品优先用活动折扣（默认 30%）。
-//   后端 `compute_listing_cost` 已经按这条公式重算并下发，前端**只展示、不计算**，
-//   更不改价格字段（不许把零售价改成实售价，不许加第二行「实售价」）。
-//
-// 「待补折扣」：商家折扣仍为 NULL / ≤0 时后端判 discount_missing（商家端 payload 的
-//   标记名可能为 `discount_pending` / `discount_missing`，两者都认）。这种商家不是
-//   「0 扣点」，成本价不能显示成等于零售价，该列直接显示「待补折扣」。
-// ---------------------------------------------------------------------------
-const DISCOUNT_PENDING_TEXT = '待补折扣'
-
-// 折扣是否待补：只读后端标记，缺标记时退一步看折扣字段本身（有值且 ≤0 才算）。
-function discountFlagOf(source) {
-  const raw = source || {}
-  const flag = raw.discount_missing != null ? raw.discount_missing : raw.discount_pending
-  if (flag === true || flag === 'true') return true
-  if (flag === false || flag === 'false') return false
-  return null
-}
-
-function merchantDiscountMissing() {
-  const merchant = state.merchant || {}
-  const flag = discountFlagOf(merchant)
-  if (flag != null) return flag
-  const rate = merchant.discount_rate
-  if (rate === null || rate === undefined || rate === '') return false
-  return !(Number(rate) > 0)
-}
-
-// 商品行级标记优先（后端将来按行下发时直接生效），否则用商家级口径。
-function itemDiscountMissing(item) {
-  const flag = discountFlagOf(item)
-  if (flag != null) return flag
-  return merchantDiscountMissing()
-}
-
+// 2026-12-02（用户加急、明确要求）：**不得展示任何"折扣待补 / 口径解释"类提示**。
+// 原来这里的 DISCOUNT_PENDING_TEXT（「待补折扣」）与 discountFlagOf /
+// merchantDiscountMissing / itemDiscountMissing 全部删除；成本价缺失就显示「—」。
 function buildProductRow(it, mode) {
   // 商品管理按 SPU 聚合后没有单一 price/cost，用价区间端值兜底（订单/其他模板只读单值）。
   // 2026-12-01：规格级 sku_price/sku_cost 优先（管理端改价后商家端即时可见），缺失回落旧字段。
@@ -883,16 +849,14 @@ function buildProductRow(it, mode) {
     : catalogSpecCounts(it)
   // 多规格商品的价区间：规格级字段（sku_price_min/max → sku_price）优先，
   // 没给时回落整品 min/max，再退回整品单值（无任何价格显示 —）。
-  // S-35：折扣待补的商家不展示「假成本价」，统一显示「待补折扣」。
-  const discountPending = itemDiscountMissing(it)
-  const costText = discountPending ? DISCOUNT_PENDING_TEXT : priceTextWithSku(it, 'sku_cost', 'cost')
+  const costText = priceTextWithSku(it, 'sku_cost', 'cost')
   const priceText = priceTextWithSku(it, 'sku_price', 'price')
   return {
     id: it.product_id || it.id || '',
     name: it.name,
     category: it.merchant_category_label || (it.category && it.category.name_zh) || '未分类',
     price,
-    cost: discountPending ? null : cost,
+    cost,
     image: it.image_url || it.image || '',
     listed: mode === 'shop' ? true : Boolean(it.listed),
     specCount: spec.listable,
@@ -901,7 +865,6 @@ function buildProductRow(it, mode) {
     priceText,
     // S-36：后端字段名就是 `activity`（= Spu.is_activity），旧数据可能给 is_activity。
     activity: it.activity === true || it.is_activity === true,
-    discountPending,
   }
 }
 
@@ -1957,10 +1920,8 @@ function shopCardHtml(item, index) {
   }
   // 商家端不提供「下架」：上架后想下架只能联系平台客服（2026-11-29 用户口径）。
   // 卡片显示「在售规格数」（Q3：只给数量，不显示 N/M 分数）。
-  // S-35：折扣待补时成本价列显示「待补折扣」；S-36：活动商品在品类行尾加【活动】。
-  const costHtml = itemDiscountMissing(item)
-    ? DISCOUNT_PENDING_TEXT
-    : priceTextWithSku(item, 'sku_cost', 'cost')
+  // S-36：活动商品在品类行尾加【活动】。
+  const costHtml = priceTextWithSku(item, 'sku_cost', 'cost')
   return `<article class="card product"><button class="product-image" onclick="productDetail(${index})" aria-label="查看${esc(item.name || '商品')}详情">${shopThumbHtml(item)}</button><div class="body"><button class="product-name" onclick="productDetail(${index})">${esc(item.name || '平台商品')}</button><p class="small">${esc(item.merchant_category_label || '平台商品')}　·　${listedCount} 个规格　${tag(statusLabel)}${activityTagHtml(item)}</p><div class="product-prices"><div><label>${costPriceLabelHtml()}</label><b>${costHtml}</b></div><div><label>零售价</label><b class="red">${priceTextWithSku(item, 'sku_price', 'price')}</b></div></div><div class="actions">${buttons.join('')}</div></div></article>`
 }
 
@@ -2014,12 +1975,12 @@ function shopCatalogueHtml() {
 
 // 规格表（店铺管理）：只列在售规格，列为 规格 / 零售价 / 成本价（与上架中心详情同口径）。
 // 2026-12-01：规格级 sku_price/sku_cost 优先，缺失回落旧 price/cost。
-function shopVariantTableHtml(variants, { discountPending = false } = {}) {
+function shopVariantTableHtml(variants) {
   if (!variants.length) return '<p class="small">暂无在售规格</p>'
   const rows = variants.map((variant) => {
     const price = firstPrice(variant.sku_price, variant.price)
     const cost = firstPrice(variant.sku_cost, variant.cost)
-    return `<tr><td>${esc(specText(variant.specification))}</td><td>${moneyOrDash(price)}</td><td>${discountPending ? DISCOUNT_PENDING_TEXT : moneyOrDash(cost)}</td></tr>`
+    return `<tr><td>${esc(specText(variant.specification))}</td><td>${moneyOrDash(price)}</td><td>${moneyOrDash(cost)}</td></tr>`
   }).join('')
   return `<div class="tablewrap" style="max-height:46vh"><table><thead><tr><th>规格</th><th>零售价</th><th>${costPriceLabelHtml()}</th></tr></thead><tbody>${rows}</tbody></table></div>`
 }
@@ -2041,7 +2002,7 @@ function openShopProductDetail(index) {
   // 商家端没有「下架该商品」：下架需联系平台客服（2026-11-29 用户口径）。
   // 注意：base-3 的 modal 会跑 compactCopy()，它会把 <div class="rule"> 整块按白名单
   // 过滤掉（规格表会被吃掉）。规格区因此用 <p class="small"> + .tablewrap，不用 .rule。
-  const body = `<div class="product-detail-art">${shopThumbHtml(item)}</div><h3>${esc(item.name || '平台商品')}</h3><div class="info"><div><label>商品ID</label>${esc(item.product_id)}</div><div><label>商品品类</label>${esc(item.merchant_category_label || '—')}${activityTagHtml(item)}</div><div><label>零售价</label><b class="red">${priceTextWithSku(item, 'sku_price', 'price')}</b></div><div><label>在售规格</label>${listedCount}</div></div><p class="small" style="margin-top:14px"><b>本店规格（${variants.length} 个）</b></p>${shopVariantTableHtml(variants, { discountPending: itemDiscountMissing(item) })}<p class="small" style="margin-top:10px">上架时该商品全部在售规格一起上架。</p><p class="small" style="margin-top:6px">如需下架商品，请联系平台客服。</p>`
+  const body = `<div class="product-detail-art">${shopThumbHtml(item)}</div><h3>${esc(item.name || '平台商品')}</h3><div class="info"><div><label>商品ID</label>${esc(item.product_id)}</div><div><label>商品品类</label>${esc(item.merchant_category_label || '—')}${activityTagHtml(item)}</div><div><label>零售价</label><b class="red">${priceTextWithSku(item, 'sku_price', 'price')}</b></div><div><label>在售规格</label>${listedCount}</div></div><p class="small" style="margin-top:14px"><b>本店规格（${variants.length} 个）</b></p>${shopVariantTableHtml(variants)}<p class="small" style="margin-top:10px">上架时该商品全部在售规格一起上架。</p><p class="small" style="margin-top:6px">如需下架商品，请联系平台客服。</p>`
   modal(esc(`商品详情 · ${item.name || ''}`), body, buttons.join(''))
 }
 
@@ -2294,13 +2255,12 @@ function overrideActions() {
     const rows = listableSkus(detail)
     if (!rows.length) return '<p class="small">暂无规格</p>'
     // S-35：折扣待补的商家不展示「等于零售价」的假成本价。
-    const discountPending = itemDiscountMissing(detail)
     const body = rows.map((sku) => {
       // 规格级价格：后端新契约的 skus[].sku_price/sku_cost 优先（管理端改价后
       // 商家端立刻能看出分规格价格）；缺失回落旧 price/cost，再回落整品价。
       const price = firstPrice(sku.sku_price, sku.price, sku.retail_price, sku.current_price, detail.price)
       const cost = firstPrice(sku.sku_cost, sku.cost, sku.cost_price, detail.cost)
-      return `<tr><td>${esc(specLabelOf(sku))}</td><td>${moneyOrDash(price)}</td><td>${discountPending ? DISCOUNT_PENDING_TEXT : moneyOrDash(cost)}</td></tr>`
+      return `<tr><td>${esc(specLabelOf(sku))}</td><td>${moneyOrDash(price)}</td><td>${moneyOrDash(cost)}</td></tr>`
     }).join('')
     return `<div class="tablewrap" style="max-height:46vh"><table><thead><tr><th>规格</th><th>零售价</th><th>${costPriceLabelHtml()}</th></tr></thead><tbody>${body}</tbody></table></div>`
   }
