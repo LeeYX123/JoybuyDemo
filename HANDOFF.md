@@ -2,6 +2,55 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+## 0ej. PDP「重要信息」改为真站两列表格 + 结构化字段（2026-12-03，✅ 样本已修，未 commit/未部署）
+
+> **任务**：把 PDP 的「Important Information」从一段拍平纯文本改成真站那样的两列表格；数据层存结构化键值（后端/爬虫解析原始 DOM 表格），不是前端拆文本。样本 SPU `10993`（`public_id=6c00516a-33c7-45b2-b67f-bfffa5a9a211`，`SpuDetail.id=10638`，源 `source_id=100028275562523`）。
+
+### 1. 真站实测（www，1440×1000 / 390×844；证据在 `var/pdp_important_info_20261203/`）
+- 真实 DOM：MUI Accordion（可折叠，默认展开 `aria-expanded=true`）→ `[aria-label="rich text container"]` → `<h3>Important Information</h3>` → **原生 `<table>`**；表头是 `<th>`「Specification | Details」，数据行是 `<td>` 属性/值。**不是**定义列表/折叠卡片。
+- 行数：**41 行 = 1 表头 + 40 数据行**；无分组小标题；该 SKU **无 colspan 跨列行**（长描述在第二列内换行）。
+- 关键数值：表宽 **703px**（内容区 1344px，占 52.3%）、两列 **216 / 486px**（30.7% / 69.1%）、字 **14px / 行高 20px**、单元格 padding **3px 5px**、边框 **1px solid rgb(228,230,235)**（table 有上/左边框，th/td 有下/右边框，合成完整细网格）、无表头底色、`th` 700/居中、`td` 400/左对齐、`vertical-align: middle`、行高约 30px、标题 h3 16.38px/700。移动端 www 不响应式（390 视口 scrollWidth 1080），所以移动版按「可用优先」实现为容器 100% + 长值换行。
+- 原始数据链路：PC SSR DOM 有真实 `<table>`；flight 里 `wareTextImportantInfo` 存的是 **`T<hex-length>,<HTML>` 文本块**（不是 JSON 字符串），HTML 本身就是同一张表——两条都可用于解析，禁止从拍平 blocks 反解。测量脚本 `var/pdp_important_info_20261203/measure_real.py`（cookie 只在内存注入，未打印）。
+
+### 2. 数据字段与改动文件
+- 新字段：`SpuDetail.important_info_tables`（JSON，默认 `[]`），结构：
+  `[{title, header: ["Specification","Details"], rows: [{cells: ["Brand","ASUS"]}, {cells: ["长文本..."], colspan: 2, ...}]}]`；`spans` 仅在部分跨列时出现。行序/跨列/全文原样保留，空 payload 不覆盖旧值。
+- **`content_sections` / `specification_tables` 语义完全未改**（旧数据仍是拍平文本/原规格表；前端有表格时抑制同名文本区块，标题匹配覆盖 en/zh/de/fr/nl/ja/ko，避免译文标题导致重复）。老数据无该字段 → 空数组 → 前端优雅退化为原文本版。
+- 文件（相对仓库根）：
+  - `crawler/joybuy_crawler/parsers/joybuy_uk.py`：`UkProduct.important_info_tables`、`extract_dom_important_info_tables`、`_important_info_tables_from_flight`（解 `T<hex>` 文本块）、`parse_uk_mobile_important_info`，接入 `parse_uk_product_detail` / `merge_mobile_detail` / `to_payload`。
+  - `backend/catalog/models.py`（新字段）、`backend/catalog/migrations/0030_spudetail_important_info_tables.py`（已在 dev MySQL 执行）。
+  - `backend/crawler_control/import_services.py`：`_sync_spu_detail` 非空才写新字段，导入 summary 计数。
+  - `backend/catalog/detail_views.py`：`_translated_detail_payload` + 主详情/变体档案 payload 输出 `important_info_tables`（翻译表无该列，始终返回源结构）。
+  - `storefront/components/PdpImportantInfoTable.vue`（新）：按实测视觉渲染；`storefront/pages/p/[id].vue`、`storefront/components/mobile/MobilePDP.vue`：原地替换「重要信息」文本块、无同名区块时单独渲染、移动端传参；`storefront/locales/messages.js` 7 语言新增 `detail.importantInformation`。
+  - 测试：`backend/crawler_control/tests/test_crawler_detail_extras.py`、`test_crawler_detail_persistence.py`；`storefront/components/PdpImportantInfoTable.test.js`。
+
+### 3. 样本与验证（按验证纪律仅做针对性验证）
+- 样本 `10993` 已回填：`important_info_tables` 1 张表 / header `["Specification","Details"]` / **40 数据行**；与库里旧 40 对文本逐对比对 **0 差异**（无截断）。API `GET /api/v1/products/6c00516a-…?market=GB` 返回该字段 40 行。
+- dev 实测（`var/pdp_important_info_20261203/ours_*_measure.json`）：桌面表宽 **703px**、列 **216/487**、41 行、字体 14/20、padding 3px 5px、边框 `#e4e6eb`；`paragraphCount=0`（文本版已抑制，无重复）、`scrollWidth=1440`。移动 390：表宽 **308**、列 **94/213**、40 数据行、`scrollWidth=390`（无横滚），长值换行。截图 `ours_desktop_table.png` / `ours_mobile_table.png` / `compare_desktop.png`（与 `real_*` 并排）。
+- 老数据退化实测：SPU 168（`f6a90a54-…`，无新字段）仍渲染「重要信息」52 段文本、0 表格，不报错。
+- 命令与结果：
+  - `py_compile` 改动 Python 文件 → OK。
+  - `DJANGO_DATABASE_ENGINE=sqlite DJANGO_CACHE_BACKEND=locmem manage.py test crawler_control.tests.test_crawler_detail_extras crawler_control.tests.test_crawler_detail_persistence --keepdb` → **25/25 OK**。
+  - `manage.py test catalog.tests.test_product_detail_api --keepdb` → **27/27 OK**；`catalog.tests.test_product_detail_extras` → **2/2 OK**；`manage.py check` → 0 issue；`makemigrations --check --dry-run` → No changes。
+  - `ruff check` 新增/改测试文件 → All checks passed；`models.py`（F401 旧问题）、`import_services.py`（I001 旧 import 排序）各有 1 条**与本次改动无关**的既有告警，未动。
+  - `npx vitest run --config storefront/vitest.config.js PdpImportantInfoTable.test.js MobilePDP.test.js messages-parity.test.js` → **12/12 passed**；`npx eslint` 改动文件 → exit 0。
+  - dev 后端因 `--noreload` 已按 keepalive 方式重启（kill 旧 8000 → 自动起新进程），API 实测已带新字段。
+
+### 4. 存量回填状态（**未批量执行，等用户确认**）
+- 已提供命令 `backend/crawler_control/management/commands/backfill_important_info_tables.py`：默认 DRY_RUN；`--html-dir` 从原始详情页 `<source_id>.html` 解析（DOM 优先、flight HTML 兜底），`--table-json + --spu` 用于已解析表格，`--apply` 才写库，`--report` 出 JSON 清单。
+- 影响面（dev，`backfill_all_dryrun.json`）：含「重要信息」区块的 `SpuDetail` **7,485** 条（ACTIVE **6,386**）；其中疑似表格型（全段落且 ≥7 块）**778** 条（ACTIVE **675**）；样本修好后仍缺结构化表格 **7,484** 条。
+- **为什么不能直接批量回填**：`var/crawl_exports/**` 与 `StagingProduct.payload` 里只有拍平后的 `content_sections`，没有原始 HTML/表格；按任务要求不能从文本反解。可行路径只有重爬这些 PDP（或提供原始 HTML 目录/已解析 JSON 给上述命令），故先不执行。
+
+### 5. 坑（勿重踩）
+1. 真站 rich text 走 shadow DOM，普通 `querySelector('table')` 可能拿到空 wrapper；Playwright 测量要用深度搜索/最终 DOM，别只信首层。
+2. flight 的 `wareTextImportantInfo` 是 `T<hex>,<html>` 文本块，`_json_after` 直接按 JSON 解会失败；要按 `$ref` 找 `T` 块并按声明长度截取。
+3. PC 解析器的 `extract_dom_sections` 按 `p` 取文本，天然会把表格拍平；新表格必须单独从 `table`/flight HTML 取，不能复用旧 blocks。
+4. dev 8000 是 `--noreload`，且本机可能同时存在多个 runserver；验证新 payload 前必须确认监听进程是新的（本次 kill 旧 PID 后由 keepalive 自动拉起）。
+5. 真站 www 在 390 视口不是响应式（scrollWidth 1080）；我们移动端按「无横滚」目标实现，不能用 www 390 的截图当移动基线。
+6. 所有测量脚本的 cookie 均从 `crawler/debug_session.py` 内存读取，未打印、未落盘。
+
+**最终结论**：样本 SPU 10993 的「重要信息」已从一段 83 块拍平文本改为真站同构的 1 表头 + 40 行两列表格，数据存在 `SpuDetail.important_info_tables`，桌面视觉对齐实测（703px/216:486/14px/3px5px/1px #e4e6eb），移动无横滚且文本版不重复；老数据自动退化为原文本。批量回填 7,484 条因本地无原始 HTML 暂不执行，命令已备好待确认。
+
 ## 0eg. 商品主数据同步 dev→prod（2026-12-02，✅ 已部署 + 冒烟全绿）
 
 > **任务**：把 dev 有、产线没有的 354 个 SPU（连同 SKU / Offer / SpuDetail / SpuVideo / 三张源身份表 / 媒体资产与引用 / `en-GB` 源标题行 / 搜索文档）完整同步到产线，传齐 Spaces 媒体文件，并回填活动页商品槽位（+383）及复核频道卡 FK。红线：只新增 dev-only 行，绝不修改产线任何既有 SPU/SKU/Offer；不带 zh/ja/ko/de/fr 翻译行（仅 `en-GB` 源标题）；不造商家、不删任何东西。
@@ -13454,3 +13503,21 @@ CRISP_ALLOW_UNSIGNED=1                    # ⚠️ 过渡开关，切完 Plugin 
 所以「白底 + 1」不是异常：这条会话早就回过话，属于 unresolved 区间的新未读。之前整片浅蓝才是异常的（Crisp 不认 API 侧回复，状态永远停在 pending），已由 `mark_conversation_unresolved` 修正。
 
 **注意**：Crisp 默认排序是 status-first（pending → unresolved → resolved），所以"进行中 + 有新未读"的会话会排在大量 pending 之后；客服要按未读处理时应使用 Crisp 的 **Unread 筛选** 或把排序切到 **Most recent**。
+
+## Crisp 删整段会话后商家端残留「僵尸会话」（2026-12-03 01:1x，✅ 已部署）
+
+**用户反馈**：在 Crisp 删掉买家↔商家的整段会话后，商家端仍显示该会话，名称变成「商品名称/客户」之类、右侧仍显示之前咨询的商品、左侧预览「（暂无消息）」。
+
+**根因（不是删除失败，是删完又被建了一个空线程）**
+1. `POST /api/v1/account/merchant-chat/threads`（购物端**打开面板就调**）用 `get_or_create(buyer, merchant)` —— 即使一条消息都没有，线程也会落库。
+2. Crisp `session:removed` → 我们已正确删干净（`CrispDeleteJob#7`：`threads:1, messages:3, sessions:1`）。
+3. 但买家面板刷新/重开又 `get_or_create` 把**空线程**建回来：产线 `MerchantChatThread#32` 删除后 **25 秒**就被重建（`created_at 17:03:12`，首条消息 17:05:41），中间这 2 分半就是"（暂无消息）+ 旧商品上下文"的僵尸行。
+4. 商品上下文由 `_apply_product_context` 在 `POST /threads` 时按买家当前浏览商品写入，所以右侧仍显示那件商品 —— 数据本身没错，错在这条会话根本不该被列出来。
+
+**改动**：`views_merchant_chat.MerchantChatThreadsView.get` 只返回**至少有一条消息**的线程
+（`annotate(_message_count=Count("messages")).filter(_message_count__gt=0)`）。
+买家真发第一条消息后立刻出现；Crisp 删掉后自然消失。购物端/商家端的「会话已结束」逻辑不变。
+
+**测试**：`test_merchant_chat` **36 OK**（新增「空线程不出现、发第一条后出现」；原 `test_buyer_product_is_saved_and_returned_to_merchant` 改为先发一条再断言列表）。
+**产线核对**：9 条线程 → 过滤后 7 条（被隐藏的正是 `#15`、`#25` 两个零消息线程）。
+**冒烟**：**19 passed / 2 skipped / 0 failed**。
