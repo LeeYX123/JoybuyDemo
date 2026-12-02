@@ -49,7 +49,7 @@ test.describe('storefront smoke (SMK-S)', () => {
     expect(body, `S02: health body should be an object, got ${JSON.stringify(body)}`).toBeTruthy()
   })
 
-  test('S03 /api/v1/categories 200 with >= 11 roots, >= 140 children and named slug', async ({
+  test('S03 /api/v1/categories 200 with >= 11 roots, >= 130 children and named slug', async ({
     request,
   }) => {
     const target = url(WWW, '/api/v1/categories')
@@ -65,6 +65,7 @@ test.describe('storefront smoke (SMK-S)', () => {
       `S03: categories.length = ${categories.length}, expected >= 11 (${target})`,
     ).toBeGreaterThanOrEqual(11)
 
+    // 2026-12-02 方案 D 删除 6 个二级类目（二级 144→138），下限由 140 调至 130
     const childCount = categories.reduce(
       (total, category) =>
         total + (Array.isArray(category.children) ? category.children.length : 0),
@@ -72,8 +73,8 @@ test.describe('storefront smoke (SMK-S)', () => {
     )
     expect(
       childCount,
-      `S03: total child categories = ${childCount}, expected >= 140 (${target})`,
-    ).toBeGreaterThanOrEqual(140)
+      `S03: total child categories = ${childCount}, expected >= 130 (${target})`,
+    ).toBeGreaterThanOrEqual(130)
 
     const first = categories[0] || {}
     expect(
