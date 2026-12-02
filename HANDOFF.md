@@ -13708,7 +13708,7 @@ CRISP_ALLOW_UNSIGNED=1                    # ⚠️ 过渡开关，切完 Plugin 
 
 ## 批次4（24 项）开发完成 + 三端独立验收通过（2026-12-03 02:5x，✅ 已提交，**未部署**）
 
-> 用户指令：验收通过后提交 GitHub，**先别部署**（他明天自己验收）。产线 HEAD 仍是 `3c0f9c2`，未 pull、未重启、未重建产物。
+> 用户指令：验收通过后提交 GitHub，**先别部署**（他明天自己验收）。产线 HEAD 仍是 `c1aedc7`（本批之前的提交），未 pull、未重启、未重建产物；`joybuy-api` / `joybuy-crisp-delete` 均 active，`/api/v1/categories` 200。
 
 ### 提交
 | commit | 范围 |
