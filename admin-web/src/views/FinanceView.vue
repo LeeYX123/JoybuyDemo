@@ -100,38 +100,25 @@ function fetchMerchants(q) {
   return apiRequest(`/finance/merchants?q=${encodeURIComponent(q)}`)
 }
 
-// 流水备注展示（普通人能看懂的话）：后端 note 是内部记账文案，可能带 8 位十六进制
-// 提现单号（如「提现申请 8D772880 占用余额」）或「订单发货成本 JYO…」这类裸单号。
-// 后端已把文案改白话，这里再加一层**兜底清洗**：命中内部单号/内部术语就按类型映射，
-// 绝不在界面上露出裸 ID；文案已经白话时原样展示（幂等）。
-const LEDGER_NOTE_BY_KIND = {
-  WITHDRAWAL: '提现申请，暂时冻结该金额',
-  ORDER_SHIPPING: '订单发货，扣减商品成本',
-  ORDER_SETTLEMENT: '订单完成，货款到账',
-  REFERRAL_COMMISSION: '推荐返佣已入账',
-  RECHARGE: '平台充值入账',
-  ADJUSTMENT: '平台调整余额',
+// 2026-12-03 用户口径：资金流水不再展示内部【备注】，改为展示【状态】，且状态
+// **必须与上游业务对象自己的状态词一致**（提现完成后是「转账成功」，不是「已完成」）。
+// 文案/色调由后端按流水类型逐条算出（status_label / status_tone / status_source），
+// 前端只负责展示，不再自己维护一套统一枚举。
+const LEDGER_STATUS_SOURCE_LABELS = {
+  WITHDRAWAL: '提现单状态',
+  MERCHANT_ORDER: '商家子单状态',
+  REFERRAL_COMMISSION: '返佣单状态',
+  WALLET_ENTRY: '充值单状态',
 }
-const INTERNAL_ID_PATTERN = /\b[0-9A-F]{8}\b/
+const LEDGER_STATUS_MISSING_HINT = '该流水没有可追溯的上游单据（历史/演示数据），按「—」展示。'
 
-function ledgerNoteText(row) {
-  const raw = String(row?.note || '').trim()
-  if (!raw) return '—'
-  // 提现退回（打回 / 转账失败）：优先于「提现申请」判定。
-  if (raw.startsWith('提现退回')) return '提现未成功，金额已退回可用余额'
-  if (raw.includes('占用余额')) return '提现申请，暂时冻结该金额'
-  const looksInternal =
-    INTERNAL_ID_PATTERN.test(raw) || /订单发货成本|推荐返佣\s*20\d{2}|JYO[A-Z0-9]/.test(raw)
-  if (!looksInternal) return raw
-  const mapped = LEDGER_NOTE_BY_KIND[String(row?.kind || '').toUpperCase()]
-  if (mapped) return mapped
-  // 类型未知：剥掉裸单号再展示，剥空了就给占位，绝不露出 ID。
-  const cleaned = raw
-    .replace(/\b[0-9A-F]{8}\b/g, '')
-    .replace(/JYO[A-Z0-9]{6,}/g, '')
-    .replace(/[：:]\s*$/, '')
-    .trim()
-  return cleaned || '—'
+function ledgerStatusTone(row) {
+  return row?.status_tone ? `tag--${row.status_tone}` : 'tag--gray'
+}
+
+function ledgerStatusTitle(row) {
+  const source = LEDGER_STATUS_SOURCE_LABELS[row?.status_source]
+  return source ? `状态来源：${source}` : LEDGER_STATUS_MISSING_HINT
 }
 
 async function loadSummary() {
@@ -765,7 +752,7 @@ onMounted(() => {
               <th>金额</th>
               <th>变动前</th>
               <th>变动后</th>
-              <th>备注</th>
+              <th>状态</th>
               <th>发生时间</th>
               <th>操作</th>
             </tr>
@@ -787,7 +774,12 @@ onMounted(() => {
               </td>
               <td class="num">{{ formatUsd(row.balance_before) }}</td>
               <td class="num">{{ formatUsd(row.balance_after) }}</td>
-              <td>{{ ledgerNoteText(row) }}</td>
+              <!-- 2026-12-03：原【备注】列改为【状态】（上游业务对象的状态词）。 -->
+              <td>
+                <span class="tag" :class="ledgerStatusTone(row)" :title="ledgerStatusTitle(row)">
+                  {{ row.status_label || '—' }}
+                </span>
+              </td>
               <td>{{ formatTime(row.occurred_at) }}</td>
               <td>
                 <div class="row-actions">
@@ -987,8 +979,16 @@ onMounted(() => {
           <dd class="mono">{{ ledgerChildOrderNo }}</dd>
         </div>
         <div>
-          <dt>备注</dt>
-          <dd>{{ ledgerNoteText(ledgerDetail) }}</dd>
+          <dt>状态</dt>
+          <dd>
+            <span
+              class="tag"
+              :class="ledgerStatusTone(ledgerDetail)"
+              :title="ledgerStatusTitle(ledgerDetail)"
+            >
+              {{ ledgerDetail.status_label || '—' }}
+            </span>
+          </dd>
         </div>
         <div>
           <dt>发生时间</dt>

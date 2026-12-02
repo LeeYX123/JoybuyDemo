@@ -142,10 +142,12 @@ class AdminNotificationsView(OpsAPIView):
             queryset = queryset.filter(read_at__isnull=True)
         query = (request.query_params.get("q") or "").strip()
         if query:
+            # 2026-12-03 用户口径：三个页签的搜索框同时支持「商家 ID」（JYM…）。
             queryset = queryset.filter(
                 Q(title__icontains=query)
                 | Q(content__icontains=query)
                 | Q(merchant__display_name__icontains=query)
+                | Q(merchant__public_id__icontains=query)
             )
         rows, meta = paginate(queryset, request)
         return Response({"items": [_notification_payload(row) for row in rows], **meta})
@@ -427,21 +429,31 @@ class AdminNotificationOrdersView(OpsAPIView):
 
         merchant = _resolve_merchant(require(request.query_params, "merchant_id", label="店铺"))
         query = (request.query_params.get("q") or "").strip()
-        queryset = MerchantOrder.objects.select_related("order__account").filter(
+        completed = MerchantOrder.objects.select_related("order__account").filter(
             merchant=merchant, status=MerchantOrder.Status.COMPLETED
         )
-        queryset = queryset.exclude(review_notifications__isnull=False)
         if query:
-            # 2026-11-28 可搜索下拉框：订单 UUID 改为 icontains，支持按部分号搜索
-            # （列表展示的订单号本身就是 UUID 前 8 位）。
-            queryset = queryset.filter(public_id__icontains=str(query))
+            # 2026-12-03 用户反馈「搜已完成订单搜不到」的根因收口：原实现只按**子单号**
+            # 匹配，而管理端订单页/商家端还可能给到父订单号或商品名，按这些搜必然空。
+            # 现在三种都能搜：子单号、父订单号、商品标题（占位文案一直这么承诺）。
+            completed = completed.filter(
+                Q(public_id__icontains=query)
+                | Q(order__public_id__icontains=query)
+                | Q(items__title__icontains=query)
+            ).distinct()
+        # 「未评价」= 该子单从未推送过好评；已推送的订单不能再推（409），
+        # 但也别让它静默消失——下面单独回一份 excluded_reviewed 给前端提示。
+        unreviewed = completed.exclude(review_notifications__isnull=False)
+        reviewed = completed.filter(review_notifications__isnull=False)
         rows = []
-        for order in queryset.order_by("-settled_at", "-pk")[:30]:
+        for order in unreviewed.order_by("-settled_at", "-pk")[:30]:
             first_item = order.items.first()
             rows.append(
                 {
                     "id": str(order.public_id),
-                    "order_no": str(order.public_id)[:8].upper(),
+                    # 2026-12-03：展示完整子单号（原来只截 8 位，用户按完整号搜时
+                    # 会误以为没命中）。
+                    "order_no": str(order.public_id),
                     "buyer": order.order.account.email
                     or order.order.account.phone_e164
                     or "买家",
@@ -450,7 +462,11 @@ class AdminNotificationOrdersView(OpsAPIView):
                     "product": first_item.title if first_item else "",
                 }
             )
-        return Response({"items": rows})
+        excluded_reviewed = [
+            {"id": str(order.public_id), "order_no": str(order.public_id)}
+            for order in reviewed.order_by("-settled_at", "-pk")[:5]
+        ]
+        return Response({"items": rows, "excluded_reviewed": excluded_reviewed})
 
 
 class AdminNotificationProductsView(OpsAPIView):

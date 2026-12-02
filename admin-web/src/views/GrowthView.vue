@@ -32,7 +32,10 @@ const target = ref(null)
 const kind = ref('')
 const busy = ref(false)
 const formError = ref('')
-const form = reactive({ count: '' })
+// 2026-12-03：调整曝光 / 新增关注改为「时间窗内随机分摊」——不再一次性写库，
+// 而是建一个 growth campaign，由 apply_growth_slices 在窗口内分批入账，
+// 商家端看到的是持续增长（不是一次跳变）。默认 2 小时窗口。
+const form = reactive({ count: '', window_hours: '2' })
 
 async function load(resetPage = false) {
   if (resetPage) state.page = 1
@@ -72,25 +75,37 @@ function openAction(row, action) {
   target.value = row
   kind.value = action
   form.count = ''
+  form.window_hours = '2'
   formError.value = ''
 }
 
 async function submit() {
   if (!target.value) return
+  const total = Number(form.count)
+  const hours = Number(form.window_hours)
+  if (!Number.isFinite(total) || total <= 0) {
+    formError.value = '请填写正整数数量。'
+    return
+  }
+  if (!Number.isFinite(hours) || hours <= 0) {
+    formError.value = '请填写大于 0 的时间窗（小时）。'
+    return
+  }
   busy.value = true
   formError.value = ''
   try {
-    const adjustedId = target.value.id
-    await adminWrite(`/growth/${adjustedId}/actions`, {
-      action: kind.value,
-      count: Number(form.count),
+    const merchantId = target.value.id
+    // 旧入口 POST /growth/<id>/actions（立即写入）保留给其它调用方，本弹窗不再使用。
+    await adminWrite('/growth/campaigns', {
+      merchant: merchantId,
+      metric: kind.value === 'add_followers' ? 'FOLLOWER' : 'EXPOSURE',
+      target_total: total,
+      window_hours: hours,
     })
     target.value = null
-    state.notice = '调整已完成，商家看板会同步刷新。'
-    // 列表按入驻时间固定排序，调整后顺序不变；只刷新数值。
-    await load()
-    // 该商家的记录抽屉开着时同步刷新记录。
-    if (recordDrawer.open && recordDrawer.merchant?.id === adjustedId) {
+    state.notice = `已创建 ${hours} 小时分摊活动（共 ${total}），系统会在窗口内随机分批到账，商家看板会逐步增长。`
+    await Promise.all([load(), loadCampaigns()])
+    if (recordDrawer.open && recordDrawer.merchant?.id === merchantId) {
       await openRecords(recordDrawer.merchant)
     }
   } catch (error) {
@@ -407,11 +422,24 @@ onMounted(() => {
         <label for="growth-count">本次新增数量（正整数）</label>
         <input id="growth-count" v-model="form.count" type="number" min="1" step="1" />
         <span class="field__hint">
-          {{
-            kind === 'add_followers'
-              ? '同时累加总关注与当天增量；增量次日 0 点隐藏，总量不回退。'
-              : '只支持正向累加，不支持负数调整。'
-          }}
+          在下面的时间窗内随机分批到账（不是一次性写入），商家端看到的是持续增长；
+          <template v-if="kind === 'add_followers'">总关注与当天增量同步累加，</template>
+          <template v-else>曝光只增不减，</template>
+          累计不超过本次数量。
+        </span>
+      </div>
+      <div class="field" style="margin-top: 12px">
+        <label for="growth-window">时间窗（小时）</label>
+        <input
+          id="growth-window"
+          v-model="form.window_hours"
+          type="number"
+          min="0.1"
+          step="0.5"
+        />
+        <span class="field__hint">
+          默认 2 小时；窗口越长节奏越平缓（系统按随机权重切分成多个时间片）。
+          提交后可在页面下方「时间窗分摊活动」里查看进度与每一片的计划时刻。
         </span>
       </div>
     </AppModal>

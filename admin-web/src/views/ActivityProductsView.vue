@@ -266,6 +266,15 @@ onMounted(() => {
     <div class="panel">
       <div class="toolbar">
         <h2 class="section-title" style="margin: 0">{{ columns }}</h2>
+        <!-- A-08：一级 + 二级分类联动（两个 tab 共用同一套条件）。
+             2026-12-03：直接放进 .toolbar（与【商品池管理】同一套容器/间距），
+             不再单独占一行贴在最左边。 -->
+        <CategoryLevelFilter
+          v-model:parent="state.categoryParent"
+          v-model:child="state.category"
+          :categories="categories"
+          @change="onCategoryChange"
+        />
         <div class="toolbar__search">
           <!-- A-02：候选只是候选——【查询】读输入框当前值，选中候选则立即查询。 -->
           <AppPicker
@@ -281,16 +290,6 @@ onMounted(() => {
             {{ searching || state.loading ? '查询中…' : '查询' }}
           </button>
         </div>
-      </div>
-
-      <!-- A-08：一级 + 二级分类联动（两个 tab 共用同一套条件）。 -->
-      <div class="filter-bar">
-        <CategoryLevelFilter
-          v-model:parent="state.categoryParent"
-          v-model:child="state.category"
-          :categories="categories"
-          @change="onCategoryChange"
-        />
       </div>
 
       <!-- 已选条件可见、可单独清除；按 DC-02 不提供「清除筛选」一键按钮。 -->
@@ -474,18 +473,18 @@ onMounted(() => {
 </template>
 
 <style scoped>
+/* 2026-12-03：间距/内边距全部沿用 admin.css 的 .toolbar（样式与【商品池管理】
+   同一套：padding 13px 14px、gap 9px、select 160×33），这里只收窄下边距。 */
 .toolbar {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
+  gap: 9px;
   margin-bottom: 12px;
 }
 
+/* 搜索区靠右（分类下拉跟在标题后面，与【商品池管理】同一套控件风格）。 */
 .toolbar__search {
   display: flex;
   gap: 8px;
+  margin-left: auto;
 }
 
 /* 可搜索下拉框占原搜索输入框的宽度。 */
@@ -494,15 +493,13 @@ onMounted(() => {
   min-width: 210px;
 }
 
-/* A-08：分类筛选行与已选条件 chips。 */
-.filter-bar {
-  margin-bottom: 12px;
-}
-
+/* A-08：已选条件 chips。 */
 .filter-chips {
   display: flex;
   gap: 8px;
   flex-wrap: wrap;
+  /* 与 .panel > .toolbar 的左右留白（20px）对齐，chips 不再贴左边界。 */
+  padding: 0 20px;
   margin-bottom: 12px;
 }
 

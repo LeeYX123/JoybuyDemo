@@ -47,7 +47,6 @@ const editor = reactive({
   description: '',
   image: '',
   sort_order: 0,
-  is_referral: false,
 })
 
 const participations = ref(null)
@@ -121,7 +120,6 @@ function openEditor(row = null) {
   editor.description = row?.description || ''
   editor.image = row?.image || ''
   editor.sort_order = row?.sort_order || 0
-  editor.is_referral = Boolean(row?.is_referral)
   editorError.value = ''
   editorOpen.value = true
 }
@@ -137,7 +135,6 @@ async function saveActivity() {
     description: editor.description,
     image: editor.image,
     sort_order: Number(editor.sort_order),
-    is_referral: editor.is_referral,
   }
   try {
     if (editorId.value) {
@@ -625,12 +622,6 @@ onMounted(load)
         <div class="field">
           <label for="activity-sort">排序</label>
           <input id="activity-sort" v-model="editor.sort_order" type="number" min="0" step="1" />
-        </div>
-        <div class="field">
-          <label class="checkline">
-            <input v-model="editor.is_referral" type="checkbox" :disabled="Boolean(editorId)" />
-            推荐返佣常驻活动（全平台只能有一个）
-          </label>
         </div>
       </div>
       <div class="field" style="margin-top: 12px">

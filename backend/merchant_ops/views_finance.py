@@ -174,7 +174,118 @@ def _withdrawal_payload(withdrawal: MerchantWithdrawal) -> dict:
     }
 
 
+# ---------------------------------------------------------------------------
+# 资金流水【状态】（2026-12-03 用户口径）
+#
+# 每一行显示**来源业务对象自己的状态词**，禁止把流水自己的 COMPLETED/PENDING/
+# FAILED 直接搬到界面（用户反例：提现完成后写成「已完成」，正确是「转账成功」）。
+# 文案一律取业务模型自己的 `get_state_display()`，不另造一套枚举：
+#   提现   → MerchantWithdrawal.get_state_display()
+#   子单   → MerchantOrder.get_status_display()（订单回款 / 订单发货成本两类流水）
+#   返佣   → ReferralCommission.get_state_display()
+#   充值   → 充值没有独立单据（流水行本身就是充值单），取它自己的 get_state_display()
+#   调整   → 没有上游单据 ⇒ 「—」
+# 色调只负责配色（warn/info/ok/danger），不参与状态语义。
+WITHDRAWAL_STATUS_TONES = {
+    "PENDING": "warn",
+    "APPROVED": "info",
+    "TRANSFERRING": "info",
+    "PAID": "ok",
+    "REJECTED": "danger",
+    "FAILED": "danger",
+}
+ORDER_STATUS_TONES = {
+    "PENDING": "warn",
+    "SHIPPED": "info",
+    "COMPLETED": "ok",
+}
+REFERRAL_STATUS_TONES = {
+    "PENDING_CALC": "warn",
+    "PENDING_PAY": "warn",
+    "PAID": "ok",
+}
+RECHARGE_STATUS_TONES = {
+    "COMPLETED": "ok",
+    "PENDING": "warn",
+    "FAILED": "danger",
+}
+# 用户原话：「提现申请的，完成后，状态是【转账成功】，然后你给我记录成【已完成】」。
+# 模型 choices 里 PAID 的文案是「已到账」，管理端提现审核页统一写「转账成功」，
+# 这里按用户口径对齐，避免同一个状态两个页面两种说法。
+WITHDRAWAL_STATUS_LABEL_OVERRIDES = {"PAID": "转账成功"}
+
+LEDGER_STATUS_MISSING = ("", "—", "", "NONE")
+
+
+def _has_posted_node(entry: MerchantWalletEntry) -> bool:
+    """充值流水是否有「入账」节点（有预取用缓存，没有就查一次）。"""
+
+    cached = getattr(entry, "_prefetched_objects_cache", {}).get("finance_nodes")
+    if cached is not None:
+        return any(node.node_code == "POSTED" for node in cached)
+    return entry.finance_nodes.filter(node_code="POSTED").exists()
+
+
+def _ledger_status(entry: MerchantWalletEntry) -> tuple[str, str, str, str]:
+    """返回 (status_code, status_label, status_tone, status_source)。
+
+    找不到上游单据时返回「—」+ source=NONE（不猜测）：ADJUSTMENT 这类本来
+    就没有上游单据；历史流水也可能没写回关联（见 backfill_wallet_entry_links）。
+    """
+
+    kind = entry.kind
+    if kind == MerchantWalletEntry.Kind.WITHDRAWAL:
+        withdrawal = entry.withdrawal
+        if withdrawal is None:
+            return LEDGER_STATUS_MISSING
+        label = WITHDRAWAL_STATUS_LABEL_OVERRIDES.get(
+            withdrawal.state, withdrawal.get_state_display()
+        )
+        tone = WITHDRAWAL_STATUS_TONES.get(withdrawal.state, "")
+        return (withdrawal.state, label, tone, "WITHDRAWAL")
+    if kind in {
+        MerchantWalletEntry.Kind.ORDER_SHIPPING,
+        MerchantWalletEntry.Kind.ORDER_SETTLEMENT,
+    }:
+        order = entry.order
+        if order is None:
+            return LEDGER_STATUS_MISSING
+        return (
+            order.status,
+            order.get_status_display(),
+            ORDER_STATUS_TONES.get(order.status, ""),
+            "MERCHANT_ORDER",
+        )
+    if kind == MerchantWalletEntry.Kind.REFERRAL_COMMISSION:
+        commission = next(iter(entry.referral_commissions.all()), None)
+        if commission is None:
+            return LEDGER_STATUS_MISSING
+        return (
+            commission.state,
+            commission.get_state_display(),
+            REFERRAL_STATUS_TONES.get(commission.state, ""),
+            "REFERRAL_COMMISSION",
+        )
+    if kind == MerchantWalletEntry.Kind.RECHARGE:
+        # 充值没有独立主档：这一行流水本身就是充值单（带 RC 单号），
+        # 状态按它自己的状态节点取词（节点模板见 finance_nodes：申请 → 入账），
+        # 不用 COMPLETED 的「已完成」兜底。
+        has_posted = _has_posted_node(entry)
+        if entry.state == MerchantWalletEntry.State.FAILED:
+            label = entry.get_state_display()
+        else:
+            label = "已入账" if has_posted else "待入账"
+        return (
+            entry.state,
+            label,
+            RECHARGE_STATUS_TONES.get(entry.state, ""),
+            "WALLET_ENTRY",
+        )
+    return LEDGER_STATUS_MISSING
+
+
 def _ledger_payload(entry: MerchantWalletEntry) -> dict:
+    status_code, status_label, status_tone, status_source = _ledger_status(entry)
     return {
         "id": str(entry.public_id),
         "merchant": {
@@ -195,6 +306,13 @@ def _ledger_payload(entry: MerchantWalletEntry) -> dict:
         # S08：充值单号（RC…）；非充值流水为空串。
         "serial": entry.serial or "",
         "note": entry.note,
+        # 2026-12-03：列表/详情展示的【状态】= 上游业务对象自己的状态词。
+        # status_source 说明取的是谁（WITHDRAWAL / MERCHANT_ORDER /
+        # REFERRAL_COMMISSION / WALLET_ENTRY / NONE），NONE 时 label 为「—」。
+        "status": status_code,
+        "status_label": status_label,
+        "status_tone": status_tone,
+        "status_source": status_source,
         "occurred_at": iso(entry.occurred_at),
     }
 
@@ -428,7 +546,9 @@ class AdminWalletLedgerView(OpsAPIView):
     view_permissions = ["finance.view"]
 
     def get(self, request):
-        queryset = MerchantWalletEntry.objects.select_related("merchant", "order")
+        queryset = MerchantWalletEntry.objects.select_related(
+            "merchant", "order", "withdrawal"
+        ).prefetch_related("referral_commissions", "finance_nodes")
         kind = (request.query_params.get("kind") or "").strip().upper()
         if kind and kind != "ALL":
             queryset = queryset.filter(kind=kind)
@@ -466,8 +586,11 @@ class AdminWalletLedgerNodesView(OpsAPIView):
     view_permissions = ["finance.view"]
 
     def get(self, request, public_id):
+        # 注意：这里**不能** prefetch finance_nodes —— 下面 provision_entry_nodes
+        # 会补建节点，预取缓存不会刷新，/nodes 会返回空列表。
         entry = (
             MerchantWalletEntry.objects.select_related("merchant", "withdrawal", "order")
+            .prefetch_related("referral_commissions")
             .filter(public_id=public_id)
             .first()
         )
@@ -589,9 +712,13 @@ class AdminWalletLedgerExportView(OpsAPIView):
     view_permissions = ["finance.view"]
 
     def get(self, request):
-        queryset = MerchantWalletEntry.objects.select_related("merchant").order_by(
-            "-occurred_at", "-pk"
-        )[:2000]
+        queryset = (
+            MerchantWalletEntry.objects.select_related(
+                "merchant", "order", "withdrawal"
+            )
+            .prefetch_related("referral_commissions", "finance_nodes")
+            .order_by("-occurred_at", "-pk")[:2000]
+        )
         rows = [
             [
                 payload["id"],
@@ -600,14 +727,15 @@ class AdminWalletLedgerExportView(OpsAPIView):
                 payload["amount"],
                 payload["balance_before"],
                 payload["balance_after"],
-                payload["note"],
+                # 2026-12-03：与页面口径一致——导出也用上游业务状态，不再导出内部备注。
+                payload["status_label"],
                 payload["occurred_at"],
             ]
             for payload in (_ledger_payload(entry) for entry in queryset)
         ]
         return csv_response(
             "wallet-ledger.csv",
-            ["业务单号", "商家", "类型", "金额", "变动前", "变动后", "备注", "发生时间"],
+            ["业务单号", "商家", "类型", "金额", "变动前", "变动后", "状态", "发生时间"],
             rows,
         )
 

@@ -35,47 +35,41 @@ function onChildChange(event) {
 </script>
 
 <template>
-  <div class="category-level-filter">
-    <div class="field">
-      <span class="field__label">一级分类</span>
-      <select aria-label="一级分类" :value="parent" @change="onParentChange">
-        <option value="">全部</option>
-        <option v-for="item in parentOptions" :key="item.id" :value="item.id">
-          {{ categoryLabel(item) }}
-        </option>
-      </select>
-    </div>
-    <div class="field">
-      <span class="field__label">二级分类</span>
-      <select
-        aria-label="二级分类"
-        :value="child"
-        :disabled="!parent"
-        @change="onChildChange"
-      >
-        <option value="">{{ parent ? '全部' : '请先选择一级分类' }}</option>
-        <option v-for="item in childOptions" :key="item.id" :value="item.id">
-          {{ categoryLabel(item) }}
-        </option>
-      </select>
-    </div>
-  </div>
+  <!-- 2026-12-03：与【商品池管理】的两个品类下拉保持完全一致——不再套 .field
+       （标签在上会抬高整行），直接作为 .toolbar 的 flex 子项，高度/宽度/间距
+       全部沿用 admin.css 的 .toolbar select 规则。语义靠 aria-label + title。 -->
+  <select
+    class="category-level-filter__parent"
+    aria-label="一级分类"
+    title="先选一级分类，可直接查询该分类下全部商品"
+    :value="parent"
+    @change="onParentChange"
+  >
+    <option value="">全部品类</option>
+    <option v-for="item in parentOptions" :key="item.id" :value="item.id">
+      {{ categoryLabel(item) }}
+    </option>
+  </select>
+  <select
+    class="category-level-filter__child"
+    aria-label="二级分类"
+    title="可选：在已选一级分类下再按二级分类筛选"
+    :value="child"
+    :disabled="!parent || !childOptions.length"
+    @change="onChildChange"
+  >
+    <option value="">{{ parent ? '全部' : '请先选择一级分类' }}</option>
+    <option v-for="item in childOptions" :key="item.id" :value="item.id">
+      {{ categoryLabel(item) }}
+    </option>
+  </select>
 </template>
 
 <style scoped>
-.category-level-filter {
-  display: flex;
-  align-items: flex-end;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.category-level-filter .field {
-  margin: 0;
-}
-
-.category-level-filter select {
-  min-width: 150px;
-  max-width: 220px;
+/* 只约束自身：宽度与商品池同排下拉一致（160px 起），不覆盖 .toolbar select 的
+   高度 / 内边距 / 字号，保证两个页面看起来是同一套控件。 */
+.category-level-filter__parent,
+.category-level-filter__child {
+  min-width: 160px;
 }
 </style>

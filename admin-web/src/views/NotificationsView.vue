@@ -115,17 +115,27 @@ function fetchComposeMerchants(q) {
 }
 
 // 店铺订单数据源：依赖已选店铺；未选店铺时返回空列表。
+// 2026-12-03：后端把「已完成但已推送过好评」的订单单独回在 excluded_reviewed 里，
+// 这里缓存下来给用户一句提示——否则搜不到时会以为订单丢了。
+const composeReviewedOrders = ref([])
+
 async function fetchComposeOrders(q) {
-  if (!compose.merchantId) return { items: [] }
-  return apiRequest(
+  if (!compose.merchantId) {
+    composeReviewedOrders.value = []
+    return { items: [] }
+  }
+  const payload = await apiRequest(
     `/notifications/orders?merchant_id=${encodeURIComponent(compose.merchantId)}&q=${encodeURIComponent(q)}`,
   )
+  composeReviewedOrders.value = payload.excluded_reviewed || []
+  return payload
 }
 
 function onComposeMerchantPicked(option) {
-  if (!option) return
   // 换店铺后旧订单选择失效。
   compose.productId = ''
+  composeReviewedOrders.value = []
+  if (!option) return
 }
 
 async function load(resetPage = false) {
@@ -334,7 +344,8 @@ onMounted(load)
         <input
           v-model="state.q"
           type="search"
-          placeholder="标题 / 正文 / 店铺"
+          placeholder="标题 / 正文 / 店铺 / 商家 ID"
+          title="支持标题、正文、店铺名称、商家 ID（JYM…）"
           @keyup.enter="load(true)"
         />
         <button type="button" class="btn" @click="load(true)">查询</button>
@@ -622,12 +633,12 @@ onMounted(load)
       </div>
 
       <div v-if="compose.kind === 'REVIEW'" class="field" style="margin-top: 12px">
-        <label for="compose-order">店铺订单（已完成且未评价，可按订单号/商品搜索）</label>
+        <label for="compose-order">店铺订单（已完成且未评价，可按子单号 / 父订单号 / 商品名搜索）</label>
         <AppPicker
           v-model="compose.productId"
           input-id="compose-order"
           :fetcher="fetchComposeOrders"
-          :placeholder="compose.merchantId ? '输入订单号或商品名搜索' : '请先选择店铺'"
+          :placeholder="compose.merchantId ? '输入子单号 / 父订单号 / 商品名搜索' : '请先选择店铺'"
           :option-label="(option) => `${option.order_no} · ${option.product}`"
           :option-meta="(option) => `${option.buyer} · $ ${option.amount}`"
           @change="onComposeOrderPicked"
@@ -635,6 +646,11 @@ onMounted(load)
         <span class="field__hint"
           >只能推送该店已完成且未评价的订单；星级默认五星，可另选；图片最多 5 张。</span
         >
+        <span v-if="composeReviewedOrders.length" class="field__hint">
+          以下订单已完成但已推送过好评，不会出现在候选里：{{
+            composeReviewedOrders.map((item) => item.order_no).join('、')
+          }}
+        </span>
       </div>
 
       <div class="field" style="margin-top: 12px">

@@ -185,6 +185,62 @@ def reprice_listed_offers(*, merchant=None, spu=None) -> int:
     return updated
 
 
+def sync_spu_offer_prices(spu, *, previous_retail_price=None) -> dict:
+    """管理端改「零售价」后，把新价同步到**跟随 SPU 价**的在架报价。
+
+    2026-12-03 用户反馈：商品池改零售价后，列表与商家端仍是旧价。
+    根因：保存只写了 ``Spu.retail_price``，而展示的「零售价」取自
+    ``Offer.current_price``（自营优先 → 最低在售价 → SPU 兜底），
+    ``reprice_listed_offers`` 又只重算 ``cost_price``，售价没人写。
+
+    **绝不抹平多规格**（用户明确要求）。是否跟随按「这个 SPU 有没有多档价」判定：
+
+    * 该 SPU 的 ACTIVE 报价只有**一档价**（单规格，或多规格但同价）→ 整品就是
+      这个价，全部跟新零售价（否则改价永远看不到效果）；
+    * 有**多档价**（逐规格定价 / 商家自主定价）→ 只让「售价 == 旧零售价」的报价
+      跟随（这类报价上架时就是跟着 SPU 价定的），其余保持原价，`kept` 计数回报。
+
+    最后统一 ``reprice_listed_offers`` 按新基价重算成本价。
+
+    返回 ``{"priced", "kept", "cost_updated", "mode"}``。
+    """
+
+    from offers.models import Offer  # noqa: PLC0415
+
+    result = {"priced": 0, "kept": 0, "cost_updated": 0, "mode": "NO_OFFERS"}
+    if spu is None or spu.retail_price is None:
+        return result
+
+    new_price = money(spu.retail_price)
+    offers = list(
+        Offer.objects.filter(sku__spu=spu, status=Offer.Status.ACTIVE).select_related("sku")
+    )
+    if not offers:
+        return result
+
+    distinct_prices = {money(offer.current_price) for offer in offers}
+    single_price_point = len(distinct_prices) <= 1
+    old_price = money(previous_retail_price) if previous_retail_price is not None else None
+    result["mode"] = "SINGLE_PRICE" if single_price_point else "PER_SPEC_PRICE"
+
+    for offer in offers:
+        follows = single_price_point or (
+            old_price is not None and money(offer.current_price) == old_price
+        )
+        if not follows:
+            result["kept"] += 1
+            continue
+        if money(offer.current_price) == new_price and money(offer.list_price) == new_price:
+            continue
+        Offer.objects.filter(pk=offer.pk).update(
+            current_price=new_price, list_price=new_price, updated_at=timezone.now()
+        )
+        result["priced"] += 1
+
+    result["cost_updated"] = reprice_listed_offers(spu=spu)
+    return result
+
+
 class MerchantOpsError(Exception):
     def __init__(self, code: str, message: str, status_code: int = 400):
         self.code = code

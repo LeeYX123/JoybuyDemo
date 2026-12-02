@@ -965,12 +965,34 @@ class AdminProductPoolDetailView(OpsAPIView):
         # 品类/名称/价格/状态变化都要同步搜索文档，否则购物端类目页与搜索还是旧数据。
         _refresh_search_documents(spu)
         if "cost" in payload or "price" in payload:
-            # 已上架商品的成本价按零售价×折扣实时折算（2026-11-10 口径），
-            # 零售价变化会改变成本价；商品池 cost_price 虽不参与公式，
-            # 带着也重算一次无副作用（幂等）。
-            from merchant_ops.services import reprice_listed_offers
+            # 2026-12-03：改价必须同时落到**报价**上。商品池列表/商家端展示的
+            # 零售价取自 Offer.current_price（自营优先 → 最低在售价 → SPU 兜底），
+            # 以前这里只重算 cost_price，售价没人写 ⇒ 列表与商家端一直是旧价。
+            # 只同步「跟随旧零售价」的报价（自营 + 售价 == 旧价的商家报价），
+            # 商家自己定过不同价的规格保持不动，最后统一重算成本。
+            from merchant_ops.services import sync_spu_offer_prices
 
-            reprice_listed_offers(spu=spu)
+            price_sync = sync_spu_offer_prices(spu, previous_retail_price=before_price)
+            record_audit(
+                request=request,
+                actor=request.staff_account,
+                action="PRODUCT_OFFER_PRICES_SYNCED",
+                target_type="spu",
+                target_id=str(spu.public_id),
+                reason="平台改零售价后同步已上架报价",
+                before_state={
+                    "price": str(before_price) if before_price is not None else "",
+                },
+                after_state={
+                    "price": str(spu.retail_price) if spu.retail_price is not None else "",
+                    # mode=SINGLE_PRICE（整品一档价）/ PER_SPEC_PRICE（逐规格价，
+                    # 只同步跟随旧零售价的那部分）；kept=保持不动的报价数。
+                    "sync_mode": price_sync["mode"],
+                    "priced": price_sync["priced"],
+                    "kept": price_sync["kept"],
+                    "cost_updated": price_sync["cost_updated"],
+                },
+            )
 
         if price_below_cost:
             record_audit(
