@@ -53,6 +53,14 @@
 
 **最终结论**：产线 22,975 个共有 SPU 的 status 与 dev **完全一致**（差异=0）；下架 5,020（含 9 个 DRAFT→INACTIVE）均走平台下架链路级联（1,479 个 ACTIVE Offer 留痕下架、836 个文档删除）；上架 13 个按既有上架链路处理并如实记录无 Offer 情况；未新增/删除任何 SPU 行、未动类目与翻译；幂等复跑 0 变更；冒烟 21/21 全绿。与商品主数据同步 agent 的行界：本任务只 UPDATE 既有共有 SPU/Offer 行的 status 字段族，dev-only 354 行的新增完全归该 agent。
 
+## 0eh. 清除商家 JYM2XG3RN5AO0 的解封冷却（2026-12-02，✅ 已执行，未 commit）
+
+> **口径**：用户说「封店冷却时间清掉」= 清 `Merchant.unsuspended_at`（解封后 24h 内跳过自动封店的计时起点），不是解封店铺。
+> **对象**：Merchant 1042 / `JYM2XG3RN5AO0` / `merchant-3`「电子星星」，状态 ACTIVE，`ban_after_days=1`，`suspended_at` 为空。
+> **动作**：`unsuspended_at: 2026-12-02T08:27:11Z → NULL`；`unsuspend_cooldown()` 复核 `cooldown_until=None, in_cooldown=False`。仅改这一个字段，未动店铺状态/订单。
+> **⚠️ 副作用**：该店有 **4 条超 1 天的 PENDING 子订单**（203/202/201/196 等），冷却清掉后，下一次 `run_order_sweeps`（`auto_suspend_overdue_merchants`）会按 `ban_after_days=1` 立即自动封店。若要保住 ACTIVE，需要先处理这些待处理订单或把封店天数置空。
+> **回滚**：`backend/var/merchant_cooldown_clear_20261202/merchant_backup.sql`（原行 INSERT），或把 `unsuspended_at` 写回 `2026-12-02 08:27:11.286900`。
+
 ## 0ef. 商品归类全量对齐 + 类目 HIDDEN 同步上产线（2026-12-02，方案一，✅ 已部署 + 冒烟全绿）
 
 > **任务**：2026-12-02 类目清理系列（0ed 方案 A → 0ee 方案 D）最终轮。用户拍板**方案一（完全跟 dev 一样）**：把产线与 dev 的商品归类分歧全量对齐（按 public_id 归一化交集里 local_category 不一致的 SPU），并把 dev 已 HIDDEN 的类目在产线同步 HIDDEN。红线：不删类目/行；只写 spu.local_category/merchant_category、搜索文档、local_category.status（仅 dev HIDDEN→prod HIDDEN 单向）；树结构 110 条漂移不动（待另拍板）。
@@ -12760,3 +12768,24 @@ Development / Production 是两个独立 URL。
 - 截图目录：`var/merchant_fix2/`。
 
 **附带说明**：本次 `git add storefront` 把更早会话遗留的未跟踪文件 `storefront/tests/chat-scroll.test.js`（337 行 / 7 例，聊天滚动锚点回归）一并入库；已单独跑过 **7 passed**，属有效用例，保留。
+
+## 链上转账地址：去掉格式校验、上限 1000、无 placeholder（2026-12-02 16:3x，✅ 已提交）
+
+**用户口径**：数字货币链上转账的**钱包地址不校验格式**（能输入文本即可），最长 **1000 字符**；输入框**不显示 placeholder**。
+
+**前端（`merchant-web/src/folio/base-3.js:116,119`）**
+- 删掉两条正则校验：ERC-20 `^0x[a-fA-F0-9]{40}$`、TRC-20 `^T[1-9A-HJ-NP-Za-km-z]{33}$`；只留「非空」与「≤1000 字符」。
+- 地址**不再 `.replace(/\s/g,'')`**（链地址允许空格，如 "0x1234 5678"）；银行卡号仍去空格（S-19 口径不变）。
+- 输入框 `maxlength="1000"`、`placeholder=""`（用户要求不显示提示字）。
+- 币种/链类型必选、ETH 必须配 ERC-20 这两条**保留**（不属于地址校验）。
+- `locale-en.js` 新增动态文案规则「钱包地址最多 1000 个字符，当前 N 个」→ 英文。
+
+**后端（`merchant_ops/services.py` / `models.py`）**
+- 链上分支新增：非空 `WITHDRAWAL_CHAIN_ADDRESS_REQUIRED`、超长 `WITHDRAWAL_CHAIN_ADDRESS_TOO_LONG`（常量 `WITHDRAWAL_CHAIN_ADDRESS_MAX = 1000`）。
+- 落库截断 `[:160]` → `[:1000]`；模型 `chain_address` 160 → **1000**，迁移 **`merchant_ops/0017_widen_chain_address`**（已 apply）。
+
+**验证**
+- `manage.py test merchant_ops.tests.test_merchant_modules.WalletTests --keepdb --noinput` → **11 tests OK**（新增 2 条：任意文本含中文/空格/符号原样入库、1000 通过 / 1001 拒；空值 REQUIRED）。
+- `manage.py check` 0 issue、`makemigrations --check` 无漂移；8000 已重启（kill 后 watchdog 约 7s 拉起，单监听）。
+- Playwright 探针 `var/probe_chain_address.mjs`：输入框 `placeholder=""`、`maxlength="1000"`；填入「这不是地址 只是文本 ### 123」+ 金额 10 → **通过前端校验并进入钱包密码确认弹窗**（不再报地址格式错误）。
+- `eslint base-3.js` 89 error = HEAD 基线（零新增）；`vite build --outDir ../var/merchant_chain1000` exit 0。

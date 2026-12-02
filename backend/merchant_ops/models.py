@@ -130,7 +130,8 @@ class MerchantWithdrawal(models.Model):
 
     coin = models.CharField(max_length=8, blank=True, default="")
     network = models.CharField(max_length=16, blank=True, default="")
-    chain_address = models.CharField(max_length=160, blank=True, default="")
+    # 2026-12-02（用户拍板）：链上转账地址**不校验格式**、允许任意文本，上限 1000 字符。
+    chain_address = models.CharField(max_length=1000, blank=True, default="")
 
     reference = models.CharField(max_length=160, blank=True, default="")
     reason = models.CharField(max_length=255, blank=True, default="")

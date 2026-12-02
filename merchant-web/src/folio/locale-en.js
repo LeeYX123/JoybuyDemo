@@ -1158,6 +1158,7 @@ function shortCat(text) {
 // 引擎会继续尝试下一条。
 export const PATTERNS = [
   // 分页 / 计数
+  [/^钱包地址最多 1000 个字符，当前 (\d+) 个$/, (m) => `Wallet address cannot exceed 1000 characters (currently ${m[1]})`],
   [/^共 ([\d,]+) 件$/, (m) => `${m[1]} items`],
   [/^共 ([\d,]+) 条记录$/, (m) => `${m[1]} records`],
   [/^已上架 ([\d,]+) 件商品$/, (m) => `${m[1]} products listed`],

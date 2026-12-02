@@ -1017,6 +1017,7 @@ def _day_start(value) -> datetime:
 # 钱包密码与提现申请（商家端 M05）
 # --------------------------------------------------------------------------
 
+WITHDRAWAL_CHAIN_ADDRESS_MAX = 1000
 WALLET_PASSWORD_MAX_FAILURES = 5
 WALLET_PASSWORD_LOCK_MINUTES = 15
 
@@ -1198,10 +1199,22 @@ def request_withdrawal(
         bank["account"] = account
         chain = {}
     elif method == MerchantWithdrawal.Method.CHAIN:
-        # 链上转账同样不校验 BTC/ETH 地址格式，字段原样存档。
-        chain = chain or {}
+        # 2026-12-02（用户拍板）：链上转账地址**不校验格式**（不认 BTC/ETH/TRC/ERC 形态），
+        # 允许任意文本，只做「非空 + 不超过 1000 字符」两件事；内部空格原样保留。
+        chain = dict(chain or {})
         chain["coin"] = str(chain.get("coin") or "").strip()
         chain["network"] = str(chain.get("network") or "").strip()
+        address = str(chain.get("address") or "").strip()
+        if not address:
+            raise MerchantOpsError(
+                "WITHDRAWAL_CHAIN_ADDRESS_REQUIRED", "请填写收款钱包地址。"
+            )
+        if len(address) > WITHDRAWAL_CHAIN_ADDRESS_MAX:
+            raise MerchantOpsError(
+                "WITHDRAWAL_CHAIN_ADDRESS_TOO_LONG",
+                f"钱包地址最多 {WITHDRAWAL_CHAIN_ADDRESS_MAX} 个字符。",
+            )
+        chain["address"] = address
         bank = {}
     else:
         raise MerchantOpsError("WITHDRAWAL_METHOD_INVALID", "请选择提现方式。")
@@ -1232,7 +1245,7 @@ def request_withdrawal(
             bank_code=str((bank or {}).get("code", "")).strip()[:40],
             coin=str((chain or {}).get("coin", "")).strip()[:8],
             network=str((chain or {}).get("network", "")).strip()[:16],
-            chain_address=str((chain or {}).get("address", "")).strip()[:160],
+            chain_address=str((chain or {}).get("address", "")).strip()[:WITHDRAWAL_CHAIN_ADDRESS_MAX],
         )
         reserve_withdrawal(locked, withdrawal=withdrawal, actor=actor)
         return withdrawal

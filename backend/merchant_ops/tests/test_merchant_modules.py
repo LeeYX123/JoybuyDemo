@@ -907,6 +907,83 @@ class WalletTests(MerchantModuleTestBase):
         self.assertEqual(entries.count(), 1)
         self.assertEqual(entries.first().amount, Decimal("-120.00"))
 
+    def test_chain_address_accepts_any_text_up_to_1000(self):
+        """2026-12-02：链上转账地址不校验格式，任意文本、≤1000 字符。"""
+
+        from merchant_ops.models import MerchantWithdrawal
+
+        self.top_up("500.00")
+        self.post(
+            "/api/v1/merchant/wallet/password",
+            {"new_password": "123456", "confirm_password": "123456"},
+        )
+        # 含中文、空格、符号都能提交，且原样存档（不做格式化/去空格）。
+        arbitrary = "随便写的 钱包地址 ### 123 abc-DEF"
+        response = self.post(
+            "/api/v1/merchant/wallet/withdrawals",
+            {
+                "method": "CHAIN",
+                "amount": "10.00",
+                "wallet_password": "123456",
+                "chain": {"coin": "USDT", "network": "TRC-20", "address": arbitrary},
+            },
+        )
+        self.assertEqual(response.status_code, 201, response.content)
+        self.assertEqual(
+            MerchantWithdrawal.objects.latest("id").chain_address, arbitrary
+        )
+
+        # 1000 字符刚好通过。
+        long_ok = "a" * 1000
+        response = self.post(
+            "/api/v1/merchant/wallet/withdrawals",
+            {
+                "method": "CHAIN",
+                "amount": "10.00",
+                "wallet_password": "123456",
+                "chain": {"coin": "USDT", "network": "TRC-20", "address": long_ok},
+            },
+        )
+        self.assertEqual(response.status_code, 201, response.content)
+        self.assertEqual(
+            len(MerchantWithdrawal.objects.latest("id").chain_address), 1000
+        )
+
+        # 1001 字符拒绝。
+        response = self.post(
+            "/api/v1/merchant/wallet/withdrawals",
+            {
+                "method": "CHAIN",
+                "amount": "10.00",
+                "wallet_password": "123456",
+                "chain": {"coin": "USDT", "network": "TRC-20", "address": "a" * 1001},
+            },
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            response.json()["error"]["code"], "WITHDRAWAL_CHAIN_ADDRESS_TOO_LONG"
+        )
+
+    def test_chain_address_required(self):
+        self.top_up("500.00")
+        self.post(
+            "/api/v1/merchant/wallet/password",
+            {"new_password": "123456", "confirm_password": "123456"},
+        )
+        response = self.post(
+            "/api/v1/merchant/wallet/withdrawals",
+            {
+                "method": "CHAIN",
+                "amount": "10.00",
+                "wallet_password": "123456",
+                "chain": {"coin": "USDT", "network": "TRC-20", "address": "   "},
+            },
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            response.json()["error"]["code"], "WITHDRAWAL_CHAIN_ADDRESS_REQUIRED"
+        )
+
     def test_withdrawal_rejects_more_than_two_decimals(self):
         self.top_up("500.00")
         self.post(
