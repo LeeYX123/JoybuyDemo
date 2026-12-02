@@ -13208,3 +13208,28 @@ cd backend && ../.venv/Scripts/python.exe ../var/crisp_hook_probe_20261202/resol
 
 **问答（重要，别再重复解释）**：**日常改折扣是立即生效的**——管理端改折扣保存时 `views_merchants.py:352-363` 会立刻 `reprice_listed_offers(merchant=merchant)` 并把 `repriced_offers` 返给前端；`activity_discount_rate` 改动同样触发。
 **只有「折扣为 NULL 的历史存量」才需要跑补数据脚本**（从无到有）。例外：**直接改 DB / 脚本改库不会自动重算**，必须手动调 `reprice_listed_offers(merchant=…)`。
+
+### 排查「成本价 = 零售价」是否由 dev→prod 同步引入（2026-12-02 22:2x，结论：不是）
+
+**用户疑问**：对方新申请的商家也出现"成本价=零售价"，怀疑是本地 dev 数据同步到产线造成的。
+
+**产线实测（不是推测）**
+| 指标 | 数值 |
+|---|---|
+| ACTIVE offer 总数 | 51,020 |
+| `cost_price == Spu.retail_price` | **8,013** |
+| 其中商家 `discount_rate` 为 NULL 的 | **8,013（100%）** |
+| 有折扣但成本仍等于零售价 | **0** |
+| 涉及商家 | 454 家，且 **created_at 全部 < 2026-11-26** |
+| 折扣为 NULL 的商家 | 909 家（769 家有在架商品，共 49,677 条 ACTIVE offer） |
+| 抽样 8,576 条上述 offer 的成本/零售价比例 | **8,014 条 = 1.00（未打折）**、561 条其它（多规格基价≠SPU 价）、**仅 1 条 ≈0.80** |
+
+**结论**
+1. **不是同步导致的**：若同步把 dev 的折扣成本搬过来，会出现"商家折扣为 NULL 但成本已按 20%/30% 算"的混杂；实测这种只有 **1/8576**，可以忽略。成本=零售价的记录 100% 集中在"折扣为 NULL"的商家上。
+2. **真正原因**：成本快照按 `_discount_rate()` 计算，**折扣为 NULL 时按 0% 处理**（`merchant_ops/services.py:30-42`，历史口径）→ 成本 = 零售价。这 909 家老商家按用户口径（只补 >=2026-11-26）没有补折扣，所以仍是 0%。
+3. 代码侧新商家其实不该复现：审核通过时 `parse_discount_rate(discount_rate)` **强制**（`merchants/services.py:347`），上架时 `discount_missing` 也会拦（`listing_services.py:81`）。对方看到的"新商家"大概率是 **11-25 之前创建**或**商品在补折扣前上架**的。
+
+**潜在风险（需要处理，但不是本次现象成因）**
+- `catalog/management/commands/sync_products_from_dev_20261202.py:423（Spu）/:769（Offer）` **直接搬运 `cost_price`**。一旦 dev 与 prod 商家折扣不同，同步后的成本快照会跟着 dev 走、与 prod 口径不一致。建议：同步后对涉及商家跑一次 `reprice_listed_offers(merchant=…)`，或改脚本不搬 cost_price、改为按目标环境折扣重算。
+
+**待拍板**：909 家里**有在架商品的 769 家**（49,677 条 offer）是否补默认 20%/30% 并 reprice。补完"成本=零售价"会归零；不补则这些商家在商家端显示「待补折扣」。
