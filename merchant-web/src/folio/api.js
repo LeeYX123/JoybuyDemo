@@ -847,7 +847,6 @@ function syncPageNumbers() {
 //   「0 扣点」，成本价不能显示成等于零售价，该列直接显示「待补折扣」。
 // ---------------------------------------------------------------------------
 const DISCOUNT_PENDING_TEXT = '待补折扣'
-const COST_PRICE_TIP = '成本价 = 零售价 ×（1 − 折扣%）；普通商品按 20%，活动商品按 30%'
 
 // 折扣是否待补：只读后端标记，缺标记时退一步看折扣字段本身（有值且 ≤0 才算）。
 function discountFlagOf(source) {
@@ -1967,7 +1966,9 @@ function shopCardHtml(item, index) {
 
 // S-35：表头「成本价」+ 口径 tooltip（hover / 键盘聚焦都能看，title 兜底）。
 function costPriceLabelHtml() {
-  return `成本价<span class="cost-hint" tabindex="0" role="note" data-tip="${esc(COST_PRICE_TIP)}" title="${esc(COST_PRICE_TIP)}" aria-label="${esc(COST_PRICE_TIP)}">i</span>`
+  // 2026-12-02（用户加急、明确要求）：**不得展示成本价口径说明**（公式/折扣比例）。
+  // 原来这里的 ⓘ 悬停气泡已整体移除，只保留「成本价」三个字。
+  return '成本价'
 }
 
 // S-36：活动商品标记（既有活动色 = .tag orange；无活动不显示）。
@@ -4997,54 +4998,6 @@ function installDoc05() {
     else stopChatFallbackPolling()
   }
 
-  // S-35（2026-12-02）：成本价口径 tooltip。商品卡 `.product{overflow:hidden}` 会把
-  // CSS 伪元素气泡裁掉，这里改成挂在 body 上的定位气泡（指针悬停 / 键盘聚焦都能看）。
-  // 事件委托到 document，静态稿重渲染后无需重新绑定。
-  function installCostHintTooltip() {
-    if (window.__jyCostHintInstalled === true) return
-    window.__jyCostHintInstalled = true
-    let bubble = null
-    function hideCostTip() {
-      if (bubble) { bubble.remove(); bubble = null }
-    }
-    function showCostTip(hint) {
-      hideCostTip()
-      const tip = hint.getAttribute('data-tip') || ''
-      if (!tip) return
-      bubble = document.createElement('div')
-      bubble.className = 'cost-tip-bubble'
-      bubble.setAttribute('role', 'tooltip')
-      bubble.textContent = tip
-      document.body.appendChild(bubble)
-      const rect = hint.getBoundingClientRect()
-      const width = bubble.offsetWidth
-      const height = bubble.offsetHeight
-      let left = rect.left + rect.width / 2 - width / 2
-      left = Math.max(12, Math.min(left, window.innerWidth - width - 12))
-      let top = rect.top - height - 8
-      if (top < 8) top = rect.bottom + 8
-      bubble.style.left = `${left}px`
-      bubble.style.top = `${top}px`
-    }
-    const hintOf = (event) => {
-      const node = event.target
-      return node && node.closest ? node.closest('.cost-hint') : null
-    }
-    document.addEventListener('pointerover', (event) => {
-      const hint = hintOf(event)
-      if (hint) showCostTip(hint)
-      else hideCostTip()
-    })
-    document.addEventListener('pointerout', (event) => { if (hintOf(event)) hideCostTip() })
-    document.addEventListener('focusin', (event) => {
-      const hint = hintOf(event)
-      if (hint) showCostTip(hint)
-    })
-    document.addEventListener('focusout', hideCostTip)
-    window.addEventListener('scroll', hideCostTip, true)
-  }
-
-  installCostHintTooltip()
 
   sendChat = async function () {
     // fix6：整段发送锁定 —— 点击后直到消息真正发出去（或失败/超时）期间，
