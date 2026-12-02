@@ -12707,3 +12707,5 @@ Development / Production 是两个独立 URL。
 - `vite build --outDir ../var/merchant_fix2_verify` → exit 0。
 - 商家端 Playwright 桩探针：订单 4/4、头像 16/16 + 手机 1 轮、i18n 2/2 + 7/7。
 - 截图目录：`var/merchant_fix2/`。
+
+**附带说明**：本次 `git add storefront` 把更早会话遗留的未跟踪文件 `storefront/tests/chat-scroll.test.js`（337 行 / 7 例，聊天滚动锚点回归）一并入库；已单独跑过 **7 passed**，属有效用例，保留。
