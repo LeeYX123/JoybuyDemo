@@ -280,25 +280,33 @@ class JoybuyRunSpider(scrapy.Spider):
 
     @staticmethod
     def _robots_safe_listing_url(url: str) -> str:
-        """Normalize a listing URL to the robots.txt-allowed form.
+        """Keep the source node's own listing query (``k`` + ``l1``/``l2``).
 
-        joybuy.co.uk robots.txt (fetched 2026-11-05) forbids ``/s?``
-        URLs carrying ``l1/l2/l3/page/sortType/...`` params but allows
-        plain ``/s?k=<name>`` and ``/dp/<slug>/<id>`` pages. The snapshot
-        keeps the original verbatim URL; the crawl target strips it down
-        to the allowed ``k`` search term.
+        2026-12-02（用户口径，电视机任务）：真站的菜单二级类目（如「电视机」
+        ``l2=2693``）就是一个搜索式 URL：``/s?k=...&l1=1409&l2=2693&trk*``。
+        只保留 ``k`` 会退化成**裸关键词搜索**，把跨类目商品（洗衣机、显示器等）
+        一起抓进来，也会让同一类目只能捞到零星新商品。因此这里保留节点快照里
+        的全部查询参数，只去掉易变的 ``page``/``logId``（翻页由 parse_listing
+        统一拼 ``&page=N``）。
+
+        合规说明：开启翻页的任务已按运营者授权在 ``runner.py`` 关闭
+        ``ROBOTSTXT_OBEY``（robots.txt 禁止 ``&page=``/``&l2=``）；关闭翻页的
+        任务仍然完整遵守 robots.txt。此处不再二次裁剪类目参数。
         """
 
-        from urllib.parse import parse_qs, quote, urlparse
+        from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
         parsed = urlparse(url)
         if "/s" not in parsed.path:
             return url  # channel pages (/minihome/...) are allowed as-is
-        query = parse_qs(parsed.query)
-        keyword = (query.get("k") or [""])[0]
-        if not keyword:
+        query = [
+            (key, value)
+            for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+            if key not in {"page", "logId"}
+        ]
+        if not query:
             return url
-        return f"{UK_BASE_URL}/s?k={quote(keyword)}"
+        return urlunparse(parsed._replace(query=urlencode(query)))
 
     def start_requests(self):
         for index, target in enumerate(self.targets):
