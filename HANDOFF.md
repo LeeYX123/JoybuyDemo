@@ -12907,3 +12907,169 @@ Development / Production 是两个独立 URL。
 - **真 WS 联调**：dev `CHAT_WS_ENABLED=False` 且 8000 是 runserver(WSGI)，4401/4403/「重连先 REST 补拉」只能在 daphne 环境验证；本轮只证明了「通道不可用 → 10s 轮询生效」主链路。
 - 该 SPU 主图需**重爬**才能有真图（占位图已兜底）。
 - 售后/评价回复上传仍是每图整弹窗重绘（草稿已保住，滚动/焦点只部分保留）。
+
+**2026-12-02 18:35（第二批 16 条需求入库，文档07 v3.2；四条根因已查到代码行）**
+
+新增章节「六点五、第二批需求」，按**新增/优化**归类，编号续用（A-05~A-11、S-35~S-37、C-13~C-17、G-06）。
+
+**四条已定位根因（实施时直接照此改，别再猜）**
+1. **A-06 授予【用户端管理】却跳到【商家管理】（P0）**
+   `admin-web/src/router/index.js:206-210` 的 buyers 路由 `meta.module='staff.roles'`，
+   而菜单是 `module:'buyers'`（`AdminLayout.vue:93`）、权限码是 `buyers.view/manage`（`accounts_staff/modules.py:48`）。
+   → 守卫按 `staff.roles` 判权失败 → 回落 `LANDING_CANDIDATES` 第一个有权限的 `/merchants`。
+   **附带**：`LANDING_CANDIDATES`（`:14-31`）**不含 /buyers** → 只给 buyers 权限的账号会落 `/no-access`。
+   修法：改 `meta.module='buyers'` + 候选补 `/buyers` + **加三处模块码一致性校验**（否则复发）。
+2. **S-35 成本价未乘折扣（不是 bug，是口径）**
+   `merchant_ops/services.py:65` 注释明写「未设折扣视为减免 0% → 成本价=零售价」；
+   折扣来自商家级 `discount_rate/activity_discount_rate`，`discount_missing`（`merchants/services.py:194`）
+   把 NULL/≤0 判为待补折扣 → 禁止**新增**上架但**存量不回改** → 于是"老商品=零售价、新商品乘了折扣"并存。
+   **放大因素**：全库 `Spu.cost_price` **21392/23329 = 91% 为空**。需拍 DC-13 定口径再动手。
+3. **G-06 两个商品价格离谱（核查完成：不是人民币换算）**
+   spu 22072（65"）= **2399 GBP**、spu 22068（75"）= **3099 GBP**，`cost_price` 均 NULL；
+   接口 `offer.currency=GBP`，页面渲染 `$2,399.00`（全站固定 `$` 规则）→ **GBP 数值套 `$` 符号**。
+   全仓**无汇率换算代码**；同型号 55"=1599 / 65"=2399 / 75"=3099 阶梯连贯 → 源站（`joybuy_uk`）本就是这价位。
+   需拍 DC-14（A 按真实币种符号 / **B 维持 $ + 标注来源（建议先做）** / C 下架偏离商品）。
+4. **A-11 商品池按 ID 搜索极慢（P1）**
+   `views_catalog.py:570-579` 三路 **OR**：标题子查询 ∪ `public_id=uuid` ∪ **`public_id__icontains`**。
+   后者对 UUID 列做 **cast + `%...%`** → 全表扫描，OR 又让索引整体失效（23,329 行已可感）。
+   修法：先按正则判形态（UUID 形态只走 UUID 分支、跳过标题子查询）；前缀用 `public_id::text LIKE 'xxx%'`（左锚定）
+   + 建 `text_pattern_ops` 表达式索引；**禁止** `%xxx%`。
+   （注：A-01/A-02/G-05 改的是同一段代码，实施时一次性改完，别分三次。）
+
+**归类要点（避免重复开需求）**
+- 优化项（改既有功能/代码）：S-35、A-07（移除零售价≥成本价拦截→改非阻断提示）、A-08（活动商品加一二级分类筛选，保留【派对装饰】）、A-09（下线首页轮播图）、A-10（保证金默认不勾选）、A-11、S-37（全部品类电子产品置顶）、C-13（与 C-12 同页）。
+- 新增：A-05（曝光/关注时间窗随机分摊，需片级幂等键）、S-36（活动标签）、C-14（关注商家按钮，`(buyer,merchant)` 唯一约束保证幂等）、C-15（我的-关注的商家）、C-16（商品卡缺销量/评价）、C-17（已售个位数重跑 100+）、G-06。
+
+**待拍板 3 条**：DC-13 未设折扣口径、DC-14 非 USD 价格展示、DC-15 已售生成是否固定 seed。
+
+**2026-12-02 18:52（DC-13/14/15 落定；G-06 结论被原始 HTML 推翻）**
+
+**★ G-06 复核结论：不是人民币，是"取了划线价"（这条要改认知）**
+- 找到原始 HTML 快照：`var/raw/2026/11/25/ef4779e7-426d-4263-90ba-44511bcdbe56/*.gz`（两个商品各一份，705KB/710KB）。
+- 实测：`¥` 出现 **0 次**、`CNY` 0 次、`priceCurrency=**GBP**`、`£` 55 次 → **页面从来不是人民币**。
+- 页面价格是两层：`crossOffPrice=2399.00`（划线原价，49% off）/ `mainPrice=1203.40`（实售）；
+  75" 同理 `crossOffPrice=3099.00` / `mainPrice=1611.60`（47% off）。
+- 解析器 `crawler/joybuy_crawler/parsers/joybuy_uk.py:1610-1617` 取值优先级 **crossOffPrice 优先于 mainPrice**
+  （业务规则"折扣不保留"）→ 入库 2399/3099 = **划线价**，比实售高约 99%/92%。
+- **所以不需要手动改币种**；真正问题是口径（新增 **DC-16**：零售价取 mainPrice 还是 crossOffPrice，建议 A=取实售、list_price 存划线价）。
+- 附带：全站打折商品都会这样虚高，不止这两个；建议先抽样 200 个统计差异比例再决定批量处理。
+
+**DC-13 落定：只修存量，不做默认折扣兜底**
+- 新商家入驻审核必填折扣（已实现，不动）。
+- 存量缺口：**958 家商家中 951 家 `discount_rate` 为 NULL**（`activity_discount_rate` 同为 951）→ 只有 7 家设过。
+  这直接解释 S-35"部分乘折扣、部分没乘"。
+- 处理：补设折扣 → 成本价重算脚本（幂等 + `--dry-run` 差异清单）→ 抽查商家端。
+
+**DC-15 落定：固定 seed**（脚本收 `--seed`，默认固定值，同 seed 同结果，验收可复现）。
+
+**A-11 扩为 4 个商品搜索入口（要一次改完，抽公共函数）**
+| # | 入口 | 位置 | 现状 |
+|---|------|------|------|
+| 1 | 商品池主列表+可搜下拉 | `views_catalog.py:555-579` | 已归一化，但 `public_id__icontains` 全表 cast |
+| 2 | 商家商品/报价列表 | `common/admin_views.py:225-245` | 已归一化 + `public_id__icontains` |
+| 3 | 一键下单任务选商品 | `views_auto_orders.py:198-205` | **裸 `product_title__icontains`（未归一化）** + 4 个 UUID 模糊 |
+| 4 | 管理端订单内商品搜索 | `views_merchant_orders.py:265` | 裸 `items__title__icontains` |
+- 改法：`search_utils` 抽 `is_uuid_like` + `apply_text_or_id_filter`（UUID 形态只走 id 分支、跳过标题子查询），
+  ID 前缀改 `<field>::text LIKE 'xxx%'`（左锚定）+ `text_pattern_ops` 表达式索引，**禁止 `%xxx%`**。
+- 注意：保持 A-01/A-02 交互口径不变，只动查询。
+
+**2026-12-02 18:58（DC-16 定案 + DC-13 改定并已落库）**
+
+**DC-16 = B「保持现状」**
+- 零售价仍取 `crossOffPrice`（划线价），**不改价格数据、不重导、不改解析器**。
+- 只在展示侧保证：成本价 = 零售价 ×(1−折扣%)。
+
+**DC-13 = v2（推翻本日早前"不做默认兜底"的结论）**
+- 用户改定：无折扣商家**统一补默认值 普通 20% / 活动 30%**。
+- **已执行**：951 家 → `discount_rate=20.00`、`activity_discount_rate=30.00`；
+  当前 `=20/30` 的商家共 **956** 家（含原有 5 家本就 20/30）。
+- **备份**：`var/pricing_20261202/discounts_backup.csv`（id/public_id/店名/原普通/原活动，原值多为空，可回滚）。
+- 脚本：`scripts/pricing/set_default_discounts.py`（**默认 dry-run**，`--apply` 才写库，`--no-reprice` 跳过重算；幂等）。
+
+**成本价重算（进行中）**
+- 用现成 `merchant_ops.services.reprice_listed_offers()` 全量重算（ACTIVE Offer 共 **51,424** 条，
+  其中 25,708 条有成本快照 → 逐行 UPDATE，耗时约 5–10 分钟，后台任务 `fS1GM5`）。
+- **已抽查验证（重算进行中即已正确）**：
+  | 商品 | 零售价 | 折扣 | 成本价 | 期望 |
+  |------|--------|------|--------|------|
+  | 65" Samsung | 2399 | 20% | **1919.20** | 2399×0.8 ✅ |
+  | 75" Samsung | 3099 | 20% | **2479.20** | 3099×0.8 ✅ |
+  | 活动商品 spu 164 | 4999 | **30%** | **3499.30** | 4999×0.7 ✅（活动优先活动折扣） |
+- 若任务失败/中断：重跑 `reprice_listed_offers()` 即可（幂等，已等于目标值的会跳过）。
+
+**口径备忘（别搞混）**
+- 折扣是**减免百分比**：折扣 20% → 成本 = 零售 × 80%（不是"打 2 折"）。
+- 活动商品**优先** `activity_discount_rate`；为空才回落 `discount_rate`。
+- 向上取整到分（ROUND_CEILING），例：零售 25.99、折扣 20% → 20.80（不是 20.79）。
+
+**2026-12-02 19:22（定价口径锁定：用户确认"这个才是对的，不要动了"）**
+
+**别再去"修复"这三点，它们是终态**
+1. 零售价 = `crossOffPrice`（划线价）——不改数据、不重导、不改解析器。
+2. 成本价 = 零售价 ×(1−折扣%)，默认 普通 20% / 活动 30%（951 家已落库，备份在 `var/pricing_20261202/discounts_backup.csv`）。
+3. 毛利按**划线价**计算（如 2399 − 1919.20 = 479.80），**不做"实售价 / 划线价"双行展示**。
+
+**禁止清单**：改 `mainPrice`、重导价格、给商品卡加"实售价"第二行、再调默认折扣值。
+若后续有人再报"价格离谱/毛利不对"，先回文档 07 的 S-35「口径锁定」一节确认是否真有新授权，再动手。
+
+**2026-12-02 19:31（术语修正：不是"商家列表"，是"商家页面"）**
+
+用户纠正：此前 C-14/C-16 写的"商家列表"是错误用语。已在文档 07 新增 **6.5.0 术语定义**并按此改正文案：
+
+| 术语 | 指哪个页面 | 结构 |
+|------|-----------|------|
+| **商家页面** | **单个商家**的页面 | 上：商家信息区（头像/商家名/评分/关注数/【关注商家】）；下：该商家商品列表 |
+| **关注的商家列表页** | 「我的」→【关注的商家】进入的集合页 | 一行一个商家（复用商家页面顶部商家 tab 卡片样式） |
+| **商家搜索结果页** | 【搜商家】的结果页 | 多商家条目 + 筛选 |
+
+**改动落点**
+- **C-14**：【关注商家】在 **商家页面 → 商家信息区 → 商家名右侧**（不是搜索结果条目、也不是关注列表行）。
+- **C-15**：入口进的是**关注的商家列表页**；**点某行 → 跳该商家的「商家页面」**（不是跳到搜索页）；返回保留列表状态。
+- **C-16**：改述为「**商家页面**下方该商家的商品卡片缺销量/评价」。
+- 归类总表两行同步改词；全文已无"商家列表"误用（仅术语表里作为"曾误写"留痕）。
+
+**注意**：三页别混。做 C-14 时如果改到"关注列表行"或"搜索结果条目"，就是做错地方了。
+
+## v3.6 新增 19 条（2026-12-02 20:0x，✅ 已提交 5 个 commit）
+
+> **背景**：本轮 6 个并行 agent 跑到一半时会话/团队被回收（`SendMessage` 报 "Not in a team"），**代码改动全部保留在工作区**。我按落盘成果逐项核对、补齐未完成部分、独立验证后提交。
+> 另：**A-07 的后端当时没做**（`views_catalog.py` 两处硬拦截仍在），由我补做；补做时发现 MySQL 还有 **CHECK 约束 `spu_retail_not_below_cost`**，仅去代码校验仍会 3819 报错，必须连带删约束（迁移 `catalog/0029`）。
+
+### commit `1e0dcf6` S-32/33/34 删除同步
+- 新增 `POST /api/v1/webhooks/crisp`（免登录/免 CSRF，校验 `website_id`：未配置 503、不符 403；非删除事件 200 ignored）
+- 物理删除：`CrispMirrorSession` → 消息（含 `:img:i` 只删单图）→ 会话主表 → `CrispMirrorLog`；多轮补扫；**不留审计/软删/墓碑**
+- 单条定位用 `_numeric_fingerprint` 反算（不靠正文匹配）；对不上只 warning 跳过
+- 在途防复活：`crisp_mirror` 的 on_commit 回调先校验消息行存在
+- **WS 契约修复**：`chat.message` / `chat.removal` 增加 `thread_public_id`（UUID）。原来 WS 下发的是 **int 主键**，而 REST 给的是 `public_id`，前端 `c.id === thread_id` 从未命中 → 所有 message 事件都在走 REST 兜底（S-09 的实时插入等于一直没生效）。前端已改为 `thread_public_id` 优先、`thread_id` 兜底。
+- 实测：正确 id → 200、错/缺 id → 403、缺 fingerprint → 400
+
+### commit `b2d3a01` 后端搜索/价格/模块码/关注/分摊/脚本
+- **A-11**：`search_utils.is_uuid_like` + `apply_text_or_id_filter`（UUID 形态只走 ID 分支；前缀左锚定；其它形态只走标题分支），接入 4 个入口（商品池 / 商家商品 / 一键下单选品 / 订单内商品）。实测：完整 UUID **2.1ms**、8 位前缀 **1.2ms**、关键词 289ms；`q=iphone 18` 与 `q=iphone18` 均 **596** 条。
+  - **未建表达式索引**（MySQL 实测前缀 1.2ms 已可接受），若后续数据量涨再补。
+- **A-07**：去掉前后端硬拦截 + **删除 DB CHECK 约束**（`catalog/0029`）+ 写 `PRODUCT_PRICE_BELOW_COST` 审计（原值/新值）。测试改为「允许保存 + 审计有记录」。
+- **A-06**：`check_module_codes` 命令校验 菜单 / 路由 `meta.module` / `modules.py` 三处一致；白名单 `EXTRA=['catalog.products','cms.campaign']`、`HIDDEN=['cms.banners','support','whitelist']`。当前实测「三处模块码一致」。
+- **C-14**：`MerchantFollower`（`(buyer,merchant)` 唯一）+ 关注/取关/列表 + 商家页 `follower_count`/`is_following`（幂等、不为负、未登录 401）。
+- **A-05**：`GrowthCampaign` / `GrowthSlice` + 随机权重分摊（片唯一键幂等、连续 3 片不全 0、累计不超目标、尾片补差）+ `apply_growth_slices` 命令 + 终止。
+- **C-17**：`reroll_sold_counts`（口径是 `SpuDetail.sale_amount`/`rating_*`，**不是** `Spu.sold_count`；`--seed`/`--dry-run`/CSV）。
+
+### commit `1d7edf0` 管理端
+A-05 界面（分摊活动表单 + 活动表 + 逐片明细抽屉，实测真实会话下渲染正常）／A-06 路由与落地页／A-07 黄色非阻断提示／A-08 `CategoryLevelFilter` 一二级联动（保留【派对装饰】）／A-09 下线首页轮播图／A-10 保证金默认不勾。
+
+### commit `b0894a5` 商家端
+S-35 成本价口径气泡 + 「待补折扣」（后端 `merchant_context` 补下发折扣字段）／S-36【活动】标签（字段 `activity`）／S-37 品类排序／S-32/33 会话与消息差集（404 按已结束、单图只重渲染图片区、滚动不跳）／WS `thread_public_id`。
+
+### commit `462c25e` 购物端
+C-13 空输入提示 + 去掉结果页标题／C-14【关注商家】／C-15 关注的商家列表页／C-16 销量评价恒有口径／S-32/33 面板对账与 404 处理；新增 14 个文案 key × 7 语种。
+
+### 验证（针对性，按验证纪律）
+- 后端：`test_admin_commerce` **67 OK**（含改写后的 A-07 两条）；`test_a11_product_search + test_follow_api + test_growth_slices + test_check_module_codes + test_crisp_delete_sync` **80 OK**；`migrate` 无待应用、`makemigrations --check` 无漂移；`check_module_codes` 通过。
+- 管理端：`eslint src` 0 error、`vite build` 成功、单测 **57 passed / 3 failed**（3 条仍是既有 LoginView + router）。
+- 商家端：`api.js` eslint 0 error、build 成功、base-* 基线未变。
+- 购物端：`vitest` 本批 6 个文件 **76 passed**；改动文件 eslint 0 error。
+- A-05 界面：真实 staff 会话 + 真后端，页面出现「时间窗分摊活动」面板与完整新建弹窗。
+
+### 仍未做 / 需拍板
+1. **C-17 只跑了 `--dry-run`**：`affected=454`（2k+ 86 / 1k+ 73 / 12k+ 31 / 500+ 93 / 200+ 77 / 5k+ 41 / 100+ 53），CSV `var/c17_sold_reroll_seed20261202_*.csv`。**写库需你点头**。
+2. **A-05 的定时入账**要挂 cron/定时任务跑 `apply_growth_slices`（默认 6 分钟一次），否则活动不会自动推进。
+3. **真 WS 联调**仍需 `CHAT_WS_ENABLED=1` + daphne + Nginx（dev 无 ASGI）。
+4. `S-34` 文档里"审计仅剩 1 条无内容记录"与 S-32 正文"不留任何痕迹"有冲突，实现按**不留痕**做（用户拍板口径优先）。
