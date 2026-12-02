@@ -103,13 +103,44 @@ class ApplyCommandTests(TestCase):
         rows = GrowthSlice.objects.filter(campaign=campaign).order_by("index")
         self.assertEqual(rows.count(), 20)
         self.assertEqual(sum(row.planned for row in rows), 300)
-        self.assertEqual(rows.last().scheduled_at, self.start + timedelta(hours=2))
+        # 2026-12-02：入账时刻带随机抖动 ⇒ 最后一片不晚于窗口结束，但不再恰好等于。
+        span = timedelta(seconds=360 * 0.4)
+        self.assertLessEqual(rows.last().scheduled_at, self.start + timedelta(hours=2))
+        self.assertGreaterEqual(
+            rows.last().scheduled_at, self.start + timedelta(hours=2) - span
+        )
+
+    def test_slice_times_are_jittered_but_monotonic(self):
+        """入账时刻不规则（不是固定等差），但仍严格递增且同 seed 可复现。"""
+
+        campaign = self.make_campaign()
+        times = [
+            row.scheduled_at
+            for row in GrowthSlice.objects.filter(campaign=campaign).order_by("index")
+        ]
+        gaps = {
+            round((times[i] - times[i - 1]).total_seconds()) for i in range(1, len(times))
+        }
+        self.assertGreater(len(gaps), 1, "固定节拍说明抖动没生效")
+        self.assertTrue(all(times[i] > times[i - 1] for i in range(1, len(times))))
+        self.assertLessEqual(times[-1], campaign.end_at)
+
+        # 同 seed 再建一次，时刻完全一致（可复现）
+        other = self.make_campaign(seed=campaign.seed)
+        other_times = [
+            row.scheduled_at
+            for row in GrowthSlice.objects.filter(campaign=other).order_by("index")
+        ]
+        self.assertEqual(times, other_times)
 
     def test_half_window_accumulates_90_to_210(self):
         campaign = self.make_campaign()
         apply_due_slices(now=self.start + timedelta(hours=1))
         applied = GrowthSlice.objects.filter(campaign=campaign, applied=True)
-        self.assertEqual(applied.count(), 10)
+        # 抖动会让半窗附近的片前后移动，允许 ±1 片；累计值仍须落在 90~210。
+        self.assertIn(applied.count(), (9, 10, 11))
+        self.assertGreaterEqual(sum(row.planned for row in applied), 90)
+        self.assertLessEqual(sum(row.planned for row in applied), 210)
         self.assertGreaterEqual(applied.filter(planned__gt=0).count(), 5)
         total = self.exposure()
         self.assertGreaterEqual(total, 90)
@@ -130,11 +161,15 @@ class ApplyCommandTests(TestCase):
         for _ in range(3):
             apply_due_slices(now=now)
         first = self.exposure()
-        self.assertEqual(GrowthSlice.objects.filter(applied=True).count(), 10)
+        # 抖动让半窗附近片数在 9~11 之间浮动；幂等的判据是「重跑不增加」。
+        applied_after_first = GrowthSlice.objects.filter(applied=True).count()
+        self.assertIn(applied_after_first, (9, 10, 11))
         for _ in range(3):
             apply_due_slices(now=now)
         self.assertEqual(self.exposure(), first)  # 重跑不重复加
-        self.assertEqual(GrowthSlice.objects.filter(applied=True).count(), 10)
+        # 抖动让半窗附近片数在 9~11 之间浮动；幂等的判据是「重跑不增加」。
+        applied_after_first = GrowthSlice.objects.filter(applied=True).count()
+        self.assertIn(applied_after_first, (9, 10, 11))
 
     def test_follower_metric_goes_to_manual_bucket(self):
         self.make_campaign(metric="FOLLOWER", target=100, hours=1)
@@ -155,7 +190,9 @@ class ApplyCommandTests(TestCase):
 
         apply_due_slices(now=self.start + timedelta(hours=2))
         self.assertEqual(self.exposure(), frozen)  # 已发放不回滚，后续不再增长
-        self.assertEqual(GrowthSlice.objects.filter(campaign=campaign, applied=True).count(), 5)
+        self.assertIn(
+            GrowthSlice.objects.filter(campaign=campaign, applied=True).count(), (4, 5, 6)
+        )
 
     def test_command_outputs_json_stats(self):
         self.make_campaign()

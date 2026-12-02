@@ -1,8 +1,9 @@
 """A-05 入账命令：把到点的曝光 / 关注分摊片写进商家指标（幂等）。
 
-用法（生产 cron 每 6 分钟一次）::
+入账时刻本身带随机抖动（见 ``_schedule_with_jitter``），所以任务要**每分钟**跑一次，
+这样商家端看到的增长才是「不规则的」，而不是固定节拍。用法::
 
-    */6 * * * * cd /srv/joybuy/backend && ../.venv/bin/python manage.py apply_growth_slices
+    * * * * * cd /srv/joybuy/backend && ../.venv/bin/python manage.py apply_growth_slices
 
 参数：
 - ``--now``：仅测试 / 补算用，指定"当前时间"（ISO 8601，时区按平台时区解析）；

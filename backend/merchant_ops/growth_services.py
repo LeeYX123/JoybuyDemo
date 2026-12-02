@@ -130,6 +130,40 @@ def _parse_window_hours(raw) -> Decimal:
     return value
 
 
+def _schedule_with_jitter(
+    start, end, slice_count: int, slice_seconds: int, seed: int
+):
+    """给每片算一个带随机抖动的入账时刻（确定性：同 seed 同结果）。
+
+    规则：
+    - 第 i 片的锚点仍是 ``start + (i+1)*片长``；
+    - 在锚点前后浮动最多 40% 片长，且**严格递增**（后一片至少比前一片晚 1 秒）；
+    - 不越过窗口结束时刻 ``end``（最后一片最晚 = end，保证「到点累计达标」）。
+    """
+
+    rng = random.Random(int(seed) ^ 0x5EED5EED)
+    span = max(1.0, slice_seconds * 0.4)
+    planned_times = []
+    previous = start
+    for index in range(slice_count):
+        anchor = start + timedelta(seconds=(index + 1) * slice_seconds)
+        offset = rng.uniform(-span, span)
+        moment = anchor + timedelta(seconds=offset)
+        if moment <= previous:
+            moment = previous + timedelta(seconds=1)
+        if moment > end:
+            moment = end
+        if moment <= previous:  # end 已经不足以再递增（片极密时）→ 贴住前一片 +1s
+            moment = previous + timedelta(seconds=1)
+        planned_times.append(moment)
+        previous = moment
+    # 最后一片钉在窗口结束时刻：保证「累计 = 目标量」不早于结束时间达成，
+    # 也避免结束前 1 秒就提前满额（文档 A-05 验收明确要求「不早于结束时间到达」）。
+    if planned_times:
+        planned_times[-1] = end
+    return planned_times
+
+
 def create_growth_campaign(
     *,
     merchant: Merchant,
@@ -170,6 +204,12 @@ def create_growth_campaign(
     planned = plan_growth_slices(total, slice_count, effective_seed)
     slice_count = len(planned)  # 计划可能因可行性收窄片数
 
+    # 2026-12-02（用户反馈）：片与片严格等差 ⇒ 商家端看到的是"固定节拍"，太机械。
+    # 给每片的入账时刻加**确定性抖动**（同 seed 同结果，便于复现/测试）：
+    # 在各自槽位内前后浮动最多 40% 片长，并保证严格递增、不越过窗口结束时刻。
+    # 配合「入账任务每分钟跑一次」，商家端看到的就是不规则的增长节奏。
+    scheduled_at_list = _schedule_with_jitter(start, end, slice_count, slice_seconds, effective_seed)
+
     with transaction.atomic():
         campaign = GrowthCampaign.objects.create(
             merchant=merchant,
@@ -192,8 +232,8 @@ def create_growth_campaign(
                     campaign=campaign,
                     index=index,
                     planned=value,
-                    # 第 i 片在「第 i+1 个片粒度」到点 ⇒ 最后一片恰好落在窗口结束时刻。
-                    scheduled_at=start + timedelta(seconds=(index + 1) * slice_seconds),
+                    # 入账时刻带抖动（见 _schedule_with_jitter）；最后一片不晚于窗口结束。
+                    scheduled_at=scheduled_at_list[index],
                 )
                 for index, value in enumerate(planned)
             ]
