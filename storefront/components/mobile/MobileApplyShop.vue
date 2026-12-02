@@ -1,8 +1,11 @@
 <script setup>
+import { ref } from 'vue'
+
 import { useLocale } from '../../composables/useLocale'
 import { noAutofill } from '../../utils/noAutofill'
 
 import ShopApplicationDetails from '../account/ShopApplicationDetails.vue'
+import ImageLightbox from '../chat/ImageLightbox.vue'
 
 // m. host（ADR 0001）申请开店页。视觉依据：申请开店页面/申请开店-手机版.html
 // 与 待审核-手机版.html——480px 居中单列、卡片 14px 圆角/16px 内边距、
@@ -31,6 +34,19 @@ defineProps({
 const emit = defineEmits(['field', 'logo-file', 'doc-file', 'submit', 'reapply'])
 
 const { t } = useLocale()
+
+// 2026-12-02：上传后的缩略图可点开大图（与桌面端同一查看器）。
+// 预览按钮在 <label for=file> 内，必须 prevent 掉 label 的隐式文件选择。
+const previewOpen = ref(false)
+const previewImages = ref([])
+const previewIndex = ref(0)
+
+function openPreview(url) {
+  if (!url) return
+  previewImages.value = [url]
+  previewIndex.value = 0
+  previewOpen.value = true
+}
 
 function onInput(name, event) {
   emit('field', name, event.target.value)
@@ -69,12 +85,20 @@ function onFile(kind, event) {
               {{ t('shopApply.shopLogo') }}<b aria-hidden="true">*</b>
             </span>
             <label class="m-apply__upload" for="m-apply-logo">
-              <img
+              <button
                 v-if="form.logoPreview"
-                class="m-apply__upload-preview"
-                :src="form.logoPreview"
-                :alt="t('shopApply.shopLogo')"
-              />
+                type="button"
+                class="m-apply__preview"
+                :aria-label="t('shopApply.viewImage')"
+                :title="t('shopApply.viewImage')"
+                @click.prevent.stop="openPreview(form.logoPreview)"
+              >
+                <img
+                  class="m-apply__upload-preview"
+                  :src="form.logoPreview"
+                  :alt="t('shopApply.shopLogo')"
+                />
+              </button>
               <span aria-hidden="true">↑</span>
               {{ logoUploading ? t('shopApply.uploading') : t('shopApply.chooseImage') }}
               <input
@@ -219,12 +243,20 @@ function onFile(kind, event) {
                 {{ t('shopApply.idDocumentImage') }}<b aria-hidden="true">*</b>
               </span>
               <label class="m-apply__upload" for="m-apply-doc">
-                <img
+                <button
                   v-if="form.docPreview"
-                  class="m-apply__upload-preview"
-                  :src="form.docPreview"
-                  :alt="t('shopApply.idDocumentImage')"
-                />
+                  type="button"
+                  class="m-apply__preview"
+                  :aria-label="t('shopApply.viewImage')"
+                  :title="t('shopApply.viewImage')"
+                  @click.prevent.stop="openPreview(form.docPreview)"
+                >
+                  <img
+                    class="m-apply__upload-preview"
+                    :src="form.docPreview"
+                    :alt="t('shopApply.idDocumentImage')"
+                  />
+                </button>
                 <span aria-hidden="true">↑</span>
                 {{ docUploading ? t('shopApply.uploading') : t('shopApply.chooseImage') }}
                 <input
@@ -378,6 +410,14 @@ function onFile(kind, event) {
         </template>
       </template>
     </div>
+
+    <ImageLightbox
+      :open="previewOpen"
+      :images="previewImages"
+      :index="previewIndex"
+      @close="previewOpen = false"
+      @update:index="previewIndex = $event"
+    />
   </section>
 </template>
 
@@ -507,6 +547,22 @@ function onFile(kind, event) {
   border: 1px solid #dce0e7;
   border-radius: 6px;
   object-fit: cover;
+}
+
+/* 2026-12-02：缩略图可点开大图（按钮只做热区，视觉与原来一致）。 */
+.m-apply__preview {
+  display: inline-flex;
+  flex: none;
+  padding: 0;
+  border: 0;
+  background: none;
+  border-radius: 6px;
+  cursor: zoom-in;
+}
+
+.m-apply__preview:focus-visible {
+  outline: 2px solid #175cd3;
+  outline-offset: 2px;
 }
 
 /* 视觉隐藏但仍可聚焦：键盘可跳到「选择图片」并回车打开文件框。 */

@@ -14,6 +14,7 @@ import {
 } from '../../utils/shopPhone'
 
 import ShopApplicationDetails from '../../components/account/ShopApplicationDetails.vue'
+import ImageLightbox from '../../components/chat/ImageLightbox.vue'
 
 // 购物端「申请店铺」：无申请 → 表单；PENDING → 审核中；APPROVED → 成功卡
 // （PENDING_DEPOSIT 提示缴保证金）；REJECTED → 驳回原因 + 重新申请。
@@ -78,6 +79,20 @@ const logoUploading = ref(false)
 const logoUploadError = ref('')
 const docUploading = ref(false)
 const docUploadError = ref('')
+
+// 大图查看（2026-12-02）：上传后的店铺 logo / 证件照缩略图可点击放大。
+// 预览图在 <label for=file> 里，点它默认会拉起文件选择框，所以按钮上用
+// `@click.prevent.stop` 拦掉 label 的隐式激活，只打开查看器。
+const previewOpen = ref(false)
+const previewImages = ref([])
+const previewIndex = ref(0)
+
+function openPreview(url) {
+  if (!url) return
+  previewImages.value = [url]
+  previewIndex.value = 0
+  previewOpen.value = true
+}
 
 // 与后端 store_upload / PHONE_PATTERN 同口径（客户端预检，服务端为准）。
 const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp']
@@ -389,12 +404,20 @@ useHead({ title: t('shopApply.title') })
                 {{ t('shopApply.shopLogo') }}<b aria-hidden="true">*</b>
               </span>
               <label class="shop-apply__upload" for="shop-apply-logo">
-                <img
+                <button
                   v-if="logoPreview"
-                  class="shop-apply__upload-preview"
-                  :src="logoPreview"
-                  :alt="t('shopApply.shopLogo')"
-                />
+                  type="button"
+                  class="shop-apply__preview"
+                  :aria-label="t('shopApply.viewImage')"
+                  :title="t('shopApply.viewImage')"
+                  @click.prevent.stop="openPreview(logoPreview)"
+                >
+                  <img
+                    class="shop-apply__upload-preview"
+                    :src="logoPreview"
+                    :alt="t('shopApply.shopLogo')"
+                  />
+                </button>
                 <span aria-hidden="true">↑</span>
                 {{ logoUploading ? t('shopApply.uploading') : t('shopApply.chooseImage') }}
                 <input
@@ -538,12 +561,20 @@ useHead({ title: t('shopApply.title') })
                   {{ t('shopApply.idDocumentImage') }}<b aria-hidden="true">*</b>
                 </span>
                 <label class="shop-apply__upload shop-apply__upload--wide" for="shop-apply-doc">
-                  <img
+                  <button
                     v-if="docPreview"
-                    class="shop-apply__upload-preview"
-                    :src="docPreview"
-                    :alt="t('shopApply.idDocumentImage')"
-                  />
+                    type="button"
+                    class="shop-apply__preview"
+                    :aria-label="t('shopApply.viewImage')"
+                    :title="t('shopApply.viewImage')"
+                    @click.prevent.stop="openPreview(docPreview)"
+                  >
+                    <img
+                      class="shop-apply__upload-preview"
+                      :src="docPreview"
+                      :alt="t('shopApply.idDocumentImage')"
+                    />
+                  </button>
                   <span aria-hidden="true">↑</span>
                   {{ docUploading ? t('shopApply.uploading') : t('shopApply.chooseImage') }}
                   <input
@@ -697,6 +728,14 @@ useHead({ title: t('shopApply.title') })
         </template>
       </div>
     </div>
+
+    <ImageLightbox
+      :open="previewOpen"
+      :images="previewImages"
+      :index="previewIndex"
+      @close="previewOpen = false"
+      @update:index="previewIndex = $event"
+    />
   </section>
 </template>
 
@@ -850,6 +889,22 @@ useHead({ title: t('shopApply.title') })
   border: 1px solid #dce0e7;
   border-radius: 6px;
   object-fit: cover;
+}
+
+/* 2026-12-02：缩略图改成可点开的按钮（点击放大），视觉保持与原来一致。 */
+.shop-apply__preview {
+  display: inline-flex;
+  flex: none;
+  padding: 0;
+  border: 0;
+  background: none;
+  border-radius: 6px;
+  cursor: zoom-in;
+}
+
+.shop-apply__preview:focus-visible {
+  outline: 2px solid #175cd3;
+  outline-offset: 2px;
 }
 
 /* 视觉隐藏但仍可聚焦：键盘可跳到「选择图片」并回车打开文件框。 */

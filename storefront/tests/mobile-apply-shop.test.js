@@ -225,3 +225,40 @@ describe('shopApply i18n keys', () => {
     }
   })
 })
+
+// 2026-12-02：上传后的缩略图必须能点开大图（原来点预览会直接拉起文件选择框）。
+describe('MobileApplyShop image preview', () => {
+  it('opens the lightbox when the logo thumbnail is clicked', async () => {
+    const wrapper = mountApply({ form: { ...form, logoPreview: 'blob:logo-1' } })
+    const trigger = wrapper.find('.m-apply__preview')
+    expect(trigger.exists()).toBe(true)
+    expect(trigger.attributes('type')).toBe('button')
+
+    await trigger.trigger('click')
+
+    const lightbox = document.body.querySelector('[data-testid="image-lightbox"]')
+    expect(lightbox).not.toBeNull()
+    const img = lightbox.querySelector('img')
+    expect(img?.getAttribute('src')).toBe('blob:logo-1')
+
+    document.body.querySelector('[data-testid="image-lightbox-close"]')?.click()
+    await wrapper.vm.$nextTick()
+    wrapper.unmount()
+  })
+
+  it('opens the lightbox for the id-document thumbnail too', async () => {
+    const wrapper = mountApply({ form: { ...form, docPreview: 'https://cdn.test/doc.jpg' } })
+    const triggers = wrapper.findAll('.m-apply__preview')
+    expect(triggers).toHaveLength(1)
+
+    await triggers[0].trigger('click')
+
+    const lightbox = document.body.querySelector('[data-testid="image-lightbox"]')
+    expect(lightbox).not.toBeNull()
+    expect(lightbox.querySelector('img')?.getAttribute('src')).toBe('https://cdn.test/doc.jpg')
+
+    document.body.querySelector('[data-testid="image-lightbox-close"]')?.click()
+    await wrapper.vm.$nextTick()
+    wrapper.unmount()
+  })
+})

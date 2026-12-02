@@ -12495,3 +12495,19 @@ Development / Production 是两个独立 URL。
 
 **线上进程备注（2026-12-02 15:0x）**：本机 **8000 有外部守护**（会以 `python backend/manage.py runserver 0.0.0.0:8000 --noreload`、cwd=仓库根 自动拉起）。手工再起一个会出现**两个进程同时 LISTENING :8000**（Windows 允许重复 bind，请求落到哪个不确定），排查时容易误判。约定：**不要自己起 8000**，只 `taskkill` 掉多余的那个，保留守护拉起的实例；改完后端代码时确认守护已重启（看进程创建时间晚于最后一次编辑）。
 实测（守护实例、真实 HTTP）：`GET /api/v1/admin/auto-orders/options?merchant_id=JYM3AZZ3YRFB1&q=iphone` → 200，20 商品 / 96 规格，`inventory` 全为 `None`。
+
+## 申请开店页：上传的店铺图/证件照可点开大图（2026-12-02 15:1x，✅ 已提交）
+
+**需求**：`/account/apply-shop` 上传店铺 logo 与证件照后，点缩略图要能放大查看。
+
+**根因**：预览 `<img>` 直接放在 `<label for="…-file">` 里，点它等于点 label → 直接拉起文件选择框，没有查看入口。
+
+**改动**
+- 桌面 `pages/account/apply-shop.vue` 与手机 `components/mobile/MobileApplyShop.vue`：把预览 `<img>` 换成 `<button type="button" class="…__preview" @click.prevent.stop="openPreview(url)">`（`button` 属交互内容，label 本就不会转发激活；`prevent` 再兜一层，避免误开文件框），按钮 clone 原缩略图样式（28×28）+ `cursor:zoom-in` + `:focus-visible` 描边 + `aria-label/title`。
+- 两处都接入现成的 `components/chat/ImageLightbox.vue`（Teleport 到 body，滚轮缩放 / 拖拽 / Esc 关闭 / 多图左右切换），新增本地状态 `previewOpen/previewImages/previewIndex`。
+- 文案新增 `shopApply.viewImage`，7 个语种（View image / 查看大图 / Bild ansehen / Afficher l’image / Afbeelding bekijken / 画像を拡大表示 / 이미지 크게 보기）。
+
+**验证（针对性）**
+- `eslint` 三个文件（页面、手机组件、messages.js）0 error。
+- `vitest run tests/mobile-apply-shop.test.js` → **14 passed**（原 12 + 新增 2：点 logo 缩略图/证件照缩略图后 `[data-testid=image-lightbox]` 出现且 `img[src]` 正确，关闭后卸载）。
+- 桌面端与手机端标记结构一致，未单独写页面级测试（该页依赖 useFetch + 会话，挂载成本高）。
