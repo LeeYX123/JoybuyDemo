@@ -398,6 +398,41 @@ def _get_with_retry(path: str) -> dict:
     return _request_with_retry("GET", _http_get, path, None)
 
 
+# 2026-12-03（用户实测）：Crisp Inbox 里 **pending 的会话是浅蓝底**（官方文档：
+# “Pending conversations use a light blue background”，含义=访客还没收到过客服回复）。
+# 我们的会话全部由 API 创建、消息也由 API 发出，Crisp 不会自动把状态从 pending
+# 推成 unresolved ⇒ 整个列表清一色浅蓝，已读未读看起来一样。
+# 既然我们明确知道"这一侧已经回复过"，就在出站 operator 消息成功后显式推进状态。
+_STATE_PATCHED: set[str] = set()
+STATE_UPDATE_TIMEOUT_SECONDS = 3.0
+
+
+def mark_conversation_unresolved(session_id: str) -> bool:
+    """把会话状态推到 ``unresolved``（best-effort，失败只记日志）。
+
+    同一进程内每个 session 只推一次（新访客消息不会把状态打回 pending，
+    重复 PATCH 没有意义，也省 Crisp 的限流额度）。
+    """
+
+    sid = str(session_id or "").strip()
+    if not sid or not is_configured() or sid in _STATE_PATCHED:
+        return False
+    try:
+        _http_request(
+            "PATCH",
+            f"/website/{crisp_config()['website_id']}/conversation/{sid}/state",
+            {"state": "unresolved"},
+            timeout=STATE_UPDATE_TIMEOUT_SECONDS,
+        )
+    except Exception:  # noqa: BLE001 - 状态推进失败绝不影响消息投递
+        logger.debug("crisp conversation state patch failed: %s", sid)
+        return False
+    if len(_STATE_PATCHED) > 2000:
+        _STATE_PATCHED.clear()
+    _STATE_PATCHED.add(sid)
+    return True
+
+
 def _conversation_path(session_id: str) -> str:
     return f"/website/{crisp_config()['website_id']}/conversation/{session_id}/message"
 
@@ -1512,6 +1547,10 @@ def mirror_message(
             continue
 
         _mark(log, CrispMirrorLog.Status.SENT, degraded, bump_attempts=True)
+        # 出站客服/商家回复成功 ⇒ 该 Crisp 会话不再算 "访客还没收到回复"，
+        # 推到 unresolved 去掉列表里那层浅蓝底（见 mark_conversation_unresolved 注释）。
+        if payload.get("from") == "operator":
+            mark_conversation_unresolved(session_id)
         # 迭代07 9.6 ②：响应里带 fingerprint 就回写（图片单元不回写，见函数注释）。
         _write_back_fingerprint(
             thread_key, log_message_id, _extract_fingerprint(response_out.get("response"))
