@@ -1,7 +1,8 @@
 """迭代07 S-32 / S-33：Crisp 删除同步测试（删除对话 / 删除单条消息）。
 
 全部 HTTP 一律 mock（``crisp_mirror._http_*``），**绝不真连 Crisp**；webhook 通过
-真实路由 ``POST /api/v1/webhooks/crisp`` 打进来，验证「端点 → 删除逻辑」整条链路。
+真实路由 ``POST /api/v1/webhooks/crisp`` 打进来（带 HMAC 签名），再同步跑一次
+``manage.py run_crisp_delete_jobs`` 冲掉队列 —— 等价于线上「端点只入队 + cron 删除」。
 
 覆盖（对应团队任务书的 8 条）：
 1. ``session:removed`` → 消息 / 线程 / 映射 / 日志全部从库里消失；
@@ -11,13 +12,18 @@
 5. 删的是最后一条 → 预览 / ``last_message_at`` 回退到上一条；
 6. 被删消息未读 → 未读数 −1 且不为负；
 7. fingerprint 对不上 → warning 跳过、不误删；
-8. ``website_id`` 不匹配 → 403（缺字段 → 400，未配置 → 503）。
+8. ``website_id`` 不匹配 → 200 且不入队（缺字段同样 200 丢弃）。
 """
 
+import hashlib
+import hmac
 import json
+import time
+from io import StringIO
 from types import SimpleNamespace
 from unittest import mock
 
+from django.core.management import call_command
 from django.test import TestCase, override_settings
 from django.utils import timezone
 
@@ -25,6 +31,7 @@ from accounts_buyers.models import BuyerAccount
 from merchant_ops import chat_events, crisp_delete_sync, crisp_mirror, views_merchant_chat
 from merchant_ops.consumers import MerchantChatConsumer
 from merchant_ops.models import (
+    CrispDeleteJob,
     CrispMirrorLog,
     CrispMirrorSession,
     MerchantChatMessage,
@@ -38,6 +45,7 @@ from merchants.models import Merchant
 
 WEBHOOK_URL = "/api/v1/webhooks/crisp"
 WEBSITE_ID = "website-123"
+WEBHOOK_SECRET = "test-signing-secret"
 
 CRISP_SETTINGS = {
     "CRISP_WEBSITE_ID": WEBSITE_ID,
@@ -48,7 +56,20 @@ CRISP_SETTINGS = {
     "CRISP_API_TOKEN_KEY": "",
     "CRISP_API_TIER": "website",
     "CHAT_WS_ENABLED": False,
+    # 迭代07 P0：端点必须验签，且只入队；测试里把延迟压到 0 再立刻冲队列。
+    "CRISP_WEBHOOK_SECRET": WEBHOOK_SECRET,
+    "CRISP_DELETE_SYNC_ENABLED": True,
+    "CRISP_DELETE_DELAY_SECONDS": 0,
 }
+
+
+def signed_headers(raw: bytes, *, secret: str = WEBHOOK_SECRET, timestamp_ms=None):
+    """按文档 9.4 生成签名头（``msg = f"[{ts};{body}]"``，方括号是字面量）。"""
+
+    stamp = str(timestamp_ms if timestamp_ms is not None else int(time.time() * 1000))
+    message = f"[{stamp};{raw.decode('utf-8')}]"
+    digest = hmac.new(secret.encode(), message.encode(), hashlib.sha256).hexdigest()
+    return {"HTTP_X_CRISP_REQUEST_TIMESTAMP": stamp, "HTTP_X_CRISP_SIGNATURE": digest}
 
 
 def session_removed(session_id):
@@ -139,10 +160,32 @@ class CrispDeleteSyncBase(TestCase):
     def fingerprint(self, message_id, suffix=""):
         return crisp_mirror._numeric_fingerprint(self.thread_key, f"{message_id}{suffix}")
 
-    def post_webhook(self, payload):
-        return self.client.post(
-            WEBHOOK_URL, data=json.dumps(payload), content_type="application/json"
+    def post_webhook(self, payload, *, flush=True):
+        """打真实端点（带签名）→ 冲一次删除队列 → 返回「响应 + 删除结果」合并体。
+
+        P0 契约：端点只入队（< 1 秒返回 200），删除由 ``run_crisp_delete_jobs`` 执行。
+        测试里同步 flush，等价于线上 cron 到点跑一次；``result_detail`` 只含计数与
+        原因，所以这里能把 ``deleted`` / ``counts`` / ``reason`` 平铺回响应体，
+        让断言与改造前保持同一口径。
+        """
+
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        response = self.client.post(
+            WEBHOOK_URL,
+            data=raw,
+            content_type="application/json",
+            **signed_headers(raw),
         )
+        body = response.json()
+        body.setdefault("deleted", False)
+        body.setdefault("counts", {"messages": 0, "threads": 0, "sessions": 0, "logs": 0})
+        if flush and body.get("queued") and body.get("job_id"):
+            call_command("run_crisp_delete_jobs", stdout=StringIO())
+            job = CrispDeleteJob.objects.filter(pk=body["job_id"]).first()
+            if job is not None and job.status == CrispDeleteJob.Status.DONE:
+                body.update(job.result_detail or {})
+                body["job_status"] = job.status
+        return SimpleNamespace(status_code=response.status_code, json=lambda: body)
 
     def thread_counts(self):
         return {
@@ -463,8 +506,13 @@ class WebhookContractTests(CrispDeleteSyncBase):
         payload["data"]["website_id"] = "someone-else"
         response = self.post_webhook(payload)
 
-        self.assertEqual(response.status_code, 403)
-        self.assertFalse(response.json()["ok"])
+        # 必须 200（非 2xx 会让 Crisp 反复重投），但不入队、不删任何数据。
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertFalse(body["ok"])
+        self.assertEqual(body["reason"], "website_id_mismatch")
+        self.assertFalse(body.get("queued", False))
+        self.assertFalse(CrispDeleteJob.objects.exists())
         self.assertTrue(MerchantChatMessage.objects.exists())
         self.assertTrue(CrispMirrorSession.objects.exists())
 
@@ -482,12 +530,17 @@ class WebhookContractTests(CrispDeleteSyncBase):
         self.assertTrue(response.json()["ignored"])
 
     @override_settings(**CRISP_SETTINGS)
-    def test_missing_fingerprint_is_rejected_with_400(self):
+    def test_missing_fingerprint_is_dropped_with_200(self):
         payload = message_removed(self.session_id, None)
         response = self.post_webhook(payload)
 
-        self.assertEqual(response.status_code, 400)
-        self.assertFalse(response.json()["ok"])
+        # 缺指纹无法定位（禁止按正文猜删）→ 200 丢弃 + 不入队。
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertFalse(body.get("queued", False))
+        self.assertEqual(body["action"], "invalid")
+        self.assertEqual(body["reason"], "missing_fingerprint")
+        self.assertFalse(CrispDeleteJob.objects.exists())
 
     @override_settings(**{**CRISP_SETTINGS, "CRISP_WEBSITE_ID": ""})
     def test_unconfigured_website_id_refuses_to_delete(self):
@@ -495,7 +548,9 @@ class WebhookContractTests(CrispDeleteSyncBase):
 
         response = self.post_webhook(session_removed(self.session_id))
 
-        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["reason"], "no_website_id")
+        self.assertFalse(CrispDeleteJob.objects.exists())
         self.assertTrue(MerchantChatMessage.objects.exists())
 
     @override_settings(**CRISP_SETTINGS)

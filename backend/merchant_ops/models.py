@@ -1009,3 +1009,50 @@ class CrispMirrorLog(models.Model):
         indexes = [
             models.Index(fields=["status", "created_at"], name="crisp_mirror_log_status_idx")
         ]
+
+
+class CrispDeleteJob(models.Model):
+    """Crisp 删除事件队列（迭代07 第九章 S-32/S-33，P0）。
+
+    ``POST /api/v1/webhooks/crisp`` 必须 1 秒内返回 200，所以端点**只入队**：
+    验签 → 校验 → 去重 → 写本表 → 200。真正的物理删除由
+    ``manage.py run_crisp_delete_jobs`` 在 ``scheduled_at``（入队时间 +
+    ``CRISP_DELETE_DELAY_SECONDS``）之后执行 —— 延迟窗口内可撤销（最终态仍无痕）。
+
+    **不存消息正文**：``session:removed`` / ``message:removed`` 的载荷本来就只有
+    ``session_id`` + ``fingerprint``（文档 9.5），这里也不额外落任何内容字段；
+    ``result_detail`` 只存计数摘要（删了几条消息/几个映射），供管理页与测试读取。
+    """
+
+    class Status(models.TextChoices):
+        PENDING = "PENDING", "待执行"
+        HELD = "HELD", "熔断挂起（转人工）"
+        DONE = "DONE", "已执行"
+        FAILED = "FAILED", "失败（未超重试上限）"
+        SKIPPED = "SKIPPED", "已跳过（总开关关闭）"
+
+    event = models.CharField(max_length=32, db_index=True)
+    session_id = models.CharField(max_length=64, blank=True, default="")
+    fingerprint = models.BigIntegerField(null=True, blank=True)
+    # ``f"{event}:{session_id}:{fingerprint or ''}"``：同一删除事件重复投递只入队一次。
+    dedupe_key = models.CharField(max_length=160, unique=True)
+    status = models.CharField(
+        max_length=16, choices=Status.choices, default=Status.PENDING, db_index=True
+    )
+    scheduled_at = models.DateTimeField(db_index=True)
+    attempts = models.PositiveIntegerField(default=0)
+    last_error = models.TextField(blank=True, default="")
+    # 执行结果摘要（action 是短标签，detail 是计数），都不含消息正文。
+    result_action = models.CharField(max_length=64, blank=True, default="")
+    result_detail = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    executed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "crisp_delete_job"
+        ordering = ["scheduled_at", "pk"]
+        indexes = [
+            models.Index(
+                fields=["status", "scheduled_at"], name="crisp_delete_job_due_idx"
+            )
+        ]

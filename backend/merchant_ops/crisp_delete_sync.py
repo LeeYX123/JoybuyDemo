@@ -16,27 +16,38 @@
 ``views_crisp_webhook``。所有删除都是幂等的：重复投递时第二次已无可删对象，
 是空操作；乱序到达时靠「按 thread_key 补扫」再查一遍残留。
 
-安全边界（文档 608-621）：
+P0 契约（2026-12-02 迭代07 第九章）：webhook **只入队**（``queue_delete_event``，
+< 1 秒返回 200），物理删除由 ``manage.py run_crisp_delete_jobs`` 延迟
+``CRISP_DELETE_DELAY_SECONDS`` 秒后调用 ``handle_event`` 执行；入队前后各有一次
+熔断检查，异常批量转人工（``CrispDeleteJob.status=HELD``）。
+
+安全边界（文档 9.9 / 9.11）：
 - 日志**只打 id / 计数**，绝不打消息正文；
 - 删除后不写任何「已删除」元数据（不建审计、不改状态字段做墓碑）；
-- 端点侧只校验 ``website_id`` 与「命中真实数据」，见 ``views_crisp_webhook``。
+- 端点侧必须先过 HMAC 验签（``views_crisp_webhook``），再校验 ``website_id`` 与
+  「命中真实数据」；错签一律 200 丢弃、绝不进入删除。
 
-在途消息防复活：``crisp_mirror`` 的 ``transaction.on_commit`` 回调在镜像前会先
-``filter(pk=...).exists()``，消息行已被本模块删掉时直接跳过，不会再建会话/重建映射
-（不需要 ``deleted_at`` 这类标记）。
+在途消息防复活（两道闸）：
+1. 删除期间 ``freeze_thread`` 置内存标记，``crisp_mirror.mirror_message`` 见到标记直接跳过；
+2. ``crisp_mirror`` 的 ``transaction.on_commit`` 回调在镜像前还会 ``filter(pk=...).exists()``，
+   消息行已被本模块删掉时同样跳过 —— 不会再建会话/重建映射（不需要 ``deleted_at`` 标记）。
 """
 
 import logging
+import threading
+from datetime import timedelta
 
 from django.conf import settings
+from django.core.cache import cache
 from django.core.exceptions import ValidationError
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import F, Q, Value
 from django.db.models.functions import Greatest
 from django.utils import timezone
 
 from merchant_ops import chat_events, crisp_mirror
 from merchant_ops.models import (
+    CrispDeleteJob,
     CrispMirrorLog,
     CrispMirrorSession,
     MerchantChatMessage,
@@ -66,6 +77,361 @@ MAX_PURGE_PASSES = 3
 # 删除原因（只进日志，不落库 —— "不留痕"）。
 REASON_SESSION_REMOVED = "crisp_session_removed"
 REASON_MESSAGE_REMOVED = "crisp_message_removed"
+
+# 一条 job 最多执行几次（失败重试上限，文档 9.8：>3 次不再重试，转人工看 last_error）。
+MAX_JOB_ATTEMPTS = 3
+
+# 熔断窗口（秒）：窗口内同类型删除事件超阈值 → 停止自动执行。
+CIRCUIT_WINDOW_SECONDS = 60
+
+# 指标计数器（django.core.cache）：只统计，不含任何正文。
+METRIC_SIGNATURE_FAILED = "signature_failed"
+METRIC_UNKNOWN_SESSION = "unknown_session"
+METRIC_UNMAPPED_FINGERPRINT = "unmapped_fingerprint"
+METRIC_DELETED_SESSION = "deleted_session"
+METRIC_DELETED_MESSAGE = "deleted_message"
+METRIC_CIRCUIT_OPEN = "circuit_open"
+METRIC_WEBHOOK_EVENT = "webhook_event"
+METRIC_DUPLICATE = "duplicate_event"
+METRIC_KEYS = (
+    METRIC_SIGNATURE_FAILED,
+    METRIC_UNKNOWN_SESSION,
+    METRIC_UNMAPPED_FINGERPRINT,
+    METRIC_DELETED_SESSION,
+    METRIC_DELETED_MESSAGE,
+    METRIC_CIRCUIT_OPEN,
+    METRIC_WEBHOOK_EVENT,
+    METRIC_DUPLICATE,
+)
+_METRIC_PREFIX = "crisp_delete:metric:"
+
+
+# ---------------------------------------------------------------------------
+# 配置（全部走 settings，异常/缺失一律回落到安全默认值）
+# ---------------------------------------------------------------------------
+
+
+def webhook_secret() -> str:
+    """Plugin Hooks 的 signing secret；空串 = 未配置（端点必须拒收删除事件）。"""
+
+    return str(getattr(settings, "CRISP_WEBHOOK_SECRET", "") or "").strip()
+
+
+def allow_unsigned_webhook() -> bool:
+    """过渡开关（``CRISP_ALLOW_UNSIGNED``，默认 False）。
+
+    产线仍从 Website Hooks（无签名头）投递时临时置 True：无签名请求按「未验签」
+    接受并记 warning；**有签名但错签一律丢弃**，与本开关无关。
+    """
+
+    return bool(getattr(settings, "CRISP_ALLOW_UNSIGNED", False))
+
+
+def expected_website_id() -> str:
+    """我方配置的 Crisp website id（端点据此校验，空串 = 未配置）。"""
+
+    return str(getattr(settings, "CRISP_WEBSITE_ID", "") or "").strip()
+
+
+def delete_sync_enabled() -> bool:
+    """总开关；关闭时 job 直接 SKIPPED（只记录不删除）。"""
+
+    return bool(getattr(settings, "CRISP_DELETE_SYNC_ENABLED", True))
+
+
+def delete_delay_seconds() -> int:
+    """入队到物理删除之间的延迟窗口（秒）。"""
+
+    try:
+        return max(int(getattr(settings, "CRISP_DELETE_DELAY_SECONDS", 60)), 0)
+    except (TypeError, ValueError):
+        return 60
+
+
+def circuit_limit(event: str) -> int:
+    """该事件的 60 秒熔断阈值（会话 3 / 消息 20）。"""
+
+    if event == EVENT_SESSION_REMOVED:
+        name, default = "CRISP_DELETE_CIRCUIT_SESSION_PER_MIN", 3
+    else:
+        name, default = "CRISP_DELETE_CIRCUIT_MESSAGE_PER_MIN", 20
+    try:
+        return max(int(getattr(settings, name, default)), 0)
+    except (TypeError, ValueError):
+        return default
+
+
+# ---------------------------------------------------------------------------
+# 指标（cache 计数器；缓存不可用绝不影响删除链路）
+# ---------------------------------------------------------------------------
+
+
+def bump_metric(name: str, delta: int = 1) -> None:
+    """计数器 +delta；缓存异常只记 warning（不阻断 webhook / 删除）。"""
+
+    key = f"{_METRIC_PREFIX}{name}"
+    try:
+        cache.add(key, 0, None)
+        cache.incr(key, delta)
+    except Exception:  # noqa: BLE001 - 指标是旁路，永不影响主流程
+        logger.warning(
+            "crisp delete metric bump failed",
+            extra={"event": "crisp_delete_metric_failed", "metric": name},
+        )
+
+
+def crisp_delete_metrics() -> dict:
+    """当前计数器快照（管理端「客服同步」页 / 健康检查读取）。"""
+
+    metrics: dict[str, int] = {}
+    for name in METRIC_KEYS:
+        try:
+            value = cache.get(f"{_METRIC_PREFIX}{name}")
+        except Exception:  # noqa: BLE001 - 同上
+            value = None
+        metrics[name] = int(value or 0)
+    return metrics
+
+
+# ---------------------------------------------------------------------------
+# 断链路标记（S-32：先断链路 → 删数据 → 最后删映射）
+# ---------------------------------------------------------------------------
+
+_FROZEN_LOCK = threading.Lock()
+_FROZEN_THREAD_KEYS: set[str] = set()
+
+
+def freeze_thread(thread_key: str) -> None:
+    """标记该线程「禁止再镜像」（内存态，不落库 —— 不留下任何痕迹）。"""
+
+    key = str(thread_key or "").strip()
+    if not key:
+        return
+    with _FROZEN_LOCK:
+        _FROZEN_THREAD_KEYS.add(key)
+
+
+def unfreeze_thread(thread_key: str) -> None:
+    key = str(thread_key or "").strip()
+    with _FROZEN_LOCK:
+        _FROZEN_THREAD_KEYS.discard(key)
+
+
+def is_thread_frozen(thread_key: str) -> bool:
+    """``crisp_mirror`` 在真正发 HTTP 前查这个标记（在途消息防复活的第一道闸）。"""
+
+    key = str(thread_key or "").strip()
+    if not key:
+        return False
+    with _FROZEN_LOCK:
+        return key in _FROZEN_THREAD_KEYS
+
+
+# ---------------------------------------------------------------------------
+# 事件队列（webhook 只入队，删除交给 run_crisp_delete_jobs）
+# ---------------------------------------------------------------------------
+
+
+def dedupe_key_for(event: str, session_id: str, fingerprint) -> str:
+    """幂等键：``(event, session_id, fingerprint)``（文档 9.8）。"""
+
+    return f"{event}:{str(session_id or '').strip()}:{fingerprint if fingerprint not in (None, '') else ''}"
+
+
+def _coerce_fingerprint(value) -> int | None:
+    try:
+        if value in (None, ""):
+            return None
+        if isinstance(value, bool):
+            return None
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def recent_job_count(event: str, *, window_seconds: int = CIRCUIT_WINDOW_SECONDS) -> int:
+    """最近窗口内该事件的 job 数（SKIPPED 不计；含刚插入的这条）。"""
+
+    since = timezone.now() - timedelta(seconds=window_seconds)
+    return (
+        CrispDeleteJob.objects.filter(event=event, created_at__gte=since)
+        .exclude(status=CrispDeleteJob.Status.SKIPPED)
+        .count()
+    )
+
+
+def circuit_open(event: str, *, window_seconds: int = CIRCUIT_WINDOW_SECONDS) -> bool:
+    """熔断判据：窗口内同类型 job 数 > 阈值（3 个会话 / 20 条消息）。"""
+
+    return recent_job_count(event, window_seconds=window_seconds) > circuit_limit(event)
+
+
+def queue_delete_event(event: str, data: dict) -> dict:
+    """端点唯一入口：**只入队，绝不删除**。
+
+    返回 ``{"ok": True, "queued": bool, "action": ...}``；其中 ``action`` 与
+    文档 9.9 的动作口径一致：``queued`` / ``duplicate`` / ``skipped`` /
+    ``unknown_session`` / ``circuit_open`` / ``invalid``。
+    """
+
+    data = data if isinstance(data, dict) else {}
+    session_id = str(data.get("session_id") or "").strip()
+    fingerprint = _coerce_fingerprint(data.get("fingerprint"))
+
+    if event not in SUPPORTED_EVENTS:
+        return {"ok": True, "queued": False, "action": "ignored", "reason": "unsupported_event"}
+    if not session_id:
+        return {"ok": True, "queued": False, "action": "invalid", "reason": "missing_session_id"}
+    if event == EVENT_MESSAGE_REMOVED and fingerprint is None:
+        # 没有指纹就无法定位（禁止按正文/时间猜删），直接丢弃并计数。
+        return {
+            "ok": True,
+            "queued": False,
+            "action": "invalid",
+            "reason": "missing_fingerprint",
+        }
+
+    # ``session:removed`` 且我方没有该会话映射 = 没有数据可删，不入队（省一次后台空跑）。
+    # ``message:removed`` 例外：未映射会话仍要靠 ``crisp_fingerprint`` 兜底命中，必须入队。
+    if event == EVENT_SESSION_REMOVED and not thread_key_for_session(session_id):
+        bump_metric(METRIC_UNKNOWN_SESSION)
+        return {"ok": True, "queued": False, "action": "unknown_session"}
+
+    now = timezone.now()
+    dedupe_key = dedupe_key_for(event, session_id, fingerprint)
+    disabled = not delete_sync_enabled()
+    status = (
+        CrispDeleteJob.Status.SKIPPED if disabled else CrispDeleteJob.Status.PENDING
+    )
+    try:
+        # savepoint：重复投递触发的 IntegrityError 不能污染外层事务（TestCase /
+        # ATOMIC_REQUESTS 下会变成 "current transaction is aborted"）。
+        with transaction.atomic():
+            job = CrispDeleteJob.objects.create(
+                event=event,
+                session_id=session_id[:64],
+                fingerprint=fingerprint,
+                dedupe_key=dedupe_key[:160],
+                status=status,
+                scheduled_at=now + timedelta(seconds=delete_delay_seconds()),
+                result_detail={"enqueued_action": "skipped" if disabled else "queued"},
+            )
+    except IntegrityError:
+        bump_metric(METRIC_DUPLICATE)
+        return {"ok": True, "queued": False, "duplicate": True, "action": "duplicate"}
+
+    if disabled:
+        return {
+            "ok": True,
+            "queued": False,
+            "action": "skipped",
+            "reason": "delete_sync_disabled",
+            "job_id": job.pk,
+            "job_status": job.status,
+        }
+
+    if circuit_open(event):
+        job.status = CrispDeleteJob.Status.HELD
+        job.last_error = "circuit open: too many deletes in window"
+        job.result_action = "circuit_open"
+        job.result_detail = {**job.result_detail, "enqueued_action": "circuit_open"}
+        job.save(update_fields=["status", "last_error", "result_action", "result_detail"])
+        bump_metric(METRIC_CIRCUIT_OPEN)
+        logger.error(
+            "crisp delete circuit open",
+            extra={
+                "event": "crisp_delete_circuit_open",
+                "crisp_event": event,
+                "session_id": session_id,
+                "fingerprint": fingerprint,
+                "limit": circuit_limit(event),
+            },
+        )
+        return {
+            "ok": True,
+            "queued": False,
+            "action": "circuit_open",
+            "job_id": job.pk,
+            "job_status": job.status,
+        }
+
+    logger.info(
+        "crisp delete job queued",
+        extra={
+            "event": "crisp_delete_job_queued",
+            "crisp_event": event,
+            "session_id": session_id,
+            "fingerprint": fingerprint,
+            "job_id": job.pk,
+            "scheduled_at": job.scheduled_at.isoformat(),
+        },
+    )
+    return {
+        "ok": True,
+        "queued": True,
+        "action": "queued",
+        "job_id": job.pk,
+        "job_status": job.status,
+        "scheduled_at": job.scheduled_at.isoformat(),
+    }
+
+
+def _action_of_result(event: str, result: dict) -> str:
+    """把 ``handle_event`` 的返回值压成短标签（写 ``result_action``）。"""
+
+    kind = "session" if event == EVENT_SESSION_REMOVED else "message"
+    if not result.get("ok"):
+        return f"failed_{kind}"
+    if result.get("deleted"):
+        return f"deleted_{kind}"
+    reason = str(result.get("reason") or "")
+    if reason in {"fingerprint_unresolved", "unmapped_fingerprint"}:
+        return "unmapped_fingerprint"
+    if reason == "no_session_mapping":
+        return "unknown_session"
+    return f"noop_{kind}"
+
+
+def _json_safe(value):
+    """``result_detail`` 只留可序列化字段（绝不写正文：这些字典里本来也没有）。"""
+
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return str(value)
+
+
+def execute_job(job: CrispDeleteJob) -> dict:
+    """执行一条 job（幂等）：成功 → DONE + result_action；失败 → FAILED + attempts+1。"""
+
+    result = handle_event(
+        job.event, {"session_id": job.session_id, "fingerprint": job.fingerprint}
+    )
+    job.executed_at = timezone.now()
+    if result.get("ok"):
+        job.status = CrispDeleteJob.Status.DONE
+        job.last_error = ""
+        job.result_action = _action_of_result(job.event, result)[:64]
+    else:
+        job.status = CrispDeleteJob.Status.FAILED
+        job.attempts += 1
+        job.last_error = str(result.get("reason") or "execution failed")[:2000]
+        job.result_action = _action_of_result(job.event, result)[:64]
+    job.result_detail = _json_safe(result)
+    job.save(
+        update_fields=[
+            "status",
+            "attempts",
+            "last_error",
+            "result_action",
+            "result_detail",
+            "executed_at",
+        ]
+    )
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -234,17 +600,21 @@ def delete_conversation_by_session(
 
 
 def _purge_once(thread_key: str, counts: dict) -> bool:
-    """删一轮；返回是否真的删掉了东西（据此决定是否补扫）。"""
+    """删一轮；返回是否真的删掉了东西（据此决定是否补扫）。
+
+    顺序（文档 9.7，**顺序很重要**）：
+
+    1. 断链路：``delete_thread`` 已先 ``freeze_thread`` 置内存标记（在途消息的镜像
+       回调既查标记、又查消息行是否还在，双保险）；
+    2. 删该线程全部消息（含图片引用）；
+    3. 删线程主表；
+    4. 删 ``CrispMirrorLog``（对账任务不会再补发）；
+    5. **最后**删 ``CrispMirrorSession`` 映射 —— 必删，否则下次发消息会往死会话发。
+    """
 
     touched = False
 
-    # 1) 映射先删：并发中在途消息的镜像回调即便跑到，也查不到映射/消息行。
-    deleted, _detail = CrispMirrorSession.objects.filter(thread_key=thread_key).delete()
-    if deleted:
-        counts["sessions"] += deleted
-        touched = True
-
-    # 2) 消息（含图片附件引用）→ 3) 主表行。
+    # 1) 消息（含图片附件引用）→ 2) 主表行。
     targets = _thread_targets(thread_key)
     if targets:
         queryset = _messages_queryset(thread_key)
@@ -260,10 +630,16 @@ def _purge_once(thread_key: str, counts: dict) -> bool:
                 counts["threads"] += deleted
                 touched = True
 
-    # 4) 镜像日志（"不保留任何信息"）。
+    # 3) 镜像日志（"不保留任何信息"）。
     deleted, _detail = CrispMirrorLog.objects.filter(thread_key=thread_key).delete()
     if deleted:
         counts["logs"] += deleted
+        touched = True
+
+    # 4) 映射最后删（孤儿映射「有映射、无本地线程」也在这里被清掉，不报错）。
+    deleted, _detail = CrispMirrorSession.objects.filter(thread_key=thread_key).delete()
+    if deleted:
+        counts["sessions"] += deleted
         touched = True
     return touched
 
@@ -297,32 +673,42 @@ def delete_thread(thread_key: str, *, reason: str = REASON_SESSION_REMOVED) -> d
 
     # 店铺组必须在删除**之前**解析：thread 行删掉后就查不到了（WS 事件会丢失）。
     ws_target = _ws_target(thread_key)
-    for _pass in range(MAX_PURGE_PASSES):
-        try:
-            with transaction.atomic():
-                _purge_once(thread_key, counts)
-        except Exception:  # noqa: BLE001 - 删除失败必须留日志，不能吞成 200 假成功
-            logger.exception(
-                "crisp delete sync failed",
-                extra={
-                    "event": "crisp_delete_failed",
+    # 先断链路：删除窗口内任何在途消息都不许再镜像（内存标记，不落库 = 无痕）。
+    freeze_thread(thread_key)
+    try:
+        for _pass in range(MAX_PURGE_PASSES):
+            try:
+                with transaction.atomic():
+                    _purge_once(thread_key, counts)
+            except Exception:  # noqa: BLE001 - 删除失败必须留日志，不能吞成 200 假成功
+                logger.exception(
+                    "crisp delete sync failed",
+                    extra={
+                        "event": "crisp_delete_failed",
+                        "kind": "session",
+                        "thread_key": thread_key,
+                        "reason": reason,
+                    },
+                )
+                return {
+                    "ok": False,
                     "kind": "session",
                     "thread_key": thread_key,
-                    "reason": reason,
-                },
-            )
-            return {
-                "ok": False,
-                "kind": "session",
-                "thread_key": thread_key,
-                "deleted": False,
-                "counts": counts,
-            }
-        # 没有残留就稳定（重复投递走的就是「一轮啥也没删 + 无残留」）。
-        if not _has_residual(thread_key):
-            break
+                    "deleted": False,
+                    "counts": counts,
+                }
+            # 没有残留就稳定（重复投递走的就是「一轮啥也没删 + 无残留」）。
+            if not _has_residual(thread_key):
+                break
+    finally:
+        # 映射/消息都没了之后，防复活靠 ``crisp_mirror`` 的「消息行是否还在」校验，
+        # 标记可以撤掉，避免进程内集合无限增长。
+        unfreeze_thread(thread_key)
 
     deleted = any(counts.values())
+    if deleted:
+        bump_metric(METRIC_DELETED_SESSION)
+
     logger.info(
         "crisp delete synced",
         extra={
@@ -466,32 +852,140 @@ def _purge_message_logs(thread_key: str, message_id: str) -> int:
     return deleted
 
 
+def write_back_fingerprint(thread_key: str, message_id: str, fingerprint) -> bool:
+    """把 Crisp ``POST /message`` 响应里的 ``fingerprint`` 回写到消息行（best-effort）。
+
+    用途：9.6 ② 的兜底定位（未映射会话的 ``message:removed`` 只能靠这一列命中）。
+    规则：
+
+    - 只回写纯 ``{id}`` 投递单元 —— 图片单元的指纹是 ``{id}:img:{i}``，写到消息行
+      会让兜底路径误删整条消息；
+    - 行必须属于该 ``thread_key``（``_message_row`` 已做线程隔离），且已有值不覆盖；
+    - **拿不到指纹就不写、也不额外发请求**：反算主路径（①②③ 里的 ①）不依赖它，
+      所以这里任何异常都只记日志。
+    """
+
+    key = str(thread_key or "").strip()
+    if not key or IMAGE_PART_SUFFIX in str(message_id or ""):
+        return False
+    try:
+        value = int(fingerprint)
+    except (TypeError, ValueError):
+        return False
+    row = _message_row(key, message_id)
+    if row is None or getattr(row, "crisp_fingerprint", None):
+        return False
+    try:
+        row.__class__.objects.filter(pk=row.pk).update(crisp_fingerprint=value)
+    except Exception:  # noqa: BLE001 - 回写失败不影响镜像/删除主链路
+        logger.warning(
+            "crisp fingerprint write-back failed",
+            extra={
+                "event": "crisp_fingerprint_writeback_failed",
+                "thread_key": key,
+                "message_id": str(message_id),
+            },
+        )
+        return False
+    return True
+
+
 def delete_message_by_session_fingerprint(
     session_id: str, fingerprint, *, reason: str = REASON_MESSAGE_REMOVED
 ) -> dict:
-    """``message:removed``：``session_id`` + ``fingerprint`` → 删我方那一条/一张图。"""
+    """``message:removed``：``session_id`` + ``fingerprint`` → 删我方那一条/一张图。
+
+    三级定位（文档 9.6）：
+
+    1. ``session_id → thread_key`` 再用 ``_numeric_fingerprint`` 反算（主路径）；
+    2. 反算不中（或会话未知）→ 直接查 ``crisp_fingerprint = 事件指纹``（P1 兜底，
+       覆盖「未映射会话」的事件）；
+    3. 都不中 → 记 ``unmapped_fingerprint`` 告警 + 计数，**不删**（禁止按正文猜删）。
+    """
 
     thread_key = thread_key_for_session(session_id)
-    if not thread_key:
-        logger.info(
-            "crisp delete synced",
+    if thread_key:
+        result = delete_message_by_fingerprint(thread_key, fingerprint, reason=reason)
+        if result.get("deleted") or not result.get("ok"):
+            return result
+        fallback = _delete_by_stored_fingerprint(fingerprint, thread_key=thread_key, reason=reason)
+        if fallback is not None:
+            return fallback
+        # 仍然不中：主路径已经记了 fingerprint_unresolved，这里再累计一次「未命中指纹」。
+        bump_metric(METRIC_UNMAPPED_FINGERPRINT)
+        return result
+
+    # 会话未知（实测确有此类事件）：只能靠回写的 ``crisp_fingerprint`` 兜底。
+    fallback = _delete_by_stored_fingerprint(fingerprint, thread_key="", reason=reason)
+    if fallback is not None:
+        return fallback
+    bump_metric(METRIC_UNMAPPED_FINGERPRINT)
+    logger.warning(
+        "crisp delete message skipped: unmapped fingerprint",
+        extra={
+            "event": "crisp_delete_unmapped_fingerprint",
+            "session_id": str(session_id or ""),
+            "fingerprint": str(fingerprint),
+            "reason": reason,
+        },
+    )
+    return {
+        "ok": True,
+        "kind": "message",
+        "thread_key": "",
+        "deleted": False,
+        "reason": "unmapped_fingerprint",
+    }
+
+
+def _stored_fingerprint_hits(fingerprint: int, thread_key: str) -> list[tuple[str, str]]:
+    """按 ``crisp_fingerprint`` 查候选消息行 → ``[(thread_key, message_pk)]``。
+
+    三张消息表都查（``SupportMessage`` 是商家 ↔ 平台客服，另两张是买家侧），
+    并做**线程隔离**：给了 ``thread_key`` 就只认该线程的行，避免跨会话误删。
+    """
+
+    rows: list[tuple[str, str]] = []
+    for model, key_of in (
+        (MerchantChatMessage, lambda row: crisp_mirror.thread_key_for_merchant_chat(row.thread)),
+        (SupportChatMessage, lambda row: crisp_mirror.thread_key_for_support_chat(row.thread)),
+        (SupportMessage, lambda row: crisp_mirror.thread_key_for_conversation(row.conversation)),
+    ):
+        for row in model.objects.filter(crisp_fingerprint=fingerprint):
+            try:
+                row_thread_key = key_of(row)
+            except (ValidationError, ValueError, TypeError, AttributeError):
+                continue
+            if thread_key and row_thread_key != thread_key:
+                continue
+            rows.append((row_thread_key, str(row.pk)))
+    return rows
+
+
+def _delete_by_stored_fingerprint(fingerprint, *, thread_key: str, reason: str) -> dict | None:
+    """兜底：按消息行上的 ``crisp_fingerprint`` 命中并整条删除；不中返回 ``None``。"""
+
+    try:
+        target = int(fingerprint)
+    except (TypeError, ValueError):
+        return None
+    hits = _stored_fingerprint_hits(target, thread_key)
+    if not hits:
+        return None
+    if len(hits) > 1:
+        # 同一指纹命中多条（理论上唯一约束挡住了，但跨会话仍可能）：宁可不删也不误删。
+        logger.warning(
+            "crisp delete message ambiguous fingerprint",
             extra={
-                "event": "crisp_delete_synced",
-                "kind": "message",
-                "session_id": str(session_id or ""),
-                "thread_key": "",
-                "deleted": False,
+                "event": "crisp_delete_fingerprint_ambiguous",
+                "fingerprint": str(fingerprint),
+                "candidates": len(hits),
                 "reason": reason,
             },
         )
-        return {
-            "ok": True,
-            "kind": "message",
-            "thread_key": "",
-            "deleted": False,
-            "reason": "no_session_mapping",
-        }
-    return delete_message_by_fingerprint(thread_key, fingerprint, reason=reason)
+        return None
+    hit_thread_key, message_id = hits[0]
+    return _delete_local_message(hit_thread_key, message_id, None, reason=reason)
 
 
 def delete_message_by_fingerprint(
@@ -591,6 +1085,7 @@ def _delete_local_message(
 
     result["deleted"] = True
     result["message_removed"] = whole_removed
+    bump_metric(METRIC_DELETED_MESSAGE)
     logger.info(
         "crisp delete synced",
         extra={
@@ -713,20 +1208,16 @@ def publish_message_removed(thread_key: str, message_id, *, image_index=None) ->
 
 
 # ---------------------------------------------------------------------------
-# 事件入口（端点只调这一个）
+# 事件入口（后台命令 ``run_crisp_delete_jobs`` 只调这一个）
 # ---------------------------------------------------------------------------
-
-
-def expected_website_id() -> str:
-    """我方配置的 Crisp website id（端点据此校验，空串 = 未配置）。"""
-
-    return str(getattr(settings, "CRISP_WEBSITE_ID", "") or "").strip()
 
 
 def handle_event(event: str, data: dict) -> dict:
     """分派 ``session:removed`` / ``message:removed``；其它事件不进来。
 
-    ``data`` 缺关键字段时返回 ``{"ok": False, "reason": ...}``（端点转 400）。
+    ``data`` 缺关键字段时返回 ``{"ok": False, "reason": ...}``（job 记 FAILED）。
+    本函数**会真的删数据**，只允许由 ``execute_job`` / 测试直接调用；
+    webhook 端点走 ``queue_delete_event``（只入队）。
     """
 
     data = data if isinstance(data, dict) else {}

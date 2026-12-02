@@ -441,6 +441,28 @@ CRISP_API_TIER = os.getenv("CRISP_API_TIER", "website").strip() or "website"
 # 平台客服（from=operator）消息在 Crisp 气泡上显示的昵称；留空用默认「Joybuy 客服」。
 CRISP_PLATFORM_NICKNAME = os.getenv("CRISP_PLATFORM_NICKNAME", "").strip()
 
+# 迭代07 第九章：Crisp 删除同步（Plugin Hooks）。
+# ``CRISP_WEBHOOK_SECRET`` 是 Marketplace → 插件 → Tokens → Signing Secret 的值，
+# **绝不写进仓库/文档/代码**，只从环境变量注入；留空 = 端点拒收一切删除事件（只回
+# 200 + reason=no_secret 并记 error 日志），绝不进入删除逻辑。
+CRISP_WEBHOOK_SECRET = os.getenv("CRISP_WEBHOOK_SECRET", "").strip()
+# 过渡开关（默认 false）：产线还没把插件的 webhook 目标从 Website Hooks 切到
+# Plugin Hooks 时，从 Website Hooks 打来的请求**没有**签名头。置 true = 无签名也
+# 接受（按「未验签」处理并记 warning），仅用于切换期；切完并配好密钥后**必须置 0**。
+# 注意：带了签名但验签失败时，无论本开关如何都丢弃（绝不放过错签）。
+CRISP_ALLOW_UNSIGNED = env_bool("CRISP_ALLOW_UNSIGNED", False)
+# 总开关：异常时改成 false = 只记录不删除（job 直接 SKIPPED）。
+CRISP_DELETE_SYNC_ENABLED = env_bool("CRISP_DELETE_SYNC_ENABLED", True)
+# 延迟窗口：入队后多少秒才物理删除（60–300，窗口内可撤销，最终态仍无痕）。
+CRISP_DELETE_DELAY_SECONDS = int(os.getenv("CRISP_DELETE_DELAY_SECONDS", "60"))
+# 熔断：60 秒内同类型删除事件超过阈值 → 不再自动执行，转人工（文档 9.8）。
+CRISP_DELETE_CIRCUIT_SESSION_PER_MIN = int(
+    os.getenv("CRISP_DELETE_CIRCUIT_SESSION_PER_MIN", "3")
+)
+CRISP_DELETE_CIRCUIT_MESSAGE_PER_MIN = int(
+    os.getenv("CRISP_DELETE_CIRCUIT_MESSAGE_PER_MIN", "20")
+)
+
 if APP_ENV not in {"development", "test"}:
     if VERIFICATION_CODE_TEST_MODE:
         raise ImproperlyConfigured("VERIFICATION_CODE_TEST_MODE cannot be enabled outside dev/test")

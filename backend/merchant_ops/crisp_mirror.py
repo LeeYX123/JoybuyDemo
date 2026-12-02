@@ -892,8 +892,14 @@ def _rebuild_and_resend(
     email: str,
     data: dict | None,
     segments: list[str] | None,
+    *,
+    response_out: dict | None = None,
 ) -> str:
-    """会话失效自愈：重建一次并**只重发一次**；失败抛 CrispRequestError。"""
+    """会话失效自愈：重建一次并**只重发一次**；失败抛 CrispRequestError。
+
+    ``response_out`` 非空时把最终那次 ``POST /message`` 的响应体塞进
+    ``response_out["response"]``（供 fingerprint 回写，见 ``mirror_message``）。
+    """
 
     deadline = time.monotonic() + REBUILD_TOTAL_TIMEOUT_SECONDS
     session, action = _claim_rebuild(thread_key, failed_session_id, deadline)
@@ -901,7 +907,7 @@ def _rebuild_and_resend(
     if action == "fresh" and session is not None:
         # 别的请求刚重建完：直接用新会话发送（不再重建、不再递归自愈）。
         try:
-            _http_post(
+            response = _http_post(
                 _conversation_path(session.session_id),
                 payload,
                 timeout=max(_remaining(deadline), 0.1),
@@ -909,6 +915,8 @@ def _rebuild_and_resend(
         except CrispRequestError as exc:
             _record_session_error(thread_key, _error_summary(exc))
             raise
+        if response_out is not None:
+            response_out["response"] = response
         _record_session_ok(thread_key)
         return session.session_id
 
@@ -927,12 +935,14 @@ def _rebuild_and_resend(
                 )
             raise
         try:
-            _http_post(
+            response = _http_post(
                 _conversation_path(new_session_id), payload, timeout=max(_remaining(deadline), 0.1)
             )
         except CrispRequestError as exc:
             _record_session_error(thread_key, _error_summary(exc), status=SESSION_STATUS_STALE)
             raise
+        if response_out is not None:
+            response_out["response"] = response
         _record_session_ok(thread_key)
         return new_session_id
 
@@ -951,12 +961,23 @@ def _rebuild_and_resend(
 
 
 def _send_message_to_session(
-    thread_key: str, session_id: str, payload: dict, meta: dict
+    thread_key: str,
+    session_id: str,
+    payload: dict,
+    meta: dict,
+    *,
+    response_out: dict | None = None,
 ) -> str:
-    """把一条消息发到指定会话；会话失效时自愈并重发一次。返回最终 session_id。"""
+    """把一条消息发到指定会话；会话失效时自愈并重发一次。返回最终 session_id。
+
+    ``response_out`` 非空时回填 ``response_out["response"]``（Crisp 的响应体），
+    用于把 Crisp 生成的 ``fingerprint`` 回写到消息行（迭代07 9.6 ② 兜底定位）。
+    """
 
     try:
-        _post_with_retry(_conversation_path(session_id), payload)
+        response = _post_with_retry(_conversation_path(session_id), payload)
+        if response_out is not None:
+            response_out["response"] = response
     except CrispRequestError as exc:
         if not is_session_invalid(exc.status, str(exc)):
             _record_session_error(thread_key, _error_summary(exc))
@@ -988,6 +1009,7 @@ def _send_message_to_session(
             email=meta.get("email", ""),
             data=meta.get("data"),
             segments=meta.get("segments"),
+            response_out=response_out,
         )
     _record_session_ok(thread_key)
     return session_id
@@ -1002,6 +1024,69 @@ def _numeric_fingerprint(thread_key: str, message_id: str) -> int:
 
     digest = hashlib.sha256(f"{thread_key}:{message_id}".encode()).hexdigest()
     return int(digest[:12], 16)
+
+
+def _extract_fingerprint(response) -> int | None:
+    """从 ``POST /conversation/{id}/message`` 的响应里取 Crisp 的 ``fingerprint``。
+
+    响应形状不保证（实测可能是 ``{"data": {"fingerprint": 123}}`` 或直接在顶层），
+    取不到就返回 ``None`` —— 迭代07 9.6 的规定是**绝不为此再发一次 GET**：
+    缺这一列时反算主路径（``crisp_delete_sync.resolve_fingerprint``）仍然可用。
+    """
+
+    if not isinstance(response, dict):
+        return None
+    candidates = [response.get("fingerprint")]
+    data = response.get("data")
+    if isinstance(data, dict):
+        candidates.append(data.get("fingerprint"))
+    for value in candidates:
+        if value is None or isinstance(value, bool):
+            continue
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _thread_frozen(thread_key: str) -> bool:
+    """该线程是否正在被删除（``crisp_delete_sync`` 的内存标记，不落库）。
+
+    删除过程中如果再镜像，会重新建会话 + 重建映射（"删了又复活"，S-32/9.7）。
+    延迟导入避免 ``crisp_delete_sync`` ↔ ``crisp_mirror`` 的循环依赖。
+    """
+
+    try:
+        from merchant_ops import crisp_delete_sync
+
+        return crisp_delete_sync.is_thread_frozen(thread_key)
+    except Exception:  # noqa: BLE001 - 标记不可用绝不影响正常镜像
+        return False
+
+
+def _write_back_fingerprint(thread_key: str, message_id: str, fingerprint) -> None:
+    """把 Crisp 回传的 fingerprint 写回消息行（best-effort，失败只记日志）。
+
+    迭代07 9.6 ②：``message:removed`` 在「未映射会话」时只能靠 ``crisp_fingerprint``
+    命中，所以出站成功后顺手回写；拿不到指纹就不写（无额外 HTTP 请求）。
+    """
+
+    if fingerprint is None:
+        return
+    try:
+        from merchant_ops import crisp_delete_sync
+
+        crisp_delete_sync.write_back_fingerprint(thread_key, message_id, fingerprint)
+    except Exception:  # noqa: BLE001 - 回写是旁路，绝不能影响镜像结果
+        logger.warning(
+            "crisp fingerprint write-back crashed",
+            extra={
+                "event": "crisp_fingerprint_writeback_crashed",
+                "thread_key": thread_key,
+                "message_id": str(message_id),
+            },
+        )
 
 
 def app_env() -> str:
@@ -1322,6 +1407,19 @@ def mirror_message(
         # 既没有文字也没有图片：不发、不占日志（空消息本来就不该产生投递记录）。
         return {"status": STATUS_SKIPPED, "session_id": "", "error": ""}
 
+    if _thread_frozen(thread_key):
+        # 迭代07 9.7「先断链路」：线程正在被 Crisp 删除同步清空，此时再发消息会
+        # 重建一个只含 1 条消息的新会话（"删了又复活"）。
+        logger.info(
+            "crisp mirror skipped: thread being deleted",
+            extra={
+                "event": "crisp_mirror_skipped_frozen",
+                "thread_key": thread_key,
+                "message_id": message_id,
+            },
+        )
+        return {"status": STATUS_SKIPPED, "session_id": "", "error": "thread being deleted"}
+
     if not is_configured():
         # 未配置不是错误：每个单元留一条 skipped 记录，绝不发 HTTP。
         for log_message_id, _kind, _value in parts:
@@ -1383,6 +1481,8 @@ def mirror_message(
             "data": session_data,
             "segments": session_segments,
         }
+        # 迭代07 9.6 ②：把这次 POST 的响应留下来，看 Crisp 是否回传 fingerprint。
+        response_out: dict = {}
         try:
             if not session_id:
                 session_id = ensure_session(
@@ -1395,7 +1495,9 @@ def mirror_message(
                     segments=session_segments,
                 )
             # S-31 P0：失败分类 + 会话失效自愈（只有真 404 才重建，重发 1 次）。
-            session_id = _send_message_to_session(thread_key, session_id, payload, session_meta)
+            session_id = _send_message_to_session(
+                thread_key, session_id, payload, session_meta, response_out=response_out
+            )
         except CrispRequestError as exc:
             message = str(exc)
             _mark(log, CrispMirrorLog.Status.FAILED, message, bump_attempts=True)
@@ -1410,6 +1512,10 @@ def mirror_message(
             continue
 
         _mark(log, CrispMirrorLog.Status.SENT, degraded, bump_attempts=True)
+        # 迭代07 9.6 ②：响应里带 fingerprint 就回写（图片单元不回写，见函数注释）。
+        _write_back_fingerprint(
+            thread_key, log_message_id, _extract_fingerprint(response_out.get("response"))
+        )
         if degraded:
             logger.warning(
                 "crisp image mirror degraded to text message",
