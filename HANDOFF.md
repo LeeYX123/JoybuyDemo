@@ -13358,3 +13358,32 @@ CRISP_ALLOW_UNSIGNED=1                    # ⚠️ 过渡开关，切完 Plugin 
 - 管理端「客服同步」页、指标看板、镜像异步化、延迟窗口内撤销 UI、`crisp_delete_job` 历史清理。
 - `dedupe_key` 永久占位：失败超 3 次或 `SKIPPED` 的键不会再执行（重投只回 duplicate），需清理工具时一并处理。
 - **本地 MySQL 测试库异常**：`test_joybuy` 处于半迁移状态（`--keepdb` 报 duplicate column、无 keepdb 报 1049），本轮后端测试改用 `DJANGO_DATABASE_ENGINE=sqlite` 跑，全部通过；如需恢复 MySQL 测试库需手工 DROP 后重建。
+
+## 「删了一条消息商家端还显示」排查 + 删除延迟从 ~2 分钟收到 ~10 秒（2026-12-02 23:5x，✅ 已部署）
+
+**用户反馈**：在 Crisp 里删了商家↔客服聊天的一条消息，商家端仍显示该消息。
+
+**排查结论：不是删除失败，也不是前端不刷新，是「排队延迟太长」**
+| 环节 | 实测 |
+|---|---|
+| webhook 收到 `message:removed` | 23:37:29 入队成功（`CrispDeleteJob#1 PENDING`） |
+| 真正落库删除 | 计划 23:38:29 执行，cron 每分钟一轮 ⇒ 实际 **23:39:00** 才跑（我手动在 23:38:54 触发） |
+| 库里结果 | `SupportMessage 66` 确认已删；会话剩 64/65/67/68，`last_message_at` 已回退到「好呢。」 |
+| 前端差集 | 本地桩探针：客服中心 3 条 → 服务端返回 2 条，**10 秒轮询内气泡 3→2，无需刷新**（`var/merchant_deleted_message/support_after_delete.png`） |
+
+即：旧配置 = 60s 延迟窗口 + cron 每分钟一轮 ⇒ 删一条消息最长要 **≈2 分钟**才在商家端消失，用户等 30 秒看没变化就会认为"没生效"。
+
+**改动**
+1. `CRISP_DELETE_DELAY_SECONDS` **60 → 5**（撤销 UI 目前不存在，60s 只带来延迟；在途防复活仍由 `crisp_mirror` 的 on_commit 存在性校验兜底）。
+2. 任务执行从 **cron 每分钟** 改为 **systemd 常驻循环 5 秒一轮**：`/etc/systemd/system/joybuy-crisp-delete.service`（`while true; do run_crisp_delete_jobs --quiet; sleep 5; done`，`Restart=always`）；cron 里那条已删除，避免双跑。
+3. 命令新增 `--quiet`（`run_crisp_delete_jobs.py`）：空轮不输出，否则每 5 秒一行会淹掉真实删除记录。
+
+**产线端到端实测**（真签名 webhook + 真队列，不是单测）
+- 造一条临时 `SupportMessage`（pk 69）→ 用 `crisp_mirror._numeric_fingerprint` 算指纹 → 正确 HMAC 签名 POST webhook
+- `{"ok":true,"queued":true,"action":"queued"}`（184ms 返回）
+- **10 秒后**：消息已从库中消失、job `DONE / deleted_message`
+- 剩余消息 64/65/67/68，正文完整无缺失
+
+**验证**：`--quiet` 后日志只剩真实删除行（空轮不再刷）；`test_crisp_webhook_plugin + test_crisp_delete_sync` **47 OK**；全量冒烟 **19 passed / 2 skipped / 0 failed**。
+
+**现在的端到端时延**：Crisp 删除 → ≤5s 入队到期 → ≤5s 执行 → ≤10s 前端轮询 ⇒ **通常 10~20 秒内商家端气泡消失**。
