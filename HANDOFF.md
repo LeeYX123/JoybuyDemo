@@ -13311,3 +13311,50 @@ cd backend && ../.venv/Scripts/python.exe ../var/crisp_hook_probe_20261202/resol
 `nginx -t` 通过、`systemctl reload nginx` 完成；`admin.smoke` **4 passed / 1 skipped**。
 
 **用户侧**：旧 index 还压在他浏览器里，需要**硬刷新一次**（Ctrl+Shift+R）；之后每次部署都会立刻生效，不会再复现。
+
+## Crisp 删除同步生产化（Plugin Hooks 验签 + 入队异步）（2026-12-02 23:3x，✅ 已部署）
+
+**依据**：`docs/Crisp删除同步-开发实施交接单.md`（v3.9 第九章）。此前那版是 **Website Hooks + 同步删除**（无验签、请求内直接删），已被本版取代。
+
+### 代码（commit `3e90ac4`）
+- **验签**：读**原始 body** 计算 `HMAC-SHA256(secret, "[{ts};{body}]")`（**方括号是字面量**），`ts<1e12` 视为秒、否则毫秒；偏差 >5 分钟判重放；body ≤32KB；非 POST/JSON → 405/415。
+  - **错签 / 缺签 / 无 secret 一律 200**（`bad_signature` / `missing_signature` / `no_secret`），只记日志不入队——非 2xx 会让 Crisp 停投约 1 分钟。
+- **入队异步**：端点只做「验签→校验→入队→200」（<1s）；删除由 `run_crisp_delete_jobs` 在 `CRISP_DELETE_DELAY_SECONDS`（默认 60s）后执行。
+- **去重**：`CrispDeleteJob.dedupe_key = event:session:fp` 唯一；重复投递返回 duplicate。
+- **熔断**：60 秒内 `session:removed > 3` 或 `message:removed > 20` → job 标 `HELD` + 告警日志，转人工。
+- **总开关**：`CRISP_DELETE_SYNC_ENABLED`（默认开；关闭时 job 记 `SKIPPED`）。
+- **定位三级**：反算 fingerprint → `crisp_fingerprint` 兜底（线程隔离、多命中不删）→ `unmapped_fingerprint` 告警**不删**。
+- **出站回写**：镜像发送后若 Crisp 响应带 fingerprint 就回写消息行（best-effort，不额外发请求）。
+- **删除顺序**：断链路 → 消息 → 线程主表 → `CrispMirrorLog` → **映射最后**；孤儿映射（有映射无线程）顺手清。
+- **可观测**：结构化日志（**不含正文**）+ cache 计数器 `crisp_delete_metrics()`。
+- 迁移 `merchant_ops/0019_crispdeletejob`。
+
+### 产线配置（已写入 `/srv/joybuy/.env`，**不进仓库**）
+```
+CRISP_WEBHOOK_SECRET=<Signing Secret>     # 用户提供，已写入
+CRISP_DELETE_SYNC_ENABLED=1
+CRISP_DELETE_DELAY_SECONDS=60
+CRISP_DELETE_CIRCUIT_SESSION_PER_MIN=3
+CRISP_DELETE_CIRCUIT_MESSAGE_PER_MIN=20
+CRISP_ALLOW_UNSIGNED=1                    # ⚠️ 过渡开关，切完 Plugin Hooks 必须改 0
+```
+定时任务已加：`* * * * * … manage.py run_crisp_delete_jobs >> /var/log/joybuy_crisp_delete.log`（另有已有的 `apply_growth_slices`）。
+
+### 验证（真实请求，不是单测）
+- 无签名 + `CRISP_ALLOW_UNSIGNED=1` → `200 {"ok":true,"queued":false,"action":"unknown_session"}`（过渡放行）
+- 错签名 → `200 {"ok":false,"reason":"bad_signature"}`（**数据不动**）
+- 用真实 secret 正确签名 → `200 ok:true`（验签通过，未落到 bad_signature）
+- `run_crisp_delete_jobs` 手动执行 → `{"processed":0,...}`（无到期 job，命令链路通）
+- 全量冒烟：**19 passed / 2 skipped / 0 failed**
+- 单测（sqlite）：`test_crisp_webhook_plugin`(17) + `test_crisp_delete_sync`(30) = **47 OK**；`test_crisp_mirror` + `test_crisp_inbound` = **97 OK**
+
+### ⚠️ 仍待用户操作（切换窗口，越短越安全）
+1. Marketplace → 插件 `Joybuy Sync` → Webhook 目标改为 **`https://www.joyfumi.com/api/v1/webhooks/crisp`**；事件只勾 `message:received` / `message:removed` / `session:removed`（**不要勾全部**）。
+2. 在 Crisp 里删一条测试会话，观察 `/var/log/joybuy_crisp_delete.log` 与 `journalctl -u joybuy-api` 出现 `signature_ok=true`。
+3. 确认后把 `CRISP_ALLOW_UNSIGNED` 改 **0** 并 `systemctl restart joybuy-api`。
+   - 期间风险：`ALLOW_UNSIGNED=1` 时任何知道 URL 的人都能对**已知 session** 入队删除，必须尽快关掉。
+
+### 未做（P1/P2 余项，已知）
+- 管理端「客服同步」页、指标看板、镜像异步化、延迟窗口内撤销 UI、`crisp_delete_job` 历史清理。
+- `dedupe_key` 永久占位：失败超 3 次或 `SKIPPED` 的键不会再执行（重投只回 duplicate），需清理工具时一并处理。
+- **本地 MySQL 测试库异常**：`test_joybuy` 处于半迁移状态（`--keepdb` 报 duplicate column、无 keepdb 报 1049），本轮后端测试改用 `DJANGO_DATABASE_ENGINE=sqlite` 跑，全部通过；如需恢复 MySQL 测试库需手工 DROP 后重建。
