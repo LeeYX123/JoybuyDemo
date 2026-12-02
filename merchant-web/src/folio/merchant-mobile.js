@@ -192,8 +192,11 @@
       3: Number(FolioData.counts.pending) || 0,
       9: conversations.reduce((sum, item) => sum + (item.unread || 0), 0) +
         (Number(FolioData.supportUnreadCount?.()) || 0),
-      10: systemNotices.filter((_, i) => !readNotices.includes(i)).length +
-        merchantProductReviews().filter((review) => !review.merchantRead).length,
+      // batch4：统一用后端 counts.UNREAD（与顶部角标/通知 tab 同一口径）；
+      // 拿不到 counts 时才本地按已读列表推算。
+      10: Number(FolioData.navNoticeUnread?.()) ||
+        (systemNotices.filter((_, i) => !readNotices.includes(i)).length +
+          merchantProductReviews().filter((review) => !review.merchantRead).length),
     };
     return modules.filter(([route]) => route !== 6 || depositAvailable).map(([route, label, color, path]) => {
       const action = typeof route === 'number' ? `data-merchant-route="${route}"` : `data-${route}`;

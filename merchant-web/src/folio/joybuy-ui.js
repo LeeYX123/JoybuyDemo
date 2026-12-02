@@ -129,12 +129,59 @@
       })
     }
 
+    // ---------------------------------------------------------------------
+    // batch4（2026-12-03 用户实测）：好评详情回复很多出现滚动条后，在底部上传图片，
+    // 整块 modal() 重绘会把 .modal 的 scrollTop 归零（跳回顶部）。
+    // 这里在重建前记住内部滚动容器（桌面 index.html 的 `.modal{max-height:91vh;
+    // overflow:auto}`、手机壳的 `.modal{dvh}`）与页面滚动位置，重建后恢复：
+    // 原来贴底就继续贴底（新图在底部可见），否则回到原位置。
+    // ---------------------------------------------------------------------
+    const SCROLL_SELECTORS = ['#overlay .modal', '#overlay .modalback']
+
+    function captureOverlayScroll() {
+      const list = []
+      for (const selector of SCROLL_SELECTORS) {
+        const el = document.querySelector(selector)
+        if (!el || !el.scrollHeight || el.scrollHeight <= el.clientHeight) continue
+        const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 8
+        if (el.scrollTop > 0 || atBottom) list.push({ selector, top: el.scrollTop, atBottom })
+      }
+      const root = document.scrollingElement || document.documentElement
+      if (root && root.scrollTop > 0) list.push({ selector: ':root', top: root.scrollTop, atBottom: false })
+      return list
+    }
+
+    function restoreOverlayScroll(list) {
+      for (const item of list) {
+        const el = item.selector === ':root'
+          ? (document.scrollingElement || document.documentElement)
+          : document.querySelector(item.selector)
+        if (!el) continue
+        const apply = () => {
+          el.scrollTop = item.atBottom ? Math.max(0, el.scrollHeight - el.clientHeight) : item.top
+        }
+        apply()
+        // 弹窗内容是整块 innerHTML 重建：回复图片还没解码完，scrollHeight 偏小会把
+        // scrollTop 夹到顶部附近（用户实测「上传后跳回顶部」）。这里在首帧、下一帧、
+        // 图片加载完成后各补一次，等内容撑开再落回原位置 / 贴底。
+        const again = () => { try { apply() } catch { /* ignore */ } }
+        if (typeof requestAnimationFrame === 'function') requestAnimationFrame(again)
+        window.setTimeout(again, 80)
+        window.setTimeout(again, 300)
+        el.querySelectorAll('img').forEach((img) => {
+          if (!img.complete) img.addEventListener('load', again, { once: true })
+        })
+      }
+    }
+
     window.modal = function (title, body, actions = '') {
       const drafts = captureOverlayDrafts(document.getElementById('overlay'))
+      const scroll = captureOverlayScroll()
       baseModal(title, body, actions)
       const box = document.querySelector('#overlay .modal')
       if (!box) return
       restoreOverlayDrafts(drafts)
+      restoreOverlayScroll(scroll)
       const tone = toneOf(String(title || ''), '')
       box.dataset.tone = tone
       box.classList.add('jy-modal', `jy-modal-${tone}`)

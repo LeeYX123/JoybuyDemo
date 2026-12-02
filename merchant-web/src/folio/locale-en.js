@@ -871,6 +871,8 @@ export const PHRASES = {
   '请返回订单列表刷新后再试。': 'Go back to the order list and refresh.',
   重新加载: 'Reload',
   无法发货: 'Cannot ship',
+  无法提现: 'Cannot withdraw',
+  我知道了: 'Got it',
   '您当前店铺状态是已封店，无法发货，如需发货请联系客服。':
     'Your shop is currently suspended, so shipping is unavailable. Please contact support if you need to ship.',
   '您当前店铺状态是已封店，无法提现！':
@@ -1123,6 +1125,28 @@ export const PHRASES = {
   '处罚扣款': 'Penalty charge',
   '失败': 'Failed',
   '不正确': 'Incorrect',
+  // 2026-12-03（用户实测 batch4）：
+  '复制ID': 'Copy ID',
+  '复制 ID': 'Copy ID',
+  '店铺 ID 已复制': 'Shop ID copied',
+  '店铺 ID 暂不可用': 'Shop ID unavailable',
+  '店铺头像预览': 'Shop avatar preview',
+  '已选中店铺 ID，请按 Ctrl+C 复制': 'Shop ID selected, press Ctrl+C to copy',
+  '请输入银行卡号（1–30 位数字）': 'Enter card number (1–30 digits)',
+  '查看评论图片': 'View review image',
+  '加载中…': 'Loading…',
+  '商品暂无图片': 'No product image',
+  '商品图': 'Product image',
+  '放大查看图片': 'Enlarge image',
+  '回复图片': 'Reply image',
+  '回复内容': 'Reply',
+  '消息加载中': 'Loading messages',
+  '邀': 'R',
+  '上传中…': 'Uploading…',
+  '回复图片上限': 'Reply image limit',
+  '已记录参与意向，可在下方记录中查看': 'Interest recorded — see the records below',
+  '活动': 'Campaign',
+  '订单商品明细': 'Order items',
 }
 
 // 由字典自动生成「英文 → 中文」反向表（只用于少数需要在 JS 侧把英文还原为
@@ -1241,6 +1265,10 @@ export const PATTERNS = [
   [/^商品分类，当前为(.+)$/, (m) => `Category: ${cat(m[1])}`],
   [/^资金类型，当前为(.+)$/, (m) => `Fund type: ${cat(m[1])}`],
   [/^(.+)，当前为(.+)$/, (m) => `${cat(m[1])}: ${cat(m[2])}`],
+  // batch4：带数量的模块 aria 必须先于下面的通用「模块名，任意」匹配（首条命中即返回）。
+  [/^订单管理，(\d+) 笔待发货$/, (m) => `Orders: ${plural(m[1], 'order', 'orders')} to ship`],
+  [/^消息中心，(\d+) 条未读$/, (m) => `Messages: ${plural(m[1], 'unread', 'unread')}`],
+  [/^平台通知，(\d+) 条未读$/, (m) => `Platform notifications, ${plural(m[1], 'unread', 'unread')}`],
   [/^订单管理，(.+)$/, (m) => `Orders, ${m[1]}`],
   [/^消息中心，(.+)$/, (m) => `Messages, ${m[1]}`],
   [/^平台通知，(.+)$/, (m) => `Notifications, ${m[1]}`],
@@ -1334,6 +1362,21 @@ export const PATTERNS = [
   [/^第(\d+)天 · ([\d,]+) 笔$/, (m) => `Day ${m[1]} · ${plural(m[2], 'order', 'orders')}`],
   [/^第(\d+)天 · ([\d,]+) 次$/, (m) => `Day ${m[1]} · ${plural(m[2], 'view', 'views')}`],
   [/^第(\d+)天 ([\d,]+)$/, (m) => `Day ${m[1]}: ${m[2]}`],
+
+  // ---- 2026-12-03 用户实测 batch4 ----
+  // 发货确认弹窗：整句（件数 = 多 SKU 合计）
+  [/^本单共 (\d+) 件商品$/, (m) => `Total ${plural(m[1], 'item', 'items')} in this order`],
+  // 推荐返佣规则档位（money() 输出 "$0.00"，中文后缀「起 / 低于」）
+  [
+    /^\$\s*([\d,]+(?:\.\d+)?) 起，低于 \$\s*([\d,]+(?:\.\d+)?)$/,
+    (m) => `From $${m[1]}, below $${m[2]}`,
+  ],
+  [/^\$\s*([\d,]+(?:\.\d+)?) 起$/, (m) => `From $${m[1]}`],
+  // 推荐返佣说明（返佣期月数由后端下发，不能只靠固定词条）
+  [
+    /^按每位新人月发货成功金额匹配档位，整月金额 × 对应比例。返佣期 (\d+) 个月，每月1日核算上月返佣，7个工作日内由客服确认发放至钱包。$/,
+    (m) => `Tiers are based on each new merchant’s monthly shipped GMV; the full month’s GMV is multiplied by the matching rate. The referral period is ${m[1]} months, commissions are calculated on the 1st of each month and credited to your wallet by support within 7 business days.`,
+  ],
 ]
 
 // 精准翻译（精确字典 → 品类 → 正则）。返回 null 表示没有命中。

@@ -349,3 +349,42 @@ html[data-page-loading="1"] #app::before{
 .chat-ended-pane{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;text-align:center;padding:40px 24px;color:#9aa2af}
 .chat-ended-pane b{font-size:14px;color:#4c5563}
 .chat-ended-pane p{margin:0;max-width:320px;line-height:1.8}
+
+/* ------------------------------------------------------------------
+   batch4（2026-12-03）：上架中心活动商品角标。
+   S-36 的【活动】标签曾以行内 tag 挂在品类行尾，容易被后续改动带掉且离商品图太远；
+   改为商品图右上角的绝对定位徽标：与左上角「活动精选」角标左右分开、不遮挡价格与操作按钮。
+   无活动商品不渲染（模板侧按 p[10] 条件输出）。
+   ------------------------------------------------------------------ */
+.product-image .product-activity-badge{
+  position:absolute;
+  top:10px;
+  right:10px;
+  left:auto;
+  z-index:2;
+  padding:3px 8px;
+  border-radius:10px;
+  background:var(--red,#df2636);
+  color:#fff;
+  font-size:11px;
+  font-weight:600;
+  line-height:1.2;
+  white-space:nowrap;
+  pointer-events:none;
+}
+@media (max-width:760px){
+  .product-image .product-activity-badge{top:6px;right:6px;padding:2px 6px;font-size:10px}
+}
+
+/* ------------------------------------------------------------------
+   batch4（2026-12-03）：待发送图片缩略图固定在输入框上方。
+   手机概念壳的 composer 是 `grid-template-columns:minmax(0,1fr) auto`，
+   附件容器默认会被自动排到第一行第一列，与 textarea 并排（截图实测）。
+   让它整行跨列：缩略图一行在上，输入框 + 发送按钮一行在下，按钮不被顶走。
+   ------------------------------------------------------------------ */
+[data-concept] .merchant-chat .chat-composer > .chat-attachment,
+.chat-composer > .chat-attachment{
+  grid-column:1 / -1;
+  width:100%;
+  box-sizing:border-box;
+}

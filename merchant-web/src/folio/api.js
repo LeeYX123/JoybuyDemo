@@ -18,7 +18,7 @@ import {
 } from '../lib/api.js'
 // G-01：时间显示统一口径（docs/datetime-format.md §2）。本模块同时把
 // window.formatDateTime / window.formatDate 挂好，供 folio 经典脚本取用。
-import { formatDateTime } from './datetime.js'
+import { formatDate, formatDateTime } from './datetime.js'
 
 // 商城（storefront）地址：单一来源。
 // 优先级：构建期 VITE_STOREFRONT_URL > 按 host 推导 > 兜底产线 www。
@@ -146,6 +146,12 @@ const state = {
   // 需求 3：买家↔商家会话当前已加载的会话 id（切换会话即重拉，刷新商品上下文）。
   threadLoadedFor: '',
   reviewDetailLoaded: {},
+  // batch4（2026-12-03 用户实测）：当前打开的高评详情对应的图片草稿 key。
+  // 关闭弹窗即丢弃该条待发草稿（文字由 closeModal 清空，图片/上传态在这里清）。
+  activeReviewKey: '',
+  // 关闭详情时被丢弃的草稿 key：晚到的上传回包会再次 push 到同一数组，
+  // 下次打开该条详情时再清一次，保证重开一定是干净状态。
+  reviewDiscardKey: '',
   categories: [],
   // 文档05：订单详情（GET /merchant/orders/<子单号>）按单缓存，页面切换不重复拉。
   orderDetails: {},
@@ -172,6 +178,11 @@ const state = {
   // 消息中心进入态（2026-12-01 体验修复）：切到消息中心时先渲染 loading 骨架，
   // 会话/消息数据重拉完成后再一次性渲染真实内容，避免「先闪空/旧消息再排好」。
   chatEntering: false,
+  // batch4（2026-12-03）：手机壳的「打开会话」标记（shell.dataset.view='thread'）是在
+  // render 之后才由 merchant-mobile.js 写入的，api.js 的 maybeLoadThread 先跑会误判为
+  // 列表态 → 不拉详情（用户实测：切会话先只看到最后一条，过一会儿才补齐历史）。
+  // 这里用显式意图标记，点会话即置 true，离开消息中心复位。
+  chatThreadWanted: false,
   // S-32（2026-12-02）：当前打开的会话在 Crisp 里被删掉后，聊天区显示「该会话已结束」
   // 空态并退回会话列表（不自动落到别的会话、不留空白页）；点任意会话即清除。
   chatNoSelection: false,
@@ -390,6 +401,22 @@ window.FolioData = {
   // 平台客服会话未读（手机壳底部模块徽标用，打开会话后归零）。
   supportUnreadCount() {
     return num(state.supportUnread)
+  },
+
+  // batch4（2026-12-03）：活动参与记录的真实参与时间。
+  // 中文 = YYYY-MM-DD，其余语言 = DD/MM/YYYY（docs/datetime-format.md §4）。
+  // 取后端 joined_at；老数据/未参与回落「—」。
+  activityJoinedAt(index) {
+    let list
+    try {
+      list = Array.isArray(activityItems) ? activityItems : []
+    } catch {
+      list = []
+    }
+    const item = list[index]
+    const raw = item && item.joinedAt ? String(item.joinedAt) : ''
+    if (!raw) return '—'
+    return formatDate(raw, uiLocale())
   },
 
   // 顶部「平台通知」红标：普通通知看 readNotices，商品好评看 reviews[].merchantRead，
@@ -1582,6 +1609,8 @@ function populateGlobals() {
     item.__id = a.id
     // 活动真实配图（后端 image_url）；为空时 activityV2 回退到设计稿外置卡图。
     item.image = typeof a.image === 'string' ? a.image : ''
+    // batch4：参与记录用后端真实参与时间（joined_at），不再写死 2026-11-01。
+    item.joinedAt = typeof a.joined_at === 'string' ? a.joined_at : ''
     return item
   }))
   activityCategory = '全部'
@@ -2482,7 +2511,11 @@ function overrideActions() {
     if (!shell) return
     // dataset.view === 'thread' 是手机壳（merchant-mobile.js）的打开态标记；
     // 桌面版没有这个壳，选中会话即视为打开（__FOLIO_DESKTOP__ 守卫，手机路径零影响）。
-    const wantsThread = shell.dataset.view === 'thread' || window.__FOLIO_DESKTOP__ === true
+    // batch4：手机壳的 dataset.view 在 render() 之后才写，必须同时认显式点击标记，
+    // 否则首帧不会拉详情 → 先只渲染列表自带的最后一条预览，过一会儿才补齐历史。
+    const wantsThread = shell.dataset.view === 'thread'
+      || window.__FOLIO_DESKTOP__ === true
+      || state.chatThreadWanted === true
     if (!wantsThread) return
     const conv = activeConversation === -1 ? null : conversations[activeConversation]
     const convId = conv ? conv.id : state.supportConvId
@@ -2616,6 +2649,29 @@ function overrideActions() {
   }
 
   // 11) 售后：详情懒加载 + 进度/平台介入/完成/凭证 → /merchant/after-sales/*
+  // batch4（2026-12-03 用户实测）：关闭商品好评详情即丢弃该条回复草稿——
+  // 文字由 base-1 closeModal 清空，这里补清待发图片与上传中计数，重开是干净状态。
+  // 不碰「发送成功后清空」的既有逻辑（发送成功不关弹窗，只重建内容），
+  // 也不碰消息中心的聊天草稿（chatDrafts 独立维护）。
+  if (typeof window.closeModal === 'function' && !window.__JOYBUY_CLOSE_MODAL_PATCHED__) {
+    const prevCloseModal = window.closeModal
+    window.closeModal = function (...args) {
+      const key = state.activeReviewKey
+      state.activeReviewKey = ''
+      if (key) {
+        state.reviewDiscardKey = key
+        try {
+          const list = typeof reviewImages === 'function' ? reviewImages(key) : null
+          if (Array.isArray(list)) list.length = 0
+        } catch {
+          /* base 脚本未就绪时忽略 */
+        }
+      }
+      return prevCloseModal.apply(this, args)
+    }
+    window.__JOYBUY_CLOSE_MODAL_PATCHED__ = true
+  }
+
   const prevHandleAfter = handleAfter
   handleAfter = async function (i) {
     const r = afterRows[i]
@@ -3454,8 +3510,11 @@ function installDoc05() {
     // S-03（2026-12-02）：弹窗不再列商品行（名称/图/规格/单价），只保留一行
     // 「本单共 N 件商品」——件数 = 多 SKU 合计（后端 items_quantity_total /
     // total_quantity 优先，缺失时前端按明细累加）。
+    // batch4（2026-12-03）：件数不能放在 <b> 里——文本被拆成「本单共 」「N」「 件商品」
+    // 三个节点，i18n 精确词条/正则都匹配不到（用户实测英文态漏译）。整句放进同一个
+    // 文本节点，交给 PATTERNS::/^本单共 (\d+) 件商品$/ 翻译。
     const totalQty = orderTotalQuantityOf(o)
-    const rule = `<div class="rule">本单共 <b>${totalQty}</b> 件商品<br>本次发货扣款：<b class="red">${money(cost)}</b><br>扣款后钱包余额：${money(balance - cost)}</div>`
+    const rule = `<div class="rule"><b>本单共 ${totalQty} 件商品</b><br>本次发货扣款：<b class="red">${money(cost)}</b><br>扣款后钱包余额：${money(balance - cost)}</div>`
     const body = `<p>订单 ${esc(o[0])}</p>${rule}`
     // 列表行拿不到明细时按需拉一次详情再开弹窗（只这一单，且只重试一次，避免死循环）。
     if (!items.length && !retry) {
@@ -3908,6 +3967,18 @@ function installDoc05() {
     // S-24：继续回复支持图片（≤9 张、单张 ≤10MB），已发图片缩略图可点开大图。
     const imageKey = `pushed:${id}`
     reviewReopen[imageKey] = () => openPushedProductReview(id)
+    // batch4：记下当前详情对应的草稿 key，closeModal 时据此丢弃未发送的图片草稿。
+    if (state.reviewDiscardKey === imageKey) {
+      // 上次关闭时丢弃的草稿：上传回包可能又把 URL push 回来，这里再清一次。
+      state.reviewDiscardKey = ''
+      try {
+        const list = reviewImages(imageKey)
+        if (Array.isArray(list)) list.length = 0
+      } catch {
+        /* ignore */
+      }
+    }
+    state.activeReviewKey = imageKey
     const replyHtml = (r.replies || []).map((x) => {
       const replyImages = Array.isArray(x.images) ? x.images : []
       return `<div class="review-reply"><b>${reviewReplyLabel(x)}</b><p style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(x.content)}</p>${replyImages.length ? reviewImageThumbs(replyImages, '') : ''}<time class="small">${esc(x.time)}</time></div>`
@@ -4365,16 +4436,18 @@ function installDoc05() {
   window.openSupportConversation = function () {
     activeConversation = -1
     state.chatNoSelection = false
+    state.chatThreadWanted = true
     state.supportUnread = 0
     hideChatNewMessagePill()
     scrollChatToBottomNext()
     render()
   }
 
-  // S-32：点开任一买家会话（原来的内联 onclick 逻辑原样搬进来，多清一个「会话已结束」空态）。
+    // S-32：点开任一买家会话（原来的内联 onclick 逻辑原样搬进来，多清一个「会话已结束」空态）。
   // 手机壳按 `.conversation[onclick]` 是否存在判断可点，属性保留，交互不变。
   window.jyChatSelect = function (index) {
     state.chatNoSelection = false
+    state.chatThreadWanted = true
     scrollChatToBottomNext()
     activeConversation = index
     try {
@@ -4431,7 +4504,9 @@ function installDoc05() {
     }).join('')
     // S2-12：两个会话（平台客服 / 买家咨询）都提供【发送图片】，支持点击/拖拽/粘贴。
     // S-10：Enter 直接发送（Shift+Enter 换行、输入法组词期间的 Enter 不发送），输入框无 placeholder。
-    const composer = `<div class="chat-composer" id="chatComposer" ondragover="jyChatDragOver(event)" ondragleave="jyChatDragLeave(event)" ondrop="jyChatDrop(event)"><textarea id="chatInput" rows="3" aria-label="回复内容"${inputGuard()} oninput="jyChatDraftChange(this.value)" onkeydown="jyChatKeydown(event)" onpaste="handleChatPaste(event)"></textarea><div id="chatAttachment" class="chat-attachment" ${state.chatDrafts.length ? '' : 'hidden'}>${chatDraftHtml()}</div><div class="chat-attachment-controls"><input id="chatImageInput" type="file" accept="image/png,image/jpeg,image/webp" multiple onchange="selectChatImages(this)" hidden${inputGuard()}><button type="button" id="chatImageButton" onclick="document.getElementById('chatImageInput').click()">发送图片</button><span class="chat-attachment-count">${state.chatDrafts.length}/${CHAT_MAX_IMAGES}</span>${state.chatSending ? '<button type="button" class="primary" id="chatSendButton" disabled aria-busy="true">发送中…</button>' : '<button type="button" class="primary" id="chatSendButton" onclick="sendChat()">发送消息</button>'}</div></div>`
+    // batch4（2026-12-03）：待发送图片缩略图放在输入框**上方**（原来在 textarea 之后，
+    // 一上传就把发送按钮顶下去）。容器与输入框同宽，始终在 composer 顶部。
+    const composer = `<div class="chat-composer" id="chatComposer" ondragover="jyChatDragOver(event)" ondragleave="jyChatDragLeave(event)" ondrop="jyChatDrop(event)"><div id="chatAttachment" class="chat-attachment" ${state.chatDrafts.length ? '' : 'hidden'}>${chatDraftHtml()}</div><textarea id="chatInput" rows="3" aria-label="回复内容"${inputGuard()} oninput="jyChatDraftChange(this.value)" onkeydown="jyChatKeydown(event)" onpaste="handleChatPaste(event)"></textarea><div class="chat-attachment-controls"><input id="chatImageInput" type="file" accept="image/png,image/jpeg,image/webp" multiple onchange="selectChatImages(this)" hidden${inputGuard()}><button type="button" id="chatImageButton" onclick="document.getElementById('chatImageInput').click()">发送图片</button><span class="chat-attachment-count">${state.chatDrafts.length}/${CHAT_MAX_IMAGES}</span>${state.chatSending ? '<button type="button" class="primary" id="chatSendButton" disabled aria-busy="true">发送中…</button>' : '<button type="button" class="primary" id="chatSendButton" onclick="sendChat()">发送消息</button>'}</div></div>`
     // S-07：客服会话标题区不再显示「服务时间：09:00–21:00」，只留会话标题 + Logo 头像（S-06）。
     // S-09：渲染时同步订阅当前 tab（merchant/support），切会话只发 subscribe，不重建连接。
     subscribeChatWsThread()
@@ -4859,6 +4934,7 @@ function installDoc05() {
     chatEndedNotified.add(id)
     delete state.convLoaded[id]
     if (String(state.threadLoadedFor) === id) state.threadLoadedFor = ''
+    state.chatThreadWanted = false
     state.chatDrafts = []
     chatDraftText = ''
     hideChatNewMessagePill()
@@ -5249,6 +5325,8 @@ function installDoc05() {
     const prev = current
     const target = Number(route)
     const switching = Number.isFinite(target) && target !== Number(prev)
+    // batch4：切页即复位「打开会话」意图；进入消息中心先按列表态判断，点会话再置 true。
+    if (switching) state.chatThreadWanted = false
     // 进入消息中心：重拉期间右侧聊天区显示 loading 骨架（fix6 聊天框闪动修复）。
     if (switching && target === 9) state.chatEntering = true
     if (switching) resetRouteQueryState(target)
@@ -5494,6 +5572,140 @@ export function startNavCountPolling() {
   })
 }
 
+// ---------------------------------------------------------------------------
+// batch4（2026-12-03 用户拍板）：通知未读全站轻量轮询。
+//
+// 现状：只有点进【平台通知中心】/切 tab 才拉 counts，顶部角标有数字、tab 没有；
+// 停在任意其它页面时角标也不会变。这里每 20s 只拉一次通知列表的 counts
+// （page_size=1，不替换列表、不整页重绘），就地刷新：
+//   · 通知中心三个 tab 的数量徽标；
+//   · 顶栏【平台通知】红标（桌面壳 count 徽标 / 手机壳「」●」）；
+//   · 手机底部模块【平台通知】徽标。
+// document.hidden 时暂停，恢复可见立即补一次。稳态新增约 1 req/20s = 0.05 QPS，
+// 与消息中心 10s 轮询（仅在该页且 WS 未连时运行，2 req/10s）不重叠放大。
+// ---------------------------------------------------------------------------
+const NOTICE_POLL_MS = 20_000
+let noticePollTimer = null
+let noticePollBusy = false
+
+const NOTICE_TAB_LABELS = {
+  ALL: ['全部通知', 'All'],
+  READ: ['已读', 'Read'],
+  UNREAD: ['未读', 'Unread'],
+}
+
+function noticeTabKeyOf(button) {
+  const label = String(
+    (button.querySelector('.notice-tab-count') ? button.childNodes[0] : button).textContent || '',
+  ).trim().toLowerCase()
+  if (!label) return ''
+  for (const [key, labels] of Object.entries(NOTICE_TAB_LABELS)) {
+    if (labels.some((text) => text.toLowerCase() === label || label.startsWith(text.toLowerCase()))) return key
+  }
+  return ''
+}
+
+function upsertNoticeTabBadge(button, count) {
+  let badge = button.querySelector('.notice-tab-count')
+  if (count == null) {
+    if (badge) badge.remove()
+    return
+  }
+  const hot = noticeTabKeyOf(button) === 'UNREAD' && count > 0
+  if (!badge) {
+    badge = document.createElement('span')
+    badge.className = 'notice-tab-count'
+    button.appendChild(badge)
+  }
+  badge.dataset.count = String(count)
+  badge.textContent = String(count)
+  badge.style.cssText = `margin-left:6px;min-width:18px;height:18px;line-height:18px;padding:0 5px;border-radius:9px;display:inline-block;font-size:11px;font-weight:600;text-align:center;${hot ? 'background:#df2636;color:#fff' : 'background:#eef0f3;color:#5b6472'}`
+}
+
+// 顶栏 / 手机模块 / 通知中心 tab 的数量就地刷新（不触发 render）。
+function paintNoticeCounts() {
+  const counts = state.noticeCounts || null
+  if (!counts) return
+  const unread = Math.max(0, num(counts.UNREAD))
+  // 1) 通知中心 tab
+  for (const button of document.querySelectorAll('#app .tabs button')) {
+    const key = noticeTabKeyOf(button)
+    if (!key) continue
+    const value = key === 'UNREAD' ? counts.UNREAD : key === 'READ' ? counts.READ : counts.ALL
+    upsertNoticeTabBadge(button, value == null ? null : Math.max(0, num(value)))
+  }
+  // 2) 顶栏【平台通知】：桌面壳 .topnotice-badge，手机壳红色圆点，两者都按 unread 处理。
+  const topButton = document.querySelector('.topright button[onclick="go(10)"]')
+  if (topButton) {
+    let badge = topButton.querySelector('.topnotice-badge')
+    if (unread > 0) {
+      if (!badge) {
+        badge = document.createElement('span')
+        badge.className = 'topnotice-badge'
+        topButton.appendChild(badge)
+      }
+      if (badge.textContent !== String(unread)) badge.textContent = String(unread)
+      const label = `${unread} 条未读通知`
+      if (topButton.getAttribute('aria-label') !== label) {
+        topButton.setAttribute('aria-label', label)
+        badge.setAttribute('aria-label', label)
+      }
+    } else if (badge) {
+      badge.remove()
+    }
+  }
+  // 3) 手机底部模块【平台通知】徽标（只在首页渲染模块时存在）。
+  const moduleButton = document.querySelector('#app button[data-merchant-route="10"]')
+  if (moduleButton) {
+    let badge = moduleButton.querySelector('.module-badge')
+    if (unread > 0) {
+      if (!badge) {
+        badge = document.createElement('span')
+        badge.className = 'module-badge'
+        badge.setAttribute('aria-hidden', 'true')
+        const icon = moduleButton.querySelector('.module-icon')
+        if (icon) icon.appendChild(badge)
+        else moduleButton.appendChild(badge)
+      }
+      badge.textContent = unread > 99 ? '99+' : String(unread)
+      // batch4 补：数字变了 aria-label 也要跟着变（英文由 i18n PATTERNS 翻成
+      // 「Platform notifications, N unread」，N≠1 时复数由 plural() 处理）。
+      moduleButton.setAttribute('aria-label', `平台通知，${unread} 条未读`)
+    } else {
+      if (badge) badge.remove()
+      moduleButton.removeAttribute('aria-label')
+    }
+  }
+}
+
+export async function pollNoticeCounts() {
+  if (noticePollBusy || document.hidden) return
+  noticePollBusy = true
+  try {
+    // 只取 counts：page_size=1，最小响应体，绝不替换正在展示的列表。
+    const payload = await safe(apiRequest('/merchant/notifications?state=ALL&page=1&page_size=1'), null)
+    if (!payload || !payload.counts) return
+    state.noticeCounts = {
+      ALL: num(payload.counts.ALL),
+      UNREAD: num(payload.counts.UNREAD),
+      READ: num(payload.counts.READ),
+    }
+    paintNoticeCounts()
+  } catch (error) {
+    console.warn('[folio] 通知未读轮询失败（忽略）:', error && error.message)
+  } finally {
+    noticePollBusy = false
+  }
+}
+
+export function startNoticeCountPolling() {
+  if (noticePollTimer) return
+  noticePollTimer = window.setInterval(() => { pollNoticeCounts() }, NOTICE_POLL_MS)
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) pollNoticeCounts()
+  })
+}
+
 export async function loadShops() {
   const payload = await apiRequest('/merchant/shops')
   state.shops = payload.items || []
@@ -5585,6 +5797,8 @@ export async function bootEngine(entryRoute) {
   overrideActions()
   // 侧栏徽标轮询（45s / 恢复可见立即一次）：只更新徽标文本，不整页重渲染。
   startNavCountPolling()
+  // batch4：通知未读全站轻量轮询（20s，只拉 counts，tab/顶栏/模块徽标就地刷新）。
+  startNoticeCountPolling()
   // 首屏商品池数据来自 fetchAll（不经过 loadCatalogPage），这里补一次卡片
   // 「N 个规格」徽标的兜底拉取；后端已下发规格数字段时是 no-op。
   warmCatalogSpecCounts(state.catalogPage.items)
