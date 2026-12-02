@@ -2,6 +2,66 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+## 0eg. 商品主数据同步 dev→prod（2026-12-02，✅ 已部署 + 冒烟全绿）
+
+> **任务**：把 dev 有、产线没有的 354 个 SPU（连同 SKU / Offer / SpuDetail / SpuVideo / 三张源身份表 / 媒体资产与引用 / `en-GB` 源标题行 / 搜索文档）完整同步到产线，传齐 Spaces 媒体文件，并回填活动页商品槽位（+383）及复核频道卡 FK。红线：只新增 dev-only 行，绝不修改产线任何既有 SPU/SKU/Offer；不带 zh/ja/ko/de/fr 翻译行（仅 `en-GB` 源标题）；不造商家、不删任何东西。
+
+### 1. commit + 机制说明
+| commit | 内容 |
+| --- | --- |
+| `2117ace` | 新增 `backend/catalog/management/commands/export_products_for_sync_20261202.py`、`sync_products_from_dev_20261202.py` 及单测 `catalog/tests/test_sync_products_from_dev_20261202.py`（3 条综合用例，合成数据） |
+
+- **导入机制**：dev 侧导出 JSONL（`backend/var/product_sync_20261202/dev_only_products.jsonl`，354 行 / 9.5 MB）→ scp 上产线导入，分批 `transaction.atomic()`（200 SPU/批，本轮 2 批），幂等（已存在 `public_id` 跳过、零写入）。
+- **字段与外键口径**：SPU 全字段（`public_id` / `status` / `local_category` / `merchant_category` / `is_activity` / 价格等）按 dev 原值写入；`local_category` 按 slug 映射（解析不到整 SPU 跳过）；源身份三表复用 `catalog.product_services._normalize_source_identity`，`SpuSourceIdentity.source_category` 按 `(source_system, source_id)` 映射（不写死 dev PK）；`ProductCategory` 按 `(source_system, source_id)` 映射并遵守 0ed 删节点防复活；`Brand` 按 `normalized_name` 复用或补建；`MediaAsset`/`MediaVariant`/`MediaUsage` 按 `sha256`/`relative_path` 复用或补建；**仅带 `en-GB` 源标题行**，硬性排除非 `en-GB` 翻译；新建 ACTIVE 且含 ACTIVE Offer 的 SPU 调 `refresh_spu_search_documents` 重建搜索文档（仅动新 SPU，不碰既有文档）。
+- **商家映射关键发现**：2026-11-27 JY 编号迁移（`merchants.0011`）在 dev 与产线各自随机生成 `Merchant.public_id`（`JYM...`），两端 `public_id` 命中 0；但 `Merchant.slug` 为确定性跨环境键（`joybuy-self-operated-import`、`source-<sha256[:24]>`）。命令按 `public_id` 优先、`slug` 兜底映射，命中 28/32 商家（560/567 Offer）；产线确实不存在的 4 个商家（7 条 Offer）按红线跳过列明细、绝不造商家。
+
+### 2. 缺口现算（`backend/var/product_sync_20261202/gap.json`）
+- 同步前：dev 23,329 SPU vs prod 22,975 → **dev-only SPU = 354**（含 2026-12-02 电视机采集批次 22 个：21 `tvs` + 1 `monitors`，其余 308 个无 `local_category` 的活动/通用商品 + 18 `nutrition-supplements` + 5 `home-living` + 1 `small-home-appliances`；prod-only = 0）。
+- 关联行：SKU **425**、Offer **567**、SpuDetail **354**、SpuVideo **12**、SpuSourceIdentity **354**、SkuSourceIdentity **425**、OfferSourceIdentity **355**、en-GB 标题 **354**、MediaUsage（SPU 2,118 + SKU 71）、MediaAsset 去重 **2,463**（含详情 `/media/` 引用，总文件 17,169 含 derived 变体）、PriceSnapshot **394**、InventoryLedger **364**；活动页槽位 `activity_section_product` dev 2,549 vs prod 2,162（差 +387）。
+- 碰撞校验：三张身份表碰撞 = 0、缺 `local_category` slug = 0、缺 `source_category` = 0、缺 `en-GB` 标题 = 0。
+
+### 3. 本地验证（按验证纪律仅做了针对性验证）
+- `manage.py check`：0 issue。
+- 单测：`DJANGO_DATABASE_ENGINE=sqlite DJANGO_CACHE_BACKEND=locmem ../.venv/Scripts/python.exe manage.py test catalog.tests.test_sync_products_from_dev_20261202 -v 2` → **3/3 OK**（覆盖 dry-run/apply 全链+三表身份+搜索文档+幂等复跑不改既有行、缺类目/缺商家跳过与 slug 兜底、身份冲突保护、导出排除非 en-GB 翻译及 CLI 往返）。
+- `ruff check` 三个新文件 → All checks passed。
+- dev 导出校验：354 行与 `gap.json` 逐表一致；dev 上 dry-run 354 全部 `spu_skipped_already_exists`、0 新建。
+
+### 4. 产线执行（备份→pull→dry-run→apply→幂等复跑）
+- **备份**：`/srv/backups/db/joybuy_preprodsync_20261202.sql.gz`，**308,345,354 B**，SHA256 `902bb1e80b4a660957edf29770456bd1705942f0886333096108e017578b1dda`，`gzip -t` OK。
+- `git pull --ff-only`：`2244ca6` → `2117ace`。
+- **dry-run（`prod_prodsync_dryrun.json`）**：SPU 354（跳过 0）/ SKU 425 / Offer 560（跳过 7）/ Detail 354 / Video 12 / 身份三表 354+425+348 / en-GB 354 / MediaAsset 2,307 新建+271 复用 / MediaVariant 13,800 / MediaUsage 2,118+71 / 搜索文档 300 / warnings 0 → 闸门通过。
+- **apply（`prod_prodsync_apply.json`，2 批 × 200）**：
+  - 新建：**SPU 354、SKU 425、Offer 560、SpuDetail 354、SpuVideo 12、SpuSourceIdentity 354、SkuSourceIdentity 425、OfferSourceIdentity 348、SpuTranslation(en-GB) 354、MediaAsset 2,307（复用 303）、MediaVariant 13,800、MediaUsage 2,189（SPU 2,118 + SKU 71）、Brand 43、ProductCategory 2（11593/15931）、PriceSnapshot 387、InventoryLedger 357、搜索文档 300（全部 GB）**；warnings=0。
+  - **跳过明细（仅 7 条 Offer，SPU 跳过 0）**：产线无对应商家的 4 家——`UNHO` (`source-021ec16005091577f9c4e769`) ×3 DRAFT、`CRITTER CORNER` (`source-636524c85a93f00f461f9279`) ×1 DRAFT、`MAXGROOM` (`source-183092cc0b21f24ec4f528d0`) ×2 ACTIVE（同 SKU 已有 Joybuy自营 ACTIVE）、`DRYZONE` (`source-f1848756243804619d72ef9d`) ×1 ACTIVE（同 SKU 已有 Joybuy自营 ACTIVE）。
+- **幂等复跑（`prod_prodsync_rerun.json`，`--apply`）**：`spu_skipped_already_exists=354`，**0 新增、0 变更**。
+
+### 5. 媒体同步（Spaces）
+- 全桶 `aws s3 sync`（`upload_media.sh`）需列举 71.5 万对象耗时数小时；改用同凭据/同 `--acl public-read`/同 `--size-only` 语义的定向脚本 `backend/var/product_sync_20261202/sync_new_spu_media.py` 逐一核对本轮 354 个 SPU 涉及的全部 **17,169** 个文件（2,463 original + 14,706 derived）：已存在 **15,669**、本次上传 **1,500 个（89,801,374 B / 85.6 MiB）**、缺失 0、失败 0（耗时 277.5s；报告 `media_sync_report.json`）。
+- 服务器侧 `curl` 抽检 5 个新 SPU 主图（含 1 台电视 `4ece6e70-5863-4f70-8f0f-207fc60a4fc3`）`https://www.joyfumi.com/media/...` → **5/5 HTTP 200**。
+
+### 6. 活动槽位回填 + 频道卡 FK 复核
+- 本地导出最新 `activity_pages_20261202.json`（48 页 / 119 楼层 / 2,549 槽位 / 16 首页卡 / unresolved=0）上传至 `/srv/joybuy/var/deploy/activity_pages_20261202.json`。
+- 产线执行 `import_activity_pages --apply`：`resolved spu=1934/1934 sku=176/176 | missing_spu=0 | IMPORTED items=2549 skipped=0`（楼层内按 `(spu, sku)` 去重 4 条，入库净增 **+383**，2,162 → **2,545**，覆盖 27 个活动页；残留 missing_spu = **0**）。
+- 随后执行 `var/channel_cards_20261128/fix_links_prod.py`（`APPLY=1`）：`activity pages indexed: 48 | cards to fix: 0 | remaining external: 0`（UK 频道卡 28/28 保持 FK 已绑定与站内路由；另注：3 条既有 `mini-hp-nl-sports-outdoor` 的 `joybuy.nl` 卡在同步前即 `activity_page=None`，不在本轮改动范围）。
+
+### 7. 6 项校验结果（全过）
+1. **dev-only SPU 归零**：重算 `dev_only_spu = 0`、`prod_only_spu = 0`（23,329 vs 23,329）✓
+2. **计数收敛**：`spu` 23,329/23,329（+354, 差 0）；`sku` 36,410/36,410（+425, 差 0）；`spu_source_identity` 23,328/23,328（+354, 差 0）；`sku_source_identity` 36,411/36,411（+425, 差 0）；`offer_source_identity` 34,799 vs 34,806（+348, 差 7 = 7 条跳过商家 Offer）；`offer` 57,078（+560）；`spu_detail` 23,138（+354，余 119 属既有共有 SPU）；`spu_video` 1,670（+12）；`activity_section_product` 2,545（+383, skipped=0）✓；新 SPU 非 `en-GB` 翻译 = 0 ✓
+3. **5 个新 SPU PDP 抽检（含电视）**：`4ece6e70-...`（Samsung 55" 4K TV → `Electronics / TVs`）、`243a67ce-...`（Bio-Kult → `Health & Wellness / Vitamins & Supplements`）、`50ad81aa-...`（Festive Gift Bag → `Home & Living`）、`77d22583-...`（Dyson V8 Cyclone 2026 → `Home Appliances`）、`007890e3-...`（Festive Pinecone → `Seasonal & Party / Seasons & Events`）全部 PDP 200、en-GB 标题一致、图片 5/5 200、面包屑正确 ✓
+4. **搜索可见性**：新建 300 条 GB 搜索文档（`is_searchable=True`）；上述 4 个带类目 ACTIVE 新 SPU 按英文关键词查 `/api/v1/search` 4/4 命中（`total=1`）✓
+5. **活动页回填验证**：`/api/v1/activity-pages/active/41xQpuBGBQ37QRh44nrYLBbUh4cR`（43→100，命中 57 个本轮新 SPU）与 `2dawKz7FDU6oYukbjAiHPmssXb1Q`（8→28，命中 20 个本轮新 SPU）均返回 200 且含价格/标题 ✓
+6. **频道卡链接抽查**：`/minihome/UK-Mini-HP-Home-Appliances` 3 张卡全站内（`/store/100004093`、`/active/2wPM8...`、`/active/2924o...`）、FK 3/3 已绑定、SSR 与 DB 中 `joybuy.co.uk` 外链 = 0 ✓
+
+### 8. 冒烟（一次全绿）
+`SMOKE_ADMIN_EMAIL=lshm2026admin@qq.com SMOKE_ADMIN_PASSWORD=... npm run smoke`（产线）：**20 passed / 0 failed / 1 skipped（3.4m）**；A05 管理员登录通过，M04 因无商家凭据跳过（如实记录，不算通过）。
+
+### 9. 回滚点与踩坑
+- **整库回滚点**：`/srv/backups/db/joybuy_preprodsync_20261202.sql.gz`（SHA256 见 §4）。
+- **业务级回滚**：按 `backend/var/product_sync_20261202/prod_prodsync_apply.json` 的 `created_spu_public_ids`（354 个 UUID）逆序删除 `ProductSearchDocument` / `ActivitySectionProduct` / `PriceSnapshot` / `InventoryLedger` / `OfferSourceIdentity` / `Offer` / `SkuSourceIdentity` / `MediaUsage` / `Sku` / `SpuVideo` / `SpuDetail` / `SpuTranslation` / `SpuSourceIdentity` / `Spu`；代码可 `git revert 2117ace`（仅管理命令与单测，不进运行时）。
+- **踩坑**：① `Merchant.public_id` 经 `merchants.0011` 在 dev/prod 各自随机生成，跨环境商家映射必须 `public_id` 优先 + `slug` 兜底；② `upload_media.sh` 全桶 `aws s3 sync` 扫描 71.5 万对象极慢，增量同步新商品媒体用定向 `boto3` 按清单校验上传（17,169 文件 4.6 分钟完成）；③ apply 跑 ~2 分钟会触发 ssh 断连，远端进程照常完成，按 `kill -0 <pid>` 轮询即可。
+
+**最终结论**：dev-only 354 个 SPU（含 22 个电视机批次）及其 SKU/Offer/详情/视频/三表源身份/媒体/`en-GB` 源标题/搜索文档已全量同步至产线，1,500 个增量媒体文件已上传 Spaces，活动页 383 个缺失槽位已全部回填（`missing_spu=0`），频道卡外链 0、冒烟全绿；除翻译（待翻译收尾另行同步）外（注：0eh 已同步完成共有 SPU 状态），商品域主数据已对齐。
+
 ## 0eh. 商品状态对齐 dev→prod（2026-12-02，用户拍板第 1 项，✅ 已部署 + 冒烟 21/21 全绿）
 
 > **任务**：把 dev 的 SPU 上下架状态（`spu.status`）按 public_id 全量同步到产线，使**共有 SPU** 的 status 完全一致（产线此前还挂着 dev 已下架的约 4.7k 商品）。红线：只改共有 SPU 的 status 及其级联（Offer `removed_by_platform`、搜索文档）；**禁止裸 UPDATE**，必须复用既有平台下架/上架链路；不新增/删任何 SPU 行（商品主数据同步 agent 的领域）、不动 local_category/翻译/类目。
