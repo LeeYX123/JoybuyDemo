@@ -13277,3 +13277,9 @@ cd backend && ../.venv/Scripts/python.exe ../var/crisp_hook_probe_20261202/resol
 - 构建产物 grep「成本价 = 零售价」「cost-hint」→ **0 命中**。
 - 产线：`git pull` → `fb070f7` → 重建 merchant（dist 更新）→ 线上 `/assets/main-0qVsfQYp.js` grep 该文案 **0 命中**；服务端 `dist/` 全量 grep 也是 0。
 - 冒烟 `merchant.smoke`：**3 passed / 1 skipped（M04 需凭据）/ 0 failed**。
+
+**2026-12-02 22:4x 追加（用户："待补折扣也不要，任何这种提示都是禁忌"）**：
+- 删除 `DISCOUNT_PENDING_TEXT`（「待补折扣」）与 `discountFlagOf` / `merchantDiscountMissing` / `itemDiscountMissing` 三个判定函数；卡片 / 详情 / 规格表的成本价**缺失时统一显示「—」**，不再有任何解释性文案。
+- 只保留 S-36【活动】标签（业务标记，不是口径解释）。
+- 验证：`eslint api.js` 0 error；全仓 grep「待补折扣」只剩 1 行注释；构建产物 0 命中；产线 `ad72b1d` 重建后 `dist/` 与线上 `main-VsQMPAsP.js` 均 0 命中；`merchant.smoke` **3 passed / 1 skipped / 0 failed**。
+- **口径沉淀（务必遵守）**：商家端**任何位置都不得出现「成本价公式 / 折扣比例 / 待补折扣」这类解释**；成本价只显示数值，算不出就「—」。
