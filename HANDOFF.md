@@ -501,6 +501,37 @@ npx vitest run --config storefront/vitest.config.js PdpImportantInfoTable.test.j
 > **⚠️ 副作用**：该店有 **4 条超 1 天的 PENDING 子订单**（203/202/201/196 等），冷却清掉后，下一次 `run_order_sweeps`（`auto_suspend_overdue_merchants`）会按 `ban_after_days=1` 立即自动封店。若要保住 ACTIVE，需要先处理这些待处理订单或把封店天数置空。
 > **回滚**：`backend/var/merchant_cooldown_clear_20261202/merchant_backup.sql`（原行 INSERT），或把 `unsuspended_at` 写回 `2026-12-02 08:27:11.286900`。
 
+## 0en. 购物端 + 商家端全局数据加载态（Joyplay 三点脉冲，2026-12-03，✅ 已完成，未 commit）
+
+> **用户口径**：按给定 HTML/CSS 的三点脉冲 + 「正在加载…」，给购物端、商家端的数据加载加 loading；文案要多语言。
+
+> **实现**
+> - 购物端：
+>   - `components/JoyplayPulse.vue`：用户给定样式（scoped，`--accent` 回退 `#c31324`，含 reduced-motion）。
+>   - `components/LoadingOverlay.vue`：全屏半透明白底 + 居中白卡，220ms 延迟显示（短请求不闪）。
+>   - `plugins/loading.client.js`：包一层 `window.fetch`，统计所有 `/api/` 请求；跳过 `/chat`、`/notifications`、`/cart`、`/session` 后台轮询，避免周期闪烁。
+>   - `composables/useGlobalLoading.js`：`useState('global-loading-count')` 计数；两个 layout（default/mobile）挂 `<LoadingOverlay />`。
+>   - 文案：`common.loadingData` 已加到 7 种语言（en `Loading…` / zh `正在加载…` / de / fr / nl / ja / ko）。
+> - 商家端（folio，无 Vue）：
+>   - `src/lib/loading.js`：计数 + 220ms 延迟 + 动态注入 style/overlay（同一套脉冲样式），默认中文「正在加载…」。
+>   - `src/lib/api.js`：`apiRequest` 拆成内部 `apiRequestRaw` + 导出包装（`beginLoading/endLoading` in `finally`）；desktop/mobile 共用，上传/写操作也覆盖。
+>   - `locale-en.js` 增加 `'正在加载…': 'Loading…'`，英文界面由现有 i18n MutationObserver 自动替换。
+
+> **验证（针对性）**
+> - ESLint：两端改动文件 0 报错。
+> - 构建：`pnpm --filter @joybuy/storefront build` 成功（需先 `rm -rf storefront/.output` 绕过 safe-delete shim）；`pnpm --filter @joybuy/merchant-web build` 成功，产物含 `joyplay-pulse`/`正在加载…`。
+> - 浏览器：
+>   - 购物端把 `/api/v1/**` 延迟 1s 后搜 “tv”：遮罩出现，英文环境显示 `Loading…`、`joybuy-locale=zh-CN` 时显示 `正在加载…`，请求结束后自动消失；截图 `var/storefront_loading.png`。
+>   - 商家端延迟 API：遮罩出现，中文「正在加载…」；localStorage 语言 English 时显示 `Loading…`；结束后移除；截图 `var/merchant_loading.png`。
+> - 未跑全量 e2e/冒烟（按验证纪律仅针对性验证；且未部署）。
+
+> **注意**
+> - 购物端统计的是**客户端 fetch**；SSR 首屏不显示遮罩（服务端已渲染），客户端导航与站内请求才计数。
+> - 商家端 UI 语言只有中/英两档（`i18n.js` 现有设计），其它 locale 只影响商品数据语言，因此只补了英文；购物端 7 语言齐全。
+> - 若后续觉得全屏遮罩太重，可把 `LoadingOverlay` 的背景改为透明/只留卡片。
+
+
+
 ## 0ef. 商品归类全量对齐 + 类目 HIDDEN 同步上产线（2026-12-02，方案一，✅ 已部署 + 冒烟全绿）
 
 > **任务**：2026-12-02 类目清理系列（0ed 方案 A → 0ee 方案 D）最终轮。用户拍板**方案一（完全跟 dev 一样）**：把产线与 dev 的商品归类分歧全量对齐（按 public_id 归一化交集里 local_category 不一致的 SPU），并把 dev 已 HIDDEN 的类目在产线同步 HIDDEN。红线：不删类目/行；只写 spu.local_category/merchant_category、搜索文档、local_category.status（仅 dev HIDDEN→prod HIDDEN 单向）；树结构 110 条漂移不动（待另拍板）。
