@@ -4,6 +4,120 @@
 
 > **铁律补充（2026-12-03，用户明确要求）**：登录/注册（含改密、重置密码）**不得让浏览器缓存或记住账号密码** —— 邮箱等身份字段必须 `autocomplete="off"` + `autocapitalize/autocorrect="off"` + `spellcheck="false"` + 表单级 `autocomplete="off"` + 客户端随机 `name`；密码框**永不渲染 `input[type=password]`**（用 `type="text"` + `-webkit-text-security: disc` 做圆点，`autocomplete="new-password"`），因为 Chrome 只对 `type=password` 触发整组凭证回填与「保存密码」气泡。任何页面新增密码输入必须走 `storefront/components/ui/PasswordField.vue`，不得自写 `type="password"`。
 
+## 0em. spu 3620 / 24251 规格轴名变更放行改绑 + 重要信息表格补抓（2026-12-03，✅ 已改库 + 已重抓，未 commit/未部署）
+
+> **任务**：0el 遗留的 2 个 `ImportSourceConflict`（源站改了规格轴名），用户 2026-12-03 **明确授权「放行改绑」**，并要求补抓详情把「重要信息」表格补进 `SpuDetail.important_info_tables`。
+> 目标：`spu.id=3620`（`public_id=33f45e5b-aca3-4c65-bc87-f4a6047f454a`，源 `joybuy_uk:10040438`，ACTIVE）、`spu.id=24251`（`public_id=77060a3c-ea60-46f8-bb57-e407ca8d3842`，源 `joybuy_uk:101788180`，ACTIVE）。
+
+### 1. 诊断结论（为什么被拒，一句话）
+
+导入器比对的**不是**身份表里的 `source_id`，而是 **SKU 规格文本规范化后的 sha256 签名**；源站把轴名 `Style+Pack Quantity` 改成 `Size`、`容量` 改成 `Capacity`，签名变了 → 判身份冲突 → 拒绝自动改绑。
+
+代码位置（当前 HEAD）：
+- `backend/catalog/product_services.py:253` `canonicalize_source_specification`：把 `{name: value}` 规整成排序 JSON 再 sha256。
+- `backend/catalog/product_services.py:292` 导入时用它算 `signature`；`:302` `if existing.sku.spu_id != spu.pk or existing.sku.specification_signature != signature: raise ProductSourceIdentityInvalid(...)`（`:335` 是并发 IntegrityError 兜底，同口径）。
+- `backend/crawler_control/import_services.py:1234` 捕获后先调 `_adopt_enriched_specification`（定义在 `:343`），该函数只放行「旧规格为空 → 新规格非空」；旧规格非空时 `:396 if sku.specification: return None` → 回到 `raise ImportSourceConflict`。
+
+结论：**只要把这两个 SKU 的 `specification` / `specification_signature` 对齐源站现行 `specs`，冲突即消失；三张身份表（`spu_source_identity` / `sku_source_identity` / `offer_source_identity`）的 `source_id` 都不用改**——本次是真实源 id，不是 `uk-best-*` 合成 id 场景，不适用「先改绑三张表再导入」。
+
+### 2. 改绑（只动这 2 个 SKU，已备份）
+
+| SPU | Sku.id | 改前 `specification`（签名前 12 位） | 改后 `specification`（签名前 12 位） |
+| --- | --- | --- | --- |
+| 3620 | 3616 | `{"Style":"AA","Pack Quantity":"Pack of 20"}` `f0c3abdc9de2…` | `{"Size":"Pack of 20 AA"}` `e6f75ae06700…` |
+| 24251 | 35711 | `{"容量":"24TB"}` `80857250e3e2…` | `{"Capacity":"24TB"}` `b6255717f840…` |
+
+- 只改 `Sku.specification` / `Sku.specification_signature`，**身份表一行未动**；断言（改后实跑）：`SpuSourceIdentity(joybuy_uk:10040438)→[3620]`、`(joybuy_uk:101788180)→[24251]` 各 1 条；每 SPU `SkuSourceIdentity` 1 条、SKU 1 个，**未新建 SPU/SKU**。
+- 备份：`var/pdp_important_info_20261203/rebind_backup.json`（含三张身份表相关行、SKU 改前 spec/签名、本次 changes）。
+- 脚本：`var/pdp_important_info_20261203/rebind_two.py`（默认 DRY；`--apply` 才写）。
+
+### 3. 补抓（只这 2 个，串行/并发 1）
+
+脚本 `var/pdp_important_info_20261203/recrawl_two.py`（复用 `recrawl_detail.process` 的抓取+导入链路；结果单独落 `recrawl_result_3620_24251.json` / `recrawl_summary_3620_24251.json`，**不覆盖**上一批的 `recrawl_result.json`）。
+
+| SPU | 重要信息表 | 数据行 | 首列标签（18 个） |
+| --- | --- | --- | --- |
+| 3620 | 1 张（header `["Specification","Details"]`） | **18** | Brand, Model, Model Number, Product Type, Size, Quantity, Voltage, Capacity, Chemistry, Shelf Life, Leak Protection, Performance, Dimensions, Weight, Rechargeable, Recommended Uses, UPC, In the Box |
+| 24251 | 1 张（header 同上） | **18** | Brand, Model, Product Type, Capacity, Form Factor, Interface, Transfer Rate, Cache, Power, Dimensions (L×W×H), Weight, Enclosure Material, Color, Compatibility, Pre-Format, Warranty, In the Box, Special Features |
+
+- 两页 `http_status=200`、`content_changed=true`、`important_info_added=true`、`search_doc=ok`；`price_changed=[]`（3620 15.5000 / 24251 699.9900 均未变）。
+- 重复断言 `dup_problems=[]`：区块标题无重复、`gallery_usage == gallery_assets`、重要信息表恰 1 张、SKU/Offer 数不变、`Spu.status` 仍 ACTIVE。
+- 与真站「重新解析」逐行比对（`probe_two.py` → `verify_two.py`）：行数 `18 = 18`、首列标签逐项相同，`first_cells_match_live=true`（两 SPU 均 true）。
+
+### 4. 抓前 / 抓后快照（`snapshot_3620_24251_before.json` / `_after.json`）
+
+| SPU | 区块标题 | 规格表 | 重要信息表 | gallery usage/assets | SKU/Offer | 状态 | 搜索文档 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 3620 | 2（Product Description / Important Information）→ 2（同） | 1/1 → 1/1 | 0 → **1 表 / 18 行** | 10/10 → 10/10 | 1/1 → 1/1 | ACTIVE → ACTIVE | id 3700 `is_searchable=True`（已重建） |
+| 24251 | 2（商品描述 / 重要信息）→ 2（**Product Description / Important Information**） | 1/1 → 1/1 | 0 → **1 表 / 18 行** | 6/6 → 6/6 | 1/1 → 1/1 | ACTIVE → ACTIVE | id 21875 `is_searchable=True`（已重建） |
+
+- 24251 源区块标题由中文变英文是**正常**：`SpuDetail.content_sections` 存源文，中文由 `SpuDetailTranslation`（zh/ja/ko 行均存在）提供；实测 `Cookie: joybuy-locale=zh-CN` 的 PDP 仍返回「商品描述 / 重要信息」且只有 1 张表，不是数据回退也不是重复。
+- 搜索：抓后两 SPU 各有 1 条 `product_search_document`（3620 id 3700 / 24251 id 21875，`is_searchable=True`），`rebuild_search_document` 返回 ok；实测 `GET /api/v1/search?q=Energizer AA Max Alkaline` 命中 3620，`q=Elements` 命中 24251（第 3 条）。**注意** 24251 的搜索文档 `title` 仍是中文「Western Digital Elements 桌面式外置硬盘 – 24TB」（整库既有现象，与本次改动无关，英文查询需靠 brand/keyword 命中）。抓前快照脚本 `snapshot.py` 不含搜索文档字段，抓前是否可搜未单独留证。
+
+### 5. PDP 实测（dev SSR `http://localhost:3000/p/<public_id>`，抓后）
+
+- 3620 / 24251（en-GB）：`<article class="detail__content-section">` 恰 **2** 个（Product Description、Important Information）；重要信息 article 内只有 **1** 个 `<table class="pdp-important-info__table">`、**19 `<tr>` = 1 表头 + 18 数据行**、**0** 段拍平文本；`pdp-important-info__group` 计数 **1**；全页 `<table>` 共 **2** 个（重要信息 + `detail__spec-table` 1 个），**没有重复的规格参数块**。
+- 24251（zh-CN）：2 个 article（商品描述 / 重要信息），重要信息 1 表 18 行、0 段文本；`detail__spec-group` 1、`detail__spec-table` 1、`section.detail__specs` 1。
+- 画廊：DB `MediaUsage(role=gallery)` 10/10（3620）、6/6（24251），抓前抓后完全一致；API `gallery` 长度 10/6 一致；SSR 里 `/media/` 唯一图 11/7 = 画廊 10/6 + 描述区 1 张，**无重复主图**。
+
+### 6. 验证命令与结果（按验证纪律仅做针对性验证，未跑全量）
+
+```bash
+.venv/Scripts/python.exe -X utf8 -I var/pdp_important_info_20261203/rebind_two.py            # DRY：打印前/后 spec + 签名
+.venv/Scripts/python.exe -X utf8 -I var/pdp_important_info_20261203/rebind_two.py --apply    # 写库 + 身份断言
+.venv/Scripts/python.exe -X utf8 -I var/pdp_important_info_20261203/probe_two.py 3620,24251  # 只抓不写，落 probe_two.json
+.venv/Scripts/python.exe -X utf8 -I var/pdp_important_info_20261203/recrawl_two.py --apply    # 重抓入库（失败/重复即停）
+.venv/Scripts/python.exe -X utf8 -I var/pdp_important_info_20261203/snapshot.py --spus 3620,24251 --out var/pdp_important_info_20261203/snapshot_3620_24251_after.json
+.venv/Scripts/python.exe -X utf8 -I var/pdp_important_info_20261203/verify_two.py            # 行数/首列/身份/搜索文档
+.venv/Scripts/python.exe -X utf8 -I -m py_compile var/pdp_important_info_20261203/rebind_two.py var/pdp_important_info_20261203/recrawl_two.py var/pdp_important_info_20261203/probe_two.py var/pdp_important_info_20261203/verify_two.py var/pdp_important_info_20261203/diag_spu.py   # OK
+cd backend && DJANGO_DATABASE_ENGINE=sqlite DJANGO_CACHE_BACKEND=locmem ../.venv/Scripts/python.exe -X utf8 manage.py test crawler_control.tests.test_crawler_detail_extras --keepdb   # 21/21 OK
+```
+
+结果：`recrawl_summary_3620_24251.json` → `refreshed=2`、`dup_problem_spus=[]`、`risk_events=0`、`node_switches=0`、`after_rows 18/18`。未跑全量后端/组件/e2e（本次只改数据 + `var/` 下脚本，未改业务代码）。
+
+### 7. 回滚
+
+改绑回滚（把 SKU 规格与签名还原成源站旧轴名，恢复「导入必冲突」的原始状态）：
+
+```bash
+.venv/Scripts/python.exe -X utf8 -I - <<'EOF'
+import json, os, sys
+sys.path.insert(0, r"E:\code\AgentProject\Joybuy\backend")
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
+import django; django.setup()
+from catalog.models import Sku
+b = json.load(open(r"E:\code\AgentProject\Joybuy\var\pdp_important_info_20261203\rebind_backup.json", encoding="utf-8"))
+for c in b["changes"]:
+    Sku.objects.filter(pk=c["sku_id"]).update(
+        specification=c["before_specification"],
+        specification_signature=c["before_signature"],
+    )
+print("rolled back", [c["sku_id"] for c in b["changes"]])
+EOF
+```
+
+- 限制（如实）：`SpuDetail` 没有历史版本表，`StagingProduct` 是**就地覆盖**（row id / created_at 不变），旧 payload 已不可恢复；本次只有抓前**指标快照**，没有详情全文备份。所以「补抓内容」无法用命令还原，只能重新抓（源站内容也已经变了）。如需恢复详情，只能用库级备份。
+
+### 8. 坑（勿重踩）
+
+1. **爬虫代理 7997 全节点不通（本次实际遇到）**：`switch_node.py --verify` 所有节点 `SSL: UNEXPECTED_EOF_WHILE_READING`，但直连正常（joybuy 307、google 302）→ 说明是专用 mihomo 实例的节点/配置问题，不是网络。恢复顺序：`start_instance.py --stop`（如果 `instance.pid` 丢了会空转，要手动 `taskkill //PID <pid> //T //F`）→ 备份 `var/clash_crawler_proxy/config.yaml` → 跑 `build_config.py` 从 Verge 运行时配置重建 → `start_instance.py`。实测重建后 google 302 / joybuy 307 立即恢复。
+2. `build_config.py` 会打印 `proxies count: 0`，这是它统计缩进的口径问题（Verge 新配置的 `proxies` 条目是顶格 `- name:`），**生成的 config 里实际有 63 个 proxies**；别被 `0` 误导，也别因此认为配置坏了。
+3. `recrawl_detail.py` 的 `--probe/--only` 仍会覆盖 `recrawl_result.json`；本次用独立脚本写独立结果文件（`recrawl_result_3620_24251.json`）。
+4. `probe_two.py` 每次只写本次探测的 key（会覆盖 `probe_two.json`）；要比对两个 SPU 必须一次传 `3620,24251`。
+5. 24251 重抓后 `content_sections` 标题从中文变英文是源文口径，中文由 `SpuDetailTranslation` 提供——别当成数据回退去「修」。
+6. 本次改绑只动这两个 SKU 的规格观测值；**不要**顺手改共享映射表或其它商品的 SKU 规格。
+7. 判断「有没有新建重复 SPU」的正确口径：按 `(source_system, source_id)` 查 `spu_source_identity` 必须**恰好 1 条且指向原 spu**（实测 `[3620]` / `[24251]`）。
+
+### 9. 新增文件（全在 gitignore 的 `var/` 下，未 commit）
+
+- `var/pdp_important_info_20261203/rebind_two.py`、`rebind_backup.json`
+- `.../recrawl_two.py`、`recrawl_result_3620_24251.json`、`recrawl_summary_3620_24251.json`
+- `.../probe_two.py`、`probe_two.json`
+- `.../verify_two.py`、`verify_3620_24251.json`
+- `.../diag_spu.py`、`snapshot_3620_24251_before.json`、`snapshot_3620_24251_after.json`
+- `.../tmp/pdp_*.html`（SSR 抓取样本）
+- `var/clash_crawler_proxy/config.yaml.bak_20261203`（重建前备份）
+
 ## 0el. 「重要信息是真表格」商品精筛 + 重抓入库（2026-12-03，✅ 已写库 32 个 SPU，未 commit/未部署）
 
 > **任务**：用户点名上一轮 675 个「疑似表格型」误判多（`Dardoo` 标题、含地址、家居生活），要求先粗筛、再**逐个真站实测**「Important Information 区块里是否真有 `<table>`」，只对真有表的重抓详情、结构化成 `SpuDetail.important_info_tables` 入库，并证明重复导入不产生重复内容。
@@ -59,9 +173,9 @@
 - 与「当前真站页面重新解析」逐行比对（`verify_vs_live.py`）：**31/32 行数与首列标签完全一致**；唯一差异 `8536` 库内 19 行 vs 现在 16 行 —— 是该页表格在导入后又被卖家改过（现 4 个账号取到的都是 16 行），不是重复/解析错误。
 
 ### 5. 全库现状 & 下一步
-- `SpuDetail.important_info_tables` 非空：**32 个 SPU / 32 张表 / 619 行**（本次前只有 0ej 的样本 `10993` 共 1 个）。
+- `SpuDetail.important_info_tables` 非空：**32 个 SPU / 32 张表 / 619 行**（本次前只有 0ej 的样本 `10993` 共 1 个）。**（`## 0em` 后又 +2 → 现为 34 个 SPU / 34 张表 / 655 行，2026-12-03 实测）**
 - 下一步（未做，等用户）：
-  1. `3620`/`24251` 的 SKU 规格改版是否允许改绑（改绑会影响历史 SKU/Offer 归属，需产品确认）。
+  1. `3620`/`24251` 的 SKU 规格改版是否允许改绑（改绑会影响历史 SKU/Offer 归属，需产品确认）。**✅ 2026-12-03 用户已授权并完成，见顶部 `## 0em`（两 SPU 均补抓到 18 行重要信息表）。**
   2. 若要继续扩大覆盖：`active_table_like_675` 之外的老数据（0ej 里 7,485 条含重要信息区块的 `SpuDetail`）只能重爬判断，建议按类目白名单分批（实测命中率：白名单 20.8% vs 非白名单 2.0%，先跑白名单最省流量）。
   3. 32 个 SPU 全部未上架变更（仍是原状态 ACTIVE），未部署到产线；产线要等 dev 验收后按既有 dev→prod 流程同步 `SpuDetail.important_info_tables`。
 
@@ -13758,3 +13872,15 @@ CRISP_ALLOW_UNSIGNED=1                    # ⚠️ 过渡开关，切完 Plugin 
 ### 验证
 - 产线冒烟：首轮因并行 worker 触发 `ERR_CONNECTION_CLOSED`（10 failed），站点复查 200/200/200、服务 active；`--workers=1` 复跑 **19 passed / 2 skipped / 0 failed**，确认是网络抖动不是数据变更。
 - 产线 HEAD 仍 `c1aedc7`（**未部署**代码，只做了数据变更）。
+
+### 移除「零售价低于成本价」黄色提示（2026-12-03 14:0x，✅ 已提交 `974eace`，未部署）
+
+**用户原话**：「我不需要你给我做这些自作多情的提示」「你乱加东西等于修改了我的需求」。
+
+- 这条提示是上一批 A-07 我自己加的（文档只要求"不拦截"，黄色提示是我加戏），已**整体删除**：
+  `editorPriceBelowCost` computed、模板里的 `<p class="price-warning">`、对应 CSS 全删；只保留「不拦截、允许保存」。
+- 后端行为不变：仍允许保存并写 `PRODUCT_PRICE_BELOW_COST` 审计（审计是追溯用，不展示给用户）。
+- 验证（真实 staff 会话 + 真实商品）：把零售价改成 1（远低于成本）→ `.price-warning` 数量 **0**、页面无「负毛利」字样、点保存成功且弹窗关闭。
+- **教训（重要）**：需求说"不要拦截"就只做不拦截，**不要顺手加提示/说明/引导**。以后凡是"我加一句提示更友好"的念头，一律先问。
+
+> 探针把商品 `daf836b1…` 零售价改成 1 后已还原为 26.99（该 SPU 无 ACTIVE 报价，未触发级联），临时 staff 会话已撤销。
