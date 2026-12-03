@@ -452,6 +452,44 @@ function resolvesToPurchasableSku(axisName, value) {
   )
 }
 
+// 2026-12-03（第二轮）：某个 SKU 是否命中了轴上的某个值。规格维度名会随页面
+// 语言变化，SKU 规格名与 spec_options 名不一致时用该值的 sku_ids 映射兜底。
+function skuMatchesAxisValue(sku, axisName, value) {
+  if (!sku || !value) return false
+  const skuIds = Array.isArray(value.sku_ids) ? value.sku_ids : []
+  return (
+    String(matchSpec(sku)?.[axisName]) === String(value.value) ||
+    skuIds.includes(sku.public_id)
+  )
+}
+
+// 当前 SKU 在某个轴上对应的「值对象」（没有对应值 → null）。
+function selectedValueForAxis(axis) {
+  const sku = selectedSku.value
+  if (!sku) return null
+  const raw = matchSpec(sku)?.[axis.name]
+  if (raw !== undefined && raw !== null) {
+    const hit = axis.values.find((value) => value.value === String(raw))
+    if (hit) return hit
+  }
+  return axis.values.find((value) => skuMatchesAxisValue(sku, axis.name, value)) || null
+}
+
+// 2026-12-03（第二轮需求 A）：轴值置灰 = 「其它轴当前选中值 + 该值」拼不出任何
+// 可购 SKU。只用前端已有的 purchasableSkus 计算，不改后端。
+function isValueDisabled(axis, value) {
+  const others = variantAxes.value.filter((other) => other.name !== axis.name)
+  const constraints = others
+    .map((other) => ({ axis: other, value: selectedValueForAxis(other) }))
+    .filter((entry) => entry.value)
+  return !purchasableSkus.value.some((sku) => {
+    if (!skuMatchesAxisValue(sku, axis.name, value)) return false
+    return constraints.every((entry) =>
+      skuMatchesAxisValue(sku, entry.axis.name, entry.value),
+    )
+  })
+}
+
 const variantAxes = computed(() => {
   // 商家店铺页进入且该商家只有 1 个在售规格：规格轴隐藏，只展示该规格
   // （2026-11-29 用户口径）。直达 PDP 仍按下方逻辑渲染单规格真值按钮。
@@ -459,6 +497,11 @@ const variantAxes = computed(() => {
   // 爬虫给出 spec_options 时优先用它：保留源站维度顺序、系列在前，
   // 并带上 s96 规格图与 SKU 映射；历史商品回退到 SKU 规格推导。
   if (specOptions.value.length) {
+    // 2026-12-03（第二轮需求 A1）：多规格商品不再筛掉「当前没货」的轴值——
+    // spec_options 的所有值都渲染，不可售的组合由下面 displayAxes 置灰。
+    // 唯一可购 SKU 时仍按旧口径过滤（单 SKU 商品残留的源站多规格轴不能冒出
+    // 一堆死按钮；商家上下文只剩 1 个在售规格时同理只显示该规格）。
+    const keepAllValues = !isSingleSku.value
     const fromSpecOptions = specOptions.value
       .filter((option) => Array.isArray(option.values) && option.values.length)
       .map((option) => ({
@@ -469,7 +512,7 @@ const variantAxes = computed(() => {
             image_url: value.image_url || '',
             sku_ids: Array.isArray(value.sku_ids) ? value.sku_ids : [],
           }))
-          .filter((value) => resolvesToPurchasableSku(option.name, value)),
+          .filter((value) => keepAllValues || resolvesToPurchasableSku(option.name, value)),
       }))
       .filter((axis) => axis.values.length)
       .map((axis) => {
@@ -507,10 +550,28 @@ const variantAxes = computed(() => {
 // 真站轴标题是「轴名: 当前值」，值加粗 600
 // （var/pdp_spec_ui_20261127/measurements.md §1）。
 function axisSelectedValue(axis) {
+  // 轴名与 SKU 规格名可能因译文不一致而对不上，先走 spec 名匹配，再按
+  // sku_ids 反查值对象（与选中态/置灰用同一口径）。
   const spec = matchSpec(selectedSku.value) || {}
   const value = spec[axis.name]
-  return value === undefined || value === null ? '' : String(value)
+  if (value !== undefined && value !== null) return String(value)
+  return selectedValueForAxis(axis)?.value || ''
 }
+
+// 2026-12-03（第二轮需求 A）：桌面与移动端共用的轴渲染数据——每个轴值带上
+// active（选中）与 disabled（其它轴当前选中值 + 该值拼不出可购 SKU）。
+// 移动端 MobilePDP 纯展示，直接读这两个布尔，不再自己算。
+const displayAxes = computed(() =>
+  variantAxes.value.map((axis) => ({
+    ...axis,
+    selected_label: axisSelectedValue(axis),
+    values: axis.values.map((value) => ({
+      ...value,
+      active: skuMatchesAxisValue(selectedSku.value, axis.name, value),
+      disabled: isValueDisabled(axis, value),
+    })),
+  })),
+)
 
 // 容量类规格：SPU 标题/描述写死的是合并前某个源商品的容量，切到其它容量时
 // 仍显示旧值（如选 4TB 标题仍写 2TB）。这里按当前轴值替换，只信任轴里真实
@@ -552,32 +613,38 @@ function applySelectedCapacityDeep(value) {
 function selectVariant(axisName, optionValue) {
   const value = typeof optionValue === 'string' ? optionValue : optionValue.value
   const skuIds = typeof optionValue === 'string' ? [] : optionValue.sku_ids || []
-  let candidates = purchasableSkus.value.filter(
-    (sku) => String(matchSpec(sku)?.[axisName]) === value,
+  // 2026-12-03（第二轮需求 A3）：每轴保留自己的选择。点某轴值时，其它轴的
+  // 当前选中值保持不变，只在「其它轴不变」的前提下找 SKU：
+  //   - 找到 → 切换过去（不再用 candidates[0] 覆盖其它轴，这就是颜色会跳的根因）；
+  //   - 找不到 → 不改（理论上该值已被置灰挡住，这里只是兜底）。
+  const axis = variantAxes.value.find((item) => item.name === axisName) || null
+  const option = axis
+    ? axis.values.find((item) => item.value === value) || { value, sku_ids: skuIds }
+    : { value, sku_ids: skuIds }
+  if (axis && isValueDisabled(axis, option)) return
+  const otherAxes = variantAxes.value.filter((item) => item.name !== axisName)
+  const constraints = otherAxes
+    .map((other) => ({ axis: other, value: selectedValueForAxis(other) }))
+    .filter((entry) => entry.value)
+  let candidates = purchasableSkus.value.filter((sku) =>
+    skuMatchesAxisValue(sku, axisName, option),
   )
   if (!candidates.length && skuIds.length) {
     // 规格维度名会随页面语言变化（系列/Series、颜色/Colour）。SKU 规格名
     // 与 spec_options 名不一致时，用 sku_ids 映射兜底，避免点了没反应。
     candidates = purchasableSkus.value.filter((sku) => skuIds.includes(sku.public_id))
   }
-  if (skuIds.length) {
-    const known = candidates.filter((sku) => skuIds.includes(sku.public_id))
-    if (known.length) candidates = known
-  }
   if (!candidates.length) return
-  // 多维商品：优先保留当前 SKU 在其它维度上的选择，避免只换一个维度
-  // 就跳到完全不相关的组合。
-  let target = candidates[0]
-  const current = selectedSku.value
-  if (current) {
-    const currentSpec = matchSpec(current) || {}
-    const matching = candidates.filter((sku) =>
-      Object.entries(matchSpec(sku) || {}).every(
-        ([name, specValue]) => name === axisName || String(specValue) === String(currentSpec[name]),
-      ),
+  // 其它轴当前选中值必须全部保留（同轴换值不影响同轴上的其它值）。
+  if (constraints.length) {
+    const kept = candidates.filter((sku) =>
+      constraints.every((entry) => skuMatchesAxisValue(sku, entry.axis.name, entry.value)),
     )
-    if (matching.length) target = matching[0]
+    // 拼不出「其它轴不变 + 新值」的可购组合：不切换，绝不回落到 candidates[0]。
+    if (!kept.length) return
+    candidates = kept
   }
+  const target = candidates[0]
   if (selectedSkuId.value === target.public_id) return
   // 先取当前 offer 再改 selectedSkuId：``offer`` 是依赖 selectedSku 的 computed，
   // 换 SKU 后它立刻按新 SKU 重算（URL 的 offer 不属于新 SKU 时会回落成后端默认
@@ -1050,7 +1117,7 @@ useHead(() => ({ title: displayTitle.value || 'Product' }))
     :media-items="mediaItems"
     :offer="offer"
     :price="price"
-    :variant-axes="variantAxes"
+    :variant-axes="displayAxes"
     :selected-sku="selectedSku"
     :selected-sku-spec="selectedSkuSpec"
     :is-single-sku="isSingleSku"
@@ -1346,13 +1413,13 @@ useHead(() => ({ title: displayTitle.value || 'Product' }))
             </div>
 
             <div
-              v-for="axis in variantAxes"
+              v-for="axis in displayAxes"
               :key="axis.name"
               class="detail__axis detail__axis--spec"
             >
               <h2 class="detail__axis-name">
                 <span class="detail__axis-label">{{ axis.name }}:</span>
-                <span class="detail__axis-selected">{{ axisSelectedValue(axis) }}</span>
+                <span class="detail__axis-selected">{{ axis.selected_label }}</span>
               </h2>
               <div class="detail__axis-values">
                 <button
@@ -1363,11 +1430,11 @@ useHead(() => ({ title: displayTitle.value || 'Product' }))
                   :class="[
                     axis.has_image ? 'detail__variant--spec-image' : 'detail__variant--spec',
                     {
-                      'detail__variant--active':
-                        String(matchSpec(selectedSku)?.[axis.name]) === value.value ||
-                        value.sku_ids.includes(selectedSku?.public_id),
+                      'detail__variant--active': value.active,
+                      'detail__variant--disabled': value.disabled,
                     },
                   ]"
+                  :disabled="value.disabled"
                   @click="selectVariant(axis.name, value)"
                 >
                   <!-- 文档07 C-04：规格图缺失时回退 SPU 主图（specValueImage），
@@ -2247,6 +2314,27 @@ useHead(() => ({ title: displayTitle.value || 'Product' }))
 
 .detail__variant--spec-image.detail__variant--active .detail__variant-label {
   font-weight: 600;
+}
+
+/* 2026-12-03（第二轮需求 A2）：不可购组合置灰——其它轴当前选中值 + 该值拼不出
+   任何可售 SKU 时渲染为禁用态（仍展示，不可点击）。沿用规格按钮体系：底色更浅、
+   文字/图片弱化，hover 不变化。 */
+.detail__variant--spec.detail__variant--disabled,
+.detail__variant--spec-image.detail__variant--disabled,
+.detail__variant--spec.detail__variant--disabled:hover,
+.detail__variant--spec-image.detail__variant--disabled:hover {
+  border-color: transparent;
+  background: #f7f7f9;
+  color: #b7b9bf;
+  cursor: not-allowed;
+}
+
+.detail__variant--spec-image.detail__variant--disabled .detail__variant-image {
+  opacity: 0.4;
+}
+
+.detail__variant--spec-image.detail__variant--disabled .detail__variant-label {
+  color: #b7b9bf;
 }
 
 /* 批次 DB（Q9）：族内兄弟商品（整页跳转）与商家轴按钮。 */

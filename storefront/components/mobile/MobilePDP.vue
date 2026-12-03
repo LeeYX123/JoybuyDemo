@@ -121,9 +121,11 @@ const errorText = computed(() =>
     : props.error?.message || t('product.unavailable'),
 )
 
-// Same active-value check as the desktop variant buttons, fed the resolved
-// matchSpec(selectedSku) via the selectedSkuSpec prop.
+// 2026-12-03（第二轮需求 A）：规格轴由父页统一处理——displayAxes 里的每个
+// 轴值自带 active / disabled 布尔（与桌面端同一套判定）。父页未提供时回退到
+// 旧的 selectedSkuSpec 匹配（组件单测直接用最小 props 也能渲染）。
 function isValueActive(axis, value) {
+  if (typeof value.active === 'boolean') return value.active
   return (
     String(props.selectedSkuSpec?.[axis.name]) === String(value.value) ||
     (Array.isArray(value.sku_ids) && value.sku_ids.includes(props.selectedSku?.public_id))
@@ -133,6 +135,7 @@ function isValueActive(axis, value) {
 // 真站轴标题是「轴名: 当前值」，值加粗 600
 // （var/pdp_spec_ui_20261127/measurements.md §1）。
 function axisSelectedValue(axis) {
+  if (typeof axis.selected_label === 'string') return axis.selected_label
   const value = props.selectedSkuSpec?.[axis.name]
   return value === undefined || value === null ? '' : String(value)
 }
@@ -263,8 +266,12 @@ const addLabel = computed(() =>
               class="m-pdp__variant"
               :class="[
                 axis.has_image ? 'm-pdp__variant--spec-image' : 'm-pdp__variant--spec',
-                { 'm-pdp__variant--active': isValueActive(axis, value) },
+                {
+                  'm-pdp__variant--active': isValueActive(axis, value),
+                  'm-pdp__variant--disabled': value.disabled === true,
+                },
               ]"
+              :disabled="value.disabled === true"
               @click="emit('select-variant', axis.name, value)"
             >
               <img
@@ -777,6 +784,25 @@ const addLabel = computed(() =>
 
 .m-pdp__variant--spec-image.m-pdp__variant--active .m-pdp__variant-label {
   font-weight: 600;
+}
+
+/* 2026-12-03（第二轮需求 A2）：不可购组合置灰，与桌面端同色系。 */
+.m-pdp__variant--spec.m-pdp__variant--disabled,
+.m-pdp__variant--spec-image.m-pdp__variant--disabled,
+.m-pdp__variant--spec.m-pdp__variant--disabled:hover,
+.m-pdp__variant--spec-image.m-pdp__variant--disabled:hover {
+  border-color: transparent;
+  background: #f7f7f9;
+  color: #b7b9bf;
+  cursor: not-allowed;
+}
+
+.m-pdp__variant--spec-image.m-pdp__variant--disabled .m-pdp__variant-image {
+  opacity: 0.4;
+}
+
+.m-pdp__variant--spec-image.m-pdp__variant--disabled .m-pdp__variant-label {
+  color: #b7b9bf;
 }
 
 .m-pdp__quantity {

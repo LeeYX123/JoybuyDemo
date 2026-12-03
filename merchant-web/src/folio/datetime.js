@@ -41,8 +41,25 @@ export function formatDate(value, locale) {
     : `${pad(p.d)}/${pad(p.m)}/${p.y}`
 }
 
+// 2026-12-03（第二轮需求 D）：只给「时:分」。用于商家端聊天消息气泡的时间——
+// 用户口径：气泡时间只显示 HH:mm，跨天歧义可接受。
+// 必须能吃两种输入：后端 ISO（2026-12-03T14:25:33Z）与本端已格式化过的展示串
+// （zh/ja/ko 的 `YYYY-MM-DD HH:mm:ss`、其它语言的 `DD/MM/YYYY HH:mm:ss`）。
+// 不解析成 Date 再取时——`DD/MM/YYYY` 会被 JS 按美式 MM/DD 误读。
+export function formatTimeHM(value) {
+  if (value === null || value === undefined || value === '') return ''
+  const s = String(value).trim()
+  let m = s.match(/^\d{4}-\d{2}-\d{2}[ T](\d{2}):(\d{2})/)
+  if (!m) m = s.match(/^\d{2}\/\d{2}\/\d{4} (\d{2}):(\d{2})/)
+  if (m) return `${m[1]}:${m[2]}`
+  if (/^\d{2}:\d{2}(?::\d{2})?$/.test(s)) return s.slice(0, 5)
+  const p = parseParts(value)
+  return p ? `${pad(p.H)}:${pad(p.M)}` : s
+}
+
 // 经典脚本侧入口（base-*.js / merchant-desktop.js 若需直接用）。
 if (typeof window !== 'undefined') {
   window.formatDateTime = formatDateTime
   window.formatDate = formatDate
+  window.formatTimeHM = formatTimeHM
 }

@@ -4,6 +4,76 @@
 
 > **铁律补充（2026-12-03，用户明确要求）**：登录/注册（含改密、重置密码）**不得让浏览器缓存或记住账号密码** —— 邮箱等身份字段必须 `autocomplete="off"` + `autocapitalize/autocorrect="off"` + `spellcheck="false"` + 表单级 `autocomplete="off"` + 客户端随机 `name`；密码框**永不渲染 `input[type=password]`**（用 `type="text"` + `-webkit-text-security: disc` 做圆点，`autocomplete="new-password"`），因为 Chrome 只对 `type=password` 触发整组凭证回填与「保存密码」气泡。任何页面新增密码输入必须走 `storefront/components/ui/PasswordField.vue`，不得自写 `type="password"`。
 
+## 0dw. 2026-12-03 第二轮需求（**前端部分**，✅ 已实现 + 针对性验证 + 已提交 / 未部署）
+
+### 我们在做什么
+用户 2026-12-03 第二轮需求的**前端部分**（后端由另一代理并行：仅「商家端钱包 entries 过滤」与「通知回复保持已读」，已提交 `c643b4b`）。本轮前端负责 A（PDP 规格层级递进 + 置灰）、B（钱包筛选去两项）、C（通知中心时间全去）、D（聊天时间 HH:mm）、E（活动推荐卡配图）、F（商家页品类行/卡片高度/页码）。
+
+### 已完成（逐项）
+
+**A. PDP 规格层级递进 + 置灰（桌面 `storefront/pages/p/[id].vue` + 移动 `storefront/components/mobile/MobilePDP.vue`，共用一个处理器）**
+1. 轴值不再按「是否有可售 SKU」过滤（`keepAllValues = !isSingleSku`）；**唯一可购 SKU 时仍沿用旧过滤**——单 SKU 商品残留的源站多规格轴不能冒出一堆死按钮（A4「单 SKU 不渲染轴」不回退），商家上下文只剩 1 个在售规格时同理。
+2. 新增 `skuMatchesAxisValue()` / `selectedValueForAxis()` / `isValueDisabled()`：disabled = 「其它轴当前选中值 + 该值」拼不出任何 `purchasableSkus`。纯前端计算，未改后端。
+3. 新增 `displayAxes` computed（每值带 `active` / `disabled` + 轴标题 `selected_label`），桌面模板与 `MobilePDP` 都只读这两个布尔；`MobilePDP` 在父页未提供时回退旧的 `selectedSkuSpec` 匹配（组件单测用最小 props 仍可渲染）。
+4. `selectVariant` 重写：先按新值取候选，再用「其它轴当前选中值」做硬约束；`kept.length === 0` 直接 return，**彻底删掉 `candidates[0]` 覆盖其它轴**（颜色跳的根因）。旧的「sku_ids 二次收窄」分支已去掉（`skuMatchesAxisValue` 已 OR 了 sku_ids）。
+5. 置灰样式：桌面 `.detail__variant--spec/_--spec-image.detail__variant--disabled`（底 `#f7f7f9`、字 `#b7b9bf`、图片 opacity .4、`cursor:not-allowed`、hover 不变）；移动 `.m-pdp__variant--spec/_--spec-image.m-pdp__variant--disabled` 同色系。按钮同时带 `:disabled`。
+
+**B. 商家端钱包筛选**：`merchant-web/src/folio/api.js` 生效路径（`merchantWalletPageDoc05`，`pages[5]`）下拉由 6 项改为 `['全部类型','提现申请','充值入账','推荐返佣']`。**旧版残留 `base-3.js:220/303` 未动**（`base-3.js` 末尾的 `pages[5]=merchantWalletPageView` 在引擎注入时执行，随后 `installDoc05()` 用 api.js 版本覆盖——已用真实登录页实测下拉只剩 4 项，确认改的是生效路径）。
+
+**C. 商家端通知中心（`api.js`）**：删除 4 处时间——普通通知列表 `<time>${n[3]}</time>`、好评卡 `<time>${esc(r.createdAt)}</time>`、通知详情 `modal` 里的 `<p class="small">${n[3]}</p>`、好评详情里每条回复的 `<time class="small">${esc(x.time)}</time>` 以及好评本身的 `<time>${esc(r.createdAt)}</time>`。排序逻辑未动（仍 `ts = created_at` 倒序）。已读逻辑未动（服务端口径；`r.merchantRead = true` 的本地覆盖保留）。
+
+**D. 商家端聊天时间**：`merchant-web/src/folio/datetime.js` 新增 `formatTimeHM()`（导出 + `window.formatTimeHM`），能解析后端 ISO、`YYYY-MM-DD HH:mm:ss`、`DD/MM/YYYY HH:mm:ss`、纯 `HH:mm`；**不转 Date**（避免 `DD/MM` 被按美式解析）；`api.js` 新增 `fmtHM()`，只用于聊天气泡两处渲染（`chatPageDoc05` 初始渲染 + WS/轮询追加行）。数据源仍保存完整时间，其它页面继续用 `fmtDT`。
+
+**E. 活动中心推荐卡配图**：`merchant-web/src/folio/base-2.js` 的 `referralActivityCard` 左侧红色【邀】字块 → `<div class="activityart activityart-photo referral-mark"><img src="/images/merchant/activity/referral-invite.webp" width="150" height="100" alt="" loading="lazy" decoding="async"></div>`。图片由用户给的 `C:\Users\lyx\Downloads\Joyplay-推荐新商家入驻-横版高清.png`（1536×1024 = 3:2）用 `.venv` 的 Pillow 11.3.0 转 WebP（quality=85, method=6），**未缩放（1536×1024）、40,058 B**，落在 `merchant-web/public/images/merchant/activity/referral-invite.webp`；容器 150×100（3:2）+ `.activityart-photo img{width/height:100%;object-fit:cover}`，比例一致不裁切。卡片文案/按钮/tab 逻辑未动（实测「全部」「常驻活动」有、**「限时活动」无**，与旧行为一致）。
+
+**F. 购物端商家页（`storefront/pages/merchants/[slug].vue`）**
+1. 品类行 DOM 移到 `<h2 class="shop-products__title">` **下方**；第一项固定「全部品类」（新增 i18n key `merchant.allCategories`，7 个语言全补齐），点击 `selectCategory('')` 取消筛选。
+2. 样式改 /catalog 同款矩形按钮：`border-radius:5px`、白底 `#fff`、灰字 `#505765`、灰边 `#e5e7eb`、`font-size:12px`、`padding:8px 14px`；选中 **红底白字 `#e1251b`**（沿用本页强调色/关注按钮同色），hover 红字红边。**移除胶囊圆角与数量角标**（`shop-categories__count` 样式一并删除）。
+3. `.shop-products` 保留 `min-height:610px`，补 **`align-content: start`**（单行不再被 stretch 拉高）。
+4. 分页器：`.shop-pager__btn` 统一 `inline-flex` 居中、`box-sizing:border-box`、`height:36px`、`min-width:36px`、`padding:0 8px`（选中项 `<span>` 与普通项同尺寸 36×36）；hover 规则改为 `:hover:not(:disabled):not(.shop-pager__btn--active)`，**已选中页 hover 仍红底白字**；`.shop-pager` 原本就 `justify-content:center`，实测居中。
+5. 既有分页/越界纠正/`?page`&`?category` 行为未动（`useFetch` 无固定 key、越界 watcher 等一行未改）。
+
+### 验证（按验证纪律仅做针对性验证，未跑全量）
+- **PDP 实测（dev，SSR + 浏览器真点击）目标商品 `3d0f4562-295d-481b-9100-a8d9dadcec48`（11 个在售 SKU；Colour/Type/Storage Capacity）**
+  - `?sku=517c1350…`（Silver+Wi-Fi+1 TB）：8 个值全渲染，**2 TB `disabled`**，`getComputedStyle` 文字 `rgb(183,185,191)`、底 `rgb(247,247,249)`；轴标题 Silver/Wi-Fi/1 TB。
+  - 点【Space Black】→ 颜色变 Space Black、Type/Storage 保持（Wi-Fi / 1 TB），**2 TB 变可选**；URL `?sku=71bba291…`。
+  - 点【2 TB】→ 轴标题 **Space Black / Wi-Fi / 2 TB**（颜色不跳），URL `?sku=131a62ce…`，价格 `$2,599.00`；此时 Silver 与 WiFi + Cellular 置灰（Silver+2TB 不存在，符合 A2 定义）。
+  - 移动端（`m.localhost:3000`，390×844）：同流程通过（译名 颜色/类型/存储容量；2 TB 置灰 → 太空黑色后可选 → 点 2 TB 后颜色仍太空黑色、价格 `$2,599.00`）。
+  - 另外两个多规格商品未坏：`d1b0fb60…`（Size×Colour，79 SKU，24 个色值全渲染、5 个色在当前尺码下置灰；点 Size L 后 Colour 仍 Dark Grey、SKU 切换）与 `25f2a8f0…`（Colour×Size，8 个尺码全可选，非当前尺码下不可售颜色置灰）。**单轴商品 `d0cac3f8…`（Fire Pit）点 22.83 inch/58 仍正常切价格 `$199.99→$69.99`、URL 带 `?sku=`（与 e2e `variant-switch.spec.js` 期望一致）**。
+  - 单 SKU 残留轴未回退：`b138a5df…` 仍只渲染 1 个值、`082b9934…` 两轴各 1 值。
+  - 交互期间 `console.error` / `window.onerror` / `unhandledrejection` **0 条**，无 `#__nuxt-error-overlay`。
+- **商家端（dev `localhost:5174`，临时 staff 会话见下）**
+  - 钱包 `/wallet`（电子星星 = 17 条真实流水）：下拉 **4 项**（All types / Withdrawal / Top-up / Referral commission，对应 全部类型/提现申请/充值入账/推荐返佣）；全页 `innerText` 不含「订单发货/订单回款/Order shipping/Order settlement」；切「推荐返佣」筛出 4 行无报错。
+  - 通知 `/notifications`：5 条通知（3 好评 + 2 普通），**DOM 里 `.system-notice time` = 0、`<time>` 全 0、无任何时间样式文本**；列表顺序与 `/api/v1/merchant/notifications` 的 `created_at` 倒序**逐条一致**（排序未回退）。
+  - 通知详情（`viewNotice`）与好评详情（`openPushedProductReview('ca3a596b…')`）：modal 内 `<time>` 0、无 `HH:mm(:ss)`、无 `YYYY-MM-DD` 日期；回复记录只剩「商家回复 / 买家回复 + 正文」。
+  - 聊天 `/messages`：3 个会话气泡时间全部为 `HH:mm`（实测列表 `18:10 / 09:18 / 19:35 / 20:29 / 05:42 / 08:12 / 15:27 / 07:24`）。
+  - 活动 `/activities`：推荐卡 `img src=/images/merchant/activity/referral-invite.webp`，`naturalWidth/Height = 1536/1024`、容器 150×100、`object-fit: cover`、`width/height` 属性 150/100、`loading=lazy`、`alt=""`、卡片内不再有「邀」；tab 实测 All/Ongoing 显示、Limited-time 不显示。
+  - 交互期间 console error **0**。
+- **商家页（dev `localhost:3000/merchants/merchant-3`，12 商品/2 页/4 品类）**
+  - DOM 顺序：标题在品类行之前（`compareDocumentPosition`）；chips = `All categories` + 4 品类，**无数字角标**；computed `border-radius:5px / font-size:12px / padding:8px 14px`，选中 `rgb(225,37,27)` 底 + 白字。
+  - 第 1 页 10 张卡高度全 **299px**；**第 2 页 2 张卡也是 299px**，`.shop-products` 高度 610（`align-content:start`，不再被拉高），分页条仍在其下。
+  - 分页：选中页 36×36 红底白字；hover 选中页后仍 `rgb(225,37,27)/white`、尺寸 36×36；普通页码 36×36；分页器整体居中（nav 宽 1048，中心 713 vs 视口中心 720，差值来自滚动条）。
+  - 点【Electronics】→ `?category=electronics`、只剩该品类卡、总页数降到 1 页时页码条消失；点【全部品类】→ 清掉 `category`、恢复 10 张卡。
+- **截图（`var/iter20261203b/`）**：`pdp-desktop-silver-1tb-2tb-disabled.png`（260,863 B）、`pdp-mobile-390-silver-1tb-2tb-disabled.png`（95,149 B）、`shop-chips-below-title.png`（418,939 B）、`activity-referral-card.png`（244,578 B）。
+- **构建**：`npm run build:storefront` ✅（Total 5.78 MB）、`npm run build:merchant` ✅（93ms，`dist/images/merchant/activity/referral-invite.webp` 40,058 B 已进产物，`dist/src/folio/base-2.js` 含 `referral-invite`）。admin-web 未改动、未建。
+- **单测（受影响范围内）**：`npx vitest run --config storefront/vitest.config.js storefront/tests/{variantArchive,variantFamily,pdpDisplay,iteration07-merchant-c13-c16}.test.js storefront/components/mobile/MobilePDP.test.js` → **53 passed**；`messages-parity` + `iteration07-smoke` → 6 passed。
+- **lint/format**：`npx eslint` 本次 7 个改动文件 → 仅 `base-2.js` 29 条**既存**错误（对照 HEAD 版本同样 29 条，未新增）；`prettier --check` 这 7 个文件在 HEAD 就已不通过（仓库现状），未做无关重排。
+
+### 关键踩坑 / 决策（新会话别再踩）
+- **验收用的临时商家会话**：无需改任何账号密码——用 Django shell `create_staff_session(staff=StaffAccount.objects.get(id=131))`（电子星星，有 17 条钱包流水/5 条通知/3 个聊天会话）拿 token，再在浏览器 `document.cookie='joybuy_staff_session=<token>; path=/api/v1/'`（cookie 是 HttpOnly，但 JS 可用同名同 path **覆盖**写入；path 必须是 `/api/v1/`，与 `STAFF_SESSION_COOKIE_PATH` 一致）。用过的会话 **792/793/794 已全部 revoke**，勿复用。
+- **`pages[5]` 生效顺序**：`base-3.js` 是 classic script 先注入并写 `pages[5]=merchantWalletPageView`，`installDoc05()` 在其之后执行、用 api.js 版覆盖 —— 只改 api.js 即可，改动 `base-3.js:303` 是死代码（但**别删**，`base-3.js` 里别的大段还有用）。
+- **单 SKU 过滤不能一起去掉**：`keepAllValues = !isSingleSku` 是刻意保留的旧口径，去掉会让爬虫单 SKU 商品的残留源站轴冒出一堆永不可点的值。
+- **置灰规则会「锁」其它轴**（如 3d0f4562 选 2TB 后 Silver 灰、25f2a8f0 选大码后多数颜色灰）：这是需求 A2 的字面定义（其它轴当前选中值 + 该值拼不出 SKU），不是 bug；用户可通过先改另一轴解开（当前 SKU 自身那一组值永远可用）。
+- **分页 hover 是特异度问题**：`.shop-pager__btn:hover:not(:disabled)`（0,3,0）会压过 `.shop-pager__btn--active`（0,1,0），必须把 `:not(.shop-pager__btn--active)` 写进 hover 选择器；只给 active 加 `!important` 或提高层级都不是本仓库习惯。
+- **通知 C8 的范围是「通知中心」4 处**；首页看板「平台经营通知」卡片和旧静态稿 `base-2.js:37` 仍会显示时间（不在本轮需求内，未改）。若用户后续说「首页也别显示」，改 `base-2.js` 的 `dashboard` 模板。
+- **商家端手机壳未单独验**：`m.localhost:5174` 的 cookie 是另一个 host，桌面写的临时会话过不去（会 302 回购物端 m 站）；但手机壳与桌面**共用同一批 `pages[]` 渲染函数**（`base-1..3` + `merchant-mobile.js` 只换壳/导航），风险低。
+- `merchant-web/src/folio/` 是「静态稿直 copy」架构：改动优先落在 `api.js` 的覆盖层（`installDoc05()` 等），不要去重写 `base-*.js` 大段。
+
+### 下一步
+- **未部署**：部署时需重建 **storefront** 与 **merchant-web**（admin 本轮无改动），部署后按纪律跑 `npm run smoke`（带 `SMOKE_STAFF_EMAIL=123456789@joybuy.com` / `SMOKE_STAFF_PASSWORD` 与 admin 凭据；缺凭据要写明「因无凭据跳过」）。
+- 后端并行的 `c643b4b`（钱包 entries 服务端过滤 + 回复保持已读）与本轮前端 B/C 需一起上线才有完整效果：**前端下拉只剩 4 项，但若后端回滚，订单两类流水会重新出现在列表里且前端已无对应筛选项**。
+- 若要更严格的 PDP 回归，可跑 `tests/e2e/variant-switch.spec.js`（本轮只做了浏览器手测，未跑 e2e）。
+
 ## 0dv. 商家端钱包隐藏订单两类流水 + 商家回复保持已读（2026-12-03，✅ 已提交 `c643b4b` / 未部署）
 
 ### 我们在做什么

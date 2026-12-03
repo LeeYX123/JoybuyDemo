@@ -18,7 +18,7 @@ import {
 } from '../lib/api.js'
 // G-01：时间显示统一口径（docs/datetime-format.md §2）。本模块同时把
 // window.formatDateTime / window.formatDate 挂好，供 folio 经典脚本取用。
-import { formatDate, formatDateTime } from './datetime.js'
+import { formatDate, formatDateTime, formatTimeHM } from './datetime.js'
 
 // 商城（storefront）地址：单一来源。
 // 优先级：构建期 VITE_STOREFRONT_URL > 按 host 推导 > 兜底产线 www。
@@ -242,6 +242,13 @@ function fmtDT(iso) {
   // `DD/MM/YYYY` 再当 Date 解析一次（JS 按美式 MM/DD 处理），日/月被对调。
   if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(s) || /^\d{2}\/\d{2}\/\d{4} \d{2}:\d{2}:\d{2}$/.test(s)) return s
   return formatDateTime(iso, uiLocale())
+}
+
+// 2026-12-03（第二轮需求 D）：聊天消息气泡时间只显示 HH:mm。渲染层调用，
+// 不改变各数据源里保存的完整时间（其它页面仍用 fmtDT）。
+function fmtHM(value) {
+  if (!value) return ''
+  return formatTimeHM(value)
 }
 
 // 活动起止日期的单侧文案（2026-12-03 用户实测：英文界面显示 `2026.11.21 — 2026.12.05`）。
@@ -2585,7 +2592,8 @@ function overrideActions() {
       if (typeof window.markNoticeReadLocally === 'function') window.markNoticeReadLocally(n.__nid)
     }
     render()
-    modal(n[0], `<h3>${n[1]}</h3><p>${n[2]}</p><p class="small">${n[3]}</p>`)
+    // 2026-12-03（第二轮需求 C）：通知详情不展示时间。
+    modal(n[0], `<h3>${n[1]}</h3><p>${n[2]}</p>`)
   }
   markAllPushedNoticesRead = async function () {
     await safe(merchantWrite('/merchant/notifications/mark-all-read', {}), null)
@@ -3691,7 +3699,7 @@ function installDoc05() {
       + securityCard
       + stats
       + `<section class="card" style="margin-bottom:22px"><div class="cardhead"><h2>提现申请记录</h2></div>${withdrawTable}</section>`
-      + `<section class="card"><div class="cardhead"><h2>资金明细</h2><select id="merchantWalletFilter" aria-label="资金类型" onchange="merchantWalletType=this.value;merchantWalletPage=1;render()">${['全部类型', '提现申请', '充值入账', '订单发货', '订单回款', '推荐返佣'].map((t) => `<option${merchantWalletType === t ? ' selected' : ''}>${t}</option>`).join('')}</select></div>${walletEntryTable(rows)}${pagerFoot(window.walletTotal, window.walletPageSize, merchantWalletPage, window.walletPages, window.walletLoading, 'merchantWalletPage--;render()', 'merchantWalletPage++;render()')}</section>`
+      + `<section class="card"><div class="cardhead"><h2>资金明细</h2><select id="merchantWalletFilter" aria-label="资金类型" onchange="merchantWalletType=this.value;merchantWalletPage=1;render()">${['全部类型', '提现申请', '充值入账', '推荐返佣'].map((t) => `<option${merchantWalletType === t ? ' selected' : ''}>${t}</option>`).join('')}</select></div>${walletEntryTable(rows)}${pagerFoot(window.walletTotal, window.walletPageSize, merchantWalletPage, window.walletPages, window.walletLoading, 'merchantWalletPage--;render()', 'merchantWalletPage++;render()')}</section>`
   }
 
   pages[5] = merchantWalletPageDoc05
@@ -3798,7 +3806,8 @@ function installDoc05() {
 
   function noticeReviewCardHtml(r) {
     const p = r.product || {}
-    return `<div class="system-notice ${r.merchantRead ? 'isread' : ''}"><div style="display:flex;gap:12px;align-items:flex-start;min-width:0">${noticeReviewThumbHtml(p)}<div style="min-width:0"><div class="notification-title">${r.merchantRead ? '' : '<i class="dot" style="background:#df2636"></i>'}<b>${esc(r.title)}</b></div><p>${esc(p.name || '商品')}</p>${noticeReviewMetaHtml(p)}<p class="small" style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(r.content)}</p><time>${esc(r.createdAt)}</time></div></div>${action('查看详情', `openPushedProductReview('${r.id}')`)}</div>`
+    // 2026-12-03（第二轮需求 C）：通知中心一律不展示时间（排序仍按 created_at，见 noticePageDoc05）。
+    return `<div class="system-notice ${r.merchantRead ? 'isread' : ''}"><div style="display:flex;gap:12px;align-items:flex-start;min-width:0">${noticeReviewThumbHtml(p)}<div style="min-width:0"><div class="notification-title">${r.merchantRead ? '' : '<i class="dot" style="background:#df2636"></i>'}<b>${esc(r.title)}</b></div><p>${esc(p.name || '商品')}</p>${noticeReviewMetaHtml(p)}<p class="small" style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(r.content)}</p></div></div>${action('查看详情', `openPushedProductReview('${r.id}')`)}</div>`
   }
 
   // ---------- M10 通知中心（2026-12-02 补派）：tab 数量红标 + 切 tab 重新请求 ----------
@@ -3932,7 +3941,8 @@ function installDoc05() {
       .forEach(({ n, i }) => {
         rows.push({
           ts: createdAtById.get(String(n.__nid || '')) || '',
-          html: `<div class="system-notice ${readNotices.includes(i) ? 'isread' : ''}"><div><div class="notification-title">${readNotices.includes(i) ? '' : '<i class="dot" style="background:#df2636"></i>'}<b>${n[1]}</b></div><p>${n[2]}</p><time>${n[3]}</time></div>${action('查看详情', `viewNotice(${i})`)}</div>`,
+          // 2026-12-03（第二轮需求 C）：列表不展示时间；ts 仅用于 created_at 倒序排序。
+          html: `<div class="system-notice ${readNotices.includes(i) ? 'isread' : ''}"><div><div class="notification-title">${readNotices.includes(i) ? '' : '<i class="dot" style="background:#df2636"></i>'}<b>${n[1]}</b></div><p>${n[2]}</p></div>${action('查看详情', `viewNotice(${i})`)}</div>`,
         })
       })
     ;(state.reviews || [])
@@ -4032,11 +4042,12 @@ function installDoc05() {
       }
     }
     state.activeReviewKey = imageKey
+    // 2026-12-03（第二轮需求 C）：好评详情与每条回复都不展示时间。
     const replyHtml = (r.replies || []).map((x) => {
       const replyImages = Array.isArray(x.images) ? x.images : []
-      return `<div class="review-reply"><b>${reviewReplyLabel(x)}</b><p style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(x.content)}</p>${replyImages.length ? reviewImageThumbs(replyImages, '') : ''}<time class="small">${esc(x.time)}</time></div>`
+      return `<div class="review-reply"><b>${reviewReplyLabel(x)}</b><p style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(x.content)}</p>${replyImages.length ? reviewImageThumbs(replyImages, '') : ''}</div>`
     }).join('')
-    const body = `${reviewProductHtml(r)}<div class="review-content"><span class="review-stars">★★★★★</span><p class="review-text" style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(r.content)}</p>${imageBlock}<time class="small" style="display:block;margin-top:12px">${esc(r.createdAt)}</time></div><h3 style="margin:18px 0">回复记录</h3>${replyHtml}<label class="field-label" for="pushedReviewReply">继续回复</label><textarea id="pushedReviewReply" maxlength="1000" rows="3" style="width:100%"${inputGuard()}></textarea>${reviewImageControls(imageKey)}<div id="pushedReviewError" class="small red" role="alert"></div>`
+    const body = `${reviewProductHtml(r)}<div class="review-content"><span class="review-stars">★★★★★</span><p class="review-text" style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(r.content)}</p>${imageBlock}</div><h3 style="margin:18px 0">回复记录</h3>${replyHtml}<label class="field-label" for="pushedReviewReply">继续回复</label><textarea id="pushedReviewReply" maxlength="1000" rows="3" style="width:100%"${inputGuard()}></textarea>${reviewImageControls(imageKey)}<div id="pushedReviewError" class="small red" role="alert"></div>`
     modal('商品好评详情', body, action('发送回复', `replyPushedProductReview('${id}')`, true))
   }
 
@@ -4553,7 +4564,7 @@ function installDoc05() {
       const key = `msg-${activeConversation}-${index}`
       registerChatImages(key, images)
       m[5] = key
-      return `<div class="chat-message ${m[0] === 'me' ? 'mine' : ''}"><span class="chat-miniavatar">${chatPartyAvatarHtml(m[0] === 'me', conv, service)}</span><div><div class="bubble">${chatMessageHtml(m)}</div><time>${esc(m[2] || '')}</time></div></div>`
+      return `<div class="chat-message ${m[0] === 'me' ? 'mine' : ''}"><span class="chat-miniavatar">${chatPartyAvatarHtml(m[0] === 'me', conv, service)}</span><div><div class="bubble">${chatMessageHtml(m)}</div><time>${esc(fmtHM(m[2]))}</time></div></div>`
     }).join('')
     // S2-12：两个会话（平台客服 / 买家咨询）都提供【发送图片】，支持点击/拖拽/粘贴。
     // S-10：Enter 直接发送（Shift+Enter 换行、输入法组词期间的 Enter 不发送），输入框无 placeholder。
@@ -4746,7 +4757,7 @@ function installDoc05() {
     tuple[5] = key
     const row = document.createElement('div')
     row.className = 'chat-message' + (tuple[0] === 'me' ? ' mine' : '')
-    row.innerHTML = `<span class="chat-miniavatar">${chatPartyAvatarHtml(tuple[0] === 'me', target.service ? null : target.conv, target.service)}</span><div><div class="bubble">${chatMessageHtml(tuple)}</div><time>${esc(tuple[2] || '')}</time></div>`
+    row.innerHTML = `<span class="chat-miniavatar">${chatPartyAvatarHtml(tuple[0] === 'me', target.service ? null : target.conv, target.service)}</span><div><div class="bubble">${chatMessageHtml(tuple)}</div><time>${esc(fmtHM(tuple[2]))}</time></div>`
     history.appendChild(row)
     history.dataset.lastMessageId = tuple.__id != null ? String(tuple.__id) : ''
     const atBottom = history.scrollHeight - history.scrollTop - history.clientHeight < 40

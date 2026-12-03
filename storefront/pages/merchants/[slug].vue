@@ -244,13 +244,25 @@ useHead(() => ({
           </dl>
         </header>
 
-        <!-- 2026-12-03：标题下的一级品类行（chips）。点击即按该品类筛选，
-             再点同一个 chip 取消筛选（与分页联动，切换品类回到第 1 页）。 -->
+        <h2 class="shop-products__title">{{ t('merchant.productsTitle') }}</h2>
+
+        <!-- 2026-12-03（第二轮需求 F）：一级品类筛选行移到「该商家全部上架商品」
+             标题下方；第一项固定「全部品类」，点击取消筛选。样式改为 /catalog 同款
+             矩形按钮（5px 圆角、白底灰字灰边），不再用胶囊与数量角标。 -->
         <nav
           v-if="categories.length"
           class="shop-categories"
           :aria-label="t('merchant.categoryFilter')"
         >
+          <button
+            type="button"
+            class="shop-categories__chip"
+            :class="{ 'is-active': !category }"
+            :aria-pressed="!category"
+            @click="selectCategory('')"
+          >
+            {{ t('merchant.allCategories') }}
+          </button>
           <button
             v-for="item in categories"
             :key="item.key"
@@ -261,11 +273,9 @@ useHead(() => ({
             @click="selectCategory(item.key)"
           >
             {{ item.label }}
-            <span v-if="item.count != null" class="shop-categories__count">{{ item.count }}</span>
           </button>
         </nav>
 
-        <h2 class="shop-products__title">{{ t('merchant.productsTitle') }}</h2>
         <!-- 2026-12-03：空态分两种——店铺本身无商品 / 该品类筛选无结果。 -->
         <p v-if="!products.length" class="shop-page__hint">
           {{ category ? t('merchant.noCategoryProducts') : t('merchant.noProducts') }}
@@ -495,25 +505,28 @@ useHead(() => ({
   margin: 24px 0 12px;
 }
 
-/* 2026-12-03：一级品类 chips（标题上方）。 */
+/* 2026-12-03（第二轮需求 F）：一级品类筛选行——位于「全部上架商品」标题下方，
+   采用 /catalog 同款矩形按钮：5px 圆角、白底灰字灰边、12px、padding 8px 14px；
+   选中红底白字（沿用本页强调色 #e1251b），hover 红字红边。无胶囊、无数量角标。 */
 .shop-categories {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
-  margin-top: 18px;
+  margin: 0 0 14px;
 }
 
 .shop-categories__chip {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 6px 14px;
+  justify-content: center;
+  padding: 8px 14px;
   border: 1px solid #e5e7eb;
-  border-radius: 999px;
+  border-radius: 5px;
   background: #fff;
-  color: #1a1a1a;
+  color: #505765;
   font: inherit;
-  font-size: 13px;
+  font-size: 12px;
+  line-height: 1.4;
   cursor: pointer;
 }
 
@@ -522,18 +535,14 @@ useHead(() => ({
   color: #e1251b;
 }
 
-.shop-categories__chip.is-active {
+.shop-categories__chip.is-active,
+.shop-categories__chip.is-active:hover {
   border-color: #e1251b;
   background: #e1251b;
   color: #fff;
 }
 
-.shop-categories__count {
-  font-size: 12px;
-  opacity: 0.7;
-}
-
-/* 2026-12-03：分页器。 */
+/* 2026-12-03：分页器（整体居中，不靠左）。 */
 .shop-pager {
   display: flex;
   align-items: center;
@@ -544,19 +553,27 @@ useHead(() => ({
 }
 
 .shop-pager__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  width: auto;
   min-width: 36px;
   height: 36px;
-  padding: 0 10px;
+  padding: 0 8px;
   border: 1px solid #e5e7eb;
   border-radius: 6px;
   background: #fff;
   color: #1a1a1a;
   font: inherit;
   font-size: 13px;
+  line-height: 1;
   cursor: pointer;
 }
 
-.shop-pager__btn:hover:not(:disabled) {
+/* 2026-12-03（第二轮需求 F17）：hover 不能影响已选中页码（红底白字必须保持）——
+   原规则第 3 级特异度更高，会把圆点压成红字红底。这里显式排除选中项。 */
+.shop-pager__btn:hover:not(:disabled):not(.shop-pager__btn--active) {
   border-color: #e1251b;
   color: #e1251b;
 }
@@ -612,8 +629,11 @@ useHead(() => ({
   gap: 14px;
   /* 2026-12-03：最后一页商品不足两行时仍预留两行卡片高度，避免分页条被顶上去。
      桌面 5 列卡片实测约 298px（封面 178 + 标题 2 行 + 评分行 + 价格 + 内边距），
-     2 × 298 + 14 间距 = 610px；窄屏卡片更高，内容自然撑开，不受这个下限影响。 */
+     2 × 298 + 14 间距 = 610px；窄屏卡片更高，内容自然撑开，不受这个下限影响。
+     2026-12-03（第二轮需求 F16）：补 align-content:start——否则单行时 grid 会把
+     行高 stretch 到整个 min-height，卡片被拉高、与两行页高度不一致。 */
   min-height: 610px;
+  align-content: start;
 }
 
 @media (max-width: 64rem) {
