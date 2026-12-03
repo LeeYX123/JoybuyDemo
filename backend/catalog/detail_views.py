@@ -4,7 +4,11 @@ import uuid
 from django.db import OperationalError, ProgrammingError
 from django.http import JsonResponse
 
-from catalog.localization_services import localized_specification, resolve_product_content
+from catalog.localization_services import (
+    localize_display_units,
+    localized_specification,
+    resolve_product_content,
+)
 from catalog.models import Sku, Spu, SpuDetailTranslation
 
 # PDP 面包屑的本地类目名称走与类目树/搜索同一套本地化取法（translations →
@@ -234,6 +238,7 @@ def _variant_family_payload(spu, market, locale) -> dict | None:
     display_specs = {}
     for sku in member_skus:
         display_specs[sku.pk], _translated = localized_specification(sku, locale)
+        display_specs[sku.pk] = localize_display_units(display_specs[sku.pk], locale)
     offers_by_sku = _all_offers_by_sku([sku.pk for sku in member_skus], market)
     price_stats = {}
     markets = offer_market_chain(market)
@@ -335,12 +340,18 @@ def _video_payload(spu) -> list[dict]:
     return videos
 
 
-def _spec_options_payload(spu, options) -> list[dict]:
+def _spec_options_payload(spu, options, locale=None) -> list[dict]:
     """Add local SKU public ids so the storefront can drive selection.
 
     Crawler ``spec_options`` reference source SKU ids; the storefront only
     knows ``Sku.public_id``. Unmapped ids are dropped (the UI still falls
     back to matching ``sku.specification`` by name/value).
+
+    2026-12-04：``value`` 走 ``localize_display_units``（仅中文把 inch/inches
+    显示成「英寸」）。同一 SPU 的 ``skus[].specification`` /
+    ``skus[].canonical_specification`` 也用**同一个函数**处理，两边字符串
+    仍然逐字相等，前端按值匹配（轴选中态/置灰）不受影响。
+    ``locale=None``（商家端/管理端目录接口只传 2 个参数）保持英文原样。
     """
 
     if not isinstance(options, list):
@@ -363,7 +374,7 @@ def _spec_options_payload(spu, options) -> list[dict]:
                 continue
             values.append(
                 {
-                    "value": str(value["value"]),
+                    "value": localize_display_units(str(value["value"]), locale),
                     "image_url": value.get("image_url") or "",
                     "sku_ids": [
                         source_to_public[source_id]
@@ -395,7 +406,7 @@ def _detail_translation(spu, locale) -> SpuDetailTranslation | None:
         return None
 
 
-def _translated_detail_payload(detail, translation) -> dict:
+def _translated_detail_payload(detail, translation, locale) -> dict:
     """Overlay the translated detail fields on the source payload.
 
     Empty / not-built translated values (``[]``, ``None``, ``""``) keep the
@@ -403,6 +414,9 @@ def _translated_detail_payload(detail, translation) -> dict:
     the crawler captured. ``spec_options`` keeps its ``sku_ids`` / ``image_url``
     structure and still flows through ``_spec_options_payload`` for the local
     ``public_id`` mapping.
+
+    2026-12-04：规格参数表 / 重要信息表 / 扁平规格列表做中文单位映射
+    （inch/inches → 英寸）；图文区块与 AI 摘要不动（用户口径「其他不动」）。
     """
 
     payload = {
@@ -415,20 +429,19 @@ def _translated_detail_payload(detail, translation) -> dict:
         "ai_summary": detail.ai_summary if detail else "",
         "ai_summary_title": detail.ai_summary_title if detail else "",
     }
-    if detail is None:
-        return payload
-    if translation is None:
-        return payload
-    if translation.content_sections:
-        payload["content_sections"] = translation.content_sections
-    if translation.specification_tables:
-        payload["specification_tables"] = translation.specification_tables
-    if translation.specifications:
-        payload["specifications"] = translation.specifications
-    if translation.ai_summary:
-        payload["ai_summary"] = translation.ai_summary
-    if translation.ai_summary_title:
-        payload["ai_summary_title"] = translation.ai_summary_title
+    if detail is not None and translation is not None:
+        if translation.content_sections:
+            payload["content_sections"] = translation.content_sections
+        if translation.specification_tables:
+            payload["specification_tables"] = translation.specification_tables
+        if translation.specifications:
+            payload["specifications"] = translation.specifications
+        if translation.ai_summary:
+            payload["ai_summary"] = translation.ai_summary
+        if translation.ai_summary_title:
+            payload["ai_summary_title"] = translation.ai_summary_title
+    for field in ("specification_tables", "specifications", "important_info_tables"):
+        payload[field] = localize_display_units(payload[field], locale)
     return payload
 
 
@@ -480,7 +493,7 @@ def _variant_archive_payload(spu, sku_public_id, locale):
     if archive.detail_spu_id:
         source_detail = getattr(archive.detail_spu, "detail", None)
         translation = _detail_translation(archive.detail_spu, locale)
-        fields = _translated_detail_payload(source_detail, translation)
+        fields = _translated_detail_payload(source_detail, translation, locale)
         detail_payload = {
             "content_sections": fields["content_sections"],
             "specification_tables": fields["specification_tables"],
@@ -648,10 +661,15 @@ def product_detail(request, public_id):
         if merchant_unavailable:
             merchant_unavailable_skus.append(str(sku.public_id))
         display_specification, specification_translated = localized_specification(sku, locale)
+        # 2026-12-04：展示层单位映射（中文 inch/inches → 英寸）。`specification`
+        # 与 `canonical_specification` **必须用同一函数**处理：前端 matchSpec 用
+        # canonical 与 spec_options 的 value 做逐字相等匹配，两边口径要一致。
+        display_specification = localize_display_units(display_specification, locale)
+        canonical_specification = localize_display_units(sku.specification, locale)
         sku_entry = {
             "public_id": str(sku.public_id),
             "specification": display_specification,
-            "canonical_specification": sku.specification,
+            "canonical_specification": canonical_specification,
             "specification_locale": locale.code if specification_translated else None,
             "specification_translated": specification_translated,
             # 防御标记：该规格没有平台自营报价，默认 offer 回退成旧口径（商家 offer）。
@@ -766,7 +784,7 @@ def product_detail(request, public_id):
     # 译文命中时按字段替换图文详情/规格参数表/spec_options/AI 摘要（2026-11-17）；
     # 未命中（无译文行、表不存在）与旧行为逐字节一致。顶层加
     # detail_translated / detail_language 让前端可知当前详情区语言。
-    translated_fields = _translated_detail_payload(detail, detail_translation)
+    translated_fields = _translated_detail_payload(detail, detail_translation, locale)
     translated_options = (
         detail_translation.spec_options
         if detail_translation is not None and detail_translation.spec_options
@@ -777,7 +795,7 @@ def product_detail(request, public_id):
         "specification_tables": translated_fields["specification_tables"],
         "important_info_tables": translated_fields["important_info_tables"],
         "specifications": translated_fields["specifications"],
-        "spec_options": _spec_options_payload(spu, translated_options),
+        "spec_options": _spec_options_payload(spu, translated_options, locale),
         "ai_summary": translated_fields["ai_summary"],
         "ai_summary_title": translated_fields["ai_summary_title"],
         "ai_summary_tags": detail.ai_summary_tags if detail else [],

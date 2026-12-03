@@ -1,8 +1,11 @@
-from django.test import TestCase
+from types import SimpleNamespace
+
+from django.test import SimpleTestCase, TestCase
 from django.urls import reverse
 
 from catalog.localization_services import (
     direct_translate_specification,
+    localize_display_units,
     resolve_product_content,
     translate_sku_specification,
 )
@@ -165,3 +168,47 @@ class ProductContentFallbackTests(TestCase):
         resolved = resolve_product_content(self.spu, self.gb, self.zh_locale)
         self.assertEqual(resolved.origin, "LEGACY")
         self.assertEqual(resolved.title, "中文标题")
+
+
+class DisplayUnitLocalizationTests(SimpleTestCase):
+    """2026-12-04：中文站展示层 inch/inches → 英寸（只换这一个单位词）。"""
+
+    def setUp(self):
+        self.zh = SimpleNamespace(code="zh-CN", language_code="zh")
+        self.en = SimpleNamespace(code="en-GB", language_code="en")
+        self.de = SimpleNamespace(code="de-DE", language_code="de")
+
+    def test_inch_and_inches_become_yin_cun_for_chinese_only(self):
+        for source, expected in (
+            ("50 inch", "50 英寸"),
+            ("55 inches", "55 英寸"),
+            ("32 INCH", "32 英寸"),
+            ("50 Inch", "50 英寸"),
+        ):
+            self.assertEqual(localize_display_units(source, self.zh), expected)
+            self.assertEqual(localize_display_units(source, self.en), source)
+            self.assertEqual(localize_display_units(source, self.de), source)
+
+    def test_digits_and_other_units_are_untouched(self):
+        # 数字/小数点/其它单位一个字符都不许动。
+        for source, expected in (
+            ("70.87x47.24x24.02 inch", "70.87x47.24x24.02 英寸"),
+            ("70.87 cm", "70.87 cm"),
+            ("1.5 kg / 25 mm / 12 lb / 8 oz / 50 in", "1.5 kg / 25 mm / 12 lb / 8 oz / 50 in"),
+            ("pinch", "pinch"),
+            ("inching", "inching"),
+            ("Chinchilla", "Chinchilla"),
+        ):
+            self.assertEqual(localize_display_units(source, self.zh), expected)
+
+    def test_dict_list_are_copies_and_source_is_not_mutated(self):
+        source = {"Series": "50 inch", "Weight": 500, "Note": None}
+        result = localize_display_units(source, self.zh)
+        self.assertEqual(result["Series"], "50 英寸")
+        self.assertEqual(result["Weight"], 500)
+        self.assertIsNone(result["Note"])
+        self.assertEqual(source["Series"], "50 inch")
+        self.assertEqual(
+            localize_display_units([{"rows": [{"name": "Size", "value": "50 Inch"}]}], self.zh),
+            [{"rows": [{"name": "Size", "value": "50 英寸"}]}],
+        )

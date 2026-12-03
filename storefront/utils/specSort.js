@@ -102,6 +102,10 @@ const CAPACITY_SHORT_RE = /^(\d+(?:[.,]\d+)?)\s*([tg])b?$/i
 const WEIGHT_RE = /^(\d+(?:[.,]\d+)?)\s*(mg|kg|lbs|lb|oz|g)$/i
 const DIMENSION_RE = /^(\d+(?:[.,]\d+)?)\s*(mm|cm|m|inches|inch|in|feet|foot|ft)$/i
 const DIMENSION_INCH_RE = /^(\d+(?:[.,]\d+)?)\s*["”]$/
+// 2026-12-04：后端详情接口在中文站把 inch/inches 展示成「英寸」（见
+// catalog.localization_services.localize_display_units）。排序口径必须认同一个
+// 词，否则「50 inch」这条轴换词后掉出尺寸识别，会从数值升序退回源站顺序。
+const DIMENSION_CN_INCH_RE = /^(\d+(?:[.,]\d+)?)\s*英寸$/
 const QUANTITY_RE =
   /^(\d+(?:[.,]\d+)?)\s*(?:packs?|pcs?|pieces?|count|ct|pairs?|sets?|支|只|个|件|条|片|双|盒|瓶|袋)$/i
 const PACK_OF_RE = /^pack\s+of\s+(\d+(?:[.,]\d+)?)$/i
@@ -176,6 +180,12 @@ function parseDimension(text, axisName) {
   const inches = DIMENSION_INCH_RE.exec(text)
   if (inches) {
     const amount = toNumber(inches[1])
+    if (amount !== null) return { kind: 'dimension', rank: amount * DIMENSION_UNIT_MM.in }
+  }
+  // 「50 英寸」= 后端中文展示层对 inch/inches 的映射结果，按同一口径换算毫米。
+  const cnInches = DIMENSION_CN_INCH_RE.exec(text)
+  if (cnInches) {
+    const amount = toNumber(cnInches[1])
     if (amount !== null) return { kind: 'dimension', rank: amount * DIMENSION_UNIT_MM.in }
   }
   if (DIMENSION_AXIS.test(axisName)) {

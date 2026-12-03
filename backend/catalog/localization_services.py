@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from django.db import transaction
@@ -210,6 +211,38 @@ def localized_specification(sku: Sku, locale: Locale) -> tuple[dict, bool]:
     if record is None:
         return sku.specification, False
     return record.specification, True
+
+
+# 展示层单位映射（2026-12-04，用户口径「先只翻译英寸，其他不动」）：
+# 中文站的规格值（轴值 / 规格表 / 底部摘要）把 ``inch`` / ``inches`` 统一显示
+# 成「英寸」。**只动这一个单位词**，cm/mm/kg/g/lb/oz 等其它单位一律原样；
+# 正则只吃单位词本身，数字与小数点（``70.87x47.24x24.02``）不受影响。
+# 词边界不用 ``\b``：``inch\b`` 匹配不到复数 ``inches``（正是 translation_agent
+# 保护规则的 bug），这里用「前后不是 ASCII 字母/数字」的 lookaround，同时挡住
+# ``pinch`` / ``inching`` / ``Chinchilla`` 这类词内片段。
+_IMPERIAL_INCH_RE = re.compile(r"(?<![A-Za-z0-9])inch(?:es)?(?![A-Za-z])", re.IGNORECASE)
+
+# 该映射只在中文（``language_code == "zh"``）生效，en/de/fr/nl 等一律不替换。
+DISPLAY_UNIT_LANGUAGE = "zh"
+
+
+def localize_display_units(value, locale, *, language: str = DISPLAY_UNIT_LANGUAGE):
+    """递归把展示用字符串里的 ``inch`` / ``inches`` 换成「英寸」。
+
+    ``value`` 支持 str / list / dict（只替换**值**，dict 的 key 是轴名，不动）；
+    数字、布尔、None 原样返回。``locale`` 不是中文时整体原样返回，调用方无需
+    自己判断语言。返回新对象，不修改传入的 ``sku.specification`` 等源数据。
+    """
+
+    if locale is None or getattr(locale, "language_code", None) != language:
+        return value
+    if isinstance(value, str):
+        return _IMPERIAL_INCH_RE.sub("英寸", value)
+    if isinstance(value, list):
+        return [localize_display_units(item, locale) for item in value]
+    if isinstance(value, dict):
+        return {key: localize_display_units(item, locale) for key, item in value.items()}
+    return value
 
 
 def _pick_legacy(legacy, codes) -> SpuTranslation | None:

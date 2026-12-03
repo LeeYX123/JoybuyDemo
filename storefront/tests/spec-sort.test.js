@@ -137,6 +137,21 @@ describe('sortSpecValues - 重量 / 尺寸 / 数量', () => {
     ])
   })
 
+  // 2026-12-04：中文站展示层把 inch/inches 映射成「英寸」，排序必须同口径，
+  // 否则换词后这条轴掉出尺寸识别、从数值升序退回源站顺序。
+  it('「英寸」与 inch 同口径升序（Series 轴整值形态也认）', () => {
+    expect(sortSpecValues('Series', ['55 inch', '32 Inch', '50 inch'])).toEqual([
+      '32 Inch',
+      '50 inch',
+      '55 inch',
+    ])
+    expect(sortSpecValues('Series', ['55 英寸', '32 英寸', '50 英寸'])).toEqual([
+      '32 英寸',
+      '50 英寸',
+      '55 英寸',
+    ])
+  })
+
   it('数量/规格数抽数字升序', () => {
     expect(sortSpecValues('Pack', ['Pack of 3', '2 Pack', '1 Pack'])).toEqual([
       '1 Pack',

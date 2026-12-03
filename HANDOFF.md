@@ -4,6 +4,70 @@
 
 > **铁律补充（2026-12-03，用户明确要求）**：登录/注册（含改密、重置密码）**不得让浏览器缓存或记住账号密码** —— 邮箱等身份字段必须 `autocomplete="off"` + `autocapitalize/autocorrect="off"` + `spellcheck="false"` + 表单级 `autocomplete="off"` + 客户端随机 `name`；密码框**永不渲染 `input[type=password]`**（用 `type="text"` + `-webkit-text-security: disc` 做圆点，`autocomplete="new-password"`），因为 Chrome 只对 `type=password` 触发整组凭证回填与「保存密码」气泡。任何页面新增密码输入必须走 `storefront/components/ui/PasswordField.vue`，不得自写 `type="password"`。
 
+## 0dz. 中文站规格「英寸」显示（不改数据）+ 未翻译 SPU 清单（2026-12-04，✅ 已提交 / 未部署）
+
+### 我们在做什么（用户口径 2026-12-04）
+- Q2「先只翻译英寸吧，其他不动」：中文站 PDP 规格区里的 `inch`/`inches` 显示成「英寸」，其它单位（cm/mm/kg/g/lb/oz…）一个都不动，**不改任何数据、不加迁移**。
+- Q3「先出清单」：只导出「从未跑过翻译」的 SPU 清单，**不跑 translation_agent、不写任何翻译表**。
+
+### 已完成：展示层单位映射（后端一处，仅 zh）
+- `backend/catalog/localization_services.py` 新增 `localize_display_units(value, locale)`：
+  - 正则 `(?<![A-Za-z0-9])inch(?:es)?(?![A-Za-z])`（`re.IGNORECASE`）→ 替换成「英寸」。**不用 `\b`**：`inch\b` 匹配不到复数 `inches`，正是 translation_agent 保护规则的 bug；lookaround 同时挡住 `pinch`/`inching`/`Chinchilla`。
+  - 只处理 str/list/dict（dict 只改变量值、不改 key=轴名）；数字/None/bool 原样；返回新对象，**不修改 `sku.specification`**。
+  - 仅 `locale.language_code == "zh"` 生效；en/de/fr/nl/ja/ko 一律原样。`locale=None` 也原样（商家端/管理端 2 参数调用不受影响）。
+- `backend/catalog/detail_views.py` 接线（同一函数，保证前端「按值字符串匹配」不变）：
+  1. `skus[].specification`（`localized_specification` 结果）→ 轴标题 `selected_label`、底部摘要 `stickySpecText`、移动端 `selectedSkuSpec` 全部命中；
+  2. `skus[].canonical_specification` **同函数**处理（前端 `matchSpec` 用它和 `spec_options.value` 逐字比较，两边口径必须一致，否则选中态/置灰会跳）；
+  3. `_spec_options_payload(spu, options, locale=None)` 的 `values[*].value`（胶囊按钮文字）；新增 `locale` 参数默认 `None`，`merchant_ops/views_catalog.py`、`views_merchant_catalog.py` 两处旧的 2 参数调用保持英文原样；
+  4. `_translated_detail_payload(detail, translation, locale)` 对 `specification_tables` / `specifications` / `important_info_tables` 做映射（规格参数表「Size 50 英寸」、重要信息表）；**图文区块 content_sections 与 AI 摘要不动**（用户「其他不动」，正文里 "50-inch TV" 仍是英文，属预期）。
+  5. `_variant_family_payload` 的 `display_specs` 也映射（族成员标签）。
+- `storefront/utils/specSort.js` 配套一行：新增 `DIMENSION_CN_INCH_RE = /^(\d+(?:[.,]\d+)?)\s*英寸$/` 并按 25.4mm 换算。**原因**：0dy 的尺寸排序认 `inch`；换成「英寸」后这条轴会掉出识别、从数值升序退回源站顺序（视觉回归）。`spec-sort.test.js` 加了 1 条用例（`50 inch` 与 `50 英寸` 同序）。
+- `backend/catalog/tests/test_localization.py` 新增 `DisplayUnitLocalizationTests`（3 条：zh/en/de；数字与 cm/kg/mm/in 不动；dict/list 复制不改源）。
+
+### 已完成：translation_agent 单位保护规则（**gitignored，本地改、不入库**）
+- `translation_agent/agent/prompts.py`：`inch` 从 `_UNIT_PATTERN` 移除（保留 `in`），新增 `_NUMERIC_INCH_RE = r"\d+(?:[.,]\d+)?(?=\s*inch(?:es)?(?![A-Za-z]))"` 并加进 `_REGEX_PROTECTIONS` 与 `_HIGH_RISK_PROTECTIONS(min_length=0)`——**数字仍占位保护、单位词交给模型**。
+- 实测：`protect("50 inch")→"[[0]] inch"`、`"55 inches"→"[[0]] inches"`，`skip_reason` 由 `protected` 变成 `None`（会真的送翻）；`50 in`/`70.87 cm`/`1 kg`/`16GB` 仍 `protected`（其它单位未改）。
+- `translation_agent/glossary/rules.md` §4 加「2026-12-04 例外（inch/inches）」条目，注明 zh 译「英寸」、de/fr/nl 按零售习惯，并指向 `_NUMERIC_INCH_RE`。
+
+### 已完成：未翻译 SPU 清单（只读）
+- 脚本 `backend/var/untranslated_20261204/dump_untranslated.py`（**未入库**，按惯例留 `backend/var/`；只 SELECT，不写库、不跑 agent）。
+- **口径纠偏（重要）**：任务书写「status=ACTIVE 且未翻译，预期 ~4,839」，但 dev 库实测 **ACTIVE 未翻译只有 7 个**；**全状态**未翻译正好 **4,839**（SPU 总数 23,329 − 有任意 locale 译文的 18,490）。且 CSV 要的「上架状态」列在 ACTIVE-only 口径下必然恒为 ACTIVE。故主清单按**所有状态**出，另出 ACTIVE-only 子清单。
+- 数字（dev MySQL，2026-12-04）：
+  - 总数 **4,839**（Inactive 4,415 / Draft 417 / Active 7）；`translation_unit` 里也一条排队记录都没有（4,839）。
+  - 有在售 Offer 的 90，无在售 4,749。
+  - 根类目 Top10：家居生活 3021 / 世界食品 1063 / 宠物 160 / 服装与配饰 149 / 电子产品 114 / 美妆 66 / 母婴童玩 61 / 未分类 51 / 健康保健 46 / 户外运动 35。
+  - merchant_category：家居生活 4170 / 宠物 152 / 服装与配饰 143 / 电子产品 124 / 未分类 51 / 母婴童玩 46 / 家用电器 36 / 美妆 36 / 计算机与配件 30 / 健康保健 25 / 游戏与配件 18 / 户外运动 8。
+  - 「含 inch 且未翻译」子清单 **18** 个（`untranslated_with_inch.csv`，备注：其中很多是蛋糕模具/收纳类，inch 只在规格表里）。
+- CSV：`backend/var/untranslated_20261204/untranslated_spus.csv`（4,839 行，UTF-8 BOM，列 `spu_public_id,标题(en-GB),类目,上架状态,在售 Offer 数`）、`untranslated_active_only.csv`（7 行）、`untranslated_with_inch.csv`（18 行 + 根类目列）、`summary.json`。
+
+### 验证（按验证纪律仅做针对性验证，未跑全量；**未部署**）
+- **dev 后端重启**：8000 端口是 `manage.py runserver --noreload`（PID 44924），改完已重启（日志 `backend/var/runserver_8000.log`），否则接口一直是旧值。
+- **API（`?locale=` 直取）**：
+  - `738cb861…` zh-CN：`spec_options`＝`50 英寸 / 55 英寸 / 32 英寸`，`skus[0].specification`＝`{"Series":"50 英寸"}`，`canonical` 同，规格表 `Size: 50 英寸`；en-GB / de-DE：全部仍是 `50 inch / 55 inch / 32 Inch`、`50 Inch`。
+  - 含 inch 的 4 个：`db8231eb`（8 Inches→8 英寸）、`c3596e4d`（13/14 inch→13/14 英寸）、`0e935df2`（`15.75 inch x 23.62 inch`→`15.75 英寸 x 23.62 英寸`，数字完全不变）、`ac9e859c`、`248fb54d`（`8.6 x 4.3 x 3 inches`→`…3英寸`）。
+  - 含 cm/kg/mm 的 3 个（`6ce7a4ba`、`48ed0616`、`52c27674`）：zh 与 en 的 `spec_options`/`skus.specification`/`canonical` **逐字节相同**；对源表+译表逐字段跑 `localize_display_units` 全部 `unchanged: True`（表里有 `3 kg / 5 L / 0 mm / 8kg` 等真实值）。
+- **数字完整性（显式用例）**：`localize_display_units("70.87x47.24x24.02 inch", zh)` → `"70.87x47.24x24.02 英寸"`（`70.87/47.24/24.02` 原样）；`pinch`/`inching`/`Chinchilla`/`50 in` 不动。
+- **桌面 1440×900（Playwright，console error 0，无 error overlay）**：
+  - zh：轴标题「Series: **50 英寸**」、胶囊按钮「50 英寸」、底部购买条 `buy-bar__spec`「50 英寸」、规格表「Size 50 英寸」。
+  - en：同四处分别是 `50 inch` / `50 inch` / `50 inch` / `Size 50 Inch`。
+  - 多规格回归 `c3596e4d`（zh）：两个按钮「13 英寸 Grey」「14 英寸 Red Rose」，点第二个 → 轴标题与 active 都变「14 英寸 Red Rose」、URL 带 `?sku=cc752af2…&offer=…`，console error 0。
+- **手机 390×844（`m.localhost:3000`，Playwright）**：轴标题「50 英寸」、胶囊「50 英寸」、展开「商品详情」后规格表「Size 50 英寸」；`scrollWidth 383/390`、error overlay 0、console error 0。
+- **单测**：`manage.py test catalog.tests.test_localization catalog.tests.test_product_detail_extras catalog.tests.test_product_detail_api catalog.tests.test_spu_alias` → **46 passed**；`vitest storefront/tests/spec-sort.test.js` → **26 passed**。
+- **lint/format**：`ruff check` + `ruff format --check` 4 个后端文件通过；`eslint`/`prettier --check` 两个前端文件通过。
+- 验证脚本（**未入库**）：`var/units_inch_20261204/console-check.mjs`（三端 console/文本采集）、`multisku-check.mjs`（多规格点选）。
+
+### 关键踩坑 / 决策（新会话别再踩）
+- **`specification` 与 `canonical_specification` 必须同时映射**：前端 `matchSpec` 在「有 spec_options 且未命中详情译文」时用 canonical 与 `spec_options.value` 做 `===` 比较；只改一边会让选中态/置灰/默认选中全部失效。两边都过同一函数，匹配不变。
+- **不要映射 `content_sections` / `ai_summary`**：正文散文里的 "50-inch TV" 按用户「其他不动」保持英文；映射范围只有规格轴值、规格表、重要信息表、扁平 specifications、底部摘要。
+- **忘记重启后端**：8000 是 `--noreload`，代码改完不重启接口/SSR 仍是旧值（本轮被并行代理指出过一次）。
+- **任务书预期 4,839 对应的是「全状态未翻译」，不是 ACTIVE-only**：ACTIVE-only 只有 7 个；`spu_detail_translation` 里还有 612 个非 ACTIVE SPU 的译文行，别用「行数 − ACTIVE 数」估算。
+- **翻译表只读**：本轮没有对 `spu_detail_translation` / `translation_unit` / `sku_specification_translation` 写过任何一行；如需补跑翻译按用户节奏另行确认。
+
+### 下一步
+- **未部署**：上线只需重建后端 + storefront（merchant/admin 无改动）；部署后按纪律跑 `npm run smoke`（带 `SMOKE_ADMIN_*` / `SMOKE_STAFF_*` 凭据，缺凭据要写明「因无凭据跳过」）。
+- 用户若要「补跑未翻译的 4,839」再执行 translation_agent；本轮的 `inch/inches` 规则已修好，补跑后 zh 会直接落「英寸」。
+- 正文（content_sections）里的 inch 仍为英文；若用户后续要求正文也换，需要单独确认（属于「其他不动」之外）。
+
 ## 0dy. PDP 规格轴值自然顺序升序 + 全库审计（2026-12-03，✅ 已提交 / 未部署）
 
 ### 我们在做什么
