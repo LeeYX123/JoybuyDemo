@@ -195,6 +195,27 @@ class RepriceListedOffersPerSpecTests(MultiSkuDataMixin, TestCase):
         self.assertEqual(merchant_offer_a.cost_price, Decimal("1349.10"))  # 1499×0.9
         self.assertEqual(merchant_offer_b.cost_price, Decimal("2069.10"))  # 2299×0.9
 
+    def test_reprice_covers_inactive_offers(self):
+        """2026-12-03：折扣变更时，已下架（INACTIVE）报价的成本也要重算。
+
+        商家端上架中心/商品池对「有报价但当前不在售」的规格同样展示 cost 快照，
+        只算 ACTIVE 会让这些行停在旧折扣（例如活动折扣 30%→50% 后仍显示 30% 的成本）。
+        """
+
+        spu, skus = self.make_spu(price="100.00", sku_count=1)
+        offer = self.make_offer(spu, sku=skus[0], merchant=self.merchant, price="100.00")
+        Offer.objects.filter(pk=offer.pk).update(
+            status=Offer.Status.INACTIVE, cost_price=Decimal("70.00")
+        )
+        Merchant.objects.filter(pk=self.merchant.pk).update(
+            discount_rate=Decimal("20.00"), activity_discount_rate=Decimal("50.00")
+        )
+
+        updated = reprice_listed_offers(merchant=self.merchant)
+        self.assertGreaterEqual(updated, 1)
+        offer.refresh_from_db()
+        self.assertEqual(offer.cost_price, Decimal("80.00"))  # 100×0.8（普通折扣）
+
     def test_reprice_skips_when_cost_unchanged(self):
         spu, skus = self.make_spu(price="50.00", sku_count=1)
         self.make_offer(

@@ -148,21 +148,27 @@ def spec_base_prices(skus, spu=None) -> dict:
 
 
 def reprice_listed_offers(*, merchant=None, spu=None) -> int:
-    """按当前折扣与**规格级基价**重算已上架 ACTIVE Offer 的成本价。
+    """按当前折扣与**规格级基价**重算报价的成本价（ACTIVE + 已下架的 INACTIVE）。
 
     折扣、活动折扣或规格级基价变化后必须调用，否则已上架商品的成本价还停在
     上架时的快照（商家端显示的成本与预估盈利都会错）。2026-12-01 起：
     基数从 ``Spu.retail_price`` 改为逐 SKU 的 ``spec_base_price``——多规格商品
     各规格成本按自己的基价折算，不再被 SPU 价抹平。SPU 零售价变化只影响
     「没有任何报价兜底到 SPU 价」的规格。
+    DRAFT 不参与；INACTIVE 也重算（商家端/商品池会展示这些行的成本快照）。
     返回实际被更新的 Offer 行数。
     """
 
     from offers.models import Offer
 
-    queryset = Offer.objects.filter(status=Offer.Status.ACTIVE).select_related(
-        "merchant", "sku", "sku__spu"
-    )
+    # 2026-12-03（用户实测）：原来只重算 ACTIVE 报价，但商家端【商品上架中心】和
+    # 商品池对「有报价但当前不在售」的规格同样展示 `cost_price` 快照 —— 折扣一改，
+    # 这些行还挂着旧折扣算出来的成本（例如活动折扣 30%→50% 后仍显示按 30% 的成本）。
+    # 成本价是派生值，对已下架/平台下架的历史报价一并重算，保持展示口径一致；
+    # DRAFT（还没上架过）不参与。
+    queryset = Offer.objects.filter(
+        status__in=[Offer.Status.ACTIVE, Offer.Status.INACTIVE]
+    ).select_related("merchant", "sku", "sku__spu")
     if merchant is not None:
         queryset = queryset.filter(merchant=merchant)
     if spu is not None:
