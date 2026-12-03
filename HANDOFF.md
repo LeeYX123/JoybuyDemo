@@ -13884,3 +13884,21 @@ CRISP_ALLOW_UNSIGNED=1                    # ⚠️ 过渡开关，切完 Plugin 
 - **教训（重要）**：需求说"不要拦截"就只做不拦截，**不要顺手加提示/说明/引导**。以后凡是"我加一句提示更友好"的念头，一律先问。
 
 > 探针把商品 `daf836b1…` 零售价改成 1 后已还原为 26.99（该 SPU 无 ACTIVE 报价，未触发级联），临时 staff 会话已撤销。
+
+### 商家端好评详情：关闭再打开丢回复 + 发送后看不到新行（2026-12-03 14:1x，✅ 已提交 `12b1d8e`，未部署）
+
+**用户现象**：强刷后点【查看详情】回复完整；关掉再打开只剩通知正文（后续回复全没了），此时发回复弹「回复已发送」但对话记录没有新行。
+
+**根因（两条叠加）**
+1. `applyNotifications()` 每次列表重拉都用 `reviewFromNotification()` 重建 `state.reviews`，而该函数**固定 `replies: []`**；同时详情只在首次打开时拉（`state.reviewDetailLoaded[id]` 挡着）→ 只要关掉详情期间列表重拉过一次（切 tab / `ensureNoticesLoaded` 30s 节流 / 路由刷新），再打开就没了回复。
+2. 发送成功后只做本地 `r.replies.push` 再 `openPushedProductReview(id)`；若列表已重建，渲染用的不是同一个对象 → 弹「回复已发送」但看不到新行（服务端其实已写入）。
+
+**改法**
+- `applyNotifications`：按 id 把本地已拉到的 `replies` / `merchantRead` / `images` 并回新对象（权威仍以详情接口为准）。
+- `openPushedProductReview`：**每次打开都重拉** `/merchant/notifications/{id}`，不再用 `reviewDetailLoaded` 挡。
+- 发送成功后以服务端结果重渲染。
+
+**验证**（桩数据 `var/probe_review_detail_reopen.mjs`）
+- 第 1 次打开：3 条回复；关闭 → 切 tab 触发 **4 次**列表重拉 → 第 2 次打开：**仍 3 条**（修复前会是 0）。
+- 发送后：`POST` 1 次、回复数 **4**、新行可见（截图 `var/merchant_review_fix/detail_after_reply.png`）。
+- `eslint api.js` 0 error；`base-3.js` 89（基线不变）；`vite build` ✓。
