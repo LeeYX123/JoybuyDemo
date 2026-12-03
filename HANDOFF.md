@@ -4,6 +4,31 @@
 
 > **铁律补充（2026-12-03，用户明确要求）**：登录/注册（含改密、重置密码）**不得让浏览器缓存或记住账号密码** —— 邮箱等身份字段必须 `autocomplete="off"` + `autocapitalize/autocorrect="off"` + `spellcheck="false"` + 表单级 `autocomplete="off"` + 客户端随机 `name`；密码框**永不渲染 `input[type=password]`**（用 `type="text"` + `-webkit-text-security: disc` 做圆点，`autocomplete="new-password"`），因为 Chrome 只对 `type=password` 触发整组凭证回填与「保存密码」气泡。任何页面新增密码输入必须走 `storefront/components/ui/PasswordField.vue`，不得自写 `type="password"`。
 
+## 0dx. 收尾：首页看板通知预览去时间 + 手机壳 390 抽验（2026-12-03，✅ 已提交 / 未部署）
+
+### 我们在做什么
+用户对 0dw 的两点收尾：①首页看板「平台经营通知」预览也去掉时间（0dw 只做了通知中心 4 处）；②补一次商家端**手机壳 390 宽**抽验（dashboard / wallet / notifications / messages / activities）。
+
+### 改动（1 处）
+- `merchant-web/src/folio/base-2.js` 的 `dashboard` 模板（`pages[0]` 生效版本；`base-3.js:307` 的 `.replaceAll` 包装只换文案，不重建这块）：「平台经营通知」预览项由 `<span>${m[1]}<br><span class="small">${m[3]}</span></span>` 改为 `<span>${m[1]}</span>`。`<time>›</time>` 是右侧箭头（CSS `.notice time` 负责定位），**不是时间，保留**。列表顺序未动（`systemNotices` 来自 `buildNotices()`，顺序 = `/merchant/notifications` 的 `created_at` 倒序，客户端无二次排序）。
+- 通知中心那 4 处（列表/好评卡/通知详情/好评详情+回复）未再改动。
+
+### 验证（按验证纪律仅针对性验证）
+- **桌面看板**（`127.0.0.1:5174/dashboard`，1440×900，真实 staff 会话）：`Platform operations notice` 卡片 2 条（库内只有 2 条普通通知），DOM 文本为 `! | 推送测试。 | ›` / `★ | 推送测试。 | ›` —— **无任何日期/时分**；顺序与 API 普通通知 `created_at` 倒序一致（08:47 的前、15:52 的后）。截图 `var/iter20261203b/desktop-dashboard-no-time.png`。
+- **手机壳 390×844**（`http://127.0.0.1:5174/mobile.html?p=<path>`，`window.__JOYPLAY_MOBILE__=true` 确认为手机壳；临时 staff 会话写入 `document.cookie`（path=/api/v1/）后进入，**session id 795 已 revoke**）：
+
+| # | 页面 | 结果 |
+| --- | --- | --- |
+| 1 | `/dashboard` | 手机壳看板是「Operations / Modules / Category share / Orders / Shop exposure」重排版，**不含**平台通知预览卡（桌面才有）；全页 `\d{1,2}:\d{2}` 与 `\d{4}[-/.]d` 匹配 **0**；`scrollWidth 375 ≤ 390`；console 错误 0。截图 `mobile-390-dashboard.png` |
+| 2 | `/wallet` | 下拉 **4 项**：All types / Withdrawal / Top-up / Referral commission；全页文本不含「订单发货/订单回款/Order shipping/Order settlement」；明细 10 行全为提现；无横向溢出（375）；错误 0。截图 `mobile-390-wallet.png`（Transactions 区） |
+| 3 | `/notifications` | 列表 5 条，`<time>` 0、正文无时分/日期；点普通通知详情（modal）→ 无时间；点好评详情 → 回复记录只有「Merchant reply / 买家回复 + 正文」，`<time>` 0、无 `HH:mm`、无日期；截图 `mobile-390-notifications.png` / `mobile-390-notice-detail.png` / `mobile-390-review-detail.png` |
+| 4 | `/messages` | 打开会话后 20 个气泡时间全部为 `HH:mm`（08:04…07:25），`allTimeEls` 20 条**无一条含日期**；无横向溢出；错误 0。截图 `mobile-390-messages.png` |
+| 5 | `/activities` | 推荐卡 = `<img src=/images/merchant/activity/referral-invite.webp>`（natural 1536×1024、`object-fit:cover`、`loading=lazy`、`alt=""`、卡片内无「邀」）；hero 仍是图片（hero.webp，1440×480 渲染 293×98）。**手机壳容器为 110×76**（`joyplay-mobile.css` 里 `.activityart.activityart-photo` 的既有移动端覆盖，所有活动卡共用；桌面是 150×100）；无溢出；错误 0。截图 `mobile-390-activities.png` |
+| 6 | 全部 5 页 | 直链逐页加载均 `data-folioBoot` 正常（非 pending）、手机壳标记 true、目标元素存在；`console.error / error / unhandledrejection` 累计 **0**；每页 `scrollWidth ≤ innerWidth`（375/390）。 |
+
+- **构建**：`npm run build:merchant` → `✓ built in 100ms`，exit 0；`dist/src/folio/base-2.js` 已含 `<span>${m[1]}</span>`（无 `${m[3]}`）。
+- 手机壳直链方式备忘：`127.0.0.1:5174/mobile.html?p=/wallet`；宽 ≤780 才不被弹回桌面；会话 cookie 写 `document.cookie='joybuy_staff_session=<token>; path=/api/v1/'`（HttpOnly 可用同名同 path 覆盖），**验证完必须 revoke**（本轮 795）。
+
 ## 0dw. 2026-12-03 第二轮需求（**前端部分**，✅ 已实现 + 针对性验证 + 已提交 / 未部署）
 
 ### 我们在做什么
