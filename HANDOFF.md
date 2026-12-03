@@ -4,6 +4,23 @@
 
 > **铁律补充（2026-12-03，用户明确要求）**：登录/注册（含改密、重置密码）**不得让浏览器缓存或记住账号密码** —— 邮箱等身份字段必须 `autocomplete="off"` + `autocapitalize/autocorrect="off"` + `spellcheck="false"` + 表单级 `autocomplete="off"` + 客户端随机 `name`；密码框**永不渲染 `input[type=password]`**（用 `type="text"` + `-webkit-text-security: disc` 做圆点，`autocomplete="new-password"`），因为 Chrome 只对 `type=password` 触发整组凭证回填与「保存密码」气泡。任何页面新增密码输入必须走 `storefront/components/ui/PasswordField.vue`，不得自写 `type="password"`。
 
+## 0du. `9952c81` 部署**被用户中途叫停**（2026-12-03）——产线处于「半部署」态，勿直接续做
+
+> **用户于部署过程中叫停**（「先不部署吧，还有东西要改的。本地先验证了。」）。停止点与现状如下，**九条产线联调未做、`npm run smoke` 未跑、未再改任何业务数据**。
+> - **停止时所在步骤**：代码已 pull、迁移已 apply、`joybuy-api` 已重启、`admin-web` 与 `merchant-web` **已重建**；`storefront` **未重建、未重启**（`.output` mtime 仍为 10:57，后台构建未启动成功，无半成品）。
+> - **产线 HEAD = `9952c81`**（`git log -1`）；`joybuy-api` / `joybuy-storefront` 均 **active**，无 traceback；`migrate --plan` = **No planned migration operations**；`manage.py check` = 0 issue。
+> - **已应用的迁移（1 条）**：`catalog.0031_spu_translation_title_fulltext_ngram`（34.1s）。实际 DDL：`FULLTEXT KEY "spu_translation_title_ft" ("title") /*!50100 WITH PARSER "ngram" */`；MySQL 8.4.11、`ngram` parser `ACTIVE` 已事先确认。
+>   * 如需回滚：`ALTER TABLE spu_translation DROP INDEX spu_translation_title_ft;`（或 `python manage.py migrate catalog 0030`，二者等效；纯索引、无数据迁移，回滚不影响功能）。
+> - **备份（部署前）**：`/srv/backups/joybuy_pre_fulltext_20261203.sql.gz`（311,278,944 B，gzip -t 通过），**SHA256 `2ca4d41c7945a1430a56abbe8ec577137f924eb213a458f4458f6018d5daebbd`**。
+> - **已重建前端产物**：`admin-web/dist/assets/index-D8Lps9bG.js`、`merchant-web/dist/assets/main-DOmYT5xP.js` + `mobile-DdCf2Wvv.js`（均 14:36 生成）。`storefront` 仍是旧产物在跑。
+> - **数据改动**：**除上述索引 DDL 外无任何数据写入**（`spu_translation` 67462、`merchant_order` 126、`merchant_wallet_entry` 173，均为只读核对值）。
+> - **全站状态（只读核查）**：www `/`、`/api/v1/health`、`/search`、merchant、m 站、admin 均 **200**。
+> - **因此当前不一致点（下次续做时必须知道）**：后端已是新代码（含 ngram 搜索加速/参数双分支/返佣档位），admin-web 与 merchant-web 已是新前端，**storefront 仍是旧前端** —— 六项需求中依赖 storefront 的三项（遮罩去白屏、PDP 数量控件、商家页品类 chips/分页）在产线**尚未生效**；后端侧新代码对旧 storefront 是兼容的（页面全 200），可保持现状等下一批修改一起发。
+> - **未完成（待用户改完后重做）**：三、九条产线联调验收；四、`npm run smoke`；五、本节之外的收尾。
+> - **dev 侧现状**：本地仓库 `git log -1` = **`9952c81`**（与产线一致）；dev 后端以 `backend/manage.py runserver 0.0.0.0:8000 --noreload` 运行（PID 1932），**`--noreload` 不会自动加载新代码，需手动重启 8000 才能生效**；本地存在其它会话的未提交改动（如 `backend/var/multi_sku_align_20261129/verify_after.json`、`storefront/tests/supportChatLauncher.test.js` 等），本轮未触碰。
+> - **恢复部署的入口**：确认用户改完 → 重新 `git pull --ff-only`（届时 HEAD 会前进）→ `migrate --plan` 核对 → 只需重建 **storefront**（admin/merchant 已新，但若代码再变则一并重建）→ `restart joybuy-storefront` → 再执行九条联调 + `npm run smoke`。
+
+
 ## 0e4. 当日第三次冷启动（2026-12-03 21:24，✅ 完成 / 仓库零改动）
 
 ### 我们在做什么
@@ -14547,4 +14564,82 @@ UUID 与名称、商家店铺页真分页 + 一级品类、返佣列表补 `tier
 - `auto-orders/options` 对「0 命中」关键词的 FULLTEXT 探针 + COUNT 有 ~150ms 回归
   （见上），需要时可在「商家商品列表为空」时短路，但不影响正确性。
 - 返佣 `paid_by` 前端仍显示「—」（本次未加，需求未要求；如要展示需后端补人员字段）。
+
+## 商家页分页报障修复：`merchant-3` 显示 2 页 / 第 2 页只有 2 个商品（2026-12-03 23:0x，✅ 已提交，**未部署**）
+
+### 报障与根因（与用户初判的差异，重要）
+- 用户初判：`spu 23664 属 2 族、spu 24125 属 3 族` → 族键重复计数，`_family_page_queryset`
+  返回 12 行，而真实只有 10 款。
+- **实测根因不是「SPU 多族」**：这两个 SPU 的 2/3 条 `variant_family_member` 行
+  **family_id 相同**（23664 的 2 行都是 1246；24125 的 3 行都是 759），只是每个 SKU
+  一条成员行。真正的问题是**配对口径不一致**：
+  - 聚合基座按 **SPU** 的族成员关系取族键（`sku__spu__variant_family_memberships`）；
+  - `_page_family_picks()` 却按 **Offer** 的成员关系筛
+    （`Offer.variant_family_memberships`）。成员行的 `offer_id` 指向自营/其它商家的
+    报价，本店同一 SPU 的 offer 取不到 → `f1246`/`f759` 两个键永远配对不到商品。
+- 所以 `total=12` 本身是**对的**；「只出 10 张卡」才是 bug。修好后这 2 张卡
+  （Braun Series 9 剃须刀、UXD A5 平板）会正常出现，`merchant-3` 实际就是 **12 款**：
+  10 个未成族 SPU + 2 个族 SPU（12 个标题各不相同，已逐条核对）。
+  **用户说的「真实只有 10 款」是 bug 导致的可见卡片数**，不是数据事实；若业务上
+  确实只应展示 10 款，需要下架其中 2 款商品，而不是改分页代码。
+
+### 修法（三处口径统一）
+1. **SQL 族键按 SPU 唯一**：`_spu_family_value()` 改为对 `sku__spu_id` 取
+   `MIN(family_id)` 的相关子查询（不再 join `variant_family_memberships` 产生多行）；
+   `_family_key_case()` 基于该别名拼 `f<id>` / `s<spu_id>`。
+2. **配对同样按 SPU**：`_page_family_picks()` 先单独查一次 `VariantFamilyMember`
+   （`family_id__in` → `spu_id` 集合），再用 `sku__spu_id__in` 取本店 offer；
+   不再用 `Offer.variant_family_memberships`。
+3. **Python 侧 `_family_map()` 同口径**：`order_by("family_id")` + `setdefault`，
+   取每个 SPU 的最小 family_id。
+- 品类根/活动标记：改用**该 SPU 自己**的 `local_category` 根与 `is_activity`，族内
+  聚合取 `Max`。原因：若按族代表 SPU 逐行反查，927 Offer 的店会从 ~110ms 退化到
+  ~152ms；而商店页展示的是「本店实际在售那张卡」，用卡自己的类目更准确，且
+  筛选/计数/卡片三处都用同一聚合值，不会出现「筛出来却没类目」。
+  （数据侧核查：全库 1758 个族中没有「成员 is_activity 不一致」的族；多类目族
+  由 `Max(root_id)` 确定性归一类。）
+4. **UI**：`storefront/pages/merchants/[slug].vue` 的 `.shop-products` 增加
+   `min-height: 610px`（桌面 5 列卡片实测 ~298px × 2 行 + 14px 间距），最后一页
+   商品少时分页条不再被顶上去。
+
+### `merchant-3` 修后数字（dev，新代码）
+- 聚合行数 **12**（10 个 `s<spu>` + `f1246` + `f759`；不是用户预期的 10，原因见上）。
+- `page_size=10`：`total=12`、`page=1`、`has_next=true`、第 1 页 10 个、第 2 页 2 个
+  （Braun / UXD，即原来丢失的两张卡）；`page_size=50` 返回 **12 个**。
+- `categories` 各项之和 = **12**（含未分类 0）。
+- 耗时 **46ms / 17 条 SQL**（含 1 条族内 SPU 查询）。
+
+### 10+ 家抽样（含多族/多成员行店铺）
+| 商家 | total | 旧 Python 去重真值 | 逐页累加 | 去重后 | 页数（50/页） | SQL |
+|---|---|---|---|---|---|---|
+| merchant-3 | 12 | 12 | 12 | 12 | 1 | 17 |
+| source-125ecf… | 132 | 132 | 132 | 132 | 3 | 16 |
+| source-a29d07… | 32 | 32 | 32 | 32 | 1 | 16 |
+| source-52621c… | 98 | 98 | 98 | 98 | 2 | 16 |
+| source-79c7c1… | 34 | 34 | 34 | 34 | 1 | 16 |
+| source-7fe463… | 91 | 91 | 91 | 91 | 2 | 16 |
+| source-1d8a8c… | 39 | 39 | 39 | 39 | 1 | 16 |
+| source-777b4c… | 7 | 7 | 7 | 7 | 1 | 16 |
+| source-cee090… | 35 | 35 | 35 | 35 | 1 | 16 |
+| source-961fbe… | 169 | 169 | 169 | 169 | 4 | 16 |
+| source-fb92fa… | 23 | 23 | 23 | 23 | 1 | 16 |
+| source-71a6b6… | 90 | 90 | 90 | 90 | 2 | 16 |
+- 12 家全部 `total == 旧 _dedupe_by_family 真值 == 逐页累加 == 去重后条数`。
+
+### 性能（不退化）
+- 927 Offer 的可见大店（`JYM3LKXMZE9B4`）：默认 10/页 `113ms → 113ms`（15 → 16 SQL，
+  多 1 条族内 SPU 查询）；`page_size=50` `209ms → 205ms`。
+- 曾试过的错误方案：4 个逐行相关子查询 / JOIN `sku__spu__variant_family_memberships`
+  会让该店涨到 1.0s / 335ms，已废弃；最终只用 1 个 `MIN(family_id)` 子查询。
+
+### 验证（针对性）
+- 新增 2 条单测：①同一 SPU 属 2 个族 → 只算 1 款、只出 1 张卡、品类按最小族；
+  ②族成员行的 `offer_id` 指向别家 → 本店 offer 仍出卡。
+- `merchants.tests.test_shop_page_pagination` 6 条 + `catalog.tests.test_variant_family`
+  共 15 OK；`test_wp42_services` 中既有随机 ID 含 H 的 flake 本次仍偶发（与本次无关）。
+- `manage.py check` 0 issue；`makemigrations --check` No changes detected；ruff 通过。
+- **dev 8000 仍是旧代码**：当前有多个 `runserver --noreload` 进程（PID 17740/35276/
+  41348/45072），未擅自 kill；请重启 8000 后按上面的数字复验（本报告数字来自
+  进程内 Django test client，已是新代码）。
+- **未部署**（产线当前 `9952c81`，见文件顶部「半部署」说明）。
 

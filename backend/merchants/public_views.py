@@ -22,8 +22,10 @@ from django.db.models import (
     F,
     IntegerField,
     Max,
+    Min,
     OuterRef,
     Q,
+    Subquery,
     Value,
     When,
 )
@@ -182,6 +184,9 @@ def _family_map(spu_ids):
             "family__representative_spu__public_id",
         )
         .distinct()
+        # 2026-12-03 修复（商家页多一页）：一个 SPU 可能有多条族成员行（每 SKU 一条，
+        # 甚至跨族）。族键必须按 SPU 唯一：取最小 family_id，与 SQL 侧 Subquery 同口径。
+        .order_by("family_id")
     )
     result = {}
     for row in rows:
@@ -470,22 +475,48 @@ def _eligible_offers(merchant):
     )
 
 
-def _family_root_case():
-    """族的一级品类根：代表 SPU 的根优先（族级恒定），未成族时用 SPU 自己的根。"""
+def _spu_family_value():
+    """``sku__spu_id`` → 该 SPU **最小 family_id**（相关子查询）。
+
+    2026-12-03 修复（商家页多一页）：原实现直接 join
+    ``sku__spu__variant_family_memberships``，一个 SPU 有多条成员行（每 SKU 一条，
+    甚至跨族）时会产生多行/多个族键，total 比实际卡片多。这里按 SPU 取
+    ``MIN(family_id)`` 的唯一族，SQL 与 ``_family_map`` 的 Python 口径完全一致。
+    """
+
+    from catalog.models import VariantFamilyMember
+
+    return Subquery(
+        VariantFamilyMember.objects.filter(spu_id=OuterRef("sku__spu_id"))
+        .values("spu_id")
+        .annotate(_min_family=Min("family_id"))
+        .values("_min_family")[:1]
+    )
+
+
+def _family_key_case():
+    """族键：``f<family_id>``；未成族的 SPU 用 ``s<spu_id>``（两个 ID 空间不混）。"""
 
     return Case(
         When(
-            sku__spu__variant_family_memberships__family__representative_spu__local_category__parent_id__isnull=False,
-            then=F(
-                "sku__spu__variant_family_memberships__family__representative_spu__local_category__parent_id"
-            ),
+            _family_id__isnull=False,
+            then=Concat(Value("f"), Cast(F("_family_id"), CharField())),
         ),
-        When(
-            sku__spu__variant_family_memberships__family__representative_spu__local_category_id__isnull=False,
-            then=F(
-                "sku__spu__variant_family_memberships__family__representative_spu__local_category_id"
-            ),
-        ),
+        default=Concat(Value("s"), Cast(F("sku__spu_id"), CharField())),
+        output_field=CharField(),
+    )
+
+
+def _family_root_case():
+    """一级品类根：直接取**该 SPU 自己**的类目根（父类目为空则用类目本身）。
+
+    2026-12-03：族键已按 SPU 唯一（最小 family_id），品类不再从族代表 SPU 反查——
+    逐行相关子查询会让 927 Offer 的店从 ~110ms 掉到 150ms+；而且商店页展示的是
+    「本店实际在售的那张卡」，用卡自己的类目更准确。同一族内多类目时聚合取
+    ``Max(root_id)``，确定性且与卡片展示、品类筛选/计数同口径。
+    """
+
+    return Case(
         When(
             sku__spu__local_category__parent_id__isnull=False,
             then=F("sku__spu__local_category__parent_id"),
@@ -495,47 +526,28 @@ def _family_root_case():
     )
 
 
-def _family_key_case():
-    """族键：``f<family_id>``；未成族的 SPU 用 ``s<spu_id>``（两个 ID 空间不混）。"""
-
-    return Case(
-        When(
-            sku__spu__variant_family_memberships__family_id__isnull=False,
-            then=Concat(
-                Value("f"),
-                Cast("sku__spu__variant_family_memberships__family_id", CharField()),
-            ),
-        ),
-        default=Concat(Value("s"), Cast("sku__spu_id", CharField())),
-        output_field=CharField(),
-    )
-
-
 def _family_page_queryset(merchant):
-    """整店在售商品的族级基座：一行 = 一个族键，带一级品类根与活动标记。"""
+    """整店在售商品的族级基座：一行 = 一个族键，带一级品类根与活动标记。
 
-    return (
-        _eligible_offers(merchant)
-        .annotate(
-            _family_root_id=_family_root_case(),
-            _family_key=_family_key_case(),
-            _family_activity=Case(
-                When(
-                    sku__spu__variant_family_memberships__family__representative_spu__is_activity=True,
-                    then=Value(True),
-                ),
-                When(sku__spu__is_activity=True, then=Value(True)),
-                default=Value(False),
-                output_field=BooleanField(),
-            ),
-        )
-        .values("_family_key")
-        .annotate(
-            root_id=Max("_family_root_id"),
-            is_activity=Max("_family_activity"),
-            last_listed=Max("listed_at"),
-            last_pk=Max("pk"),
-        )
+    族键按 SPU 唯一（最小 family_id，Subquery）；品类根/活动直接用该 SPU 的字段，
+    聚合时取 ``Max``——不再逐行 join / 反查族代表，避免 927 Offer 的店退化到 150ms+。
+    """
+
+    queryset = _eligible_offers(merchant).annotate(
+        _family_id=_spu_family_value(),
+        _family_key=_family_key_case(),
+        _family_root_id=_family_root_case(),
+        _family_activity=Case(
+            When(sku__spu__is_activity=True, then=Value(True)),
+            default=Value(False),
+            output_field=BooleanField(),
+        ),
+    )
+    return queryset.values("_family_key").annotate(
+        root_id=Max("_family_root_id"),
+        is_activity=Max("_family_activity"),
+        last_listed=Max("listed_at"),
+        last_pk=Max("pk"),
     )
 
 
@@ -567,13 +579,20 @@ def _page_family_picks(merchant, page_keys, page_size):
     if not page_keys:
         return []
     family_ids = [int(key[1:]) for key in page_keys if key.startswith("f")]
-    spu_ids = [int(key[1:]) for key in page_keys if key.startswith("s")]
-    condition = Q()
+    spu_ids = {int(key[1:]) for key in page_keys if key.startswith("s")}
     if family_ids:
-        condition |= Q(variant_family_memberships__family_id__in=family_ids)
-    if spu_ids:
-        condition |= Q(sku__spu_id__in=spu_ids)
-    offers = list(_listed_offers(merchant).filter(condition))
+        # 按 **SPU** 的族归属取本店 offer（不是 offer 自己的族成员行——成员行的
+        # offer_id 往往指向自营/其它商家的报价，本店同一 SPU 的 offer 取不到）。
+        # 先单独取一次族内 SPU 集合再走 ``sku__spu_id__in``：直接 JOIN
+        # ``sku__spu__variant_family_memberships`` 在 MySQL 上会退化成 335ms。
+        from catalog.models import VariantFamilyMember
+
+        spu_ids.update(
+            VariantFamilyMember.objects.filter(family_id__in=family_ids).values_list(
+                "spu_id", flat=True
+            )
+        )
+    offers = list(_listed_offers(merchant).filter(sku__spu_id__in=spu_ids))
     family_by_spu = _family_map({offer.sku.spu_id for offer in offers})
     picks = _dedupe_by_family(offers, family_by_spu, limit=page_size)
     by_key = {}

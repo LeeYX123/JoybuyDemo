@@ -5,7 +5,14 @@ from decimal import Decimal
 from django.test import Client, TestCase
 from django.utils import timezone
 
-from catalog.models import LocalCategory, Sku, Spu, SpuTranslation
+from catalog.models import (
+    LocalCategory,
+    Sku,
+    Spu,
+    SpuTranslation,
+    VariantFamily,
+    VariantFamilyMember,
+)
 from merchants.models import Merchant
 from offers.models import Currency, Market, Offer
 
@@ -135,3 +142,85 @@ class MerchantShopPageTests(TestCase):
         self.assertEqual(product["local_category"]["key"], "root-a")
         self.assertEqual(product["local_category"]["id"], str(self.root.public_id))
         self.assertIn("label", product["local_category"])
+
+    # --- 2026-12-03 报障：一个 SPU 多族 / 族成员行指向别家 offer --------------
+
+    def test_spu_in_two_families_counted_once_and_uses_min_family(self):
+        """同一 SPU 属 2 个族：族键取 MIN(family_id)，只出一张卡，品类按该族代表。"""
+
+        other_root = LocalCategory.objects.create(
+            name="Root B", name_en="Root B", slug="root-b", path="root-b", depth=0
+        )
+        spu = self._product("Multi family product", category=self.root, order=30)
+        sku = spu.skus.first()
+        other_spu = Spu.objects.create(
+            status=Spu.Status.ACTIVE,
+            retail_price=Decimal("10.00"),
+            local_category=other_root,
+            image_urls=[],
+        )
+        # 先建的 family id 更小 = SQL / _family_map 共同选中的「代表族」。
+        low_family = VariantFamily.objects.create(
+            family_key="test-family-low",
+            kind=VariantFamily.Kind.SLUG,
+            representative_spu=spu,
+        )
+        high_family = VariantFamily.objects.create(
+            family_key="test-family-high",
+            kind=VariantFamily.Kind.TITLE,
+            representative_spu=other_spu,
+        )
+        VariantFamilyMember.objects.create(
+            family=low_family, spu=spu, sku=sku, offer=None
+        )
+        VariantFamilyMember.objects.create(
+            family=high_family, spu=spu, sku=None, offer=None
+        )
+        self._product("Orphan product", category=self.root, order=31)
+
+        payload = self._get("?page_size=50")
+        self.assertEqual(payload["total"], 2)  # 多族 SPU 只算 1 款
+        ids = [product["product_id"] for product in payload["products"]]
+        self.assertEqual(len(ids), 2)
+        self.assertEqual(len(set(ids)), 2)
+        self.assertEqual(ids.count(str(spu.public_id)), 1)
+        # 品类取最小 family（low_family）的代表 SPU 的根类目，不受 high_family 影响。
+        self.assertEqual(
+            {category["key"]: category["count"] for category in payload["categories"]},
+            {self.root.slug: 2},
+        )
+
+    def test_family_member_offer_pointing_elsewhere_still_picks_local_offer(self):
+        """族成员行的 ``offer_id`` 常指向自营/别家报价；本店同 SPU 的 offer 仍要出卡。"""
+
+        spu = self._product("Mismatched membership", category=self.root, order=40)
+        other_merchant = Merchant.objects.create(
+            slug="other-shop",
+            display_name="Other shop",
+            onboarding_status=Merchant.OnboardingStatus.ACTIVE,
+        )
+        other_sku = Sku.objects.create(
+            spu=spu, specification={}, specification_signature="other-sku"
+        )
+        other_offer = Offer.objects.create(
+            merchant=other_merchant,
+            sku=other_sku,
+            market=self.market,
+            currency=self.currency,
+            current_price=Decimal("10.00"),
+            status=Offer.Status.ACTIVE,
+            listed_at=timezone.now(),
+        )
+        family = VariantFamily.objects.create(
+            family_key="test-mismatched-offer",
+            kind=VariantFamily.Kind.SLUG,
+            representative_spu=spu,
+        )
+        VariantFamilyMember.objects.create(
+            family=family, spu=spu, sku=other_sku, offer=other_offer
+        )
+
+        payload = self._get("?page_size=50")
+        self.assertEqual(payload["total"], 1)
+        self.assertEqual(len(payload["products"]), 1)
+        self.assertEqual(payload["products"][0]["product_id"], str(spu.public_id))
