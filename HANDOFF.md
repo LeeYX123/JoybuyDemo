@@ -14412,3 +14412,139 @@ PDP 数量可输入（1–99）、商家页一级品类 + 10/页分页、删除�
 - 本任务期间并行后端代理正在同一工作树改 `search_utils.py`/`views_catalog.py` 等；
   提交时用独立 `GIT_INDEX_FILE` 只纳入本任务路径，`views_catalog.py` 只提交
   「status 多值」这一 hunk，避免把对方未完成的改动一起提交。
+
+## 2026-12-03 需求后端部分：商品名搜索全线加速 / 商家商品参数双分支 / 店铺页真分页+品类 / 返佣档位标签（2026-12-03 22:3x，✅ `76e6c6d` 已提交并推送，**未部署**）
+
+### 我们在做什么
+用户 2026-12-03 拍板的 4 项后端需求（前端由另一代理并行完成，见上一条 `a4fe7f1`）：
+商品名搜索全线加速（不止商品池）、`/admin/merchant-listings` 的 `product` 同时支持
+UUID 与名称、商家店铺页真分页 + 一级品类、返佣列表补 `tier_label`。**方案不动**
+返佣发放（仍写钱包流水 `REFERRAL_COMMISSION` + PAID）。
+
+### A. 商品名搜索：ngram FULLTEXT 索引 + 统一实现
+- **迁移**：`backend/catalog/migrations/0031_spu_translation_title_fulltext_ngram.py`
+  （接在 `0030` 之后，未动 0023/0024/0025 i18n 链；只加索引、无数据迁移）：
+  ```sql
+  ALTER TABLE spu_translation
+    ADD FULLTEXT INDEX spu_translation_title_ft (title) WITH PARSER ngram;
+  ```
+  - dev MySQL 8.4.7 支持，`manage.py migrate catalog` 已应用；`ngram_token_size=2`
+    （服务端默认；实现仍按需求用 **3 字符**阈值，<3 一律 LIKE，所以短词行为不变）。
+  - 非 MySQL 后端（SQLite 单测）跳过建索引，搜索自动走 LIKE。
+- **统一实现**（`backend/merchant_ops/search_utils.py`，全仓唯一入口）：
+  - `title_match_spu_ids` / `build_title_search_q`：查询 >=3 字符 → `MATCH(title)
+    AGAINST (... IN BOOLEAN MODE)` 取候选，再用原三路 LIKE（原词 / 紧凑词 /
+    标题归一化）在候选集上**精确收敛**；<3 字符、非 MySQL、或 MATCH 无候选时
+    回退原 LIKE。紧凑词（`iphone18` ↔ `iPhone 18`）仍由候选种子 + 精确 LIKE 保证。
+  - 新增 `title__fulltext` lookup；`_fulltext_seeds` 从原词 / 紧凑串连续段 /
+    前后 4 字符生成 OR 种子（ngram 对空白是分隔符，单靠紧凑词会漏「带空格标题」）。
+  - **排序**：删除 `title_search_rank` 的 6 段 CASE；命中集一律稳定排序。
+  - `rank_applies` 保留为「非 UUID 关键词」形态判定（既有测试仍用）。
+- **切到统一实现的商品名搜索入口全清单**：
+  1. `GET /admin/products`（商品池，`views_catalog._apply_pool_filters`）
+  2. `GET /admin/merchant-listings`（`q` 与 `product`，`group=spu` + 旧逐 Offer 路径）
+  3. `GET /merchant/catalog/products`（商家端上架中心商品池 `q`）
+  4. `GET /merchant/listings`（`group=spu` 与旧路径 `q`）
+  5. `GET /admin/auto-orders/options`（一键下单商品搜索）
+  6. 活动页选品（`ActivityPagesView` 前端走 `/products?q=`，即第 1 条）
+  7. `GET /admin/offers`（库存调整选报价的标题匹配）
+  8. `GET /admin/search-documents`（搜索文档管理）
+  9. `GET /admin/notifications/products`（好评推送【店铺商品】下拉；
+     原 `translations__title__icontains + distinct` 已替换）
+  - 未改：`items__title` 这类**订单快照标题**（`/admin/notifications/orders`、
+    `/merchant/orders` 等）没有 `spu_translation` 关联，无法用该索引，仍是 LIKE；
+    购物端 `/api/v1/search` 本来就走 `product_search_document` 的 FULLTEXT。
+- **前后对照（dev，真实数据 79.5k 译文行，每项 3 次中位数）**：
+
+  | 入口 | q | 改前 | 改后 | 命中总数 |
+  |---|---|---|---|---|
+  | `/admin/products` | iphone | 1519.6ms | **329.1ms** | 1305 |
+  | `/admin/products` | iPhone 18 | 837.5ms | **281.5ms** | 596 |
+  | `/admin/products` | 笔记本电脑 | 838.9ms | **59.4ms** | 358 |
+  | `/admin/products` | 手机（2 字） | 810.2ms | 685.4ms（仍 LIKE） | 1385 |
+  | `/admin/merchant-listings?group=spu` | iphone | 882.1ms | **503.6ms** | 815 |
+  | `/admin/merchant-listings?group=spu` | iPhone 18 | 930.9ms | **462.7ms** | 286 |
+  | `/admin/offers` | iphone | 886.8ms | **403.2ms** | 2336 |
+  | `/merchant/catalog/products` | iphone | 618.3ms | **222.8ms** | 439 |
+  | `/merchant/catalog/products` | 笔记本电脑 | 611.4ms | **62.6ms** | 180 |
+  | `/admin/auto-orders/options` | iphone | 39.5ms | 191.2ms | 0 |
+  - 单条搜索 SQL：池子 `1162ms → 138ms`；商家商品管理 `463ms → 240ms`。
+  - EXPLAIN（q=iphone，池子）：改前 `SUBQUERY/U0 type=ALL rows=78744` ×7 +
+    `DEPENDENT SUBQUERY`；改后 `MATERIALIZED/UNION U0 type=fulltext
+    key=spu_translation_title_ft rows=1`，无 6 段 CASE。
+  - 回归个案：`auto-orders/options` 对「该商家 0 命中」的关键词（本店不卖 iphone）
+    从 39ms 变 191ms —— 多了一次 FULLTEXT 探针 + COUNT 的 MATCH 计算；仍 <200ms，
+    且同一入口有命中时（笔记本电脑）`43.9ms → 37.3ms`。
+- **结果集一致性**：对 `iphone / iPhone 18 / iphone18 / iPhone-18 / coffee beans /
+  coffeebeans / 笔记本电脑 / 手机 / co / 咖啡 / 18gb / zzzz` 逐个比对
+  `title_match_spu_ids(q)` 与纯 LIKE 的 spu_id 集合 → **全部逐 id 相同**；
+  五个入口 × 5 个代表词的 `total` **前后完全一致**。
+  短词（`手机`/`co`）仍走 LIKE（SQL 无 `MATCH(`）。
+  ⚠ 池子/报价/商家池/一键下单的**第一页 id 顺序会变**：按需求删除了 6 段 CASE
+  相关度排序，改为稳定排序（`row_no_category,-row_spu_pk,row_sku_pk` /
+  `-created_at,-pk` / `-updated_at,-pk`）。命中集合没变，只是顺序变了。
+
+### B. 商家商品管理 `product` 双分支
+- `GET /admin/merchant-listings`（`group=spu` 与旧路径）：
+  - 可解析为 UUID → `sku__spu__public_id =` 精确匹配（原行为）；
+  - 其它 → 当商品名走 A 的搜索；**不再抛 `PRODUCT_ID_INVALID`**。
+- 返回结构不变。⚠ 纯 UUID 前缀（如 8 位 hex）现在按名称搜索，不再当 ID 前缀。
+
+### C. 商家店铺页真分页 + 一级品类（`merchants/public_views.py::merchant_detail`）
+- 参数：`page`（默认 1）、`page_size`（默认 **10**，上限 **50**）；`category`。
+- 响应 `merchant` 内新增：`total`（同款族去重后的款数）、`page`、`page_size`、
+  `has_next`、`categories: [{key,label,count}]`；`products[]` 每项新增
+  `local_category: {key,label,id} | null` 与 `is_activity: bool`。
+- 品类规则：`local_category` 的**根级**类目（一级），`key` = 根类目 `slug`
+  （与购物端类目树一致）；`is_activity=True` 且无根类目也归
+  `{key:"merchant-activity", label:"商家活动"/"Merchant activity"}`；
+  根域缺失且非活动 → 不进 `categories`（商品仍在列表/total 里）。
+- **族去重与分页同一口径**：族键 = `f<family_id>`（有族）或 `s<spu_id>`（无族）；
+  总数、品类计数、分页都基于这条族级查询。品类按**代表 SPU 的根类目**归类
+  （族内多类目时确定唯一归属；卡片 `local_category` 也用同一个 root_id）。
+- 性能（可见店铺 `JYM3LKXMZE9B4`，927 个在售 Offer / 132 款）：
+  - 改前：50 张卡 / **239ms / 60 条 SQL**（逐商品 `translations.filter` 2 次；
+    并在第 50 个族静默截断，无 total）。
+  - 改后：默认 10/页 **113ms / 15 条 SQL**；`page_size=50` **209ms / 15 条 SQL**；
+    分页、品类、活动全部为常数 SQL，无 N+1。
+  - 品类分布为 **1 条 GROUP BY 聚合**（族级派生表），订单族去重查询 1 条。
+- 契约给前端：`GET /api/v1/merchants/<JYM...|slug>?page=1&page_size=10&category=<root slug|merchant-activity>`；
+  `categories` 为**未按 category 过滤**的全量分布（用于切换），货架按 `total/has_next` 翻页。
+
+### D. 返佣档位标签
+- `GET /admin/referrals/commissions`（及发放动作返回）新增 `tier_label`：
+  命中档位且比例与快照一致 → `≥ ¥50,000 · 3%`；档位已删除 / 规则改过导致比例与
+  `rate` 快照不一致 → 仅 `3%`（或 `2.5%`）。`rate` 快照原样保留；发放逻辑未改。
+- 档位规则一次 `ReferralProgram.load()` 供整页复用，不逐行查。
+
+### 顺手修复（与本次改动同文件，且是上一个提交引入的回归）
+- `backend/merchant_ops/views_merchant_catalog.py`：`_spu_card_cost` 的
+  `spec_base_prices({rep_sku})` 原来**逐商品**查基价，导致
+  `test_catalog_products_query_count_is_page_size_independent` 失败（12 != 16）。
+  列表改为一次批量取代表规格基价（`rep_bases`）后传入；单测恢复通过，成本口径不变。
+
+### 验证（按验证纪律仅做针对性验证，未跑全量）
+- `manage.py check`：0 issue；`makemigrations --check --dry-run`：No changes detected。
+- ruff（本次改动的 11 个文件）：All checks passed。
+- 单测（均通过）：
+  - 新增 `merchant_ops.tests.test_search_20261203`（7 条：搜索实现 / 短词 LIKE /
+    紧凑词 / MATCH 分支 / product 双分支 / tier_label）。
+  - 新增 `merchants.tests.test_shop_page_pagination`（4 条：真分页与族去重 /
+    page_size 上限 / 一级品类 facet+过滤 / 卡片 local_category）。
+  - 回归：`test_search_utils`、`test_a11_product_search`、`test_admin_picker_search`、
+    `test_multi_sku_consistency`、`test_pool_sku_prices`、`test_pool_uncategorized`、
+    `test_wp42_services` 共 91 OK；`test_admin_commerce`、`test_variant_family`
+    + 新增 88 OK；`test_per_spec_pricing`、`test_wp42_discount_listing` 等 34 OK。
+- 基准脚本（临时，未提交）：`backend/var/search_ft_20261203/bench.py`；
+  `before.json` / `after.json` 为前后墙钟、SQL、id 集与 EXPLAIN。
+
+### 已知问题 / 下一步
+- **未部署**；部署时需跑 `migrate`（catalog 0031，在建索引期间会短暂锁表，79.5k 行
+  实测秒级）。部署后按 AGENTS 冒烟纪律跑 `npm run smoke`。
+- `merchants.tests.test_wp42_services.test_partial_query_only_returns_matching_merchants`
+  是**既有 flake**：随机 `public_id` 含 `H` 会让 `q=H` 多命中一家（与本次无关）；
+  本次整套跑曾偶发失败、单独跑/复跑通过。
+- `auto-orders/options` 对「0 命中」关键词的 FULLTEXT 探针 + COUNT 有 ~150ms 回归
+  （见上），需要时可在「商家商品列表为空」时短路，但不影响正确性。
+- 返佣 `paid_by` 前端仍显示「—」（本次未加，需求未要求；如要展示需后端补人员字段）。
+
