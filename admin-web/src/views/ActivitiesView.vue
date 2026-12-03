@@ -561,7 +561,7 @@ onMounted(load)
         <div class="panel__body">
           <p v-if="programError" class="notice notice--error">{{ programError }}</p>
           <p class="field__hint">
-            按每位新人的整月发货额匹配单一档位（不做分段累进）。核算后比例固定为当期快照，后续改规则不追溯。
+            按每位新人的当月已完成订单金额匹配单一档位（不做分段累进）。核算后比例固定为当期快照，后续改规则不追溯。
           </p>
           <div
             v-for="(tier, index) in programForm.tiers"

@@ -110,9 +110,21 @@ const displayText = computed(() => {
   return ''
 })
 
+// 取消尚未触发的防抖候选搜索（关闭下拉、清空、卸载时用）。
+// 否则点【查询】的 mousedown 关闭下拉后，挂起的定时器仍会补发一条候选请求
+// （如 /admin/products?page=1，不带 status 等筛选条件）。
+function cancelScheduledSearch() {
+  if (debounceTimer) {
+    clearTimeout(debounceTimer)
+    debounceTimer = null
+  }
+}
+
 function scheduleSearch() {
-  if (debounceTimer) clearTimeout(debounceTimer)
+  cancelScheduledSearch()
   debounceTimer = setTimeout(() => {
+    debounceTimer = null
+    if (!open.value) return
     search(1)
   }, 300)
 }
@@ -170,6 +182,8 @@ function closeDropdown() {
   open.value = false
   activeIndex.value = -1
   query.value = ''
+  // 关闭后不再补发挂起的候选搜索（点【查询】会先触发这里）。
+  cancelScheduledSearch()
 }
 
 function toggleOpen(event) {
@@ -214,6 +228,7 @@ function clearValue() {
   lastTyped.value = ''
   options.value = []
   hasNext.value = false
+  cancelScheduledSearch()
   inputEl.value?.focus()
 }
 
@@ -337,7 +352,7 @@ watch(open, (value) => {
 })
 
 onBeforeUnmount(() => {
-  if (debounceTimer) clearTimeout(debounceTimer)
+  cancelScheduledSearch()
   if (popFrame) cancelAnimationFrame(popFrame)
   document.removeEventListener('mousedown', onDocMouseDown, true)
   document.removeEventListener('scroll', onDocScroll, true)
@@ -357,6 +372,7 @@ defineExpose({
     options.value = []
     hasNext.value = false
     navigated.value = false
+    cancelScheduledSearch()
     closeDropdown()
   },
 })

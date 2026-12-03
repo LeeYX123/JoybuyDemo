@@ -4,6 +4,94 @@
 
 > **铁律补充（2026-12-03，用户明确要求）**：登录/注册（含改密、重置密码）**不得让浏览器缓存或记住账号密码** —— 邮箱等身份字段必须 `autocomplete="off"` + `autocapitalize/autocorrect="off"` + `spellcheck="false"` + 表单级 `autocomplete="off"` + 客户端随机 `name`；密码框**永不渲染 `input[type=password]`**（用 `type="text"` + `-webkit-text-security: disc` 做圆点，`autocomplete="new-password"`），因为 Chrome 只对 `type=password` 触发整组凭证回填与「保存密码」气泡。任何页面新增密码输入必须走 `storefront/components/ui/PasswordField.vue`，不得自写 `type="password"`。
 
+## 0ee. 验收两处小修：返佣旧口径文案 + 列表查询重复请求（2026-12-04，✅ 已提交 / **未部署**）
+
+### 我们在做什么
+修 0ed 验收发现的两个低优先级问题，只改必要代码：
+1. 管理端返佣文案仍是「整月发货额」旧口径（返佣已改为已完成订单 `items_total` 口径，见 `docs/25-推荐返佣活动细则.md`）。
+2. 商品池 / 商家商品管理点【查询】多一次请求。
+
+### 改了什么
+- `admin-web/src/views/ActivitiesView.vue:564`：「按每位新人的**整月发货额**匹配单一档位」→「按每位新人的**当月已完成订单金额**匹配单一档位」（与商家端 `merchant-web/src/folio/base-3.js` 的「新人当月已完成订单金额」口径一致）。
+- 全仓 grep `admin-web/src` 的 `发货额|发货金额|shipped`（返佣语境）：仅此一处可见文案；`ActivitiesView.vue:702` 的 `row.shipped_amount` 是**接口字段名**（后端契约保留，语义已改为订单金额），不改名；`MerchantOrdersView.vue:1052` 的 `shipped_at` 是订单物流「发货时间」，按任务要求不动。
+- `admin-web/src/components/AppPicker.vue`：新增 `cancelScheduledSearch()`，在 `closeDropdown` / `clearValue` / `reset` / `onBeforeUnmount` 取消挂起的 300ms 候选搜索；定时器回调加 `if (!open.value) return`。
+
+### 重复请求根因（**不是** status watcher）
+两个视图都没有 status watcher，`load()` 每个动作只调一次。真正的额外请求来自共用组件 `AppPicker`：
+- 输入时 300ms 防抖会发候选请求 `GET /admin/products?page=1&q=…`（**不带 status**）——这是 2026-12-03 既定的「候选下拉边输边搜」（0ed 的 C13 已 PASS），它是输入触发的，不是【查询】触发的。
+- 点【查询】时，`mousedown` 先触发 `closeDropdown()` 清空 query，但**挂起的防抖定时器没有取消**，300ms 后仍补发一条 `GET /admin/products?page=1`（无 status、无 q），这才是点击【查询】多出来的那次往返。
+- 修复后：点【查询】只发一条最终参数请求；选中候选只回填、不查询的行为不变（A-02）。
+
+### 验证（按验证纪律仅做针对性验证）
+```bash
+cd admin-web && MSYS_NO_PATHCONV=1 npx vite build --base=/admin18vm6u4b83sf/   # ✓ built in 374ms, exit 0
+npx eslint admin-web/src/components/AppPicker.vue admin-web/src/views/ActivitiesView.vue   # exit 0
+npx prettier --check admin-web/src/components/AppPicker.vue   # PASS
+# ActivitiesView.vue 有 prettier 报错，但 `git show HEAD:… | prettier --check` 同样失败（历史遗留格式，不是本次引入；按“只改必要代码”未整文件重排）
+```
+浏览器实测（Playwright chromium，`localhost:5173`，`admin@joybuy.test / Admin@123456`，`page.on('request'/'response')`）：
+- 返佣 tab（【返佣规则】）：`按每位新人的当月已完成订单金额匹配单一档位（不做分段累进）…`；`发货额|发货金额` 命中 0。
+- 商品池：输入 `iphone` 后点【查询】，**点击触发**的请求只有 1 条 `GET /api/v1/admin/products?page=1&status=ACTIVE%2CDRAFT&q=iphone`（378ms，200）。修复前同场景点击触发 2 条（上述 list + `GET /api/v1/admin/products?page=1`，约 185ms）。
+- 商家商品管理：点【查询】只发 1 条 `GET /api/v1/admin/merchant-listings?page=1&group=spu&product=iphone`（220ms，200），不再有附带请求。
+- 切换 tab：商品池「已下架」1 条 `…status=INACTIVE&q=iphone`（318ms）；商家商品管理「有在售规格」1 条 `…status=LISTED&product=iphone`（210ms）。
+- 回归：选中候选不回填关键字为 ID 后点【查询】→ 1 条 `…status=ACTIVE,DRAFT&q=<UUID>`；在输入框回车提交同样只发 1 条最终请求。
+
+### 踩坑 / 注意
+- 统计「点查询几次请求」时要在**点击前清空 Network/监听日志**：输入过程中本来就会有候选请求 `?page=1&q=`（C13 的既定行为），别把它算成【查询】的重复请求。
+- 商品池搜索慢是接口本身（`iphone` 墙钟 335ms 左右，0ed C11），本次只减少一次无意义往返，未改后端搜索。
+
+### 下一步
+- 未部署。上线前按验收口径复测「点击查询 = 1 条最终请求」即可。
+
+## 0ed. 购物端 + 管理端未上线改动 独立验收（2026-12-04，只读，**未改代码/未部署/未 commit**）
+
+### 我们在做什么
+对 HEAD `053b393`（已提交、未部署）的购物端/管理端改动做独立验收：PDP 规格（容量顺序/置灰/切色不重置/英寸）、商家页品类行与分页、管理端商品池（整品上下架/搜索墙钟）、商家商品管理搜索、三端 favicon、全局遮罩、console、构建。全程只读（不写业务数据、不部署、不改源码）；仅两个前端 build 重写了不入库的产物。逐项报告：`var/accept_20261204_storefront/REPORT.md`，截图 18 张同目录。
+
+### 结果：17 项 PASS / 1 项 FAIL（D14b，dev 启动参数问题）
+- **A1 `3d0f4562`**：桌面+移动均为 `256 GB → 512 GB → 1 TB → 2 TB`（源序 `1 TB/256/512/2 TB`）；Silver+Wi-Fi+1TB 时 2 TB `disabled=true`（底 `rgb(247,247,249)`、字 `rgb(183,185,191)`、`not-allowed`）；切 Space Black 后 2 TB 可点，点后轴 `Space Black / Wi-Fi / 2 TB`、`$2,599.00`、`?sku=131a62ce…`；颜色轴 `Silver, Space Black` == API 源序。
+- **A2 `738cb861`**：桌面 en `Series: 50 inch` + 胶囊 `50 inch`；zh `Series: 50 英寸` + 胶囊 `50 英寸`；移动 390 同。
+- **A3**：服装 `ffda4c9a`（源 `S,XS,M,L,XL,XXL`）→ `XS S M L XL XXL`；鞋 `79167c62`（源 `38,44,43,39,42,37`）→ `37 38 39 42 43 44`。**旧样本 d8b3185e / 99455940 只有 1 个可购 SKU，规格轴只剩 1 个值，别再用它们复查排序。**
+- **B（merchant-3）**：品类行在标题下方（333–353 vs 365–400）；`radius 5px / 12px / padding 8px 14px`、白底灰字灰边、选中 `rgb(225,37,27)` 白字、hover 红字红边；首项 `All categories`、无角标（`.shop-categories__count` 不存在）；第 1 页 10 卡 5 列×2 行、第 2 页 2 卡（12 款）；筛选 Electronics 前后卡高均 **299px**；页码选中/普通均 **36×36**、hover 选中页仍红底白字、分页器居中（中心 712.5/1440）；`?page=10 → ?page=2`、`?page=abc → ?page=1`。
+- **C10**：「全部商品」请求 `status=ACTIVE,DRAFT`（不含 INACTIVE）；已下架样本 `0008957c…` 在全部商品搜不到、已下架 tab 可搜到；四个按钮齐全（可售：下架此规格/整品下架；已下架：恢复此规格/整品上架）；整品下架确认「全部 2 个规格」（已取消，未执行）。
+- **C11 墙钟（API page=1，3 次中位）**：`iphone` **335.7ms / 1305 行**（单次 424.7 略超 400）、`笔记本电脑` **79.2ms / 358 行**、`手机` **718.5ms / 1385 行**（要求「有结果」）。
+- **C12**：名称 `Vispera 50` → 3 行、无「商品 ID 格式不对」；单商家 UUID `0008957c…` → 1 行；多商家 `738cb861…` → 3 行（1 行=1 商家×1 商品）。
+- **C13**：商家商品管理/资金流水商家均为「输入只发候选请求 → 点候选只回填 → 点【查询】才查」；一键下单向导第 3 步商品搜索仍边输边搜（`/admin/auto-orders/options?…&q=`）。
+- **D14**：三端 `/favicon.svg` 均 `200 image/svg+xml 355B`。**FAIL**：运行中的 5173（未带 `--base`）取 `/admin18vm6u4b83sf/favicon.svg` 返回 `200 text/html`（index.html 回退）；用 `--base=/admin18vm6u4b83sf/` 临时起 dev（5199，已关）→ `200 image/svg+xml`，产物正确、错在 dev 启动参数（`run_admin_keepalive.sh` 没有 `--base`）。
+- **D15**：购物端/商家端 `document.querySelector('.joyplay-loading')` 恒 null、发请求期间 MutationObserver 命中 0、全屏 fixed 遮罩 0（组件已在 `a4fe7f1` 删除）；购物端登录页提交时 `.auth-submit__spinner` 19×19 + 「Please wait…」。
+- **D16**：购物端 4 页 + 管理端 5 页 + 商家端 7 路由，post-load hook 下 console.error / onerror / unhandledrejection **0**，`responseStatus>=400` 资源 0，无 Nuxt error overlay（**测量限制**：IAB 无 `page.on('console')`，首屏加载阶段 console 无法回读；严格首屏零错误需 Playwright 测试进程复跑）。
+- **D17**：`npm run build:admin` → `✓ built in 370ms` exit 0；`npm run build:storefront` → `Build complete! 5.79 MB` exit 0；构建后 3000/5173/5174/8000 全 200。
+
+### 发现的问题（按严重度）
+1. **【中】dev 5173 混淆路径 favicon 非 SVG**（D14b，见上）。建议 dev 启动加 `--base=/admin18vm6u4b83sf/`，或验收只认 `/favicon.svg`。
+2. **【低】列表点【查询】重复请求**：商品池 / 商家商品管理均先发 `q=` 再发 `status=…&q=`（多一次 350–400ms 往返），结果正确。
+3. **【低/既有】购物端语言下拉不刷新服务端数据**：只写 `joybuy-locale` cookie，PDP `Series` 行在切换后仍显示旧语言，需手动刷新；`useLocale`/`AppHeader` 不在本轮改动集内，zh/en 本身正确。
+4. **【提示】**「UUID 精确 1 条」按商家粒度返回（多商家 SPU 会 N 行）；一键下单商家搜索只含 ACTIVE（`电子星星` 当前 Suspended，搜不到属既有规则）。
+
+### 验证命令（按验证纪律仅针对性验证：本次为验收，未跑单测/e2e/全量）
+```bash
+# 服务与构建
+curl -s -o /dev/null -w "%{http_code}\n" http://localhost:3000/ http://localhost:5173/ http://localhost:5174/ http://127.0.0.1:8000/api/v1/health
+npm run build:admin        # ✓ built in 370ms, exit 0
+npm run build:storefront   # Build complete!, 5.79 MB, exit 0
+# favicon
+curl -sI http://localhost:3000/favicon.svg   # 200 image/svg+xml 355B
+curl -sI http://localhost:5173/admin18vm6u4b83sf/favicon.svg  # 200 text/html（dev 未带 --base）
+```
+其余为 IAB 真点击/取 computed style/`performance` 资源扫描，细节见 REPORT.md。
+
+### 踩坑 / 决策（新会话别再踩）
+- **IAB `screenshot({fullPage:true})` 有拼接伪影**（同一页重复拼贴），整页证据一律用视口截图 + 滚动定位。
+- **管理端/购物端 AppPicker 输入框已有文本时直接 `fill` 会追加**（表现为 UUID 串成两段、查询 0 条）；复查前先点 × 或 `Control+A`+`Delete`。
+- **语言切换验证必须 reload**：只改下拉不会重取 SSR 数据（见问题 3）；cookie 名为 `joybuy-locale`。
+- **管理端列表的状态 tab 会决定请求参数**：全部商品=`ACTIVE,DRAFT`、可售=`ACTIVE`、已下架=`INACTIVE`、草稿=`DRAFT`；判断「是否包含已下架」看这个参数最快。
+- **一键下单向导第 2 步商家只列 ACTIVE**：`电子星星` 是 Suspended，选 `橙子店 JYMNJBRU7TJZ0` 才能进第 3 步。
+- 构建会重建 `admin-web/dist`、`storefront/.output`（不入库）；`nuxt cleanup` 清过 `.nuxt` 后 dev 仍正常（四端口 200），无需重启。
+
+### 下一步
+- 本批仍是**未部署**；上线前若要消除 D14b，给 dev 启动脚本补 `--base`（不影响产线构建）。
+- 若需「console error 首屏严格 0」，用 Playwright 进程（`page.on('console')`）对同一批页面复跑，不要用 IAB 近似口径替代。
+
 ## 0ec. 商家端 + 推荐返佣 独立验收（2026-12-04，只读验收，**未改代码/未部署**）
 
 ### 我们在做什么
