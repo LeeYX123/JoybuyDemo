@@ -181,7 +181,8 @@ async function payNow() {
   if (response?.error) {
     const code = response.error?.code || ''
     if (code === 'NOT_WHITELISTED') {
-      error.value = t('gate.messageWhitelist')
+      // 2026-12-03（用户口径）：与详情页/卡片统一用国家业务文案。
+      error.value = t('gate.message')
     } else if (code === 'PAYMENT_DISABLED') {
       // 管理端编辑关闭支付权限（2026-11-27）：与白名单拦截同样走本地化文案。
       error.value = t('gate.messagePaymentDisabled')

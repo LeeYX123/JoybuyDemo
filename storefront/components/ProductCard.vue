@@ -205,8 +205,10 @@ async function addToCart() {
   }
   addState.value = 'idle'
   const code = response?.error?.code
+  // 2026-12-03（用户口径）：非白名单统一提示「国家业务尚未开放」这一句，
+  // 与商品详情页的拦截弹窗保持一致；不要再单独用白名单专属文案。
   showToast(
-    code === 'NOT_WHITELISTED' ? t('gate.messageWhitelist') : t('product.addToCartFailed'),
+    code === 'NOT_WHITELISTED' ? t('gate.message') : t('product.addToCartFailed'),
     {
       type: 'error',
     },
