@@ -27,7 +27,11 @@ from merchant_ops.search_utils import (
     title_match_spu_ids,
     title_search_rank,
 )
-from merchant_ops.services import compute_listing_cost
+from merchant_ops.services import (
+    compute_listing_cost,
+    compute_listing_cost_for_base,
+    spec_base_prices,
+)
 from merchant_ops.views_catalog import (
     _category_payload,
     _detail_summary,
@@ -61,6 +65,24 @@ def _listed_spu_ids(merchant) -> set:
             "sku__spu_id", flat=True
         )
     )
+
+
+def _spu_card_cost(merchant, spu, rep_sku=None):
+    """商品卡片/详情的「按本店折扣折算的成本价」：优先用代表规格的基价。
+
+    多规格商品各规格基价可能不同（产线 54 个 SPU），一律拿 SPU 零售价折算会让
+    卡片成本与规格实际成本对不上；拿不到基价时退回 SPU 级口径（历史行为）。
+    """
+
+    if rep_sku is not None:
+        base = spec_base_prices({rep_sku}).get(rep_sku.pk)
+        if base is not None:
+            cost = compute_listing_cost_for_base(
+                merchant, base, is_activity=bool(getattr(spu, "is_activity", False))
+            )
+            if cost is not None:
+                return cost
+    return compute_listing_cost(merchant, spu)
 
 
 def _listing_payload(offer: Offer, *, image: str = "", locale: str | None = None) -> dict:
@@ -470,7 +492,10 @@ class MerchantCatalogProductsView(MerchantAPIView):
             primary_image = images.get(spu.pk)
             rep_sku = representative_skus.get(spu.pk)
             # 商品卡片的成本价按当前商家折扣折算（文档 M03 §2），与上架快照一致。
-            discount_cost = compute_listing_cost(merchant, spu)
+            # 2026-12-03（产线反馈「部分商品成本价不对」）：多规格商品必须用**代表规格的
+            # 基价**折算；原来一律用 SPU 零售价，规格价与 SPU 价不同的商品（产线 54 个）
+            # 卡片成本就会和规格实际成本对不上。
+            discount_cost = _spu_card_cost(merchant, spu, rep_sku)
             payload = _spu_payload(
                 spu,
                 images=[primary_image] if primary_image else [],
@@ -537,7 +562,11 @@ class MerchantCatalogProductDetailView(MerchantAPIView):
         )
         payload["image_url"] = images.get(spu.pk, "")
         # 成本价与列表口径一致：按本店当前折扣折算（上架时快照同一公式）。
-        discount_cost = compute_listing_cost(request.merchant, spu)
+        # 代表规格要先算出来（多规格商品按规格基价折算，见 _spu_card_cost）。
+        _all_skus = list(spu.skus.all())
+        _active_skus = [sku for sku in _all_skus if sku.status == Sku.Status.ACTIVE]
+        rep_sku = (_active_skus or _all_skus)[0] if _all_skus else None
+        discount_cost = _spu_card_cost(request.merchant, spu, rep_sku)
         payload["cost"] = money_str(discount_cost) if discount_cost is not None else None
         # 一次批量取本店在该 SPU 上的全部 Offer（规格状态 / 分规格价都从这里来，
         # 不逐规格查）。旧字段 ``listed`` 口径不变：本店该商品至少一个规格在售。
