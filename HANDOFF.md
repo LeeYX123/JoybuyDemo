@@ -14947,3 +14947,92 @@ UUID 与名称、商家店铺页真分页 + 一级品类、返佣列表补 `tier
   进程内 Django test client，已是新代码）。
 - **未部署**（产线当前 `9952c81`，见文件顶部「半部署」说明）。
 
+
+## 推荐返佣细则前端：管理端三态+订单明细 / 商家端概览+订单级明细（2026-12-04 01:0x，✅ `72ae582` 已提交，**未部署**）
+
+### 我们在做什么
+按 `docs/25-推荐返佣活动细则.md`（原 `docs/23-referral-commission.md` 已改名，引用请用 25）
+实现推荐返佣细则的前端部分；后端由另一代理并行（同工作树，尚未提交/未重启 dev）。
+范围：管理端「平台活动与返佣 → 返佣活动」、商家端「活动中心 → 查看推荐码与返现」。
+
+### 已完成（commit `72ae582`，仅 2 个前端文件）
+1. **管理端 `admin-web/src/views/ActivitiesView.vue`**
+   - 状态筛选改为 `全部 / 累计中 ACCRUING / 待发放 PENDING_PAY / 已发放 PAID`，默认「全部」；
+   - 列改为：被邀请商家（名称+JYM）| 累计订单金额 | 当前档位（tier_label）| 返佣金额
+     （累计中额外标「预估」）| 已完成订单数（order_count）| 状态 | 发放时间/发放人 | 操作；
+   - 累计中**无发放按钮**（显示「月底核算」）；待发放才显示【发放】，发放后 `load()` 局部刷新；
+   - 每行【订单明细】展开新接口 `/referrals/commissions/<id>/orders`：订单号（JYO 全号）、
+     完成时间、订单金额、费率、贡献金额 + 合计行（优先用后端 `contribution_total`）；
+     合计与记录金额差额 > 0.02 时给提示（兼容逐笔四舍五入）；
+   - 状态标签 `PAID` 在本页显示「已发放」（StatusTag labels 覆盖，不改全局 MAP）；
+   - 保留月份筛选、【核算上月返佣】（补算）、返佣规则 tab 原样。
+2. **商家端 `merchant-web/src/folio/api.js`（唯一最终生效覆盖层，未改 base-*，未跑 prettier）**
+   - 「我的推荐码」区块下方插入**本月概览三块**（`current_month`）：本月累计订单金额 /
+     当前档位 / 预估返佣（含已完成订单数提示）；无 `current_month` 时整块不渲染，旧数据不报错；
+   - 原「推荐与返佣明细」表替换为：**月度返佣记录**（月份/被邀请商家/累计订单金额/档位/
+     返佣金额/已完成订单数/状态/发放时间，状态用 累计中/待发放/已发放）+ **订单级明细**
+     （按月 × 被邀请商家分组；订单号、完成时间、订单金额、费率、贡献；只有已完成订单，
+     带 `status!=COMPLETED` 的额外过滤）；每组有「合计贡献」；
+   - `order_details` 归一化兼容三种形态：分组数组 / `{period: ...}` 对象 / 扁平订单数组；
+   - 推荐码复制、返佣规则、我推荐的新商家、钱包返佣流水/详情**未回退**；
+   - `REF_STATE` 保持 `PAID='已到账'`（钱包流水按它筛），返佣页另用 `state_label` 映射「已发放」。
+
+### 实际契约 vs 任务书契约（差异清单，按实际实现适配）
+- `GET /admin/referrals/commissions`
+  - 实际 `rate` 是不带 `%` 的文本（`"1"` / `"2.5"`）；前端兜底显示时自行拼 `%`；
+  - 新增 `state_label`；`tier_label` 形如 `10,000–49,999 · 2%`（规则改过则只回 `2%`）；
+  - 新增 `order_count`；`paid_by_name` **仍缺失**（已请后端补；前端 `paid_by_name || paid_by` 兜底，当前显示「—」）。
+- `GET /admin/referrals/commissions/<public_id>/orders`
+  - 实际返回 `{id, period, referee, state, rate, amount, shipped_amount, order_count,
+    items_total, contribution_total, rounding_diff, orders:[...]}` —— **订单数组键是 `orders`，不是 `items`**；
+    `rounding_diff` 是 `amount - contribution_total`；
+  - 订单行：`order_public_id`、`settled_at`、`items_total`、`rate`（不带 %）、`contribution`、`status`。
+- `GET /merchant/referral`
+  - `current_month` 是对象（含 `period/accrued_total/tier_label/estimated_amount/order_count/referees[]`）；
+    `tier_label` 在所有被邀请商家档位不一致时为「多档位（按被邀请商家分别计算）」；
+  - `commissions[]`：`rate` 不带 %，新增 `state_label/tier_label/order_count/referee_id`，
+    `referee` 仍是名称字符串（非对象）；
+  - `order_details` 是分组数组，元素 `{period, referee:{id,name}, commission_id, state,
+    state_label, rate, order_count, items_total, amount, orders:[...]}`；
+  - ACCRUING 是真实记录行：读接口会先 `refresh_current_accruals()` 再返回（管理端/商家端均如此）。
+
+### 验证（按验证纪律仅做针对性验证）
+- `npx eslint admin-web/src/views/ActivitiesView.vue merchant-web/src/folio/api.js` → 0 error。
+- 构建：
+  - `admin-web`: `MSYS_NO_PATHCONV=1 npx vite build --base=/admin18vm6u4b83sf/` → exit 0；
+  - `merchant-web`: `npm run build` → exit 0。
+- **契约级浏览器验收**（dev，Playwright + 路由 stub，脚本 `var/referral_ui_20261204/verify.mjs`（临时，未提交））：
+  - 管理端：三类记录同 tab 3 行；累计中无【发放】、有「预估」、档位/订单数正确；
+    待发放有【发放】；已发放显示时间+发放人；筛选累计中仅 1 行；
+    展开明细：JYO 全号、5 列、合计 240.00 == 记录金额；点【发放】后状态变「已发放」并出提示；console error 0。
+  - 商家端（430×932）：概览三块（$12,000.00 / 10,000–49,999 · 2% / $240.00）；
+    月度记录含「累计中」「已发放」与发放时间；订单明细含已完成 JYO，**不含 PENDING 订单**；
+    合计贡献 $240.00 / $1,560.00；推荐码复制、规则、推荐关系均在；console error 0。
+- 旧契约（当前 dev 8000 旧进程）只读核对：
+  - 管理端真实 2 条 PENDING_PAY 正常渲染，点明细 → 内联显示 404 文案不崩页；
+  - 商家端（电子星星）无 `current_month/order_details` 时优雅显示「暂无月度返佣记录 / 本月还没有已完成订单」，旧交互正常，0 pageerror。
+- dev 密码临时改动已还原：`admin@joybuy.test` staff 与 `123456789@joybuy.com` buyer 的密码 hash
+  先备份后临时设为 `Verify-Ref-2026!`，验证后**按原 hash 写回并校验**；业务数据未改（发放为 stub，未落钱包）。
+
+### 当前卡在哪
+- **真实新契约 e2e 还没跑**：dev 8000 是 00:36 启动的 `--noreload` 旧进程，新后端代码 00:53–00:59
+  才进工作树；后端代理还在改，协调人要求**先不要重启**。等后端完成并自行重启后复验。
+
+### 下一步
+1. 后端重启 8000 后做真数据 e2e（dev 已有可用数据）：
+   - 商家端用 `123456789@joybuy.com`（电子星星）→ 被邀请「橙子店」2026-12 有 1 笔已完成订单
+     `JYO20261203QKHW4R` 289.00，预期概览 289.00 / 1% / 2.89、订单明细 1 行合计 2.89；
+   - 管理端看 ACCRUING 行金额/档位/订单数是否一致，展开合计 == 记录金额；
+   - 若要测【发放】：只对 PENDING_PAY 记录，测后删除钱包流水并把记录改回 PENDING_PAY（照
+     2026-12-03 `a4fe7f1` 的记录方式），**不得留下脏数据**。
+2. 后端补 `paid_by_name` 后确认管理端「发放人」显示。
+3. 未部署；部署后按 AGENTS 冒烟纪律跑 `npm run smoke`。
+
+### 踩坑（不要重犯）
+- 管理端默认状态筛选从 `PENDING_PAY` 改为「全部」，否则累计中/已发放看不到。
+- `GET /orders` 的数组键是 **`orders`**；先读 `items` 会永远空表。
+- `rate` 三处（管理列表/管理明细/商家端）都是**不带 % 的文本**，前端拼一次 `%`，不要再乘/除 100。
+- 商家端 `state_label` 与钱包口径不同：返佣页「已发放」，钱包仍「已到账」；不要把
+  `ownReferralRecords().status` 改掉，否则钱包返佣流水会消失。
+- folio 是多代定义：只改 `merchant-web/src/folio/api.js` 覆盖层，不要改 `base-*.js`，**不要跑 prettier**。
+- 分享/交接文档路径是 `docs/25-推荐返佣活动细则.md`（`23-` 已被 `23-policy-link-audit.md` 占用）。
