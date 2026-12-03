@@ -13734,3 +13734,27 @@ CRISP_ALLOW_UNSIGNED=1                    # ⚠️ 过渡开关，切完 Plugin 
 
 ### 铁律新增
 - **登录/注册页禁止任何浏览器缓存与密码保存提示**：密码框不得是 `input[type=password]`，`autocomplete` 只能是 `off`，提交后清洗 DOM 值。CI/回归禁止把它改回 `current-password`/`new-password`。
+
+## 缺主图商品下架 + 孤儿资金流水清理（2026-12-03 13:5x，✅ dev 与产线均已执行）
+
+### 1）下架缺主图商品（19 个，dev → 产线）
+- 清单以**产线口径**为准：`var/storefront_batch4/missing_main_image_prod.csv`（19 行）。dev 那份 390 条里 371 条是 dev 丢媒体引用造成的假缺图，**没有**按 390 下架（否则会误下架有图商品）。
+- 脚本 `scripts/ops/unpublish_missing_image_spus.py`（默认预演，`--apply` 才写）：动作与后台 `unpublish` 完全一致 —— `Spu.status=INACTIVE`、该 SPU 全部 ACTIVE 报价 → INACTIVE + `removed_by_platform=True` + `removed_at`、刷新搜索文档、写 `PRODUCT_STATUS_CHANGED` 审计（actor 为空 = 运维脚本）。
+- 执行结果（dev / 产线一致）：`found 19 / unpublished 12 / cascade_offers 12 / already_inactive 7`。
+- 复核：19 个 SPU **ACTIVE 剩余 0**、ACTIVE 报价 **0**；`/api/v1/products/0da0450e…` 与 `5219252c…` 均 **404 PRODUCT_NOT_AVAILABLE**（dev 与产线都验过）。
+- 备份：dev `var/unpublish_missing_image_backup.json`、产线 `/srv/joybuy/var/ops_20261203/unpublish_backup.json`（含改前 status 与逐条 offer 价格，可回滚）。
+
+### 2）删除「—」孤儿资金流水
+- 脚本 `scripts/ops/purge_orphan_wallet_entries.py`（默认预演）：判定与 `views_finance._ledger_status` 同口径但**自包含**（不 import 新函数，因此能在未部署新代码的产线直接跑）：WITHDRAWAL 无 withdrawal、订单类无 order、返佣无 commission ⇒ 孤儿。
+- **余额调整（ADJUSTMENT）默认不删**：它本来就没有上游单据，是真实资金调整，不是脏数据。
+- dev：候选 19（REFERRAL 2 / SETTLEMENT 5 / SHIPPING 11 / WITHDRAWAL 1）→ 已删；剩 25 条流水，仍「—」的只剩 1 条 ADJUSTMENT（保留）。
+- 产线：候选同为 19、无 ADJUSTMENT → 已删；剩 46 条，孤儿 **0**。
+- 备份：dev `var/ops_purge_wallet_backup.json`、产线 `/srv/joybuy/var/ops_20261203/purge_wallet_backup.json`。
+- 安全性：钱包余额是 `Merchant.wallet_balance` 存储字段，不是流水 SUM，删流水**不影响余额**。
+
+### 3）未动
+- 商品池改价口径保持「单规格/同价整品跟随；多档价只让等于旧价的跟随」，用户确认不动。
+
+### 验证
+- 产线冒烟：首轮因并行 worker 触发 `ERR_CONNECTION_CLOSED`（10 failed），站点复查 200/200/200、服务 active；`--workers=1` 复跑 **19 passed / 2 skipped / 0 failed**，确认是网络抖动不是数据变更。
+- 产线 HEAD 仍 `c1aedc7`（**未部署**代码，只做了数据变更）。
