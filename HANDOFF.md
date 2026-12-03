@@ -42,6 +42,7 @@ npx prettier --check admin-web/src/components/AppPicker.vue   # PASS
 
 ### 下一步
 - 未部署。上线前按验收口径复测「点击查询 = 1 条最终请求」即可。
+- 本次提交：`ad617fe`（仅 3 个文件：`HANDOFF.md` / `AppPicker.vue` / `ActivitiesView.vue`），已 push 到 `origin/main`。
 
 ## 0ed. 购物端 + 管理端未上线改动 独立验收（2026-12-04，只读，**未改代码/未部署/未 commit**）
 
