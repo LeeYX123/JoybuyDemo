@@ -4,6 +4,82 @@
 
 > **铁律补充（2026-12-03，用户明确要求）**：登录/注册（含改密、重置密码）**不得让浏览器缓存或记住账号密码** —— 邮箱等身份字段必须 `autocomplete="off"` + `autocapitalize/autocorrect="off"` + `spellcheck="false"` + 表单级 `autocomplete="off"` + 客户端随机 `name`；密码框**永不渲染 `input[type=password]`**（用 `type="text"` + `-webkit-text-security: disc` 做圆点，`autocomplete="new-password"`），因为 Chrome 只对 `type=password` 触发整组凭证回填与「保存密码」气泡。任何页面新增密码输入必须走 `storefront/components/ui/PasswordField.vue`，不得自写 `type="password"`。
 
+## 0dv. 商家端钱包隐藏订单两类流水 + 商家回复保持已读（2026-12-03，✅ 已提交 `c643b4b` / 未部署）
+
+### 我们在做什么
+
+2026-12-03 第二轮需求中**仅后端两处**（其余前端由另一代理做；本轮**未碰** admin-web / merchant-web / storefront）：
+
+1. **只有商家端钱包**不展示「订单发货 / 订单回款」流水，管理端照常展示；
+2. 反转当日 `c9d1707`：**商家回复通知后保持已读**（平台侧回复仍置未读）。
+
+### 改动（只这 6 个文件）
+
+- `backend/merchant_ops/views_merchant_wallet.py`
+  - 新增常量 `MERCHANT_HIDDEN_LEDGER_KINDS = (ORDER_SHIPPING, ORDER_SETTLEMENT)`；
+  - `_ledger_queryset(request, *, exclude_kinds=MERCHANT_HIDDEN_LEDGER_KINDS)` 默认 `.exclude(kind__in=...)`；该函数被 `/merchant/wallet`、`/merchant/wallet/entries`、`/merchant/wallet/entries/export` 共用，三个入口天然一致；管理端 `views_finance.py` 未改；
+  - `LEDGER_KINDS` 白名单保留；显式 `?kind=ORDER_SHIPPING|ORDER_SETTLEMENT` 返回**空**（不把隐藏类型放回来）；`q=` 按订单号也搜不到这两类；
+  - `total`/分页基于过滤后的 queryset（`_paginate_rows(_ledger_rows(ledger))`），实测 total 16→6；
+  - **连带影响（前端代理需知）**：钱包页 `totals.income/expense` 由可见明细聚合，数字同时变小（实测 income 24037.99→17200.00、expense 10793.40→2413.00）。四个受保护指标不变。
+- `backend/merchant_ops/views_merchant_inbox.py::MerchantNotificationReplyView`
+  - 商家回复后不再 `read_at=None`；若原本未读则补成 `timezone.now()`，保证「回复后必为已读」；
+  - 平台侧 `views_notifications.py:356-357` **未改**（仍置未读）。
+- 测试：
+  - `test_doc05_finance_suspend.py`：新增 `MerchantLedgerVisibilityTests`（3 条：wallet 隐藏+四指标、entries 一致/kind 过滤空/订单号搜索空、export 隐藏）；原 `test_order_entries_expose_child_order_no` 改为 `test_order_entries_are_hidden_from_merchant_ledger`（子单号行结构契约仍由管理端 `test_doc05_ops_extra` 覆盖）。
+  - `test_finance_doc04.py`：新增 `AdminLedgerKeepsOrderEntriesTests`（管理端仍列出两类、kind 过滤仍可用）。
+  - `test_merchant_modules.py::InboxTests`：新增 2 条（已读回复后仍已读、未读回复后变已读 + UNREAD 计数 0）。
+  - `test_admin_round2.py`：新增平台回复仍置未读 1 条（绕开该文件既有的通知创建用例失败）。
+
+### 四指标实测（同一商家 `JYM2XG3RN5AO0`「电子星星」，dev 库，改前=旧 8000 进程 / 改后=重启后的 8000）
+
+| 指标 | 改前（旧代码） | 改后（新代码） |
+| --- | --- | --- |
+| `balance` | `13244.59` | `13244.59` |
+| `settlement_today` | `574.99` | `574.99` |
+| `profit_today` | `230.59` | `230.59` |
+| `shipping_profit_total` / `completed_profit_total` | `1563.19` / `1563.19` | `1563.19` / `1563.19` |
+| 明细 `total` | 16 | **6** |
+| 明细 kind 分布 | SHIPPING 6 / SETTLEMENT 4 / WITHDRAWAL 4 / RECHARGE 2 | WITHDRAWAL 4 / RECHARGE 2 |
+| `totals.income` / `expense` | `24037.99` / `10793.40` | `17200.00` / `2413.00` |
+
+- 库里原始流水未变：`db_rows` 两轮均 `total=17`、`order_shipping=6`、`order_settlement=4`。
+- 脚本 `backend/var/wallet_hide_20261203/measure_wallet.py`（只读业务数据；唯一写入是为脚本 mint 一条 staff session），输出 `before.json` / `after.json`。
+
+### 验证命令与结果（按验证纪律仅做针对性验证）
+
+```bash
+cd backend
+DJANGO_DATABASE_ENGINE=sqlite DJANGO_CACHE_BACKEND=locmem ../.venv/Scripts/python.exe -X utf8 manage.py test \
+  merchant_ops.tests.test_doc05_finance_suspend.MerchantLedgerVisibilityTests \
+  merchant_ops.tests.test_finance_doc04.AdminLedgerKeepsOrderEntriesTests \
+  merchant_ops.tests.test_merchant_modules.InboxTests --keepdb        # 14/14 OK
+# 再加 test_admin_round2.NotificationApiTests.test_platform_reply_still_marks_read_notification_unread
+#                                                                      # 15/15 OK
+DJANGO_DATABASE_ENGINE=sqlite DJANGO_CACHE_BACKEND=locmem ../.venv/Scripts/python.exe -X utf8 manage.py test \
+  merchant_ops.tests.test_doc05_finance_suspend merchant_ops.tests.test_finance_doc04 \
+  merchant_ops.tests.test_admin_round2.NotificationApiTests \
+  merchant_ops.tests.test_doc05_ops_extra.NodeCodeAndChildOrderTests --keepdb  # 51 tests, 3 failures（既有）
+../.venv/Scripts/python.exe -X utf8 manage.py check                  # 0 issue
+../.venv/Scripts/python.exe -X utf8 manage.py makemigrations --check --dry-run  # No changes detected
+../.venv/Scripts/ruff.exe check <6 个改动文件>                        # All checks passed
+```
+
+- 3 个 `FAIL` **已确认与本次无关**：`test_mark_failed_requires_reason_1_to_100_and_notifies`（提现 note 早已不再含原因）、`test_review_rejected_when_product_not_listed_by_that_merchant` / `test_review_snapshot_and_platform_reply_resets_read`（REVIEW 通知创建现要求 `merchant_order`，先报 `FIELD_REQUIRED`）。用临时 worktree 在 **HEAD `cdb697b` 未改代码**上复跑，3 条同样失败。
+- `ruff format --check`：我改动的行均已对齐；`views_merchant_inbox.py` / `test_merchant_modules.py` / `test_admin_round2.py` 有**既有**未格式化行（不属本次，未顺手改）。
+- **dev 8000 重启**：发现 **4 个 runserver 进程（两套 keepalive 循环）**，`taskkill` 清掉三棵进程树（45120 / 40328 / 44508）后 keepalive 自动拉起**单实例**（PID 3424 父 / 44924 子，23:31:00），新代码已生效并复测；未改任何看护脚本。
+
+### 下一步 / 注意（新会话）
+
+- **未部署**。待前端代理完成 merchant-web 钱包过滤条/红点逻辑后一起发。
+- 前端不要保留「订单发货 / 订单回款」筛选项：后端对这两个 `kind` 返回空，不是放回数据。
+- 钱包页若仍有「收入合计 / 支出合计」卡片，需与产品确认是否同步隐藏或改口径（数字已随可见明细变小，见上表）。
+- **踩坑记录**：dev 8000 会出现**多实例**（两套 keepalive 叠加，`netstat` 同时多个 PID LISTEN）。重启时必须先用 `Get-CimInstance Win32_Process` 把所有 `runserver 0.0.0.0:8000 --noreload` 进程树杀到 **0 个**，再等 keepalive 拉起，否则旧实例继续占用端口、`--noreload` 下新代码不生效（本轮首次 kill 后仍残留旧实例，复测数字会误判）。
+
+### commit
+
+`c643b4b`（6 files，+190/−13）；本 HANDOFF 记录为紧跟其后的独立提交。
+
+
 ## 0du. `9952c81` 部署**被用户中途叫停**（2026-12-03）——产线处于「半部署」态，勿直接续做
 
 > **用户于部署过程中叫停**（「先不部署吧，还有东西要改的。本地先验证了。」）。停止点与现状如下，**九条产线联调未做、`npm run smoke` 未跑、未再改任何业务数据**。
