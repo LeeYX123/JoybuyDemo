@@ -23,8 +23,6 @@ from merchant_ops.search_utils import (
     apply_text_or_id_filter,
     build_snapshot_title_q,
     build_title_search_q,
-    rank_applies,
-    title_search_rank,
 )
 from orders.auto_order_services import (
     AutoOrderError,
@@ -443,22 +441,17 @@ class AdminAutoOrderOptionsView(OpsAPIView):
             # 标题走子查询避免 JOIN 重复行（与 /admin/products 同一做法）；
             # 商品 SPU UUID 整号/部分号也能搜。
             # A-01 / G-05（2026-12-02）：标题匹配复用 search_utils 归一化
-            # （iphone18 / iPhone 18 / iPhone-18 同一批结果）+ 相关度排序。
+            # （iphone18 / iPhone 18 / iPhone-18 同一批结果）。
             # A-11（2026-12-02）：形态分流——UUID 形态只走 ID 分支（等值 /
             # 左锚定前缀），不再对 UUID 列做 ``__icontains``。
+            # 2026-12-03：命中集按 ``-created_at, -pk`` 稳定排序（不再算相关度 CASE）。
             queryset = apply_text_or_id_filter(
                 queryset,
                 query,
                 title_q_builder=build_title_search_q,
                 id_field="public_id",
             )
-            if rank_applies(query):
-                queryset = queryset.annotate(_search_rank=title_search_rank(query))
-        ordering = (
-            ("_search_rank", "-created_at", "-pk")
-            if rank_applies(query)
-            else ("-created_at", "-pk")
-        )
+        ordering = ("-created_at", "-pk")
         rows, meta = paginate(queryset.order_by(*ordering), request)
 
         page_spu_ids = [row.pk for row in rows]

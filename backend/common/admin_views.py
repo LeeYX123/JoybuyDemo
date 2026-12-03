@@ -14,7 +14,7 @@ from accounts_staff.api_exceptions import StaffApiError
 from accounts_staff.permissions import StaffRbacPermission
 from accounts_staff.views import StaffCsrfAPIView
 from audit.services import record_audit
-from catalog.models import ProductSearchDocument, Spu, SpuTranslation
+from catalog.models import ProductSearchDocument, Spu
 from catalog.override_services import (
     clear_local_override,
     propose_local_override,
@@ -25,8 +25,6 @@ from merchant_ops.api_utils import money_str, paginate
 from merchant_ops.search_utils import (
     apply_text_or_id_filter,
     build_title_search_q,
-    rank_applies,
-    title_search_rank,
 )
 from offers.services import adjust_offer_inventory
 
@@ -118,16 +116,14 @@ class AdminSearchDocumentsView(StaffCsrfAPIView):
         query = (request.query_params.get("q") or "").strip()
         queryset = ProductSearchDocument.objects.select_related("spu", "local_category")
         if query:
-            # A-01 / G-05（2026-12-02）：标题匹配统一走 search_utils 归一化，
-            # 紧凑词（iphone18）也能命中「iPhone 18」；品牌仍按原词子串匹配。
+            # A-01 / G-05（2026-12-02）：标题匹配统一走 search_utils（FULLTEXT 候选
+            # + 精确 LIKE，2026-12-03 加速），紧凑词（iphone18）也能命中「iPhone 18」；
+            # 品牌仍按原词子串匹配。命中集按主键稳定排序，不再算 6 段相关度 CASE。
             title_condition = build_title_search_q(query, prefix="spu__")
             condition = Q(brand_name__icontains=query)
-            order_by = ("pk",)
             if title_condition is not None:
                 condition |= title_condition
-                queryset = queryset.annotate(_search_rank=title_search_rank(query, prefix="spu__"))
-                order_by = ("_search_rank", "pk")
-            queryset = queryset.filter(condition).order_by(*order_by)
+            queryset = queryset.filter(condition).order_by("pk")
         rows = [
             {
                 "spu_public_id": str(row.spu.public_id),
@@ -234,11 +230,12 @@ class AdminOfferSearchView(StaffCsrfAPIView):
         ordering = ("-updated_at", "-pk")
         if query:
             # 标题走子查询避免 JOIN 产生重复行（与 /admin/products 同一做法）。
-            # A-01 / G-05（2026-12-02）：标题匹配复用 search_utils 归一化 +
-            # 相关度排序。
+            # A-01 / G-05（2026-12-02）：标题匹配复用 search_utils 归一化。
             # A-11（2026-12-02）：先判形态再分流——UUID 形态（报价 UUID 整号/前缀）
             # 只走 ID 分支（等值 / 左锚定 LIKE），不再拼 ``public_id__icontains``；
             # 商家名称 / 编号这类文本分支只在关键词形态下并入（UUID 形态命不中）。
+            # 2026-12-03：命中集按 ``-updated_at, -pk`` 稳定排序（offer_updated_id_idx），
+            # 不再算相关度 CASE。
             queryset = apply_text_or_id_filter(
                 queryset,
                 query,
@@ -249,11 +246,6 @@ class AdminOfferSearchView(StaffCsrfAPIView):
                     | Q(merchant__public_id__icontains=raw)
                 ),
             )
-            if rank_applies(query):
-                queryset = queryset.annotate(
-                    _search_rank=title_search_rank(query, prefix="sku__spu__")
-                )
-                ordering = ("_search_rank", "-updated_at", "-pk")
         rows, meta = paginate(queryset.order_by(*ordering), request, default_size=20)
         items = []
         for offer in rows:

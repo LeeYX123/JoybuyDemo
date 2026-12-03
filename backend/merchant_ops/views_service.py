@@ -600,7 +600,44 @@ class AdminReferralCalculateView(OpsAPIView):
         return Response({"period": period, "count": len(commissions)})
 
 
-def _commission_payload(commission: ReferralCommission) -> dict:
+def _tier_label(commission: ReferralCommission, program: ReferralProgram) -> str:
+    """返佣档位标签：``≥ ¥50,000 · 3%``；档位已删除/比例不一致时退回 ``3%``。
+
+    比例以发放快照 ``commission.rate`` 为准（2026-12-03 用户拍板：发放实现不变，
+    只补展示需要的档位标签）。命中档位的比例与快照不一致 = 规则已改过，此时
+    不再展示新规则的区间（会把旧快照说错），只展示比例。
+    """
+
+    rate = Decimal(str(commission.rate or "0"))
+    amount = Decimal(str(commission.shipped_amount or "0"))
+    tiers = sorted(
+        (tier for tier in (program.tiers or []) if "min" in tier),
+        key=lambda tier: Decimal(str(tier["min"])),
+    )
+    matched = None
+    for tier in tiers:
+        if amount >= Decimal(str(tier["min"])):
+            matched = tier
+    if matched is not None and Decimal(str(matched.get("rate") or 0)) == rate:
+        minimum = Decimal(str(matched["min"]))
+        min_text = (
+            f"{minimum:,.0f}" if minimum == minimum.to_integral_value() else f"{minimum:,.2f}"
+        )
+        return f"≥ ¥{min_text} · {_rate_text(rate)}"
+    return _rate_text(rate)
+
+
+def _rate_text(rate: Decimal) -> str:
+    normalized = Decimal(str(rate or "0")).normalize()
+    if normalized == normalized.to_integral_value():
+        return f"{int(normalized)}%"
+    return f"{normalized}%"
+
+
+def _commission_payload(
+    commission: ReferralCommission, program: ReferralProgram | None = None
+) -> dict:
+    program = program or ReferralProgram.load()
     return {
         "id": str(commission.public_id),
         "period": commission.period,
@@ -614,6 +651,7 @@ def _commission_payload(commission: ReferralCommission) -> dict:
         },
         "shipped_amount": money_str(commission.shipped_amount),
         "rate": str(commission.rate),
+        "tier_label": _tier_label(commission, program),
         "amount": money_str(commission.amount),
         "state": commission.state,
         "calculated_at": iso(commission.calculated_at),
@@ -637,7 +675,11 @@ class AdminReferralCommissionsView(OpsAPIView):
         if period:
             queryset = queryset.filter(period=period)
         rows, meta = paginate(queryset, request)
-        return Response({"items": [_commission_payload(row) for row in rows], **meta})
+        # 档位标签共用一份规则（避免逐行 ReferralProgram.load()）。
+        program = ReferralProgram.load()
+        return Response(
+            {"items": [_commission_payload(row, program) for row in rows], **meta}
+        )
 
 
 class AdminReferralCommissionActionsView(OpsAPIView):
@@ -671,7 +713,7 @@ class AdminReferralCommissionActionsView(OpsAPIView):
             tenant_id=str(commission.referral.referrer_id),
         )
         commission.refresh_from_db()
-        return Response({"commission": _commission_payload(commission)})
+        return Response({"commission": _commission_payload(commission, ReferralProgram.load())})
 
 
 class AdminReferralsView(OpsAPIView):

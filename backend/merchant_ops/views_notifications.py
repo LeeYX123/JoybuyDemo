@@ -12,6 +12,7 @@ from audit.services import record_audit
 from catalog.models import Spu
 from merchant_ops.api_utils import OpsAPIView, iso, money_str, paginate, require
 from merchant_ops.reply_images import validated_reply_images
+from merchant_ops.search_utils import build_title_search_q
 from merchants.models import Merchant
 from notifications.models import MerchantNotification, MerchantNotificationReply
 from offers.models import Offer
@@ -490,7 +491,11 @@ class AdminNotificationProductsView(OpsAPIView):
             .prefetch_related("translations")
         )
         if query:
-            queryset = queryset.filter(translations__title__icontains=query).distinct()
+            # 2026-12-03：商品名搜索切到统一实现（FULLTEXT 候选 + 精确 LIKE），
+            # 不再 JOIN translations + DISTINCT（会产生重复行与临时表）。
+            title_condition = build_title_search_q(query)
+            if title_condition is not None:
+                queryset = queryset.filter(title_condition)
         rows = []
         for spu in queryset[:30]:
             offer = (

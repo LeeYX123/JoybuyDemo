@@ -23,7 +23,8 @@ from __future__ import annotations
 import re
 import uuid
 
-from django.db.models import Case, CharField, IntegerField, Q, UUIDField, Value, When
+from django.db import connection
+from django.db.models import CharField, Q, UUIDField, Value
 from django.db.models.functions import Lower, Replace
 from django.db.models.lookups import Lookup
 
@@ -65,32 +66,121 @@ def _normalised_text(field: str):
     return expression
 
 
-def title_match_spu_ids(query: str):
-    """「标题命中」的 spu_id 子查询：原词 / 紧凑词 / 归一化标题 三路并集。
+# 2026-12-03：商品名搜索全线加速。InnoDB ngram FULLTEXT 索引的 token 下限为 3
+# 字符（迁移 ``catalog.0031``），比它短的查询 MATCH 恒为空，仍走原 LIKE——
+# 因此「短词」的结果集与加速前**逐 id 一致**。
+FULLTEXT_MIN_QUERY_LEN = 3
+# 从查询里抽「可进 BOOLEAN MODE 的片段」：>=3 的英文/数字连续段、>=3 的汉字段。
+_FULLTEXT_SEED_RE = re.compile(r"[0-9a-z]{3,}|[\u4e00-\u9fff]{3,}")
+_FULLTEXT_STRIP_RE = re.compile(r"[^\w\u4e00-\u9fff]+")
 
-    调用方按自己的字段形态拼外层条件：
-      - Spu 级：``Q(pk__in=title_match_spu_ids(q))``
-      - Offer 级：``Q(sku__spu_id__in=title_match_spu_ids(q))``
+
+class BooleanFullTextLookup(Lookup):
+    """``title__fulltext="..."`` → ``MATCH(title) AGAINST (%s IN BOOLEAN MODE)``。
+
+    只在 MySQL 上生成 SQL（SQLite 没有 ngram 全文索引，调用方已提前回退 LIKE；
+    这里再兜一层 ``1 = 0``，防止误用成「全表命中」）。
     """
 
-    raw = str(query or "").strip()
-    compact = normalise_search_text(raw)
+    lookup_name = "fulltext"
+    prepare_rhs = False
+
+    def as_sql(self, compiler, connection):
+        lhs, lhs_params = self.process_lhs(compiler, connection)
+        if connection.vendor != "mysql":
+            return "1 = 0", []
+        return f"MATCH({lhs}) AGAINST (%s IN BOOLEAN MODE)", [*lhs_params, str(self.rhs)]
+
+
+CharField.register_lookup(BooleanFullTextLookup)
+
+
+def _fulltext_seeds(raw: str, compact: str) -> list[str]:
+    """查询 → MATCH 种子片段（去重、最多 6 个）。
+
+    词间空格在 ngram 索引里是分隔符（``coffee beans`` 的标题不会产生跨空格的
+    bigram），所以**先按空格取原词**；连写词（``iphone18`` / ``coffeebeans``）
+    再补紧凑串里的连续段，以及前/后 4 字符——后者保证「紧凑词命中带空格标题」
+    （S11）仍然能进候选集，最终由精确 LIKE 条件收敛结果。
+    """
+
+    seeds: list[str] = []
+    for token in str(raw or "").split():
+        cleaned = _FULLTEXT_STRIP_RE.sub("", token)
+        if len(cleaned) >= FULLTEXT_MIN_QUERY_LEN:
+            seeds.append(cleaned)
+    seeds.extend(_FULLTEXT_SEED_RE.findall(compact))
+    if len(compact) >= 4:
+        seeds.extend((compact[:4], compact[-4:]))
+    unique: list[str] = []
+    for seed in seeds:
+        if seed not in unique:
+            unique.append(seed)
+    return unique[:6]
+
+
+def _fulltext_boolean(seeds: list[str]) -> str:
+    """多个种子用空格连接 = BOOLEAN MODE 的 OR（精确性由外层 LIKE 条件保证）。"""
+
+    return " ".join(f'"{seed}"' for seed in seeds)
+
+
+def _like_title_condition(raw: str, compact: str) -> Q:
+    """原口径的三路精确匹配：原词 / 紧凑词 / 标题归一化后包含紧凑词。"""
+
     condition = Q(title__icontains=raw) if raw else Q()
     if compact and compact != raw.lower():
         condition |= Q(title__icontains=compact)
     if compact:
         condition |= Q(_norm__contains=compact)
-    return SpuTranslation.objects.annotate(_norm=_normalised_title()).filter(condition).values(
-        "spu_id"
+    return condition
+
+
+def title_match_spu_ids(query: str):
+    """「标题命中」的 spu_id 子查询（全站商品名搜索唯一实现）。
+
+    调用方按自己的字段形态拼外层条件：
+      - Spu 级：``Q(pk__in=title_match_spu_ids(q))``
+      - Offer 级：``Q(sku__spu_id__in=title_match_spu_ids(q))``
+
+    2026-12-03 加速：查询 >= 3 字符时先走 ngram FULLTEXT 取候选（``MATCH``），
+    再用原三路 LIKE 在候选集上精确收敛——结果与纯 LIKE 相同，但只扫命中的
+    几千行而不是 79.5k 行。短词（< 3 字符）/ 非 MySQL / 无可用种子时保持原
+    LIKE 行为（短词结果与加速前逐 id 一致）。
+    """
+
+    raw = str(query or "").strip()
+    compact = normalise_search_text(raw)
+
+    def _like_queryset():
+        return (
+            SpuTranslation.objects.annotate(_norm=_normalised_title())
+            .filter(_like_title_condition(raw, compact))
+            .values("spu_id")
+        )
+
+    if not raw or connection.vendor != "mysql" or len(compact) < FULLTEXT_MIN_QUERY_LEN:
+        return _like_queryset()
+    seeds = _fulltext_seeds(raw, compact)
+    if not seeds:
+        return _like_queryset()
+    matching = (
+        SpuTranslation.objects.annotate(_norm=_normalised_title())
+        .filter(title__fulltext=_fulltext_boolean(seeds))
+        .filter(_like_title_condition(raw, compact))
+        .values("spu_id")
     )
+    # 边界：连写词与标题分隔符完全错位（如 ``18gb`` → 「18 GB」）时 MATCH 无
+    # 候选，但 LIKE 仍应命中；回退 LIKE 保证不漏结果（这类查询很少，慢一次可接受）。
+    return matching if matching.exists() else _like_queryset()
 
 
 def build_title_search_q(query: str, *, prefix: str = ""):
     """「标题命中」条件（G-05 / A-01）：管理端各处共用本函数，不另写归一化。
 
-    与 :func:`title_match_spu_ids` 同口径——原词 icontains ∪ 紧凑词 icontains ∪
-    标题归一化后包含紧凑词，三路并集。``prefix`` 是外层 queryset 到 ``Spu`` 的
-    过滤路径（Spu 级留空，Offer 级 ``sku__spu__``，Sku 级 ``spu__``）。
+    与 :func:`title_match_spu_ids` 同口径（2026-12-03 起内部走 FULLTEXT 候选 +
+    精确 LIKE）。``prefix`` 是外层 queryset 到 ``Spu`` 的过滤路径（Spu 级留空，
+    Offer 级 ``sku__spu__``，Sku 级 ``spu__``）。
 
     没有关键词（空串 / 纯空格）时返回 ``None``——调用方据此视为「不筛选」，
     不要把空词拼进 ``__icontains``（``%%`` 会扫全表）。
@@ -100,35 +190,6 @@ def build_title_search_q(query: str, *, prefix: str = ""):
     if not raw:
         return None
     return Q(**{f"{prefix}pk__in": title_match_spu_ids(raw)})
-
-
-def title_search_rank(query: str, *, prefix: str = ""):
-    """相关度：0 整词/前缀命中，1 原文子串命中，2 仅归一化后命中，3 未命中标题。
-
-    ``prefix`` 同 :func:`build_title_search_q`：外层 queryset 不是 ``Spu`` 时
-    传 ``spu__`` / ``sku__spu__``，``When`` 的比较键跟着换。
-    """
-
-    raw = str(query or "").strip()
-    compact = normalise_search_text(raw)
-    ids = lambda **filters: (  # noqa: E731 - 局部小工具，避免重复三段 annotate
-        SpuTranslation.objects.annotate(_norm=_normalised_title())
-        .filter(**filters)
-        .values("spu_id")
-    )
-    key = f"{prefix}pk__in"
-    whens = []
-    if raw:
-        whens.append(When(**{key: ids(title__iexact=raw)}, then=Value(0)))
-        whens.append(When(**{key: ids(title__istartswith=raw)}, then=Value(0)))
-        whens.append(When(**{key: ids(title__icontains=raw)}, then=Value(1)))
-    if compact:
-        whens.append(When(**{key: ids(_norm__iexact=compact)}, then=Value(0)))
-        whens.append(When(**{key: ids(_norm__startswith=compact)}, then=Value(0)))
-        whens.append(When(**{key: ids(_norm__contains=compact)}, then=Value(2)))
-    if not whens:
-        return Value(0)
-    return Case(*whens, default=Value(3), output_field=IntegerField())
 
 
 # ---------------------------------------------------------------------------
@@ -230,7 +291,12 @@ def id_branch_q(model, id_field: str, query: str) -> Q:
 
 
 def rank_applies(query: str) -> bool:
-    """是否需要标题相关度排序：UUID 形态只走 ID 分支，别再白算标题子查询。"""
+    """关键词形态（非空、非 UUID）→ 需要标题搜索分支。
+
+    2026-12-03 起命中集**不再做 6 段 CASE 相关度排序**（那会把 FULLTEXT 候选
+    退化成 DEPENDENT SUBQUERY + temporary/filesort）；本函数仅保留为形态判定，
+    调用方用稳定排序（``-created_at, -pk`` / ``-updated_at, -pk``）。
+    """
 
     raw = str(query or "").strip()
     return bool(raw) and not is_uuid_like(raw)

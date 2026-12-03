@@ -13,12 +13,27 @@
 - 按相关度排序（名称整串 > 名称前缀 > 名称包含 > 商家 ID > slug），同档按关注数降序。
 """
 
-from django.db.models import Exists, OuterRef, Q
+from django.db import connection
+from django.db.models import (
+    BooleanField,
+    Case,
+    CharField,
+    Exists,
+    F,
+    IntegerField,
+    Max,
+    OuterRef,
+    Q,
+    Value,
+    When,
+)
+from django.db.models.functions import Cast, Concat
 from django.http import JsonResponse
 
-from catalog.models import Sku, Spu
+from catalog.models import LocalCategory, Sku, Spu
 from catalog.search_normalize import merchant_relevance_score, normalize_query
 from merchants.services import follow_merchant, is_following, unfollow_merchant
+from offers.market_services import resolve_market_context
 from offers.models import Offer
 
 # 搜商家结果条数上限（结果页无分页，与旧行为一致）。
@@ -29,6 +44,12 @@ MERCHANT_BROWSE_LIMIT = 100
 # 商家页商品卡兜底图（本地资源，storefront/public/images/categories/）。
 # 需求 20.2：不得返回空字符串，否则前端 <img v-if> 不渲染形成白块。
 PRODUCT_PLACEHOLDER_IMAGE = "/images/categories/_placeholder.svg"
+
+# 商家店铺页分页（2026-12-03）：默认 10 款，最多 50；总数/分页按「同款族」去重口径。
+MERCHANT_PAGE_SIZE_DEFAULT = 10
+MERCHANT_PAGE_SIZE_MAX = 50
+# 活动商品不是一级品类，单独一项（与商家端上架中心的「活动商品」筛选同义）。
+MERCHANT_ACTIVITY_KEY = "merchant-activity"
 
 
 def _merchant_header(merchant, *, following: bool = False) -> dict:
@@ -109,11 +130,16 @@ def _product_image(spu, gallery_paths: dict[int, str]) -> str:
     return gallery_paths.get(spu.pk) or PRODUCT_PLACEHOLDER_IMAGE
 
 
-def _product_payload(offer: Offer, *, image: str, family=None, stats=None) -> dict:
+def _product_payload(
+    offer: Offer, *, image: str, family=None, stats=None, local_category=None, is_activity=None
+) -> dict:
     spu = offer.sku.spu
-    translation = (
-        spu.translations.filter(locale__in=["zh-CN", "zh", "en-GB", "en"]).order_by("pk").first()
-        or spu.translations.order_by("pk").first()
+    # 用已 prefetch 的译文列表挑语言，避免 ``spu.translations.filter(...)`` 每张卡
+    # 重跑一次 SQL（商家页 50 张卡曾因此多 100 条查询）。
+    translations = sorted(spu.translations.all(), key=lambda item: item.pk)
+    translation = next(
+        (item for item in translations if item.locale in {"zh-CN", "zh", "en-GB", "en"}),
+        translations[0] if translations else None,
     )
     stats = stats or {}
     return {
@@ -125,6 +151,10 @@ def _product_payload(offer: Offer, *, image: str, family=None, stats=None) -> di
         "currency": offer.currency.code,
         "merchant_category": spu.merchant_category,
         "merchant_category_label": Spu.merchant_category_label(spu.merchant_category),
+        # 2026-12-03（商店页分页/品类）：一级品类根（与购物端类目树同 key=slug），
+        # 以及活动商品标记；前端按 categories 的 key 过滤后直接高亮卡片。
+        "local_category": local_category,
+        "is_activity": bool(spu.is_activity) if is_activity is None else bool(is_activity),
         # 评分/已售快照（ADR-0003）：商家页显示评分已售行，但无自营徽标。
         "rating_average": stats.get("rating_average"),
         "rating_count": stats.get("rating_count", 0),
@@ -277,6 +307,14 @@ def merchant_detail(request, identifier):
 
     前端既有路由用 slug，新契约用商家编号；两者都指向同一家店，先按编号
     精确匹配，再按 slug 匹配（编号形如 ``JYM`` + 10 位，与 slug 不会冲突）。
+
+    2026-12-03（用户口径）：
+    - ``page`` / ``page_size``（默认 10、上限 50）真分页，``total`` = 同款族
+      去重后的款数；不再「第 50 个族静默截断」；
+    - ``categories`` = 该店在售商品的一级品类（``local_category`` 的根级，
+      key=slug），活动商品单独一项 ``merchant-activity``；根域缺失归「未分类」
+      且不展示；
+    - ``category`` 参数按上面的 key 过滤，与 total/分页联动。
     """
 
     merchant = _resolve_public_merchant(identifier)
@@ -286,18 +324,80 @@ def merchant_detail(request, identifier):
         )
     following = is_following(buyer=getattr(request, "buyer_account", None), merchant=merchant)
     payload = _merchant_header(merchant, following=following)
-    # 批次 DB（Q7）：商家页商品按同款族去重——同一族的多个变体 SPU 只出一张卡。
-    # 单遍扫描（族内可能有大量变体挂在这个商家上），攒够 50 个族即停。
-    offers = _listed_offers(merchant).iterator(chunk_size=500)
-    family_by_spu = _family_map(
-        Offer.objects.filter(
-            merchant=merchant,
-            status=Offer.Status.ACTIVE,
-            sku__status=Sku.Status.ACTIVE,
-            sku__spu__status=Spu.Status.ACTIVE,
-        ).values_list("sku__spu_id", flat=True)
+    page, page_size = _page_params(request)
+
+    # 族级基座：一行 = 一个族键（同族变体只算一款）。所有筛选/计数都基于它，
+    # 保证 total、分页、品类分布是同一去重口径。
+    family_queryset = _family_page_queryset(merchant)
+    context = resolve_market_context(request)
+    locale = context.locale if context else None
+
+    # 品类分布：一次 GROUP BY 聚合（不受 category 过滤影响，供前端切换）。
+    activity_count = 0
+    counts_by_root: dict[int, int] = {}
+    for root_id, is_activity, count in _category_facets(family_queryset):
+        if is_activity:
+            # 活动商品优先归「商家活动」，即使根类目缺失也不剔出。
+            activity_count += count
+        elif root_id is not None:
+            counts_by_root[root_id] = counts_by_root.get(root_id, 0) + count
+        # 根域缺失且非活动 → 未分类：商品仍在列表里，但不进 categories。
+
+    from catalog.search_views import serialize_category
+
+    roots = list(
+        LocalCategory.objects.filter(pk__in=counts_by_root)
+        .prefetch_related("translations__locale")
+        .order_by("sort_order", "path", "pk")
     )
-    picks = _dedupe_by_family(offers, family_by_spu, limit=50)
+    root_labels = {root.pk: serialize_category(root, locale)["name"] for root in roots}
+    root_payloads = {
+        root.pk: {
+            "key": root.slug,
+            "label": root_labels[root.pk],
+            "id": str(root.public_id),
+        }
+        for root in roots
+    }
+    categories = [
+        {
+            "key": root.slug,
+            "label": root_labels[root.pk],
+            "count": counts_by_root[root.pk],
+        }
+        for root in roots
+        if root.pk in counts_by_root
+    ]
+    if activity_count:
+        categories.append(
+            {
+                "key": MERCHANT_ACTIVITY_KEY,
+                "label": _activity_category_label(locale),
+                "count": activity_count,
+            }
+        )
+
+    # ---- category 过滤（与分页/总数联动） ----
+    category_key = (request.GET.get("category") or "").strip()
+    filtered = family_queryset
+    if category_key:
+        if category_key == MERCHANT_ACTIVITY_KEY:
+            filtered = filtered.filter(is_activity=True)
+        else:
+            root = (
+                LocalCategory.objects.filter(slug=category_key, parent__isnull=True)
+                .only("pk")
+                .first()
+            )
+            filtered = filtered.filter(root_id=root.pk) if root is not None else filtered.none()
+
+    total = filtered.count()
+    start = (page - 1) * page_size
+    page_rows = list(filtered.order_by("-last_listed", "-last_pk")[start : start + page_size])
+    page_keys = [row["_family_key"] for row in page_rows]
+
+    picks = _page_family_picks(merchant, page_keys, page_size)
+
     gallery_paths = _gallery_paths(offer.sku.spu_id for offer, _family in picks)
     # 评分/已售（ADR-0003）：一次批量取 SpuDetail 快照。
     # 2026-12-03（批次5）：评分改走全平台统一口径（本地 ACTIVE 评价优先、快照
@@ -325,16 +425,184 @@ def merchant_detail(request, identifier):
                 "sold_amount": None,
             },
         )
-    payload["products"] = [
-        _product_payload(
-            offer,
-            image=_product_image(offer.sku.spu, gallery_paths),
-            family=family,
-            stats=detail_stats.get(offer.sku.spu_id) or {},
+    local_categories = _root_category_payloads(page_rows, root_payloads)
+    key_activity = {row["_family_key"]: bool(row["is_activity"]) for row in page_rows}
+    products = []
+    for offer, family in picks:
+        key = f"f{family['family_id']}" if family else f"s{offer.sku.spu_id}"
+        products.append(
+            _product_payload(
+                offer,
+                image=_product_image(offer.sku.spu, gallery_paths),
+                family=family,
+                stats=detail_stats.get(offer.sku.spu_id) or {},
+                local_category=local_categories.get(key),
+                is_activity=key_activity.get(key),
+            )
         )
-        for offer, family in picks
-    ]
+    payload["products"] = products
+    payload["total"] = total
+    payload["page"] = page
+    payload["page_size"] = page_size
+    payload["has_next"] = start + page_size < total
+    payload["categories"] = categories
     return JsonResponse({"merchant": payload})
+
+
+def _page_params(request) -> tuple[int, int]:
+    try:
+        page = max(1, int(request.GET.get("page", 1)))
+    except (TypeError, ValueError):
+        page = 1
+    try:
+        page_size = int(request.GET.get("page_size", MERCHANT_PAGE_SIZE_DEFAULT))
+    except (TypeError, ValueError):
+        page_size = MERCHANT_PAGE_SIZE_DEFAULT
+    return page, max(1, min(page_size, MERCHANT_PAGE_SIZE_MAX))
+
+
+def _eligible_offers(merchant):
+    return Offer.objects.filter(
+        merchant=merchant,
+        status=Offer.Status.ACTIVE,
+        sku__status=Sku.Status.ACTIVE,
+        sku__spu__status=Spu.Status.ACTIVE,
+    )
+
+
+def _family_root_case():
+    """族的一级品类根：代表 SPU 的根优先（族级恒定），未成族时用 SPU 自己的根。"""
+
+    return Case(
+        When(
+            sku__spu__variant_family_memberships__family__representative_spu__local_category__parent_id__isnull=False,
+            then=F(
+                "sku__spu__variant_family_memberships__family__representative_spu__local_category__parent_id"
+            ),
+        ),
+        When(
+            sku__spu__variant_family_memberships__family__representative_spu__local_category_id__isnull=False,
+            then=F(
+                "sku__spu__variant_family_memberships__family__representative_spu__local_category_id"
+            ),
+        ),
+        When(
+            sku__spu__local_category__parent_id__isnull=False,
+            then=F("sku__spu__local_category__parent_id"),
+        ),
+        default=F("sku__spu__local_category_id"),
+        output_field=IntegerField(),
+    )
+
+
+def _family_key_case():
+    """族键：``f<family_id>``；未成族的 SPU 用 ``s<spu_id>``（两个 ID 空间不混）。"""
+
+    return Case(
+        When(
+            sku__spu__variant_family_memberships__family_id__isnull=False,
+            then=Concat(
+                Value("f"),
+                Cast("sku__spu__variant_family_memberships__family_id", CharField()),
+            ),
+        ),
+        default=Concat(Value("s"), Cast("sku__spu_id", CharField())),
+        output_field=CharField(),
+    )
+
+
+def _family_page_queryset(merchant):
+    """整店在售商品的族级基座：一行 = 一个族键，带一级品类根与活动标记。"""
+
+    return (
+        _eligible_offers(merchant)
+        .annotate(
+            _family_root_id=_family_root_case(),
+            _family_key=_family_key_case(),
+            _family_activity=Case(
+                When(
+                    sku__spu__variant_family_memberships__family__representative_spu__is_activity=True,
+                    then=Value(True),
+                ),
+                When(sku__spu__is_activity=True, then=Value(True)),
+                default=Value(False),
+                output_field=BooleanField(),
+            ),
+        )
+        .values("_family_key")
+        .annotate(
+            root_id=Max("_family_root_id"),
+            is_activity=Max("_family_activity"),
+            last_listed=Max("listed_at"),
+            last_pk=Max("pk"),
+        )
+    )
+
+
+def _category_facets(family_queryset):
+    """一次聚合查询：族键按 (root_id, is_activity) 分组计数。
+
+    Django 的 ``values().annotate()`` 会在原始 queryset 上重设 GROUP BY，无法
+    在已聚合的族结果上再分组，因此把它包成派生表交给 MySQL/SQLite 聚合——
+    SQL 仍由 Django 生成（参数化），整店只多 1 条 SQL。
+    """
+
+    sql, params = family_queryset.query.sql_with_params()
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT root_id, is_activity, COUNT(*) AS total "
+            f"FROM ({sql}) AS _merchant_families "
+            "GROUP BY root_id, is_activity",
+            params,
+        )
+        return cursor.fetchall()
+
+
+def _page_family_picks(merchant, page_keys, page_size):
+    """取本页族键对应的商品卡（代表 SPU 优先 / 同层取更便宜，沿用 Q7 规则）。
+
+    只查本页涉及的族，与页大小有关、与整店 SKU 数无关；返回顺序与 ``page_keys`` 一致。
+    """
+
+    if not page_keys:
+        return []
+    family_ids = [int(key[1:]) for key in page_keys if key.startswith("f")]
+    spu_ids = [int(key[1:]) for key in page_keys if key.startswith("s")]
+    condition = Q()
+    if family_ids:
+        condition |= Q(variant_family_memberships__family_id__in=family_ids)
+    if spu_ids:
+        condition |= Q(sku__spu_id__in=spu_ids)
+    offers = list(_listed_offers(merchant).filter(condition))
+    family_by_spu = _family_map({offer.sku.spu_id for offer in offers})
+    picks = _dedupe_by_family(offers, family_by_spu, limit=page_size)
+    by_key = {}
+    for offer, family in picks:
+        key = f"f{family['family_id']}" if family else f"s{offer.sku.spu_id}"
+        by_key.setdefault(key, (offer, family))
+    return [by_key[key] for key in page_keys if key in by_key]
+
+
+def _root_category_payloads(page_rows, root_payloads) -> dict[str, dict]:
+    """本页族键 → 一级品类根 ``{key, label, id}``（直接复用聚合行的 root_id）。
+
+    品类过滤、品类计数、卡片上的 ``local_category`` 必须是同一口径，否则会
+    出现「按 home-living 筛出来、卡片却没有类目」的不一致。
+    """
+
+    payloads = {}
+    for row in page_rows:
+        root = root_payloads.get(row["root_id"])
+        if root is not None:
+            payloads[row["_family_key"]] = root
+    return payloads
+
+
+def _activity_category_label(locale) -> str:
+    """「商家活动」项标签：中文站用中文，其余语言用英文（前端也可按 key 本地化）。"""
+
+    language = (getattr(locale, "language_code", "") or "").lower()
+    return "商家活动" if language == "zh" else "Merchant activity"
 
 
 def _resolve_public_merchant(identifier: str):

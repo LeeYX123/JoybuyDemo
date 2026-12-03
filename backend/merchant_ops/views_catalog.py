@@ -54,8 +54,7 @@ from merchant_ops.localization import pick_title
 from merchant_ops.search_utils import (
     apply_text_or_id_filter,
     build_title_search_q,
-    rank_applies,
-    title_search_rank,
+    parse_uuid,
 )
 from merchants.services import SELF_OPERATED_MERCHANT_ID
 from offers.models import Offer
@@ -529,26 +528,24 @@ class _PoolRowQueryset:
     ``COUNT``，避免 MySQL 先把 3.7 万行 UNION 结果整体物化再数
     （dev 实测 90ms → 30ms）；取页时才走 UNION + ORDER BY + LIMIT。
 
-    ``ordered_by_search`` 为真（带关键词）时 UNION 两侧都多带一列
-    ``row_search_rank``（A-01 相关度：整词/前缀 > 子串 > 仅归一化命中），
-    排序时优先它——同一个 SPU 的所有行共享同一档，块状分组不受影响。
+    2026-12-03：命中集不再带 ``row_search_rank`` 相关度列（6 段 CASE 会把
+    标题子查询退化成 DEPENDENT SUBQUERY）；带关键词时同样用稳定排序
+    ``row_no_category, -row_spu_pk, row_sku_pk``（主键索引友好）。
     """
 
-    def __init__(self, sku_rows, orphan_rows, union, *, ordered_by_search: bool = False):
+    def __init__(self, sku_rows, orphan_rows, union):
         self._sku_rows = sku_rows
         self._orphan_rows = orphan_rows
         self._union = union
-        self._ordered_by_search = ordered_by_search
 
     def count(self):
         return self._sku_rows.count() + self._orphan_rows.count()
 
     def __getitem__(self, key):
         # row_no_category: 0=有主类目、1=未分类 → 未分类整体排到最后（M10）。
-        ordering = ["row_no_category", "-row_spu_pk", "row_sku_pk"]
-        if self._ordered_by_search:
-            ordering.insert(0, "row_search_rank")
-        return list(self._union.order_by(*ordering)[key])
+        return list(
+            self._union.order_by("row_no_category", "-row_spu_pk", "row_sku_pk")[key]
+        )
 
 
 class AdminProductPoolView(OpsAPIView):
@@ -650,12 +647,9 @@ class AdminProductPoolView(OpsAPIView):
     def _row_queryset(self, request):
         # 文档 04 M10：默认排序把「未分类」整体排到最后（有类目的在前），
         # 两个来源都带同一个排序键，外层 UNION 才能统一 ORDER BY。
-        # A-01：带关键词时再带上相关度列（两侧列顺序必须一致，UNION 才成立）。
-        query = (request.query_params.get("q") or "").strip()
-        # A-01：带关键词时再带上相关度列（两侧列顺序必须一致，UNION 才成立）。
-        # A-11：UUID 形态只走 ID 分支，不需要相关度（否则标题子查询白算一次）。
-        ranked = rank_applies(query)
-        row_fields = self.row_fields + (("row_search_rank",) if ranked else ())
+        # 2026-12-03：带关键词时也走同一稳定排序（不再带相关度列；FULLTEXT
+        # 已在子查询里完成过滤，外层只按主键倒序，避免临时表 + filesort 叠加）。
+        row_fields = self.row_fields
         sku_annotations = {
             "row_sku_pk": F("id"),
             "row_spu_pk": F("spu_id"),
@@ -674,9 +668,6 @@ class AdminProductPoolView(OpsAPIView):
                 output_field=IntegerField(),
             ),
         }
-        if ranked:
-            sku_annotations["row_search_rank"] = title_search_rank(query, prefix="spu__")
-            orphan_annotations["row_search_rank"] = title_search_rank(query)
         sku_rows = (
             self._apply_pool_filters(Sku.objects.all(), request, sku_level=True)
             .annotate(**sku_annotations)
@@ -697,7 +688,7 @@ class AdminProductPoolView(OpsAPIView):
         # 同 SPU 的所有行共享 (row_no_category, row_spu_pk)，因此在结果里连续成块
         # （2026-12-01 起前端不再合并单元格，只用这层连续性画分组分隔线）。
         union = sku_rows.union(orphan_spu_rows, all=True)
-        return _PoolRowQueryset(sku_rows, orphan_spu_rows, union, ordered_by_search=ranked)
+        return _PoolRowQueryset(sku_rows, orphan_spu_rows, union)
 
     def get(self, request):
         rows, meta = paginate(self._row_queryset(request), request)
@@ -1490,14 +1481,15 @@ def _admin_grouped_listing_queryset(request):
         queryset = queryset.filter(condition)
     product_query = (request.query_params.get("product") or "").strip()
     if product_query:
-        try:
-            queryset = queryset.filter(sku__spu__public_id=uuid.UUID(product_query))
-        except ValueError:
-            raise StaffApiError(
-                business_code="PRODUCT_ID_INVALID",
-                message="商品 ID 格式不正确。",
-                status_code=400,
-            ) from None
+        # 2026-12-03（用户口径）：能解析为 UUID → 精确匹配；否则当作商品名搜索，
+        # 不再抛 PRODUCT_ID_INVALID（前端下拉允许直接输入名称）。
+        parsed_product = parse_uuid(product_query)
+        if parsed_product is not None:
+            queryset = queryset.filter(sku__spu__public_id=parsed_product)
+        else:
+            title_condition = build_title_search_q(product_query, prefix="sku__spu__")
+            if title_condition is not None:
+                queryset = queryset.filter(title_condition)
     grouped = queryset.values("merchant_id", "sku__spu_id").annotate(
         active_count=Count("id", filter=Q(status=Offer.Status.ACTIVE)),
         offer_total=Count("id"),
@@ -1738,14 +1730,15 @@ class AdminMerchantListingsView(OpsAPIView):
             )
         product_query = (request.query_params.get("product") or "").strip()
         if product_query:
-            try:
-                queryset = queryset.filter(sku__spu__public_id=uuid.UUID(product_query))
-            except ValueError:
-                raise StaffApiError(
-                    business_code="PRODUCT_ID_INVALID",
-                    message="商品 ID 格式不正确。",
-                    status_code=400,
-                ) from None
+            # 2026-12-03（用户口径）：UUID → 精确匹配；否则按商品名搜索
+            # （与 ?group=spu 分支同一口径，不再抛 PRODUCT_ID_INVALID）。
+            parsed_product = parse_uuid(product_query)
+            if parsed_product is not None:
+                queryset = queryset.filter(sku__spu__public_id=parsed_product)
+            else:
+                title_condition = build_title_search_q(product_query, prefix="sku__spu__")
+                if title_condition is not None:
+                    queryset = queryset.filter(title_condition)
         status = (request.query_params.get("status") or "").strip().upper()
         if status == "LISTED":
             queryset = queryset.filter(status=Offer.Status.ACTIVE)

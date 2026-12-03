@@ -11,7 +11,18 @@ WP-42（文档 M03 §2，2026-11-10 最终口径）：零售价 = 抓取到的�
 「平台成本价 × (1 - 折扣%)」口径）。
 """
 
-from django.db.models import Case, Count, Exists, IntegerField, Max, Min, OuterRef, Prefetch, Q, When
+from django.db.models import (
+    Case,
+    Count,
+    Exists,
+    IntegerField,
+    Max,
+    Min,
+    OuterRef,
+    Prefetch,
+    Q,
+    When,
+)
 from rest_framework.response import Response
 
 from accounts_staff.api_exceptions import StaffApiError
@@ -25,7 +36,6 @@ from merchant_ops.merchant_context import MerchantAPIView
 from merchant_ops.search_utils import (
     normalise_search_text,
     title_match_spu_ids,
-    title_search_rank,
 )
 from merchant_ops.services import (
     compute_listing_cost,
@@ -67,21 +77,24 @@ def _listed_spu_ids(merchant) -> set:
     )
 
 
-def _spu_card_cost(merchant, spu, rep_sku=None):
+def _spu_card_cost(merchant, spu, rep_sku=None, *, base=None):
     """商品卡片/详情的「按本店折扣折算的成本价」：优先用代表规格的基价。
 
     多规格商品各规格基价可能不同（产线 54 个 SPU），一律拿 SPU 零售价折算会让
     卡片成本与规格实际成本对不上；拿不到基价时退回 SPU 级口径（历史行为）。
+
+    2026-12-03：列表页可传入预先批量取好的 ``base``，避免逐商品查基价
+    （`spec_base_prices` 每 SPU 一次 → 查询数随页大小增长）。
     """
 
-    if rep_sku is not None:
+    if base is None and rep_sku is not None:
         base = spec_base_prices({rep_sku}).get(rep_sku.pk)
-        if base is not None:
-            cost = compute_listing_cost_for_base(
-                merchant, base, is_activity=bool(getattr(spu, "is_activity", False))
-            )
-            if cost is not None:
-                return cost
+    if base is not None:
+        cost = compute_listing_cost_for_base(
+            merchant, base, is_activity=bool(getattr(spu, "is_activity", False))
+        )
+        if cost is not None:
+            return cost
     return compute_listing_cost(merchant, spu)
 
 
@@ -439,8 +452,10 @@ class MerchantCatalogProductsView(MerchantAPIView):
             # 原写法要无条件 ``.distinct()`` 去重，COUNT 变成
             # ``SELECT COUNT(*) FROM (SELECT DISTINCT 全列 … JOIN …)``——prod 实测
             # q=coffee 353ms、q=co 492ms（8,151 命中）。子查询不产生重复行。
-            # S11（2026-11-29）：归一化容错（iPhone18 / iPhone 18 / iPhone-18 同结果）
-            # + 相关度排序（整词/前缀 > 子串 > 仅归一化命中）。
+            # S11（2026-11-29）：归一化容错（iPhone18 / iPhone 18 / iPhone-18 同结果）。
+            # 2026-12-03：标题过滤已走 search_utils 的 FULLTEXT 候选 + 精确 LIKE；
+            # 命中集不再做 6 段 CASE 相关度排序（会退化成 DEPENDENT SUBQUERY），
+            # 改按创建时间倒序（spu_created_id_idx 索引友好）。
             compact = normalise_search_text(query)
             condition = Q(pk__in=title_match_spu_ids(query)) | Q(model_number__icontains=query)
             if compact and compact != query.lower():
@@ -451,8 +466,8 @@ class MerchantCatalogProductsView(MerchantAPIView):
                 condition |= Q(public_id=uuid_module.UUID(query))
             except ValueError:
                 pass
-            queryset = queryset.filter(condition).annotate(_search_rank=title_search_rank(query))
-            ordering = ("_search_rank", "-created_at", "-pk")
+            queryset = queryset.filter(condition)
+            ordering = ("-created_at", "-pk")
 
         rows, meta = paginate(queryset.order_by(*ordering), request, default_size=8)
         # prefer_variant：卡片优先 card 640px 派生图；整页只多 1 条批量查询。
@@ -485,6 +500,10 @@ class MerchantCatalogProductsView(MerchantAPIView):
             [sku.pk for sku in representative_skus.values() if sku is not None],
             merchant_id=request.merchant.pk,
         )
+        # 代表规格基价批量取一次（2026-12-03：不再逐商品查，查询数与页大小无关）。
+        rep_bases = spec_base_prices(
+            {sku for sku in representative_skus.values() if sku is not None}
+        )
         items = []
         for spu in rows:
             skus = list(spu.skus.all())
@@ -495,7 +514,12 @@ class MerchantCatalogProductsView(MerchantAPIView):
             # 2026-12-03（产线反馈「部分商品成本价不对」）：多规格商品必须用**代表规格的
             # 基价**折算；原来一律用 SPU 零售价，规格价与 SPU 价不同的商品（产线 54 个）
             # 卡片成本就会和规格实际成本对不上。
-            discount_cost = _spu_card_cost(merchant, spu, rep_sku)
+            discount_cost = _spu_card_cost(
+                merchant,
+                spu,
+                rep_sku,
+                base=rep_bases.get(rep_sku.pk) if rep_sku is not None else None,
+            )
             payload = _spu_payload(
                 spu,
                 images=[primary_image] if primary_image else [],
