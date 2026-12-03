@@ -14257,3 +14257,30 @@ CRISP_ALLOW_UNSIGNED=1                    # ⚠️ 过渡开关，切完 Plugin 
 
 **给用户的操作提示**：如果浏览器里已经存了两个同名 cookie，**首次切换会自动清掉旧的**；
 若仍异常，清一次 `joyfumi.com` 的 cookie 即可（只需一次，之后两端同源）。
+
+## 产线两问题（成本价部分不对 / 非白名单提示被改）（2026-12-03 19:0x，✅ 已部署 `b2732fa` + `3df40d0`）
+
+### 1）上架中心成本价「部分不对」——真因：多规格商品卡片用了 SPU 零售价
+- 报价层面是干净的：产线 51,709 条在售报价与当前折扣**0 不一致**（全量扫过）。
+- 问题在**卡片兜底口径**：`cost` 一直用 `compute_listing_cost(merchant, spu)`（SPU 零售价×折扣），
+  而多规格商品的**代表规格基价**可能与 SPU 零售价差很远。产线命中 2 个 SPU：
+  | SPU | SPU 零售 | 代表规格基价 | 修复前成本 | 修复后 |
+  |---|---|---|---|---|
+  | `c5130796` | 4899.00 | 24.19 | 3674.25 | **19.36** |
+  | `3e75a502` | 149.00 | 4999.00 | 111.75 | **3499.30** |
+- 修复：新增 `_spu_card_cost(merchant, spu, rep_sku)`，优先用代表规格基价折算，拿不到再退回 SPU 口径；
+  商品池列表 + 详情两处 `cost` 都改走它（详情把 rep_sku 计算提前，否则 UnboundLocalError）。
+- 产线复核：两商品 `_spu_card_cost` 已返回 19.36 / 3499.30；27 个相关单测 OK。
+
+### 2）非白名单提示统一为「国家业务尚未开放」
+- 详情页弹窗本来就用 `gate.message`（国家业务文案），但**列表卡片快捷加购**与**结账页**用的是
+  `gate.messageWhitelist`（白名单专属文案）→ 用户看到两套提示，认为被改掉。
+- 统一：`ProductCard.vue`（NOT_WHITELISTED toast）与 `pages/checkout/index.vue` 都改用 `gate.message`。
+- 验证（dev，非白名单买家会话）：详情页弹窗 = 「您当前的国家业务尚未开放，暂不支持购买」；
+  首页卡片快捷加购 toast = 同一句；eslint 0 error。
+- 产线：`3df40d0` 重建 storefront + 重启；冒烟 **18 passed / 2 skipped / 1 flaky / 0 failed**。
+
+### 排查方法沉淀（成本类问题以后照这个顺序查）
+1. 先全量扫 `Offer.cost_price` vs `compute_listing_cost_for_base(merchant, spec_base, is_activity)`（报价层）；
+2. 再查「没有本店报价」的卡片兜底路径（`_spu_card_cost` / `_sku_price_fields` 的 cost_fallback）；
+3. 最后看前端是否把 SPU 级 `cost` 当规格成本展示（卡片 `cost` vs 规格行 `sku_cost`）。
