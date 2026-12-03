@@ -507,8 +507,8 @@ export const PHRASES = {
   常驻活动: 'Ongoing',
   限时活动: 'Limited-time',
   推荐新商家入驻: 'Refer a merchant',
-  '推荐新人开店，按月发货成功金额享阶梯返佣':
-    'Refer new merchants and earn tiered commission on monthly shipped GMV',
+  '推荐新人开店，按月已完成订单金额享阶梯返佣':
+    'Refer new merchants and earn tiered commission on monthly completed order amount',
   查看推荐码与返佣: 'View referral code & commission',
   查看活动: 'View campaign',
   参与活动: 'Join campaign',
@@ -522,7 +522,7 @@ export const PHRASES = {
   推荐码: 'Referral code',
   推荐码已复制: 'Referral code copied',
   返佣规则: 'Commission rules',
-  新人当月发货成功金额: 'New merchant monthly shipped GMV',
+  新人当月已完成订单金额: 'New merchant completed order amount for the month',
   返佣比例: 'Commission rate',
   我推荐的新商家: 'Referred merchants',
   店铺名称: 'Shop name',
@@ -532,7 +532,7 @@ export const PHRASES = {
   推荐与返佣明细: 'Referral & commission details',
   月份: 'Month',
   新人商家: 'Referred merchant',
-  发货成功金额: 'Shipped GMV',
+  已完成订单金额: 'Completed order amount',
   比例: 'Rate',
   返佣金额: 'Commission',
   核算日期: 'Calculated on',
@@ -547,8 +547,8 @@ export const PHRASES = {
   已记录活动参与意向: 'Campaign interest recorded',
   暂无该类型的活动: 'No campaigns of this type',
   推荐码已复制到剪贴板: 'Referral code copied',
-  '按每位新人月发货成功金额匹配档位，整月金额 × 对应比例。返佣期 12 个月，每月1日核算上月返佣，7个工作日内由客服确认发放至钱包。':
-    'Tiers are based on each new merchant’s monthly shipped GMV; the full month’s GMV is multiplied by the matching rate. The referral period is 12 months, commissions are calculated on the 1st of each month and credited to your wallet by support within 7 business days.',
+  '按每位新人当月已完成订单金额匹配档位，整月金额 × 对应比例。返佣期 12 个月，每月1日核算上月返佣，7个工作日内由客服确认发放至钱包。':
+    'Tiers are based on each new merchant’s monthly completed order amount; the full month’s amount is multiplied by the matching rate. The referral period is 12 months, commissions are calculated on the 1st of each month and credited to your wallet by support within 7 business days.',
   '参与年度购物盛典，获取活动专区与精选资源位曝光。':
     'Join the annual shopping festival for campaign-zone and featured placement exposure.',
   '参与活动，获得平台活动资源位与额外曝光。':
@@ -1375,8 +1375,8 @@ export const PATTERNS = [
   [/^\$\s*([\d,]+(?:\.\d+)?) 起$/, (m) => `From $${m[1]}`],
   // 推荐返佣说明（返佣期月数由后端下发，不能只靠固定词条）
   [
-    /^按每位新人月发货成功金额匹配档位，整月金额 × 对应比例。返佣期 (\d+) 个月，每月1日核算上月返佣，7个工作日内由客服确认发放至钱包。$/,
-    (m) => `Tiers are based on each new merchant’s monthly shipped GMV; the full month’s GMV is multiplied by the matching rate. The referral period is ${m[1]} months, commissions are calculated on the 1st of each month and credited to your wallet by support within 7 business days.`,
+    /^按每位新人当月已完成订单金额匹配档位，整月金额 × 对应比例。返佣期 (\d+) 个月，每月1日核算上月返佣，7个工作日内由客服确认发放至钱包。$/,
+    (m) => `Tiers are based on each new merchant’s monthly completed order amount; the full month’s amount is multiplied by the matching rate. The referral period is ${m[1]} months, commissions are calculated on the 1st of each month and credited to your wallet by support within 7 business days.`,
   ],
 ]
 

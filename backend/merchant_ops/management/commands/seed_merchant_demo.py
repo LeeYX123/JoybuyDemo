@@ -413,19 +413,10 @@ class Command(BaseCommand):
         )
         if referee is None or not merchant.referral_code:
             return
-        referral = MerchantReferral.objects.create(
+        # 只建推荐关系；返佣记录由实时累计逻辑（read 接口/核算任务）按真实
+        # 已完成订单生成，不再硬编码「待发放 120 元」这类无订单明细的假记录。
+        MerchantReferral.objects.create(
             referrer=merchant, referee=referee, code_used=merchant.referral_code
-        )
-        last_month = (timezone.localdate().replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
-        amount = Decimal("120.00")
-        ReferralCommission.objects.create(
-            referral=referral,
-            period=last_month,
-            shipped_amount=Decimal("12000.00"),
-            rate=Decimal("1.000"),
-            amount=amount,
-            state=ReferralCommission.State.PENDING_PAY,
-            calculated_at=timezone.now(),
         )
 
     def _ensure_deposit(self, merchant):

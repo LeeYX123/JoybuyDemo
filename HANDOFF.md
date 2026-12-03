@@ -4,6 +4,104 @@
 
 > **铁律补充（2026-12-03，用户明确要求）**：登录/注册（含改密、重置密码）**不得让浏览器缓存或记住账号密码** —— 邮箱等身份字段必须 `autocomplete="off"` + `autocapitalize/autocorrect="off"` + `spellcheck="false"` + 表单级 `autocomplete="off"` + 客户端随机 `name`；密码框**永不渲染 `input[type=password]`**（用 `type="text"` + `-webkit-text-security: disc` 做圆点，`autocomplete="new-password"`），因为 Chrome 只对 `type=password` 触发整组凭证回填与「保存密码」气泡。任何页面新增密码输入必须走 `storefront/components/ui/PasswordField.vue`，不得自写 `type="password"`。
 
+## 0ec. 商家端 + 推荐返佣 独立验收（2026-12-04，只读验收，**未改代码/未部署**）
+
+### 我们在做什么
+对「推荐返佣细则（docs/25）」与 2026-12-03 第二轮商家端改动做**独立验收**：逐项 PASS/FAIL + 证据，覆盖商家端返佣弹窗、管理端返佣活动、0 元记录、计佣口径、发放链路、商家端钱包/通知/聊天/活动/看板、手机壳 390、console 与构建。只读；唯一造数是 A5 发放测试（临时 PENDING_PAY），已完整还原。报告：`var/accept_20261204_merchant/REPORT.md`，截图/脚本/结果 JSON 同目录。
+
+### 结论：全部 PASS（82 条断言 0 FAIL）
+| 项 | 结果 | 关键证据 |
+|---|---|---|
+| A1 商家端返佣 | PASS | API `current_month={289.00, 0–9,999 · 1%, 2.89, 1 单}` == 页面 `$289.00 / 0–9,999 · 1% / $2.89`；明细 `JYO20261203QKHW4R / 2026-12-03 07:58:48 / $289.00 / 1% / $2.89`，合计 $2.89 == 记录 $2.89；历史月份用临时 2026-11 记录验到「已发放 + 发放时间」 |
+| A2 管理端返佣 | PASS | 筛选 `全部状态/累计中/待发放/已发放`；累计中无【发放】（payBtns=0，显示「月底核算」）；待发放有【发放】（临时记录点通，提示「已发放「橙子店」的返佣。」）；明细合计 2.89 == 记录 2.89，`rounding_diff=0.00` |
+| A3 0 元记录 | PASS | 验收前后 `total=1`，分布 `{"ACCRUING":1}`，无 `amount=0` 的 PENDING_PAY |
+| A4 计佣口径 | PASS | 订单 `items_total=289.00`、`cost_total=158.95`；1% 下成本口径=1.59、订单金额口径=2.89，记录为 **2.89**；`settled_at=2026-12-03` → `period=2026-12`；引擎全量重算与库一致 |
+| A5 发放链路 | PASS（已还原） | 见下「还原数值」 |
+| B6 钱包 | PASS | 下拉恰 4 项；明细 6 行仅提现/充值，无「订单发货/订单回款」；四指标 `13,244.59 / 574.99 / 230.59 / 1,563.19` == `/merchant/wallet` |
+| B7 通知 | PASS | 5 条、`<time>`=0、列表/详情/好评详情及每条回复均无日期时分；`created_at` 倒序；reply_count 2/4/6 的三条好评 `read=true`、`UNREAD=0`、未读 tab 空（写路径按只读纪律未实测） |
+| B8 聊天 | PASS | 15 个气泡时间全部 `HH:mm` |
+| B9 活动 | PASS | 推荐卡 `referral-invite.webp`（150×100、natural 1536×1024、cover、无「邀」）；hero 仍为图片 |
+| B10 看板 | PASS | 平台经营通知预览 `! 推送测试。›` / `★ 推送测试。›`，无时间 |
+| B11 手机壳 390 | PASS（22/22） | 钱包/通知/聊天/活动/看板逐页 `__JOYPLAY_MOBILE__=true`、`scrollWidth=390`、console 0；手机看板无平台通知卡（B10 在手机为 N/A，既有布局差异） |
+| C12 console | PASS | `page.on('console' type=error)` + `pageerror` + `addInitScript` 监听 `unhandledrejection`；全部页面 0 |
+| C13 构建 | PASS | `merchant-web && npm run build` → `✓ built in 93ms`，EXIT=0（dist 未入库，未改源码） |
+
+### A5 还原数值（唯一写操作，已还原）
+- 操作前：余额 **13244.59**、钱包流水 17 条、审计 max 2394、记录仅 `f944b658…` ACCRUING 2.89。
+- 临时造 1 条 2026-11 `PENDING_PAY`（shipped 300.00 / rate 1 / amount 3.00）→ 管理端点【发放】→ 记录 PAID（`paid_at 2026-12-03T17:27:39Z`、`paid_by Platform Admin`）；余额 **13247.59**，新增流水 pk266 `REFERRAL_COMMISSION +3.00`（13244.59→13247.59），审计 2397。
+- 还原后：余额 **13244.59**、流水 17 条、审计 max 2394、记录回到仅 ACCRUING 2.89；`MATCH={balance,entry_count,audit_max,commissions}=true`。脚本 `temp_snapshot.py / temp_create.py / temp_check.py / temp_revert.py` 在产物目录。
+
+### 发现的问题（按严重度）
+1. **【中】返佣文案仍是旧口径「发货成功金额」**：`merchant-web/src/folio/base-2.js:88` 活动卡副标题「按月发货成功金额享阶梯返佣」+ 返佣弹窗「返佣规则」表头/说明。数字对（289.00/2.89），但口径描述与 docs/25「已完成订单的 items_total」不一致，会误导商家。证据 `desk-referral.png`、`desk-referral-details.png`。
+2. **【低】`seed_merchant_demo._ensure_referral` 仍硬编码 12000/1%/120 的 PENDING_PAY**：dev 已清理，新环境 seed 后会出「待发放但无订单明细」。建议按真实订单生成或移除（0ea 已记，未动 seed）。
+3. **【低】B7「回复后保持已读」的写路径未实测**：只读纪律下用既有已回复通知（read=true、UNREAD=0）佐证；若要覆盖 POST 回复需另做可还原测试。
+4. **【提示】手机看板没有「平台经营通知」卡片**（桌面专有），第 10 项手机为 N/A，非回归。
+5. **【提示】`123456789@joybuy.com` 账号有 67 条未撤销 staff 会话**（历史验证遗留）；本轮新建的已 `POST /api/v1/merchant/logout` 撤销（204，`authenticated=false`）。
+
+### 怎么复跑（只读）
+```
+node var/accept_20261204_merchant/verify_merchant.mjs   # 桌面 35 项
+node var/accept_20261204_merchant/verify_admin.mjs      # 管理端 15 项
+node var/accept_20261204_merchant/verify_mobile.mjs     # 手机 22 项
+# A5：temp_snapshot → temp_create → node pay_test.mjs → temp_check → temp_revert（必须还原）
+```
+
+### 踩坑 / 注意
+- **手机壳用 `127.0.0.1:5174/mobile.html?p=/wallet`**；cookie 为 `joybuy_staff_session` `path=/api/v1`（与端口无关）。管理端按任务用 `localhost:5173`（会话 cookie 是另一个 host）。
+- **商家端登录链**：`/api/v1/auth/buyer/session` 取 csrf → `POST /auth/buyer/login`（123456789@joybuy.com/123456789）→ 再取 session 的 csrf → `POST /account/merchant-console-session`；用完 `POST /merchant/logout` 撤销。
+- **A5 造数必须还原**：临时记录 period 用 2026-11（2026-12 已被 ACCRUING 占用，unique(referral,period)）；还原时删记录→删其 wallet_entry→删 pk>快照的审计→把余额写回快照值，并四项校验 MATCH。
+- **`GET /admin/referrals/commissions` 会触发 `refresh_current_accruals()`**（只动当月 ACCRUING/清 0 元未发放），不是纯读；验收时按业务预期接受。
+- 本轮期间另一会话在 HANDOFF 顶部写了 0eb（规格价抽样），**编辑 HANDOFF 只追加本节，不要覆盖 0eb**。
+
+## 0eb. 规格级价格抽样验证：源站给不给规格价 / 恢复真实规格价是否可行（2026-12-04，只读调查，**未改库未改码**）
+
+### 我们在做什么
+用户要判断「恢复真实规格价」是否可行。现状：库里同 SPU 各规格同价。本次只做**抽样验证 + 归因**，全程只读（不改库、不改源码、不启动正式爬虫）。产物目录 `backend/var/variant_price_probe_20261204/`（未入库）。
+
+### 结论（先看这段）
+1. **源站确实给规格级价格**，证据三路一致：
+   - 归档的变体页 HTML（爬虫自己抓的 `/dp/x/<sku>`、`/dp/<slug>/<sku>`，`var/raw` 里 `RawResponse`）离线复核：20 个样本 SPU / 72 个 SKU **100% 解析出价格**，其中 **13/20 个 SPU 规格间价格不同**。
+   - 典型：Sony BRAVIA 3 五档尺寸 = **43"£649 / 50"£799 / 55"£999 / 65"£1199 / 75"£1499**（库里五档全是 999）；Samsung The Frame 32"=429 / 65"=1299；Hisense 43"=259 / 75"=799；圣诞树 4/5/6/7FT=95.16/107.96/119.96/159.96；Galaxy Tab A11 64/128GB=169/289。
+   - 入库的粘滞证据：`StagingProduct.payload.variants[].price` 明确是 `variant_page` 价（如 10397360=649）；`PriceSnapshot` 首条快照也是 649。
+2. **为什么库里同价（根因，不是爬虫没抓）**：11-20 导入时 649 已正确落库（`PriceSnapshot` 可查）；**2026-11-30「自营报价补齐」按 `Spu.retail_price` 给每个 SKU 建/改 merchant=1 报价**，随后 **12-01 `reprice_offers_per_spec`** 以「自营 ACTIVE 价 → 最低价 → retail」为规格基价重算商家报价 → 全部被拉平成主规格价 999。全库 **3,406 条 ACTIVE Offer** 的首条快照价 ≠ 当前价。
+3. **全量口径（ACTIVE 多规格 SPU 3,311 个 / SKU 15,912 个）**：
+   - **A 真实有差价 1,403**（其中 **389 当前已体现**；**1,014 当前被拉平、但 PriceSnapshot 首条快照显示本来有差价 → 可直接回写恢复，无需重抓**）；
+   - **B 跑过变体抓取且历史价全同 1,611**（这些规格源站本来就同价）；
+   - **C 从未跑过变体抓取且价格全同 297**（只有重抓才能判定，按每 SPU 最多 5 变体约 **460 个请求**）。
+4. **早期 vs 近期（验证用户判断 ✅）**：`VARIANT_PRICES_MERGED` 事件**最早 2026-11-15 17:46**；此事件是变体价抓取上线的标志。11-15 之前导入的 310 个 ACTIVE 多规格 SPU 里只有 2 个有该事件 → 「早期爬的商品没有变体价」成立。历史 5,865 次补抓、23,351 个变体页，解析失败仅 292（**成功率 98.75%**）。
+5. **实时探测被源站风控挡住（如实记录）**：按用户批准拉起本地代理 7997 后，商品页全部 302→`/error403` 或 `/user/risk/pic?redirectReason=risk605_pic`（CAPTCHA 壳），换 2 个已命名出口节点（日本JP-HY2 / 日本JP-A）并叠加默认节点，Chrome UA、研究 UA、爬虫 Cookie、m.joybuy 移动页结果一致；同节点 `/dg` 落地页仍 200 真数据。按任务纪律**停止、不绕**，改用归档 HTML 离线复核（未新增任何源站请求）。证据：`live_attempts.json`。
+
+### 已完成（产物，均只读）
+- `sample_spus.py` → `sample_spus.csv`（逐 SKU）/ `sample_spus_overview.csv`（一 SPU 一行，含源站 sku id 列表与各 SKU offer 价）/ `sample_spus.json`：20 个多规格在售 SPU（电视/服饰/鞋/家居/电子配件 各 4；早期 8 / 近期 9 / 中期 3）；筛选条件 = ACTIVE + ≥2 ACTIVE SKU + 每 SKU 都有 `joybuy_uk` 源身份 + 2≤SKU 数≤8。
+- `analyze_archived.py` → `probe.csv`（72 行，含归档 URL）/ `summary.json`（成功率、差异分布、按时期）。
+- `scope_analysis.py` → `scope_analysis.json`（A/B/C 分类、可复原数、重抓量/耗时、事件成功率），并合并进 `summary.json.population_analysis`。
+- `live_attempts.json`：10 次实时探测的 URL/最终 URL/结果（失败证据）。
+- 重抓成本估算：全量（3,311 详情页 + 7,345 变体页 ≈ 10,656 请求，5s/请求）≈ **14.8 小时**；若只补 C 桶仅 297 详情页 + 460 变体页 ≈ 1 小时。
+
+### 建议（给用户的决策）
+- **优先走「按 PriceSnapshot 回写 1,014 个 SPU 的规格价 + 重跑 reprice_offers_per_spec」**，不需要重抓，也绕开当前风控；注意这是**导入当时**的价（11-16~11-26），不是今天的价。
+- 若要「今天的真实规格价」，只能等源站商品页风控解除后重抓（全量约 15 小时）；C 桶 297 个 SPU 必须重抓才能判定。
+- 同时要修管线：自营补齐/规格重定价不得用 `Spu.retail_price` 覆盖已有变体价（否则下次重抓还会被拉平）。
+
+### 验证（按验证纪律仅做针对性验证）
+- 只读脚本已跑通：`sample_spus.py`、`analyze_archived.py`、`scope_analysis.py`（均 `python -I`，纯 SELECT）。
+- 数据一致性交叉验证：TV SPU `88834190…` 的 5 个 SKU，归档页价、Staging payload、PriceSnapshot 首快照三处一致（649/799/999/1199/1499），当前 Offer 全 999。
+- 本地代理已由 `start_instance.py` 启动（pid=37208），**采样结束后未关闭**；`watch_rotate.py` / `watch` 未启动。
+
+### 踩坑（新会话别再踩）
+- `SkuSourceIdentity.source_system` 是 **`joybuy_uk`**，但大量 Offer 身份是 **`joybuy`**；筛样本用前者，查 Offer 来源别混。
+- `Market.code` 是 **`GB`**（不是 `UK`）；`merchant` 没有 `name`/`store_name` 字段，用 `display_name`。
+- `merchant_id=429` 是 **Sony（SOURCE_VIRTUAL）**，**不是**自营；自营是 `merchant_id=1`（`SELF_OPERATED_MERCHANT_ID`）。
+- `extract_variant_price` 返回**字符串**，比较/求差前必须转 float。
+- `RawResponse` 里同一 SKU 既有 `/dg/`（移动落地页，**没有** `productPriceFloor`）也有 `/dp/`（有）；取归档必须优先 `/dp/` 且路径末段等于 sku，否则会误判「无价」。
+- 实时商品页现在被 `risk605_pic` 风控；**不要直连、不要换 UA 硬试**，也别把 `/dg` 能 200 误当成商品页可用。
+- `start_instance.py --status` 在代理**已运行**时可能抛 `HTTPError 404`（controller `/version` 与实际 mihomo 不匹配）；判断代理活着用 `netstat -ano | grep 7997` 或 `curl -x http://127.0.0.1:7997 https://www.joybuy.co.uk/dg/<id>`，别看 --status 的异常。
+
+### 下一步
+1. 把「回写 PriceSnapshot 规格价」写成一次性只读预演脚本（dry-run 出会改哪些 Offer/SPU），给用户确认后再 apply；apply 前按惯例备份。
+2. 修 `reprice_offers_per_spec` / 自营补齐：规格基价优先用该 SKU 的变体价（`variant_page`/快照），`Spu.retail_price` 只做主规格兜底。
+3. 等源站商品页风控解除后再做实时抽样（先单请求探活，命中 `error403`/`risk/pic` 立即停）。
+
 ## 0ea. 推荐返佣细则后端：订单金额口径 + ACCRUING 实时累计 + 订单级明细（2026-12-04，✅ 已提交 / 未部署）
 
 ### 我们在做什么（用户口径 2026-12-04）
@@ -15179,3 +15277,47 @@ UUID 与名称、商家店铺页真分页 + 一级品类、返佣列表补 `tier
 - 本次仅读（未发放）；发放路径已在 8001 实例上完整验证并还原（见上一节）。
 - 临时密码再次按原 hash 写回并校验；`pw*.json` 已删除。
 - 结论：前端两侧按实际契约对接完成，等后端代理提交后一并部署；部署后按 AGENTS 跑 `npm run smoke`。
+
+### 追加：验收问题修复 —— 返佣文案改新口径 + seed 不再造假 PENDING_PAY（2026-12-04，✅ 已构建/实测，**未部署**）
+
+#### 我们在做什么
+修 0ec 验收提出的两个问题（只改文案 / 只改 seed，不动计算逻辑与数据结构）：
+1. 【中】商家端返佣文案仍是旧口径「发货成功金额」（应为 docs/25 的「当月已完成订单的订单金额 items_total」）；
+2. 【低】`seed_merchant_demo._ensure_referral` 硬编码 12000/1%/120 的 PENDING_PAY 假记录。
+
+#### 改了什么（4 个文件）
+- `merchant-web/src/folio/base-2.js:88`：活动卡副标题 → 「推荐新人开店，按月**已完成订单金额**享阶梯返佣」。
+- `merchant-web/src/folio/base-3.js:320`：返佣弹窗规则表头 `新人当月发货成功金额` → `新人当月已完成订单金额`；说明句 → 「按每位新人**当月已完成订单金额**匹配档位，整月金额 × 对应比例…」；静态明细表头 `发货成功金额` → `已完成订单金额`（**真实数据下该表会被 api.js 的 `enhanceReferralModal` 替换为「累计订单金额」表**，此改动只影响无 API 时的兜底渲染）。
+- `merchant-web/src/folio/base-3.js:322`：钱包「推荐返佣详情」标签 `发货成功金额` → `已完成订单金额`。
+- `merchant-web/src/folio/locale-en.js`：对应 5 处（整句词条 + 表头词条 + 明细词条 + 12 个月固定说明 + 正则说明）改为 `completed order amount`；旧 `shipped GMV` 措辞同步清掉。
+- `backend/merchant_ops/management/commands/seed_merchant_demo.py::_ensure_referral`：**选择「只建推荐关系」**——删掉 `ReferralCommission.objects.create(...12000/1%/120/PENDING_PAY)`，只保留 `MerchantReferral.objects.create(...)`；返佣记录交给实时累计/核算逻辑按真实已完成订单生成。`ReferralCommission` import 保留（`_reset` 清理用）。
+
+#### 验证（按验证纪律仅做针对性验证）
+- `merchant-web && npm run build` → `✓ built in 89ms`，**EXIT=0**。
+- 旧措辞残留：`grep -rn "发货成功金额|monthly shipped GMV|Shipped GMV" merchant-web/src` → **0 命中**（`.build-check/`、`dist/` 为构建产物，已 gitignore 且重建）。
+- 后端：`manage.py check` → `System check identified no issues (0 silenced).`；
+  `manage.py makemigrations --check --dry-run` → `No changes detected`；
+  `ruff check backend/merchant_ops/management/commands/seed_merchant_demo.py` → `All checks passed!`。
+- seed 隔离实测（**未碰 dev/生产库**）：新建临时 sqlite（`DJANGO_DATABASE_ENGINE=sqlite DJANGO_SQLITE_PATH=var/tmp_seed_check.sqlite3`）→ `migrate` → 建 2 个 Merchant → 调 `_ensure_referral` 两次：
+  `after1 referrals=1 commissions=0` / `after2 referrals=1 commissions=0`（幂等），断言通过；临时库已删除，脚本留 `var/accept_20261204_merchant/fix/seed_check.py`。未在真实 dev 库执行 seed。
+- 商家端真机（Playwright，`1440×900`，真实数据 + 登录链 123456789@joybuy.com）：
+  脚本 `var/accept_20261204_merchant/fix/check_wording.mjs`，**11/11 PASS，console/pageerror 0**。
+  - 中文：活动卡 `常驻活动 | 推荐新商家入驻 | 推荐新人开店，按月已完成订单金额享阶梯返佣 | 查看推荐码与返佣`；
+    弹窗表头 `新人当月已完成订单金额`、`返佣比例`；说明句为新口径；无「发货成功金额」。
+  - 英文（cookie `joybuy-locale=en-GB`）：`Refer new merchants and earn tiered commission on monthly completed order amount`；
+    表头 `New merchant completed order amount for the month`；说明句 `monthly completed order amount`；无 `shipped GMV`。
+  - 截图：`var/accept_20261204_merchant/fix/activities-card-{zh,en}.png`、`referral-modal-{zh,en}.png`，结果 JSON 同目录 `check_wording.json`。
+
+#### 仍未处理 / 已知
+- `商家端手机版需求/寰球优选-商家端三案预览.html` 是**设计参考静态稿**（非运行代码，未打包），仍保留 3 处旧措辞，本次未改；如要求全仓 grep=0 需另行处理。
+- api.js `enhanceReferralModal` 生成的表头（`本月累计订单金额 / 累计订单金额 / 被邀请商家 / 档位 / 已完成订单数 / 发放时间 / 完成时间 / 费率 / 贡献金额`）**没有英文词条**，英文界面这些列仍显示中文——既有缺口，与本次改动无关，未在本次扩展。
+- `admin-web/src/views/ActivitiesView.vue:564` 仍有旧口径描述「按每位新人的整月发货额匹配单一档位」，属管理端文案，本次范围外，建议后续一并改为「整月已完成订单金额」。
+
+#### 坑（不要踩）
+- 真实数据下返佣弹窗的「推荐与返佣明细」表是 **api.js 覆盖渲染**的，改 base-3.js 同表头不会出现在真机（只有无 API 兜底时才用）；真正的规则表在 base-3.js。
+- `seed_merchant_demo` **没有 `--dry-run` 参数**；要验证 seed 必须用临时 sqlite（上面的命令），不要在 dev 库直接跑。
+- 本 commit 的 HANDOFF.md 里同时带入了此前未提交的 0ec/0eb 小节（同一文件无法按 hunk 拆分提交），非本次产出。
+
+#### 下一步
+- 待用户确认后再部署；部署购物端/商家端/后端后按 AGENTS 跑 `npm run smoke`。
+- 如需英文全量一致，补 api.js 增强表的 locale 词条（见上「仍未处理」）。
