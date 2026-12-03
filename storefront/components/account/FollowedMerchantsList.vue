@@ -4,6 +4,7 @@
 //
 // 纯展示 + 事件：数据拉取、乐观移除、失败回滚都在页面 / composable 里，
 // 这样组件可以单独单测（点整行进店、取消关注、空态、未登录）。
+import AccountEmpty from './AccountEmpty.vue'
 import { useLocale } from '../../composables/useLocale'
 import { formatDate } from '../../utils/datetime'
 
@@ -51,13 +52,8 @@ function isPending(merchant) {
     {{ t('followedMerchants.loadFailed') }}
   </p>
 
-  <!-- 空态：还没有关注的商家 + 去逛商家入口。 -->
-  <div v-else-if="!items.length" class="follow-list__empty" role="status">
-    <p>{{ t('followedMerchants.empty') }}</p>
-    <NuxtLink class="follow-list__browse" to="/merchants">
-      {{ t('followedMerchants.browse') }}
-    </NuxtLink>
-  </div>
+  <!-- 空态：与其它账号 tab 一致（图标 + 文案），不提供「去逛商家」按钮。 -->
+  <AccountEmpty v-else-if="!items.length" :message="t('followedMerchants.empty')" />
 
   <!-- 一行一个商家：整行 = 进店链接（撑满行宽）+ 右侧【取消关注】。 -->
   <ul v-else class="follow-list">
@@ -104,33 +100,6 @@ function isPending(merchant) {
 
 .follow-list__link {
   color: var(--colour-accent);
-  font-weight: var(--font-weight-medium);
-  text-decoration: none;
-}
-
-.follow-list__empty {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: var(--space-3);
-  margin-top: var(--space-4);
-  color: var(--colour-muted);
-  font-size: var(--font-size-md);
-}
-
-.follow-list__empty p {
-  margin: 0;
-}
-
-.follow-list__browse {
-  display: inline-flex;
-  align-items: center;
-  height: 36px;
-  padding: 0 18px;
-  border-radius: var(--radius-sm);
-  background: var(--colour-accent);
-  color: var(--colour-white);
-  font-size: var(--font-size-md);
   font-weight: var(--font-weight-medium);
   text-decoration: none;
 }
@@ -231,7 +200,6 @@ function isPending(merchant) {
 }
 
 .follow-row__action:focus-visible,
-.follow-list__browse:focus-visible,
 .follow-row__main:focus-visible {
   outline: 2px solid var(--colour-focus-ring);
   outline-offset: 2px;
