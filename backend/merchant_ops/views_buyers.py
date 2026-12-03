@@ -152,7 +152,12 @@ class AdminBuyersView(OpsAPIView):
             condition |= Q(public_id__icontains=query)
             queryset = queryset.filter(condition)
         rows, meta = paginate(queryset.order_by("-created_at", "-pk"), request)
-        return Response({"items": [_buyer_payload(row) for row in rows], **meta})
+        response = Response({"items": [_buyer_payload(row) for row in rows], **meta})
+        # 批次 5（2026-12-03）：用户名等资料随时会被购物端改名接口（PATCH
+        # /api/v1/account/profile）改掉，列表不能留缓存——浏览器/中间层缓存旧响应
+        # 会让管理端一直显示旧名（与购物端 session 接口同口径）。
+        response["Cache-Control"] = "no-store"
+        return response
 
 
 class AdminBuyerDetailView(OpsAPIView):

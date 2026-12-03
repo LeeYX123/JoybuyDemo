@@ -8,6 +8,7 @@ import AppPicker from '@/components/AppPicker.vue'
 import EmptyState from '@/components/EmptyState.vue'
 import { adminWrite } from '@/composables/useAdminApi'
 import { usePickerSearch } from '@/composables/usePickerSearch'
+import { useRefreshOnFocus } from '@/composables/useRefreshOnFocus'
 import { useStaffAuth } from '@/composables/useStaffAuth'
 import { apiRequest } from '@/lib/api'
 
@@ -70,9 +71,14 @@ const resetError = ref('')
 const resetNotice = ref('')
 const generatedPassword = ref('')
 
-async function load(resetPage = false) {
+// 批次 5（2026-12-03）：列表/详情都以服务端 `BuyerAccount.display_name` 为唯一来源
+// （后端 _buyer_payload 直接读该列，无快照、无缓存）。这里再补上「页面停留期间」
+// 的同步：切回标签页 / 窗口重新获得焦点时静默重拉一次，买家在购物端改名后
+// 不需要手动 F5 才能看到新用户名（与【评价管理】同一套 useRefreshOnFocus）。
+// ``silent=true`` 时不置 loading（避免表头按钮闪「查询中…」）。
+async function load(resetPage = false, { silent = false } = {}) {
   if (resetPage) state.page = 1
-  state.loading = true
+  if (!silent) state.loading = true
   state.error = ''
   try {
     const params = new URLSearchParams({ page: String(state.page) })
@@ -89,6 +95,11 @@ async function load(resetPage = false) {
     state.loading = false
   }
 }
+
+// 弹窗/抽屉开着时不重拉，避免打断正在输入的编辑表单。
+useRefreshOnFocus(() => load(false, { silent: true }), {
+  shouldSkip: () => Boolean(editorOpen.value || quickReset.open || detailLoading.value),
+})
 
 async function openDetail(row) {
   detail.value = null

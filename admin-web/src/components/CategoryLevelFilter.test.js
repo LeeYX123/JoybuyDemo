@@ -37,4 +37,22 @@ describe('CategoryLevelFilter', () => {
     expect(wrapper.emitted('update:child')?.[0]).toEqual([''])
     expect(wrapper.emitted('change')).toHaveLength(1)
   })
+
+  // 批次 5：活动商品页在一级里合成【派对装饰品】（插在家居生活之后），
+  // 选中它时没有二级候选 → 二级自动禁用；不传 parentExtras 的页面（商品池）不受影响。
+  it('parentExtras 插到指定一级之后，且该一级下二级禁用', () => {
+    const extras = [{ id: '__party__', name_zh: '派对装饰品', afterId: 'p1' }]
+    const wrapper = mountFilter({ parent: '__party__', parentExtras: extras })
+    const selects = wrapper.findAll('select')
+    const options = selects[0].findAll('option').map((item) => item.text())
+    expect(options).toEqual(['全部品类', '电子产品', '家居生活', '派对装饰品'])
+    expect(selects[0].element.value).toBe('__party__')
+    expect(selects[1].attributes('disabled')).toBeDefined()
+  })
+
+  it('不传 parentExtras 时一级候选与类目树一致', () => {
+    const wrapper = mountFilter()
+    const options = wrapper.findAll('select')[0].findAll('option').map((item) => item.text())
+    expect(options).toEqual(['全部品类', '电子产品', '家居生活'])
+  })
 })

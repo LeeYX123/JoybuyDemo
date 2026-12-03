@@ -5,15 +5,37 @@ import { childCategoryOptions, parentCategoryOptions } from '@/lib/productPoolCa
 
 // A-08：活动商品 / 全部商品两个 tab 共用的一级 + 二级分类联动筛选。
 // 一级选「全部」时二级禁用（没有父类目就没有可选的子类目）。
+//
+// 批次 5（2026-12-03）：允许页面追加「合成的一级选项」（如活动商品页的【派对装饰品】，
+// 它其实是家居生活下的二级类目）。默认空数组 → 商品池等其它页面行为完全不变。
+// ``afterId`` 指明插在哪个真实一级之后（保持与类目树一致的视觉顺序）。
 const props = defineProps({
   categories: { type: Array, default: () => [] },
   parent: { type: String, default: '' },
   child: { type: String, default: '' },
+  parentExtras: { type: Array, default: () => [] },
 })
 
 const emit = defineEmits(['update:parent', 'update:child', 'change'])
 
-const parentOptions = computed(() => parentCategoryOptions(props.categories))
+const parentOptions = computed(() => {
+  const base = parentCategoryOptions(props.categories)
+  const extras = props.parentExtras || []
+  if (!extras.length) return base
+  const baseIds = new Set(base.map((item) => item.id))
+  const options = []
+  for (const item of base) {
+    options.push(item)
+    for (const extra of extras) {
+      if (extra.afterId === item.id) options.push(extra)
+    }
+  }
+  // afterId 没命中（父类目被隐藏/删除）时仍要能看到该选项，追加到末尾。
+  for (const extra of extras) {
+    if (!extra.afterId || !baseIds.has(extra.afterId)) options.push(extra)
+  }
+  return options
+})
 const childOptions = computed(() => childCategoryOptions(props.categories, props.parent))
 
 function categoryLabel(item) {

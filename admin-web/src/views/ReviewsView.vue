@@ -3,6 +3,7 @@ import { onMounted, ref } from 'vue'
 
 import AdminTable from '@/components/AdminTable.vue'
 import { adminGet, adminWrite } from '@/composables/useAdminApi'
+import { useRefreshOnFocus } from '@/composables/useRefreshOnFocus'
 import { valueLabel } from '@/lib/locale'
 
 // Review moderation: search, filter by status, soft-delete with a reason
@@ -22,8 +23,13 @@ const columns = [
   { key: 'status', label: '状态' },
 ]
 
-async function loadItems() {
-  loading.value = true
+// 批次 5（2026-12-03）：与【用户端管理】同一套 useRefreshOnFocus——页面开着时
+// 切回标签页/窗口重获焦点就静默重拉（2s 节流、不置 loading），服务端数据变了
+// 不必手动 F5。注意本页【评价人】读的是来源评价人（`VirtualReviewer.display_name`
+// 或 `guest_display_name` 快照），**不是**买家账号的 display_name，买家改名不会、
+// 也不应该改动这一列。
+async function loadItems({ silent = false } = {}) {
+  if (!silent) loading.value = true
   const params = new URLSearchParams()
   if (searchQuery.value.trim()) params.set('q', searchQuery.value.trim())
   if (statusFilter.value) params.set('status', statusFilter.value)
@@ -37,6 +43,8 @@ async function loadItems() {
 }
 
 onMounted(loadItems)
+
+useRefreshOnFocus(() => loadItems({ silent: true }))
 
 async function removeReview(row) {
   error.value = ''
@@ -63,7 +71,7 @@ async function removeReview(row) {
     <p v-if="message" class="notice" role="status">{{ message }}</p>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
 
-    <form class="toolbar" @submit.prevent="loadItems">
+    <form class="toolbar" @submit.prevent="loadItems()">
       <input v-model="searchQuery" type="search" placeholder="搜索标题或正文" />
       <select v-model="statusFilter">
         <option value="">全部状态</option>

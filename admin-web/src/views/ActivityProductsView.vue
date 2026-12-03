@@ -44,6 +44,38 @@ const state = reactive({
 // 分类下拉的数据源与商品池一致（/categories：depth=0 一级、depth=1 二级）。
 const categories = ref([])
 
+// 批次 5（2026-12-03，用户口径）：本页一级下拉额外提供【派对装饰品】。
+// 它在类目树里是「家居生活」下的二级类目，但业务上被当一级用，所以这里合成一个
+// 值为 PARTY_PARENT_VALUE 的选项；选中后二级下拉没有候选（自动禁用），
+// 请求参数直接用【派对装饰品】自己的类目 id——与「家居生活 + 派对装饰品」完全同参。
+// 只在本页生效；商品池等其它页的一级品类数据源不受影响。
+const PARTY_PARENT_VALUE = '__party__'
+const PARTY_CATEGORY_NAME = '派对装饰品'
+
+const partyCategory = computed(
+  () =>
+    categories.value.find(
+      (item) =>
+        item.depth === 1 &&
+        String(item.name_zh || item.name_en || item.name || '').trim() === PARTY_CATEGORY_NAME,
+    ) || null,
+)
+
+const categoryParentExtras = computed(() => {
+  const party = partyCategory.value
+  if (!party) return []
+  return [
+    {
+      id: PARTY_PARENT_VALUE,
+      name_zh: PARTY_CATEGORY_NAME,
+      name_en: party.name_en || '',
+      // 插在它的真实父类目（家居生活）之后，顺序与类目树一致。
+      afterId: party.parent_id || '',
+      childId: party.id,
+    },
+  ]
+})
+
 const columns = computed(() =>
   state.view === 'activity' ? '当前活动商品' : '全部商品（可打活动标记）',
 )
@@ -75,7 +107,11 @@ async function load(resetPage = false) {
     // A-01：关键字原样上送（去空格归一化由后端统一处理）；空串即无关键词。
     if (state.q) params.set('q', state.q)
     // A-08：与活动、关键词为交集；选了二级用二级，否则用一级（后端按子树匹配）。
-    const categoryParam = categoryFilterParam(state.categoryParent, state.category)
+    // 批次 5：合成的【派对装饰品】直接用它自己的类目 id（= 家居生活 + 派对装饰品）。
+    const categoryParam =
+      state.categoryParent === PARTY_PARENT_VALUE
+        ? partyCategory.value?.id || ''
+        : categoryFilterParam(state.categoryParent, state.category)
     if (categoryParam) params.set('category', categoryParam)
     if (state.view !== 'activity') params.delete('activity')
     const payload = await apiRequest(`/products?${params}`)
@@ -109,7 +145,10 @@ function onCategoryChange() {
 }
 
 const selectedParent = computed(
-  () => categories.value.find((item) => item.id === state.categoryParent) || null,
+  () =>
+    categories.value.find((item) => item.id === state.categoryParent) ||
+    categoryParentExtras.value.find((item) => item.id === state.categoryParent) ||
+    null,
 )
 const selectedChild = computed(
   () => categories.value.find((item) => item.id === state.category) || null,
@@ -273,6 +312,7 @@ onMounted(() => {
           v-model:parent="state.categoryParent"
           v-model:child="state.category"
           :categories="categories"
+          :parent-extras="categoryParentExtras"
           @change="onCategoryChange"
         />
         <div class="toolbar__search">

@@ -12,11 +12,16 @@ import json
 import uuid
 from decimal import Decimal
 
-from django.test import TestCase
+from django.conf import settings
+from django.test import Client, TestCase
 from django.utils import timezone
 
 from accounts_buyers.models import BuyerAccount, BuyerWalletEntry
-from accounts_buyers.services import recharge_buyer, record_buyer_wallet_entry
+from accounts_buyers.services import (
+    create_buyer_session,
+    recharge_buyer,
+    record_buyer_wallet_entry,
+)
 from accounts_staff.models import (
     PlatformPermission,
     PlatformRole,
@@ -548,3 +553,53 @@ class BuyerSearchTests(Round2Base):
     def test_blank_query_returns_all(self):
         items = self.client.get("/api/v1/admin/buyers/accounts", {"q": "  "}).json()["items"]
         self.assertEqual(len(items), 3)
+
+
+class BuyerRenameSyncTests(Round2Base):
+    """批次 5（2026-12-03）：买家在购物端改名后，管理端列表/详情立刻读到新用户名。
+
+    读的是 ``BuyerAccount.display_name`` 同一列（无快照、无缓存），这里用真实改名
+    接口 ``PATCH /api/v1/account/profile`` 打一次，再读管理端两个接口做护栏，
+    防止以后有人把用户名改成从快照/派生字段取。
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.buyer = BuyerAccount.objects.create(
+            email="rename-sync@joybuy.test", password="x", display_name="旧名字"
+        )
+
+    def _admin_item(self):
+        items = self.client.get("/api/v1/admin/buyers/accounts", {"q": "rename-sync"}).json()["items"]
+        self.assertEqual(len(items), 1)
+        return items[0]
+
+    def test_admin_list_is_not_cacheable(self):
+        """列表带 ``Cache-Control: no-store``：用户名会被购物端改名接口改掉，
+        留缓存会让管理端一直显示旧名。"""
+        response = self.client.get("/api/v1/admin/buyers/accounts", {"q": "rename-sync"})
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response["Cache-Control"], "no-store")
+
+    def test_admin_list_and_detail_follow_buyer_rename(self):
+        self.assertEqual(self._admin_item()["display_name"], "旧名字")
+
+        buyer_client = Client(enforce_csrf_checks=True)
+        csrf_token = buyer_client.get("/api/v1/auth/buyer/session").json()["csrf_token"]
+        token, _session = create_buyer_session(
+            account=self.buyer, ip_address="127.0.0.1", user_agent="test"
+        )
+        buyer_client.cookies[settings.BUYER_SESSION_COOKIE_NAME] = token
+        response = buyer_client.patch(
+            "/api/v1/account/profile",
+            data=json.dumps({"display_name": "新名字"}),
+            content_type="application/json",
+            HTTP_X_CSRFTOKEN=csrf_token,
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+
+        self.assertEqual(self._admin_item()["display_name"], "新名字")
+        detail = self.client.get(
+            f"/api/v1/admin/buyers/accounts/{self.buyer.public_id}"
+        ).json()["buyer"]
+        self.assertEqual(detail["display_name"], "新名字")
