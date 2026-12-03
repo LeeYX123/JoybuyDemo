@@ -27,6 +27,7 @@ import {
 import { resolveProductCategoryCrumbs } from '../../utils/pdpBreadcrumb'
 import { resolveProductRootSlug, warrantyEligible } from '../../utils/pdpGuarantee'
 import { ratingAverageLabel, soldCountLabel } from '../../utils/pdpDisplay'
+import { sortSpecValueObjects } from '../../utils/specSort'
 import {
   resolveGalleryArchive,
   resolveVariantArchive,
@@ -561,15 +562,21 @@ function axisSelectedValue(axis) {
 // 2026-12-03（第二轮需求 A）：桌面与移动端共用的轴渲染数据——每个轴值带上
 // active（选中）与 disabled（其它轴当前选中值 + 该值拼不出可购 SKU）。
 // 移动端 MobilePDP 纯展示，直接读这两个布尔，不再自己算。
+// 2026-12-03（规格值自然顺序）：这里**只重排 values 的展示顺序**（容量/尺码/
+// 鞋码/重量/数量升序，颜色材质保持原序）；匹配/选中/置灰仍读未排序的
+// `variantAxes`，且全部按值字符串比较，不受数组下标影响。
 const displayAxes = computed(() =>
   variantAxes.value.map((axis) => ({
     ...axis,
     selected_label: axisSelectedValue(axis),
-    values: axis.values.map((value) => ({
-      ...value,
-      active: skuMatchesAxisValue(selectedSku.value, axis.name, value),
-      disabled: isValueDisabled(axis, value),
-    })),
+    values: sortSpecValueObjects(
+      axis.name,
+      axis.values.map((value) => ({
+        ...value,
+        active: skuMatchesAxisValue(selectedSku.value, axis.name, value),
+        disabled: isValueDisabled(axis, value),
+      })),
+    ),
   })),
 )
 

@@ -4,6 +4,60 @@
 
 > **铁律补充（2026-12-03，用户明确要求）**：登录/注册（含改密、重置密码）**不得让浏览器缓存或记住账号密码** —— 邮箱等身份字段必须 `autocomplete="off"` + `autocapitalize/autocorrect="off"` + `spellcheck="false"` + 表单级 `autocomplete="off"` + 客户端随机 `name`；密码框**永不渲染 `input[type=password]`**（用 `type="text"` + `-webkit-text-security: disc` 做圆点，`autocomplete="new-password"`），因为 Chrome 只对 `type=password` 触发整组凭证回填与「保存密码」气泡。任何页面新增密码输入必须走 `storefront/components/ui/PasswordField.vue`，不得自写 `type="password"`。
 
+## 0dy. PDP 规格轴值自然顺序升序 + 全库审计（2026-12-03，✅ 已提交 / 未部署）
+
+### 我们在做什么
+用户报 `3d0f4562-295d-481b-9100-a8d9dadcec48` 存储容量顺序不对（源站给的是 `1 TB | 256 GB | 512 GB | 2 TB`），要求 PDP 规格轴值按「自然顺序」升序展示，并审计其它商品是否有同类问题。**只改展示顺序**，选中/置灰/默认选中/`?sku=` 行为不能变。
+
+### 改动（只 storefront；1 个新 util + 1 个新单测 + 1 处接线）
+- 新增 `storefront/utils/specSort.js`：`sortSpecValues(axisName, values)`（字符串）与 `sortSpecValueObjects(axisName, values)`（对象形态 `{value,...}`，只重排顺序、保留原对象）。
+  - 容量/存储：GB/TB/MB 统一换算 GB 升序（`256 GB < 512 GB < 1 TB=1024 < 2 TB`）；容量轴名额外认 `512G`/`1T`。
+  - 服装尺码：`XXXS < XXS < XS < S < M < L < XL < XXL/2XL < XXXL/3XL < 4XL...`，`One Size/Free Size/均码/自由码` 排最后；中文 `小码/中码/大码/加大码/加加大码/特大码` 同序；值里的括号说明先剥掉（`M (Pack of 2)` 仍按 M 排，避免拆散相邻规格）。
+  - 鞋码/纯数字：按数字升序；带前缀（`US 8`/`EU 42`）同前缀内升序、前缀组按首次出现顺序；**带字母前缀的数字只在尺码轴（size/尺码/号型/鞋码）或 US/EU/UK/FR/JP/CN/AU/IT/DE/BR 前缀下才当尺码**，且尺码轴前缀数字要求 <100（防 `AKP153`/`WP9`/`MD35`/`CR2032` 这类型号码被排）。
+  - 重量/尺寸：`mg/g/kg/lb/oz` 换算克、`mm/cm/m/inch/ft` 换算毫米升序。
+  - 数量：`2 Pack`/`Pack of 3`/`8PCS` 抽数字升序。
+  - 颜色/材质轴名（`colou?r/颜色/配色/色系/material/fabric/材质/面料`）**整轴固定不排**；其它轴识别不了的值保持原相对顺序，可识别值排在前、不可识别值按原序追加在后。
+  - 保守约束：整轴可识别值 <2 个时不排（没有顺序可排，避免单个型号码被挪到最前）；`7kg Black`/`100 Count (Pack of 1)` 这种「前缀 + 说明」只在容量/重量/尺寸/尺码/数量轴名下识别（「系列」轴里的 `33瓶装红酒柜` 不动）。
+- `storefront/pages/p/[id].vue`：`displayAxes` 的 `values` 包一层 `sortSpecValueObjects(axis.name, ...)`。**`variantAxes` 保持未排序**，`selectVariant`/`isValueDisabled`/`selectedValueForAxis`/`sku_ids` 映射/默认选中/URL 同步一行未改（它们全按值字符串比较，不依赖下标）。移动端 `MobilePDP` 读父页 `displayAxes`，两端同时生效。
+- 新增 `storefront/tests/spec-sort.test.js`：25 条用例（GB/TB 混排、MB、无空格/大小写、单字母容量、S/M/L/XL/XXL/2XL/XXXL、One Size/均码/Free Size、中文尺码、纯数字鞋码、US/EU 前缀分组、小数尺码、型号码不排（Series/Type/Battery Size）、重量/尺寸/重量差单位、数量、颜色/材质不排、混合可识别/不可识别、单值不排、对象形态保属性）。
+
+### 审计（dev 库 `SpuDetail.spec_options`，MySQL，2026-12-03）
+- 脚本（**未入库**，按惯例留 `backend/var/spec_sort_20261203/`）：`dump_spec_options.py`（导出 `spec_options.json.gz`，含英文标题）、`audit.mjs`（**直接 import 前端 `storefront/utils/specSort.js`**，保证审的就是上线规则，输出 `summary.json` / `changes.csv` / `samples.json`）。
+- **数字**：有 `spec_options` 的 SPU **9861**（详情总行 23257）；轴 **13484**；应用新规则后**会变顺序的轴 502 / SPU 495（占 5.02%）**。
+- 轴名分布 Top（轴数）：Colour 3552 / Series 2552 / Size 2497 / Style 996 / Color/Colour 722 / Flavour 512 / Type 347 / Best before 284 / Color 269 / Pack Quantity 260 / Phone Model 204 / Capacity 186 / Volume 105 / Pack 91 / Fragrance 67 / Material 51 / Scent 48 / Weight 39 / Model 34 / iPhone 18 DUO 31。
+- 会变化的轴按轴名 Top10：Size 271 / Series 120 / Style 17 / Pack Quantity 14 / Pack 13 / Capacity 13 / Size(TV) 7 / Volume 6 / Weight 6 / Storage 5（另有中文 `系列` 2、`内存` 1、`NUMBER` 2、`Quantity` 3、`Scent` 2、`Nicotine Strength` 2、`Shoe Size` 2、`Type` 3、`Battery Size` 1、`型号` 等）。
+- 代表商品「排序前 → 排序后」（`samples.json`）：
+  - 存储 3d0f4562 Storage Capacity：`1 TB | 256 GB | 512 GB | 2 TB` → `256 GB | 512 GB | 1 TB | 2 TB`
+  - 服装 d8b3185e（Calvin Klein 卫衣）Size：`M | L | XL | S | XS` → `XS | S | M | L | XL`
+  - 鞋 99455940（PELLIOT 跑鞋）Shoe Size：`38 | 37 | 39` → `37 | 38 | 39`
+  - 重量 d802c66c（BBQ Sauce）Weight：`500g | 290g` → `290g | 500g`
+  - 颜色 f6a90a54 颜色：`黑色 | 钛原色` → 不变（颜色轴固定不排）
+
+### 验证（按验证纪律仅做针对性验证，未跑全量；未部署）
+- **SSR（curl 直取 HTML）**：3d0f4562 轴值 `Silver | Space Black | Wi-Fi | WiFi + Cellular | 256 GB | 512 GB | 1 TB | 2 TB`（颜色原序、容量升序）；79e32c3a（夹克，DB 原序 `XXXL|XL|XXL|L`）渲染 `L | XL | XXL | XXXL`；36ae6eac（连体衣，DB `M|L|XL|S`）渲染 `S | M | L | XL`。
+- **桌面 1440×900（真点击，全程 console collector = 0）**：
+  - 3d0f4562 默认 Space Black/Wi-Fi/256 GB；点 **2 TB** → 轴标题 2 TB、价格 `$2,599.00`、URL `?sku=131a62ce…`，Silver 与 WiFi + Cellular 置灰（底 `rgb(247,247,249)`/字 `rgb(183,185,191)`）；点 **512 GB** → 标题 512 GB、颜色仍 Space Black、`?sku=23b4f186…`。
+  - 深链 `?sku=131a62ce…` 直接进入 → 2 TB active、Storage 顺序仍是 256/512/1TB/2TB。
+  - d1b0fb60（Size×Colour）：Size `S|M|L|XL`、Colour 24 值原序（White…Dark Green，未按字母重排）；点 Size L → Colour 仍 Dark Grey、`?sku=e4a966e2…`、Colour 置灰 5→8。
+  - 25f2a8f0（Colour×Size）：11 色顺序与 DB `spec_options` 逐项一致（`Black 263`…`Yellow 263`，未排序）、8 个 Size 与 DB 一致（`2.5/3.5 UK`… 本规则解析不了 `x/y UK`，故不动）；未改行为。
+  - d0cac3f8（单轴 Fire Pit）：`31.5 inch/80 | 22.83 inch/58` 原序不变（值带 `/80` 后缀，不被 dimension 识别）；点 22.83 → 价格 `$199.99 → $69.99`、`?sku=b76fd123…`。
+- **手机 390×844（`m.localhost:3000/p/3d0f4562…`，zh）**：MobilePDP 3 轴，存储 `256 GB | 512 GB | 1 TB | 2 TB`、颜色 `银色 | 太空黑色` 原序；点 1 TB → 颜色仍太空黑色、`?sku=71bba291…`（与 0dw 记录一致）；`scrollWidth 383 ≤ 390`；console error / `#__nuxt-error-overlay` = 0。
+- **单测（受影响范围）**：`npx vitest run --config storefront/vitest.config.js storefront/tests/{spec-sort,pdpDisplay}.test.js storefront/components/mobile/MobilePDP.test.js` → **33 passed**（spec-sort 25）。
+- **构建**：`npm run build:storefront` ✅ exit 0（Total 5.79 MB）。
+- **lint/format**：`npx eslint` 3 个改动文件 exit 0；新文件已 `prettier --write`（未重排仓库其它既存不合规文件）。
+
+### 关键踩坑 / 决策（新会话别再踩）
+- **排序只能在 `displayAxes` 里做**；`variantAxes` 是匹配/置灰/换 SKU 的数据源，排它会改变 `selectedValueForAxis` 的 find 语义（虽然按值比较仍能命中，但 `capacityValues`、`has_image` 等派生也读它）。`selectVariant` 拿到的仍是 display 副本，函数内会按值字符串回查未排序轴，`sku_ids` 兜底照旧。
+- **型号码误判是本轮最大坑**：第一版把 `AKP153`、`WP9`、`MD35`、`CR2032` 当「前缀+数字」排了（Series/Battery Size 轴），第二版又让「系列」轴里 `33瓶装红酒柜`、`10kg/6kg DD电机…` 被数量/重量前缀形态误识别。修法是「整值形态才无条件识别 + 前缀形态只认轴名 + 尺码轴前缀数字 <100 + 整轴 <2 可识别值不排」，单测里 `Series/Type/Battery Size` 三条就是回归护栏。
+- **`M (Pack of 2)` 与 `M` 必须同档**：尺码解析先剥括号说明，否则 `M(P2)/L(P2)` 会被当成不可识别甩到所有可识别值后面（第一版审计里真实出现过 `M | L | M (Pack of 2) | L (Pack of 2)`）。
+- **颜色轴必须整轴跳过**（`FIXED_ORDER_AXIS`），不能只靠「识别不了就不排」——`Black 263`/`Blue 263` 这类本来就会被误判；且颜色是用户明确点名不能按字母排的。
+- 审计脚本 import 的是 `storefront/utils/specSort.js`（ESM，storefront/package.json `type: module`），改规则后必须**重跑 `audit.mjs`**，否则审计数字不是上线规则。dev DB 是 MySQL（`.env` 未设 engine，settings 默认 `127.0.0.1:33060/joybuy`），`SpuDetail.objects.exclude(spec_options=[])` 得 9861 行。
+- `Size` 轴里带 `/` 的值（`2.5/3.5 UK`）解析不了，保持原序——这是刻意的保守：拆分数值容易把英国鞋码排乱。
+
+### 下一步
+- **未部署**：上线需重建 storefront（merchant/admin 无改动），部署后按纪律跑 `npm run smoke`（带 `SMOKE_ADMIN_*` / `SMOKE_STAFF_*` 凭据，缺凭据要写明「因无凭据跳过」）。
+- 若用户后续反馈某类轴仍不对（如 `Volume` 的 `ml/L`、`x/y UK` 鞋码、`Series` 里的营销名），在 `specSort.js` 的轴名/形态规则上增量加，不要放宽「前缀形态只认轴名」的约束。
+
 ## 0dx. 收尾：首页看板通知预览去时间 + 手机壳 390 抽验（2026-12-03，✅ 已提交 / 未部署）
 
 ### 我们在做什么
