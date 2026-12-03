@@ -42,6 +42,15 @@ LEDGER_KINDS = (
     MerchantWalletEntry.Kind.ADJUSTMENT,
 )
 
+# 2026-12-03 第二轮需求（用户口径）：**只有商家端钱包**不展示「订单发货 / 订单回款」，
+# 管理端资金流水（``views_finance.py`` 等）照常展示，不做任何过滤。
+# 四个收益指标（settlement_today / profit_today / 店铺总收益 / balance）都不是从
+# 列表行聚合的，隐藏这两类行不影响它们（见 ``MerchantWalletView.get``）。
+MERCHANT_HIDDEN_LEDGER_KINDS = (
+    MerchantWalletEntry.Kind.ORDER_SHIPPING,
+    MerchantWalletEntry.Kind.ORDER_SETTLEMENT,
+)
+
 
 def _order_snapshot(entry: MerchantWalletEntry) -> dict | None:
     """订单类流水带上商品财务快照，商家能对上「这笔钱怎么算出来的」。"""
@@ -334,10 +343,14 @@ def _withdrawal_history(withdrawal: MerchantWithdrawal) -> list:
     return events
 
 
-def _ledger_queryset(request):
+def _ledger_queryset(request, *, exclude_kinds=MERCHANT_HIDDEN_LEDGER_KINDS):
     queryset = MerchantWalletEntry.objects.select_related("order", "withdrawal").filter(
         merchant=request.merchant
     )
+    # 商家端默认隐藏「订单发货 / 订单回款」（仅展示层；库里两条流水照常记账、管理端照常展示）。
+    # 显式传这两个 kind 时结果为空——白名单仍保留，但不再放回被隐藏的类型。
+    if exclude_kinds:
+        queryset = queryset.exclude(kind__in=exclude_kinds)
     kind = (request.query_params.get("kind") or "").strip().upper()
     if kind and kind != "ALL" and kind in LEDGER_KINDS:
         queryset = queryset.filter(kind=kind)
@@ -367,6 +380,7 @@ class MerchantWalletView(MerchantAPIView):
         withdrawals = MerchantWithdrawal.objects.filter(merchant=merchant).order_by("-created_at")[
             :5
         ]
+        # 收入/支出合计跟随**可见明细**，因此同样不含被隐藏的订单发货/回款两类。
         totals = ledger.aggregate(
             income=Sum("amount", filter=Q(amount__gt=0)),
             expense=Sum("amount", filter=Q(amount__lt=0)),

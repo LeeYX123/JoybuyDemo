@@ -249,6 +249,19 @@ class NotificationApiTests(Round2Base):
         self.assertIsNone(record.read_at)
         self.assertEqual(record.replies.count(), 1)
 
+    def test_platform_reply_still_marks_read_notification_unread(self):
+        """2026-12-03 晚反转商家侧口径后，平台回复仍置未读（两边互不影响）。"""
+        record = MerchantNotification.objects.create(
+            merchant=self.merchant, title="测试通知", content="正文", read_at=timezone.now()
+        )
+        response = self.post_json(
+            f"/api/v1/admin/notifications/{record.public_id}/replies",
+            {"content": "平台补充说明"},
+        )
+        self.assertEqual(response.status_code, 201, response.content)
+        record.refresh_from_db()
+        self.assertIsNone(record.read_at)
+
 
 class SupportApiTests(Round2Base):
     def test_create_support_conversation_is_idempotent(self):

@@ -277,17 +277,23 @@ class LedgerMergeTests(MerchantModuleTestBase):
         withdrawn = [value for value in seen if value is not None]
         self.assertEqual(len(withdrawn), len(set(withdrawn)))
 
-    def test_order_entries_expose_child_order_no(self):
-        """X2-01：订单类流水行带子单号（MerchantOrder.public_id），提现行不带。"""
+    def test_order_entries_are_hidden_from_merchant_ledger(self):
+        """2026-12-03 第二轮：订单发货流水不再出现在商家端明细（行结构契约由管理端覆盖）。
+
+        X2-01 的「订单类流水行带子单号」在管理端资金流水仍有
+        ``test_doc05_ops_extra.NodeCodeAndChildOrderTests`` 覆盖；商家端只保留
+        充值/提现/返佣/调整四类，因此这里断言订单行被隐藏、库里照常记账。
+        """
         self.top_up("100.00")
         order = self.make_order(cost_total="20.00")
         ship_merchant_order(order)
         rows = self.get("/api/v1/merchant/wallet/entries").json()["items"]
-        row = next(item for item in rows if item["merchant_order_no"])
-        self.assertEqual(row["merchant_order_no"], str(order.public_id))
-        self.assertEqual(row["merchant_order_id"], str(order.public_id))
-        self.assertIsNone(row["withdrawal_no"])
-        self.assertEqual(row["status"], row["state"])
+        self.assertEqual([row["kind"] for row in rows], [MerchantWalletEntry.Kind.RECHARGE])
+        self.assertTrue(
+            MerchantWalletEntry.objects.filter(
+                order=order, kind=MerchantWalletEntry.Kind.ORDER_SHIPPING
+            ).exists()
+        )
 
     def test_export_keeps_raw_entries(self):
         withdrawal = self._make_returned_withdrawal()
@@ -300,6 +306,81 @@ class LedgerMergeTests(MerchantModuleTestBase):
         )
         self.assertIn("-100.00", body)
         self.assertIn("100.00", body)
+
+
+class MerchantLedgerVisibilityTests(MerchantModuleTestBase):
+    """2026-12-03 第二轮：商家端钱包默认隐藏「订单发货 / 订单回款」两类流水。
+
+    只作用于商家端三个入口（``/merchant/wallet``、``/entries``、``/entries/export``）；
+    管理端 ``/admin/finance/ledger`` 照常展示（见
+    ``test_finance_doc04.AdminLedgerKeepsOrderEntriesTests``）。库里两条流水照常记账，
+    四个收益指标（balance / settlement_today / profit_today / 店铺总收益）都不从
+    列表行聚合，隐藏不影响它们。
+    """
+
+    HIDDEN = (
+        MerchantWalletEntry.Kind.ORDER_SHIPPING,
+        MerchantWalletEntry.Kind.ORDER_SETTLEMENT,
+    )
+
+    def _seed_two_stage_order(self):
+        """充值 100 → 发货扣 20 → 完成回款 40（余额 120，今日回款 40，利润 20）。"""
+
+        self.top_up("100.00")
+        order = self.make_order(items_total="40.00", cost_total="20.00")
+        ship_merchant_order(order)
+        complete_all_nodes(order)
+        return order
+
+    def test_wallet_hides_order_kinds_but_metrics_unchanged(self):
+        order = self._seed_two_stage_order()
+        # 库里两条订单流水照常存在（记账层不动）。
+        self.assertEqual(
+            MerchantWalletEntry.objects.filter(order=order, kind__in=self.HIDDEN).count(), 2
+        )
+        payload = self.get("/api/v1/merchant/wallet").json()
+        kinds = [row["kind"] for row in payload["entries"]]
+        self.assertNotIn(MerchantWalletEntry.Kind.ORDER_SHIPPING, kinds)
+        self.assertNotIn(MerchantWalletEntry.Kind.ORDER_SETTLEMENT, kinds)
+        # total 基于过滤后的 queryset：只剩 1 条充值入账。
+        self.assertEqual(payload["total"], 1)
+        self.assertEqual(payload["entries"][0]["kind"], MerchantWalletEntry.Kind.RECHARGE)
+        # 四个收益指标：余额 100−20+40=120；今日回款 40；今日收益 20；总收益 20。
+        self.assertEqual(payload["balance"], "120.00")
+        self.assertEqual(payload["settlement_today"], "40.00")
+        self.assertEqual(payload["profit_today"], "20.00")
+        self.assertEqual(payload["shipping_profit_total"], "20.00")
+        self.assertEqual(payload["completed_profit_total"], "20.00")
+
+    def test_entries_endpoint_matches_wallet_and_hidden_kind_filter_is_empty(self):
+        order = self._seed_two_stage_order()
+        listed = self.get("/api/v1/merchant/wallet/entries").json()
+        wallet = self.get("/api/v1/merchant/wallet").json()
+        self.assertEqual(
+            [row["id"] for row in listed["items"]], [row["id"] for row in wallet["entries"]]
+        )
+        self.assertEqual(listed["total"], 1)
+        # 显式传被隐藏的 kind：返回空，不把这两类放回来（白名单仍保留）。
+        for kind in self.HIDDEN:
+            response = self.get(f"/api/v1/merchant/wallet/entries?kind={kind}")
+            self.assertEqual(response.status_code, 200, response.content)
+            self.assertEqual(response.json()["items"], [])
+            self.assertEqual(response.json()["total"], 0)
+        # 按订单号搜索也搜不到被隐藏的订单流水。
+        searched = self.get(f"/api/v1/merchant/wallet/entries?q={order.public_id}")
+        self.assertEqual(searched.json()["total"], 0)
+
+    def test_export_hides_order_kinds(self):
+        self._seed_two_stage_order()
+        response = self.get("/api/v1/merchant/wallet/entries/export")
+        self.assertEqual(response.status_code, 200)
+        body = response.content.decode("utf-8")
+        lines = [line for line in body.splitlines() if line.strip()]
+        # 表头 + 仅剩的 1 条充值入账。
+        self.assertEqual(len(lines), 2)
+        self.assertIn("充值入账", body)
+        self.assertNotIn("订单发货", body)
+        self.assertNotIn("订单回款", body)
 
 
 class AdvanceProgressTests(MerchantModuleTestBase):

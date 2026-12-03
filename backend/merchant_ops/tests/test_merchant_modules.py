@@ -1274,6 +1274,38 @@ class InboxTests(MerchantModuleTestBase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["counts"]["UNREAD"], 1)
 
+    def test_merchant_reply_keeps_notification_read(self):
+        """2026-12-03 晚用户口径反转（反转当日 c9d1707）：商家回复后保持已读。"""
+        record = MerchantNotification.objects.create(
+            merchant=self.shop, title="测试通知", content="正文", read_at=timezone.now()
+        )
+        response = self.post(
+            f"/api/v1/merchant/notifications/{record.public_id}/replies",
+            {"content": "已处理"},
+        )
+        self.assertEqual(response.status_code, 201, response.content)
+        record.refresh_from_db()
+        self.assertIsNotNone(record.read_at)
+        detail = self.get(f"/api/v1/merchant/notifications/{record.public_id}").json()
+        self.assertTrue(detail["notification"]["read"])
+        # 未读 tab / 计数都不再命中该条。
+        unread = self.get("/api/v1/merchant/notifications?state=UNREAD").json()
+        self.assertEqual(unread["counts"]["UNREAD"], 0)
+        self.assertEqual(unread["total"], 0)
+
+    def test_merchant_reply_on_unread_notification_marks_it_read(self):
+        record = MerchantNotification.objects.create(
+            merchant=self.shop, title="测试通知", content="正文"
+        )
+        self.assertIsNone(record.read_at)
+        response = self.post(
+            f"/api/v1/merchant/notifications/{record.public_id}/replies",
+            {"content": "收到"},
+        )
+        self.assertEqual(response.status_code, 201, response.content)
+        record.refresh_from_db()
+        self.assertIsNotNone(record.read_at)
+
     def test_reply_length_is_validated(self):
         record = MerchantNotification.objects.create(
             merchant=self.shop, title="测试通知", content="正文"

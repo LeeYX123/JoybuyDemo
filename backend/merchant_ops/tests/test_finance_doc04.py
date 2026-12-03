@@ -253,6 +253,41 @@ class LedgerMerchantFilterTests(FinanceDoc04Base):
         )
 
 
+class AdminLedgerKeepsOrderEntriesTests(FinanceDoc04Base):
+    """2026-12-03 第二轮：管理端资金流水照常展示订单发货/订单回款（商家端才隐藏）。"""
+
+    def test_admin_ledger_still_lists_order_kinds(self):
+        record_wallet_entry(
+            merchant_id=self.merchant.pk,
+            kind=MerchantWalletEntry.Kind.RECHARGE,
+            amount=Decimal("50.00"),
+            idempotency_key="admin-ledger-seed",
+        )
+        for kind, amount, key in (
+            (MerchantWalletEntry.Kind.ORDER_SHIPPING, Decimal("-20.00"), "admin-ledger-ship"),
+            (MerchantWalletEntry.Kind.ORDER_SETTLEMENT, Decimal("40.00"), "admin-ledger-settle"),
+        ):
+            record_wallet_entry(
+                merchant_id=self.merchant.pk,
+                kind=kind,
+                amount=amount,
+                idempotency_key=key,
+            )
+        response = self.client.get(
+            f"/api/v1/admin/finance/ledger?merchant={self.merchant.public_id}"
+        )
+        self.assertEqual(response.status_code, 200, response.content)
+        kinds = [item["kind"] for item in response.json()["items"]]
+        self.assertEqual(response.json()["total"], 3)
+        self.assertIn(MerchantWalletEntry.Kind.ORDER_SHIPPING, kinds)
+        self.assertIn(MerchantWalletEntry.Kind.ORDER_SETTLEMENT, kinds)
+        # 管理端 kind 过滤仍能单独筛出订单流水。
+        filtered = self.client.get(
+            f"/api/v1/admin/finance/ledger?merchant={self.merchant.public_id}&kind=ORDER_SHIPPING"
+        )
+        self.assertEqual(filtered.json()["total"], 1)
+
+
 class FinanceNodeDetailTests(FinanceDoc04Base):
     def test_nodes_expose_time_and_operator(self):
         withdrawal = self.make_withdrawal()
