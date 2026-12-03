@@ -2,6 +2,40 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+## 0ef. 2026-12-04 夜间批次总览（✅ 全部已提交/推送，**未部署**；用户明早自行验收）
+
+> 本批 = 2026-12-03 第二轮需求 + 2026-12-04 增补，全部只在 dev 验证，**产线仍停在 `9952c81`（半部署态：后端+admin+merchant 新、storefront 旧）**，部署时必须重建 storefront 并按 `AGENTS.md` 跑 `npm run smoke`。
+
+### 本批包含（按域）
+1. **商品名搜索加速**：`spu_translation.title` FULLTEXT ngram 索引（迁移 `catalog.0031`，**dev 已 apply，产线未**）+ 9 个入口统一走 `search_utils`（池子 `iphone` 1519→335ms、`笔记本电脑` 839→79ms、短词仍 LIKE）。
+2. **商品池**：「全部商品」= `ACTIVE+DRAFT`（不含已下架）；操作列新增【整品下架/整品上架】（确认文案写「全部 N 个规格」）；规格级上下架保持原语义。
+3. **搜索交互统一**：列表筛选 + 9 处列表 `AppPicker` 均「点【查询】/回车才查」，选中候选只回填不查；一键下单例外（仍即时搜）。`AppPicker` 修了「关闭下拉后挂起的防抖仍补发一条无 status 请求」。
+4. **商家商品管理**：`product` 参数支持 UUID 精确 / 商品名模糊（不再报 `PRODUCT_ID_INVALID`）。
+5. **商家店铺页**：真分页（`page/page_size/total/has_next`）+ 一级品类 `categories`（含「商家活动」）；前端 10/页 5×2、页码省略号 + 跳转 + 越界纠正；品类行移到标题下方、`/catalog` 同款矩形按钮、「全部品类」首位、无数量角标；`.shop-products` 加 `align-content:start` 修「筛选后卡片被拉伸」；分页选中态同尺寸 + hover 不丢白字。
+6. **PDP 规格**：轴值自然排序（容量/尺码/鞋码/重量/数量；颜色材质保持源序），`specSort.js` + 25 条单测；**不可选组合置灰**（按其它已选轴计算，纯前端）；点轴保留其它轴（删除 `candidates[0]` 兜底，修「点 2TB 颜色跳」）；单值轴仍显示「轴名: 值」+ 胶囊（用户明确两者都留）。
+7. **中文站「英寸」**：后端 `localize_display_units()` 仅 zh 把 `inch/inches`→`英寸`（数字与其它单位不动），覆盖 `skus[].specification` / `canonical_specification` / `spec_options` / 规格表四处；`specSort` 同步认识「英寸」。
+8. **商家端钱包**：`/merchant/wallet(+entries/export)` 默认排除 `ORDER_SHIPPING/ORDER_SETTLEMENT`（**管理端仍显示**）；四个收益指标实测不变。
+9. **商家端通知**：列表/详情/每条回复的时间全部不展示；**商家回复后保持已读**（反转 `c9d1707`），平台回复仍置未读。
+10. **商家端聊天**：气泡时间只显示 `HH:mm`。
+11. **活动中心**：hero 与活动卡为图片版（设计稿复刻）；「推荐新商家入驻」左侧红色【邀】字改为图片 `referral-invite.webp`（1536×1024→40KB，150×100 3:2）。
+12. **推荐返佣（新细则）**：见 `docs/25-推荐返佣活动细则.md`（口径=已完成订单 `items_total`、按 `settled_at` 归月、ACCRUING→PENDING_PAY→PAID、每月 1 日 00:00 定时核算、订单级明细、0 元不生成待发放、存量 2 条旧口径记录已按新口径处理）。
+
+### 验收（两个独立子代理，只读）
+- **验收 A（返佣+商家端）**：13/13 项 PASS、**82 条断言 0 FAIL**；报告 `var/accept_20261204_merchant/REPORT.md`。返佣口径实证（同单 `items_total=289` vs `cost_total=158.95`，记录按 289×1%=2.89）；发放链路造数后**完全还原**。
+- **验收 B（购物端+管理端）**：**17 PASS / 1 FAIL**；报告 `var/accept_20261204_storefront/REPORT.md`。唯一 FAIL = dev 启动参数未带 `--base`，导致 dev 手访 `/admin18vm6u4b83sf/favicon.svg` 是 HTML 回退（**产线构建产物正常**，非代码缺陷）。
+
+### 规格价（同 SPU 多规格同价）——结论已出，**待用户拍板，未改数据**
+- 源站**给**规格价；爬虫 11-15 起已抓（归档 HTML 可复核，72/72 SKU 有价、13/20 SPU 存在差价）。
+- 全量 ACTIVE 多规格 SPU 3,311：**A 真实差价 1,403（389 已体现，1,014 被拉平但 `PriceSnapshot` 仍有真实价）**、B 真同价 1,611、C 从未抓 297。
+- 根因：11-30 自营报价补齐 + 12-01 `reprice_offers_per_spec` 用 `Spu.retail_price` 做规格基价 → 拉平。
+- 建议：①按 `PriceSnapshot` 回写 1,014 个 SPU（DRY_RUN 先出清单）②改定价逻辑优先用 SKU 变体价、`retail_price` 只兜底 ③要"今天的价"须等源站风控解除后重抓（约 15h）。产物 `backend/var/variant_price_probe_20261204/`。
+
+### 明天要做
+1. 用户验收本批 → 部署（`pull` → `migrate`（`catalog.0031` + `merchant_ops.0020`）→ 重建三端 → 重启 api/storefront → **`npm run smoke` 全绿**）。
+2. 规格价方案拍板（回写 1,014 / 改定价逻辑 / 是否重抓）。
+3. 未跑翻译 SPU 清单：`backend/var/untranslated_20261204/untranslated_spus.csv`（全状态 4,839，其中 ACTIVE 仅 7；含 inch 未翻译 18）。
+
+
 > **铁律补充（2026-12-03，用户明确要求）**：登录/注册（含改密、重置密码）**不得让浏览器缓存或记住账号密码** —— 邮箱等身份字段必须 `autocomplete="off"` + `autocapitalize/autocorrect="off"` + `spellcheck="false"` + 表单级 `autocomplete="off"` + 客户端随机 `name`；密码框**永不渲染 `input[type=password]`**（用 `type="text"` + `-webkit-text-security: disc` 做圆点，`autocomplete="new-password"`），因为 Chrome 只对 `type=password` 触发整组凭证回填与「保存密码」气泡。任何页面新增密码输入必须走 `storefront/components/ui/PasswordField.vue`，不得自写 `type="password"`。
 
 ## 0ee. 验收两处小修：返佣旧口径文案 + 列表查询重复请求（2026-12-04，✅ 已提交 / **未部署**）
