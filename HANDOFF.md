@@ -15098,3 +15098,15 @@ UUID 与名称、商家店铺页真分页 + 一级品类、返佣列表补 `tier
 #### 8000 重启后还需要做什么
 - 用 `verify.mjs`/`real_check.mjs` 在 5173/5174 同源再跑一遍即可（预期与 8001 结果相同）；
   发放用例若再跑，仍按 `pay_snapshot.py` → 操作 → `pay_revert.py` 的顺序还原。
+
+### 追加：8000 重启后的同源复验（2026-12-04 01:14，✅ 已通过，**未部署**）
+- 后端在 01:11:32 自行重启了 8000（新代码），随即用 `var/referral_ui_20261204/real_check.mjs`
+  在**真实同源 5173/5174 → 8000** 跑完整真数据 e2e，**全部通过**：
+  - 商家端 API+UI：`current_month` = 289.00 / 0–9,999 · 1% / 2.89 / 1 单；
+    订单明细 `JYO20261203QKHW4R`（289.00 / 1% / 2.89），合计贡献 $2.89；console error 0；
+  - 管理端 API+UI：ACCRUING 橙子店行 289.00 / 2.89 / 1 单 / 档位一致、**无发放按钮**；
+    `orders` 接口 `contribution_total=2.89, rounding_diff=0.00`；展开合计 `$ 2.89 == 记录金额`；
+    console error 0。截图 `var/referral_ui_20261204/admin-real.png`、`merchant-real.png`。
+- 本次仅读（未发放）；发放路径已在 8001 实例上完整验证并还原（见上一节）。
+- 临时密码再次按原 hash 写回并校验；`pw*.json` 已删除。
+- 结论：前端两侧按实际契约对接完成，等后端代理提交后一并部署；部署后按 AGENTS 跑 `npm run smoke`。
