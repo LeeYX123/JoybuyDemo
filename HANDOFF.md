@@ -4,7 +4,76 @@
 
 > **铁律补充（2026-12-03，用户明确要求）**：登录/注册（含改密、重置密码）**不得让浏览器缓存或记住账号密码** —— 邮箱等身份字段必须 `autocomplete="off"` + `autocapitalize/autocorrect="off"` + `spellcheck="false"` + 表单级 `autocomplete="off"` + 客户端随机 `name`；密码框**永不渲染 `input[type=password]`**（用 `type="text"` + `-webkit-text-security: disc` 做圆点，`autocomplete="new-password"`），因为 Chrome 只对 `type=password` 触发整组凭证回填与「保存密码」气泡。任何页面新增密码输入必须走 `storefront/components/ui/PasswordField.vue`，不得自写 `type="password"`。
 
+## 0ea. 推荐返佣细则后端：订单金额口径 + ACCRUING 实时累计 + 订单级明细（2026-12-04，✅ 已提交 / 未部署）
+
+### 我们在做什么（用户口径 2026-12-04）
+按 `docs/25-推荐返佣活动细则.md`（Q1–Q16 全部拍板；旧路径 `docs/23-referral-commission.md` 已改名，勿再引用 23）实现后端：计佣基数改为被邀请商家**已完成订单的 `items_total` 合计**、归月改 `settled_at`；新增 `ACCRUING` 实时累计；每月 1 日核算上月；订单级明细只读接口。前端由并行会话实现，本会话未改任何前端文件。
+
+### 已完成（后端）
+- **单一来源计佣引擎**（`backend/merchant_ops/services.py`）：
+  - `compute_referral_accrual(referral, period)` → `{total, rate, amount, order_count, tier_label}`；实时累计与月末核算共用。
+  - 基数：`MerchantOrder(status=COMPLETED, settled_at 落在目标月)` 的 `items_total` 合计（不含运费/税费）；金额一律 `Decimal.quantize(0.01, ROUND_HALF_UP)`。
+  - 档位：`resolve_tier_rate` 保留「整月总额匹配唯一档、左闭右开」；`amount = 总金额 × 命中档费率 / 100`（四舍五入 2 位）。档位标签改为区间：`0–9,999 · 1%` / `10,000–49,999 · 2%` / `50,000+ · 3%`；费率文本归一（`1.000` → `1`，前端自行拼 `%`）。
+  - `valid_months` 机制保留（`ReferralProgram.valid_months`，默认 12；自 referee 入驻月起算，超期不计）。
+- **状态机**（`models.py`）：新增 `ACCRUING=累计中`；字段默认值由 `PENDING_CALC` 改为 `ACCRUING`；`PENDING_CALC` 仅兼容历史行，不再产生。迁移 `merchant_ops/migrations/0020_alter_referralcommission_state.py`（只 AlterField choices/default，历史行数据不动），**已 apply 到 dev 库**；`makemigrations --check` 干净。
+- **实时累计**（`refresh_current_accruals` / `refresh_referral_accrual` / `_apply_accrual`）：每个 (referral, 当月) upsert 一条 `ACCRUING`；跨档后整月总额按新费率重算（同一 `public_id`）；**不新建 0 元记录**，且已有的未发放 0 元记录会被删除（已 PAID 永不改动）。
+  - 调用时机：订单完成（`advance_progress` node7 / `complete_all_nodes` / `auto_advance_progress` 结算提交后，`_safe_refresh_referral` best-effort，失败只记日志）、`GET /merchant/referral`、`GET /admin/referrals/commissions`（仅无 period 或当前月、state 为空/ALL/ACCRUING 时）。
+- **月末核算** `calculate_commissions(period)`：未发放记录置 `PENDING_PAY` 并重算金额/档位/基数、写 `calculated_at`；幂等；已 PAID 不动；0 元记录删除；不再直接入钱包。
+- **定时任务**：新增 `manage.py run_referral_sweep`（`--period YYYY-MM` / `--now` / `--dry-run`，默认上月）；并注册进既有调度入口 `run_order_sweeps`——**每月 1 日**（`timezone.localdate().day == 1`）顺带 `calculate_commissions(previous_period())`。生产可单独挂 cron `0 0 1 * *`（项目无仓库内 crontab，调度仍由部署侧 cron 执行 `run_order_sweeps`/本命令）。
+- **管理端接口**（`views_service.py` + `urls.py`）：
+  - `GET /api/v1/admin/referrals/commissions`：`state` 支持 `ACCRUING`；返回 `tier_label`、`order_count`（按月批量聚合，无 N+1）、`state_label`、`paid_by`/`paid_by_name`（`select_related("paid_by")`）；`shipped_amount` **字段名保留但语义已改为订单金额合计**。
+  - 新增 `GET /api/v1/admin/referrals/commissions/<public_id>/orders`（只读）。
+- **商家端接口**（`views_merchant_service.py::MerchantReferralView`）：新增 `current_month`、`order_details`；`commissions[]` 增加 `state_label/tier_label/order_count/referee_id`；`stats` 增加 `accruing_amount`；一次聚合查询取全部订单明细，无 N+1。
+- **存量清理脚本**（**未入库**，按惯例留 `backend/var/`）：`backend/var/referral_recalc_20261204/recalc.py`，默认 DRY_RUN、`--apply`、`--rollback <backup.json>`；apply 前写 `backup_before*.json`（不覆盖旧备份）、`apply_summary.json`。业务口径：重算后金额为 0 且未发放 → **删除记录**（没有累计金额就没有返佣，避免「待发放 ¥0」点发放被 `AMOUNT_REQUIRED` 拒绝）。
+
+### 接口契约（给前端核对的最终字段）
+`GET /api/v1/merchant/referral`
+- `current_month`: `{period, accrued_total, tier_label, estimated_amount, order_count, referees:[{referee:{id,name}, accrued_total, rate, tier_label, estimated_amount, order_count}]}`（`current_month` 是本人所有被邀请商家汇总；档位不同则 `tier_label="多档位（按被邀请商家分别计算）"`）
+- `commissions[]`: `{id, period, referee(字符串), referee_id, shipped_amount, rate, tier_label, order_count, amount, state, state_label, calculated_at, paid_at}`
+- `order_details[]`: `{period, referee:{id,name}, commission_id, state, state_label, rate, order_count, items_total, amount, orders:[{order_public_id, settled_at, items_total, rate, contribution, status}]}`（按 (period×referee) 分组，只含 COMPLETED 且已绑推荐关系的月份）
+- `stats` 增加 `accruing_amount`
+
+`GET /api/v1/admin/referrals/commissions`
+- `items[]`: `{id, period, referrer:{id,name}, referee:{id,name}, shipped_amount, rate, tier_label, amount, state, state_label, order_count, calculated_at, paid_at, paid_by, paid_by_name}`
+- `state` 允许 `ACCRUING | PENDING_PAY | PAID | PENDING_CALC | ALL`；`period` 过滤保留。
+
+`GET /api/v1/admin/referrals/commissions/<public_id>/orders`
+- `{id, period, referral_id(推荐人 public_id), referee:{id,name}, state, rate, amount, shipped_amount, order_count, items_total, contribution_total, rounding_diff, orders:[...]}`
+- `contribution = round(items_total × 记录当前 rate / 100, 2)`；`contribution_total` 为逐笔合计，`rounding_diff = amount - contribution_total`（逐笔四舍五入的正常差额，通常 0）。
+
+### 存量重算结果（dev MySQL，2026-12-04）
+| public_id | (推荐人→被邀请商家) | period | 旧（成本价口径） | 新（订单金额口径） | 处理 |
+|---|---|---|---|---|---|
+| `dedfa834-da93-4d28-ad8b-8837085a6eb1` | CHiQ→HOMCOM | 2026-10 | 12000.00 / 1% / 120.00 | 0（该月无已完成订单，`settled_at` 无命中） | **删除**（0 元不可发放；`backup_before*.json` 可重建） |
+| `4a17ee53-0031-41a7-8342-d99300362705` | HOMCOM→HFHOME | 2026-10 | 12000.00 / 1% / 120.00 | 0（同上） | **删除** |
+| `f944b658-30c8-4b8f-9756-a13b29f81e19` | 电子星星→橙子店 | 2026-12 | —（新实时累计产生） | 289.00 / 1% / 2.89 | 保留（ACCRUING，订单 JYO20261203QKHW4R） |
+
+- 备份：`backend/var/referral_recalc_20261204/backup_before.json`（首次 apply 前原值 12000/1%/120）、`backup_before_2.json`（清理 0 元前的完整快照，含 `referral_id/calculated_at`，可 `--rollback` 重建被删行）。
+- **口径事实**：这两条是 `seed_merchant_demo` 造的演示数据（旧值 12000 系硬编码），其 referee 在 2026-10 没有任何已完成订单；HOMCOM 的已完成订单都在 2026-11（80.67），归入 2026-11 正常核算，不属于本次存量重算。
+
+### 验证（按验证纪律仅做针对性验证，未跑全量；未部署）
+- **迁移**：`manage.py migrate merchant_ops` OK（0020）；`makemigrations --check --dry-run` → `No changes detected`。
+- **单测**：`manage.py test merchant_ops.tests.test_referral_commission_20261204 merchant_ops.tests.test_admin_commerce.ReferralApiTests merchant_ops.tests.test_doc02_round2.ReferralTests merchant_ops.tests.test_search_20261203.TierLabelTests merchant_ops.tests.test_merchant_modules.ActivityTests merchant_ops.tests.test_wp42_discount_listing.RunOrderSweepsCommandTests` → **24 passed**（含口径、9999.99/10000 边界、跳档回头算、ACCRUING 刷新、月末幂等/PAID 不动、valid_months、明细合计==amount、0 元清理、存量就地重算、命令 dry-run）。
+- **ruff**：`ruff check`（改动文件 + `merchant_ops/`）与 `ruff format --check` 通过（格式化顺带把 3 个既有文件里几处旧格式折行，纯格式无逻辑改动）。
+- **API 实测（dev 8000，重启后新代码）**：`GET /admin/referrals/commissions` 只剩 1 条 `ACCRUING`（289.00/1%/2.89，`order_count=1`、`tier_label=0–9,999 · 1%`、`paid_by_name=null`）；`/<id>/orders` 返回 `items_total=289.00, contribution_total=2.89, rounding_diff=0.00`，订单 `JYO20261203QKHW4R`；`GET /merchant/referral` 返回 `current_month`/`order_details` 新结构。
+- **已知（与本轮无关的既有失败）**：`test_merchant_modules.CatalogListingTests`（10 条）、`MerchantOrderTests.test_settlement_loss_is_clamped_to_zero`/`...zero_profit...`、`test_doc02_round2.ReviewNotificationTests.test_review_push_requires_completed_unreviewed_order` 在 **HEAD 的独立 worktree 同样失败**，非本轮引入（结算口径/订单号格式的旧测试未跟随）。
+
+### 当前状态 / 下一步
+- **未部署**；dev 8000 已用最新代码重启（2026-12-04 01:2x，`--noreload`，单实例 + 其子进程；8001 属另一会话，勿动）。8000 在 01:11 与 01:2x 各重启过一次，前端若在 01:11 后做过 e2e，零元清理那部分需再看一眼（用户数据已只剩 1 条 ACCRUING）。
+- 部署时：`migrate`（含 0020）→ 重建后端 → 按纪律 `npm run smoke`（带 `SMOKE_ADMIN_*`/`SMOKE_STAFF_*`，缺凭据要写明跳过）。前端（商家端/管理端）由另一会话提交，本会话未改。
+- 建议后续：`seed_merchant_demo._ensure_referral` 仍硬编码 12000/1%/120 造 `PENDING_PAY` 记录，与新口径不一致；新环境 seed 后会出现「待发放但无订单明细」。是否改为按真实订单/服务生成，需用户确认（本轮未动 seed）。
+
+### 关键踩坑 / 决策（新会话别再踩）
+- **口径只能有一个来源**：实时与月末都走 `compute_referral_accrual`；任何地方再写一份「按 cost_total/shipped_at」的聚合都会立刻分叉。
+- **0 元不可发放**：`record_wallet_entry` 拒绝 0 金额，所以 `amount<=0` 一律不落 `PENDING_PAY`；已存在的未发放 0 元行直接删（保留 PAID）。前端另有 `amount<=0` 隐藏发放按钮的兜底，但后端口径必须正确。
+- **档位标签是区间**（`10,000–49,999 · 2%`），不再是 `≥ ¥50,000`；旧测试 `test_search_20261203.TierLabelTests` 已同步改。规则改过后（命中档费率≠快照 rate）只显示比例，避免把旧快照说错。
+- **`shipped_amount` 字段名保留、语义已变**（订单金额合计），前端/对账不要按「成本价」理解。
+- **`refresh_*` 会在 GET 里写库**（只 upsert ACCRUING / 清理 0 元未发放），这是文档允许的实时累计；`calculate_commissions` 才转 `PENDING_PAY`。
+- **`_apply_accrual` 先锁 `MerchantReferral` 再锁记录**，并发下单/核算不会重复建行；(referral, period) 唯一约束仍在。
+- **独立 GIT_INDEX_FILE 提交后要 `git reset -q HEAD -- <paths>`**：否则真实 index 仍指向旧树，`git status` 会把刚提交的新文件显示成 `D`（本轮已踩，已修正）。
+
 ## 0dz. 中文站规格「英寸」显示（不改数据）+ 未翻译 SPU 清单（2026-12-04，✅ 已提交 / 未部署）
+
 
 ### 我们在做什么（用户口径 2026-12-04）
 - Q2「先只翻译英寸吧，其他不动」：中文站 PDP 规格区里的 `inch`/`inches` 显示成「英寸」，其它单位（cm/mm/kg/g/lb/oz…）一个都不动，**不改任何数据、不加迁移**。
