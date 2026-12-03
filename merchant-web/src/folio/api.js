@@ -244,6 +244,19 @@ function fmtDT(iso) {
   return formatDateTime(iso, uiLocale())
 }
 
+// 活动起止日期的单侧文案（2026-12-03 用户实测：英文界面显示 `2026.11.21 — 2026.12.05`）。
+// 口径按 docs/datetime-format.md §4：zh/ja/ko → `YYYY.MM.DD`（保持原样），
+// 其它语言 → `DD/MM/YYYY`；带时分时时间部分原样保留（如 `21/11/2026 10:00`）。
+function activityDateText(raw) {
+  const s = String(raw == null ? '' : raw)
+  if (!s) return ''
+  if (/^(zh|ja|ko)/i.test(String(uiLocale() || 'zh'))) return s.replace(/-/g, '.')
+  const m = s.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2}))?/)
+  if (!m) return s
+  const time = m[4] ? ` ${m[4]}:${m[5]}` : ''
+  return `${m[3]}/${m[2]}/${m[1]}${time}`
+}
+
 // 平台时区的「此刻」（Europe/London 墙上时间），交给 fmtDT 统一重排。
 // 只用于本地刚发出的消息（后端回包前占位），不参与跨时区换算。
 function platformNowText() {
@@ -1597,7 +1610,7 @@ function populateGlobals() {
   activityItems.splice(0, activityItems.length, ...state.activities.map((a) => {
     const timeRange = a.kind === 'PERMANENT' || !a.start
       ? '长期有效'
-      : `${String(a.start).replace(/-/g, '.')} — ${String(a.end || '').replace(/-/g, '.')}`
+      : `${activityDateText(a.start)} — ${activityDateText(a.end)}`
     const item = [
       a.title || '平台活动',
       a.kind === 'LIMITED' ? '限时活动' : '常驻活动',
@@ -5055,11 +5068,12 @@ function installDoc05() {
     syncChatFallbackPolling()
   }
 
+  // 2026-12-03（用户明确要求）：进入/退出兜底轮询、断线重连**全程零提示**——
+  // 不弹 toast / 不改标题 / 不加横幅，用户完全无感；只保留内部重试逻辑。
+  // 唯一还会提示的是会话失效（auth-expired），那是真实状态，不属于兜底。
   function notifyChatWs(kind) {
     if (typeof window.toast !== 'function') return
     if (kind === 'auth-expired') window.toast('登录状态已失效，请重新登录', 'danger')
-    else if (kind === 'reconnected') window.toast('已重新连接', 'success')
-    else if (kind === 'degraded') window.toast('实时连接不可用，已切换为定时刷新', 'info')
   }
 
   window.jyChatSocketBridge = {
@@ -5508,7 +5522,9 @@ let navPollBusy = false
 function navButtonOf(route) {
   const nav = document.getElementById('nav')
   if (!nav) return null
-  return nav.querySelector(`button[onclick="go(${route})"]`)
+  // data-route 是 base-2 render 写入的稳定选择器（不靠文案/onclick 字符串匹配）；
+  // 老 DOM（未重渲染）回退到 onclick 选择器。
+  return nav.querySelector(`button[data-route="${route}"]`) || nav.querySelector(`button[onclick="go(${route})"]`)
 }
 
 function paintNavBadge(route, value) {
@@ -5601,6 +5617,7 @@ export function startNavCountPolling() {
 // 停在任意其它页面时角标也不会变。这里每 20s 只拉一次通知列表的 counts
 // （page_size=1，不替换列表、不整页重绘），就地刷新：
 //   · 通知中心三个 tab 的数量徽标；
+//   · 桌面左侧导航【平台通知中心】的 .navbadge（与订单管理/消息中心同款）；
 //   · 顶栏【平台通知】红标（桌面壳 count 徽标 / 手机壳「」●」）；
 //   · 手机底部模块【平台通知】徽标。
 // document.hidden 时暂停，恢复可见立即补一次。稳态新增约 1 req/20s = 0.05 QPS，
@@ -5656,7 +5673,10 @@ function paintNoticeCounts() {
     const value = key === 'UNREAD' ? counts.UNREAD : key === 'READ' ? counts.READ : counts.ALL
     upsertNoticeTabBadge(button, value == null ? null : Math.max(0, num(value)))
   }
-  // 2) 顶栏【平台通知】：桌面壳 .topnotice-badge，手机壳红色圆点，两者都按 unread 处理。
+  // 2) 桌面左侧导航【平台通知中心】（路由 10）：与【订单管理】【消息中心】同一个
+  //    .navbadge（同尺寸/同颜色）。上一批漏了这一处，导致只有顶栏有数字、侧栏没有。
+  paintNavBadge(10, unread)
+  // 3) 顶栏【平台通知】：桌面壳 .topnotice-badge，手机壳红色圆点，两者都按 unread 处理。
   const topButton = document.querySelector('.topright button[onclick="go(10)"]')
   if (topButton) {
     let badge = topButton.querySelector('.topnotice-badge')
@@ -5676,7 +5696,7 @@ function paintNoticeCounts() {
       badge.remove()
     }
   }
-  // 3) 手机底部模块【平台通知】徽标（只在首页渲染模块时存在）。
+  // 4) 手机底部模块【平台通知】徽标（只在首页渲染模块时存在）。
   const moduleButton = document.querySelector('#app button[data-merchant-route="10"]')
   if (moduleButton) {
     let badge = moduleButton.querySelector('.module-badge')

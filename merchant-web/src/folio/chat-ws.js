@@ -21,8 +21,8 @@
 //   disabled     window.JY_CHAT_WS === false（沿用原有 45s 轮询）
 //
 // 退避表：1s → 2s → 4s → 8s → 16s → 30s（封顶），每次 ±20% 抖动。
-// 降级条件：① close code 4403（服务端未启用 WS，静默）；② 连续 3 次重连尝试失败
-// （toast「实时连接不可用，已切换为定时刷新」）。
+// 降级条件：① close code 4403（服务端未启用 WS）；② 连续 3 次重连尝试失败。
+// 两种降级都**静默**（2026-12-03 用户要求：进入/退出兜底、断线重连全程零提示）。
 // ---------------------------------------------------------------------------
 (function () {
   'use strict'
@@ -213,8 +213,8 @@
   function finishCatchUp(reconnected) {
     machine.catchUpPending = false
     flushQueue()
-    if (reconnected) notify('reconnected')
-    report()
+    // 2026-12-03：重连成功不再有任何提示（用户要求断线/重连全过程零提示）。
+    report({ reconnected })
   }
 
   function runCatchUp(reconnected) {
@@ -307,7 +307,7 @@
     report()
   }
 
-  function degrade(silent) {
+  function degrade() {
     if (machine.status === 'degraded') return
     machine.status = 'degraded'
     machine.degradedOnce = true
@@ -315,11 +315,7 @@
     stopPing()
     machine.manualClose = true
     closeSocketQuietly()
-    // 同一次页面会话只提示一次：离开消息中心再回来不会重复弹 toast。
-    if (!silent && !machine.degradedNotified) {
-      machine.degradedNotified = true
-      notify('degraded')
-    }
+    // 2026-12-03：降级为 10s REST 轮询**静默**，不提示（不 toast / 不改标题 / 不加横幅）。
     report({ degraded: true })
   }
 
@@ -332,7 +328,7 @@
     // 本函数只由「一次真实的连接尝试失败」调用（close 事件且从未 open）。
     // attempt = 连续失败次数；已失败 3 次 → 降级（不再第 4 次尝试）。
     if (machine.attempt >= MAX_RECONNECT_ATTEMPTS) {
-      degrade(false)
+      degrade()
       return
     }
     machine.attempt += 1
@@ -368,7 +364,7 @@
     }
     if (code === CLOSE_WS_DISABLED) {
       // 服务端未启用 WS：静默降级为 10s REST 轮询，不打扰用户。
-      degrade(true)
+      degrade()
       return
     }
     scheduleReconnect()
