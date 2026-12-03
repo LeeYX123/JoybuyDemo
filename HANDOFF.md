@@ -501,6 +501,38 @@ npx vitest run --config storefront/vitest.config.js PdpImportantInfoTable.test.j
 > **⚠️ 副作用**：该店有 **4 条超 1 天的 PENDING 子订单**（203/202/201/196 等），冷却清掉后，下一次 `run_order_sweeps`（`auto_suspend_overdue_merchants`）会按 `ban_after_days=1` 立即自动封店。若要保住 ACTIVE，需要先处理这些待处理订单或把封店天数置空。
 > **回滚**：`backend/var/merchant_cooldown_clear_20261202/merchant_backup.sql`（原行 INSERT），或把 `unsuspended_at` 写回 `2026-12-02 08:27:11.286900`。
 
+## 0eq. PDP 切规格不再弹全局 loading（2026-12-03，✅ 已修，未 commit）
+
+> **问题**（用户反馈）：商品详情页点击不同规格，频繁弹全屏 loading。
+> **根因**：切规格会带 `?sku=` 重新请求详情（`/api/v1/products/<id>?market=GB&locale=..&sku=..`），fetch 拦截把它当普通前台请求计数。
+
+> **修复**
+> - `storefront/utils/loadingRequest.js` 增加 `PRODUCT_DETAIL_WITH_SKU = /\/api\/v1\/products\/[^/?]+.*[?&]sku=/`，命中则不计入全局 loading。
+> - 只跳过「详情 + sku 参数」：从列表进入 PDP（不带 sku）仍正常显示加载态；首屏 SSR 不受影响。
+> - 商家端无改动（商家端没有同款规格切换请求）。
+
+> **验证**
+> - 单测：`loadingRequest.test.js` → **4 passed**（新增带 sku 不触发 / 不带 sku 触发）。
+> - 浏览器：把 `**/api/v1/products/**sku=**` 人为延迟 900ms，点击 4TB 规格，采样 3 秒遮罩出现 **0 次**，标题正常切到 4TB。
+> - 从首页点商品卡进入 PDP（API 延迟 700ms）：遮罩采样 20 次中 **17 次可见**，进入详情仍有加载态。
+> - ESLint 0；storefront build 成功。
+
+## 0ep. loading 改为即时显示 + 延迟隐藏（修后退闪断，2026-12-03，✅ 已修，未 commit）
+
+> **问题**（用户反馈）：① 点击后要等一会遮罩才出现；② 浏览器后退时遮罩「出现→消失→再出现→再消失→最后持续」。
+> **根因**：0en 用 220ms 延迟显示、计数一归零就立即隐藏；后退/连续请求之间计数会短暂归零，于是反复 show/hide。
+
+> **修复**
+> - 购物端 `LoadingOverlay.vue`：去掉 220ms 显示延迟（计数 >0 立即显示）；计数归零后 **300ms 延迟隐藏**，期间新请求到来则取消隐藏，连续请求不再闪断。
+> - 商家端 `loading.js`：同样改为立即 `mount` + 归零后 300ms `unmount`；淡出期间新请求复用同一节点（不重建），避免二次出现。
+> - 前台加载态语义不变：只统计非轮询/非消息请求。
+
+> **验证**
+> - 购物端后退（API 人为延迟 500ms）：遮罩连续可见约 2.4s，时间线 `111…11000…`，**无闪断**。
+> - 点击搜索（API 延迟 800ms）：遮罩约 **74ms** 出现（主要耗时是事件/请求启动，不再是 220ms 定时器）。
+> - 商家端（无登录、延迟 session 800ms）：约 **130ms** 出现，数据结束后自动移除。
+> - ESLint 0；两端 build 成功。
+
 ## 0eo. loading 排除后台轮询/WS 消息（2026-12-03，✅ 已修，未 commit）
 
 > **问题**（用户反馈）：0en 的全局 loading 对 WebSocket 消息和定时轮询也生效，页面每隔几秒闪一次遮罩。
@@ -14144,3 +14176,13 @@ CRISP_ALLOW_UNSIGNED=1                    # ⚠️ 过渡开关，切完 Plugin 
 
 **并行工作流提醒**：`merchant-web/src/lib/{api,loading}.js`、`storefront/layouts/*.vue`、`storefront/locales/messages.js`、
 `storefront/tests/supportChatLauncher.test.js` 仍是**未提交**状态（另一路在改客服/加载态），本次部署未包含。
+
+## 商家端上架中心：全部品类时电子产品排前（2026-12-03 18:0x，✅ `9cd31b7` 已部署）
+
+- 平台商品池 `/merchant/catalog/products`：`category` 空或 `ALL` 时 order 前置
+  `Case(merchant_category=ELECTRONICS → 0)`，其后仍 `-created_at/-pk`；带关键词搜索时保持相关度排序。
+- 已上架列表 `/merchant/listings?group=spu`：同样前置 `_category_rank`，其后仍按首次上架时间倒序。
+- 选具体品类 / 活动商品时不改顺序。
+- 验证（电子星星）：`category=ALL` 前 10 条全 `ELECTRONICS`；已上架列表前 6 条 ELECTRONICS 后接其它品类；
+  `test_pool_sku_prices + test_pool_uncategorized + test_wp42_discount_listing` = 22 OK。
+- 产线：`git pull` → `9cd31b7`、重启 joybuy-api、`/api/v1/categories` 200；冒烟 **19 passed / 2 skipped / 0 failed**。
