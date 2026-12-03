@@ -749,8 +749,8 @@ describe('minihome channel page', () => {
 
   // ADR-0003（2026-11-27）评分口径：卡片行 = 星级 + 评分数值 + 已售快照
   // （真站 starRating：★5.0 · 60+ sold）；评价数不再展示；全空整行不渲染。
-  // 2026-12-01（用户拍板）：自营徽标（Sold by Joybuy / Joybuy自营）全站移除，
-  // 卡片任何情况下都不渲染归属行（含 payload 里带商家字段的场景）。
+  // 2026-12-03（用户恢复）：非商家列表卡片重新展示自营徽标（icon + Sold by Joybuy），
+  // 可通过 showSelfOperated=false 在商家归属场景关闭。
   it('renders rating value with sold snapshot and hides empty rows', () => {
     function mountCard(product, props = {}) {
       return mount(ProductCard, {
@@ -772,9 +772,10 @@ describe('minihome channel page', () => {
     })
     expect(rated.get('.product-card__rating-value').text()).toBe('4.4')
     expect(rated.get('.product-card__sold').text()).toBe('1.5k+ sold')
-    // 2026-12-01：自营徽标行整体移除，DOM 不含「Sold by Joybuy」等归属文案。
-    expect(rated.find('.product-card__self-operated').exists()).toBe(false)
-    expect(rated.text()).not.toContain('Sold by Joybuy')
+    // 2026-12-03：恢复自营徽标（图标 + 文案）。
+    expect(rated.find('.product-card__self-operated-left').exists()).toBe(true)
+    expect(rated.find('.product-card__self-operated-icon').exists()).toBe(true)
+    expect(rated.text()).toContain('Sold by Joybuy')
     // 【+】加购按钮保留（原自营行右端按钮）。
     expect(rated.find('.product-card__add').exists()).toBe(true)
     // 评价数行不再渲染（真站展示的是已售）。
@@ -803,8 +804,8 @@ describe('minihome channel page', () => {
     })
     expect(plain.find('.product-card__rating-row').exists()).toBe(false)
     expect(plain.find('.product-card__sold').exists()).toBe(false)
-    expect(plain.find('.product-card__self-operated').exists()).toBe(false)
-    expect(plain.text()).not.toContain('Sold by Joybuy')
+    expect(plain.find('.product-card__self-operated-left').exists()).toBe(true)
+    expect(plain.text()).toContain('Sold by Joybuy')
     plain.unmount()
 
     // 兜底断言：payload 里带上商家名/自营字段也不渲染归属（打桩场景）。
@@ -817,10 +818,22 @@ describe('minihome channel page', () => {
       merchant_name: 'Seller A',
     })
     expect(withMerchant.get('.product-card__rating-row').exists()).toBe(true)
-    expect(withMerchant.find('.product-card__self-operated').exists()).toBe(false)
+    expect(withMerchant.find('.product-card__self-operated-left').exists()).toBe(true)
     expect(withMerchant.text()).not.toContain('Seller A')
-    expect(withMerchant.text()).not.toContain('Joybuy自营')
+    expect(withMerchant.text()).toContain('Sold by Joybuy')
     withMerchant.unmount()
+
+    // 商家归属场景显式关闭徽标。
+    const hiddenBadge = mountCard(
+      {
+        spu_public_id: 'no-badge',
+        title: 'No badge card',
+        price_min: 5,
+      },
+      { showSelfOperated: false },
+    )
+    expect(hiddenBadge.find('.product-card__self-operated-left').exists()).toBe(false)
+    hiddenBadge.unmount()
   })
 
   // 品类卡行距：fill='row'（家居/宠物/母婴）32px，fill='column'（电子/家电）20px。

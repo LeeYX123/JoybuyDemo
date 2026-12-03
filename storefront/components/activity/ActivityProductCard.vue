@@ -69,7 +69,16 @@ const showSold = computed(() => Boolean(soldAmount.value))
       }}</span>
     </span>
     <span v-if="priceLabel(product)" class="activity-card__price">{{ priceLabel(product) }}</span>
-    <span class="activity-card__actions">
+    <span class="activity-card__actions activity-card__actions--self">
+      <span class="activity-card__self-operated-left">
+        <img
+          class="activity-card__self-operated-icon"
+          src="/images/icons/sold-by-joybuy.png"
+          alt=""
+          loading="lazy"
+        />
+        <span>{{ t('product.soldByJoybuy') }}</span>
+      </span>
       <span class="activity-card__add" :aria-label="t('detail.addToCart')">
         <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
           <path d="M11 5h2v6h6v2h-6v6h-2v-6H5v-2h6V5Z" fill="currentColor" />
@@ -164,13 +173,34 @@ const showSold = computed(() => Boolean(soldAmount.value))
   color: #e1251b;
 }
 
-/* 动作行（2026-12-01 自营徽标移除后只剩【+】加购按钮），沿用原行布局。 */
+/* 动作行：自营徽标在左、【+】加购在右。 */
 .activity-card__actions {
   display: flex;
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
   margin-top: 2px;
+}
+
+.activity-card__actions--self {
+  justify-content: space-between;
+}
+
+.activity-card__self-operated-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: #1a1a1a;
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.activity-card__self-operated-icon {
+  width: 18px;
+  height: 18px;
+  object-fit: contain;
+  flex-shrink: 0;
 }
 
 .activity-card__add {

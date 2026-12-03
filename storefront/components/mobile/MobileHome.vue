@@ -331,6 +331,7 @@ const aboutBullets = computed(() => [
                   {{ t('product.soldCount', { n: soldOf(item) }) }}
                 </span>
               </span>
+              <span class="m-reco__self-operated">{{ t('product.soldByJoybuy') }}</span>
               <span class="m-reco__price">{{ priceOf(item) }}</span>
             </NuxtLink>
           </li>
@@ -791,6 +792,13 @@ const aboutBullets = computed(() => [
   height: 12px;
   margin: 0 4px;
   background: var(--colour-border, #d5d5d5);
+}
+
+.m-reco__self-operated {
+  padding: 2px 10px 0;
+  color: var(--colour-text, #1a1a1a);
+  font-size: 12px;
+  font-weight: 500;
 }
 
 .m-reco__price {

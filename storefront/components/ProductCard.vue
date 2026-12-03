@@ -50,6 +50,12 @@ const props = defineProps({
     type: Boolean,
     default: true,
   },
+  // 自营徽标（ADR-0003 恢复）：默认显示「Joybuy自营」+ 品牌 icon；
+  // 商家店铺页等归属场景可传 false 关闭。
+  showSelfOperated: {
+    type: Boolean,
+    default: true,
+  },
 })
 
 // 全站价格口径（2026-11-30 用户拍板）：商品卡一律展示**后台零售价**
@@ -275,9 +281,20 @@ onBeforeUnmount(() => {
         </p>
         <span v-if="badge" class="product-card__badge">{{ badge }}</span>
       </div>
-      <!-- 2026-12-01：自营徽标行已按用户口径移除（全站不展示归属标签），
-           本行只保留【+】加购按钮（原自营行右端按钮，位置与交互不变）。 -->
-      <div class="product-card__actions">
+      <!-- 2026-12-03：恢复自营徽标行（图标 + 文案），【+】加购保持在行右端。 -->
+      <div
+        class="product-card__actions"
+        :class="{ 'product-card__actions--self': showSelfOperated }"
+      >
+        <span v-if="showSelfOperated" class="product-card__self-operated-left">
+          <img
+            class="product-card__self-operated-icon"
+            src="/images/icons/sold-by-joybuy.png"
+            alt=""
+            loading="lazy"
+          />
+          <span>{{ t('product.soldByJoybuy') }}</span>
+        </span>
         <button
           class="product-card__add"
           :class="{
@@ -476,14 +493,34 @@ onBeforeUnmount(() => {
   color: var(--colour-text, #1a1a1a);
 }
 
-/* 卡片底部动作行（2026-12-01 自营徽标移除后只剩【+】加购按钮）：
- * 沿用原自营行的布局（右对齐、上边距 4px），视觉位置不变。 */
+/* 卡片底部动作行：自营徽标（图标 + 文案）在左，【+】加购在右。 */
 .product-card__actions {
   display: flex;
   align-items: center;
   justify-content: flex-end;
   gap: var(--space-2);
   margin-top: 4px;
+}
+
+.product-card__actions--self {
+  justify-content: space-between;
+}
+
+.product-card__self-operated-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--colour-text, #1a1a1a);
+  font-size: 14px;
+  font-weight: var(--font-weight-medium, 500);
+}
+
+.product-card__self-operated-icon {
+  width: 18px;
+  height: 18px;
+  object-fit: contain;
+  flex-shrink: 0;
 }
 
 .product-card__footer {
