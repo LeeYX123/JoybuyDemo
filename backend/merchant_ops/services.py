@@ -1118,7 +1118,8 @@ def _apply_accrual(referral, accrual: dict, *, close: bool = False) -> ReferralC
 
     - ``close=False``（实时累计）：只维护 ACCRUING，绝不动 PENDING_PAY / PAID；
     - ``close=True``（月末核算）：未发放记录统一置 PENDING_PAY 并刷新金额，已 PAID 原样返回；
-    - 金额为 0 不建新记录；核算时把当月遗留的 0 元 ACCRUING/废弃行删掉。
+    - 金额为 0 不建新记录；已存在的 0 元未发放记录直接删掉（没有累计金额就没有返佣，
+      避免管理端出现「待发放 ¥0」却点不动【发放】）；已 PAID 永远不动。
     """
 
     now = timezone.now()
@@ -1134,12 +1135,8 @@ def _apply_accrual(referral, accrual: dict, *, close: bool = False) -> ReferralC
         if row is not None and row.state == ReferralCommission.State.PENDING_PAY and not close:
             return row
         if accrual["order_count"] <= 0 or accrual["amount"] <= 0:
-            if (
-                close
-                and row is not None
-                and row.state
-                in (ReferralCommission.State.ACCRUING, ReferralCommission.State.PENDING_CALC)
-            ):
+            if row is not None:
+                # 0 元不可发放：未发放记录直接清理（保留 PAID 历史）。
                 row.delete()
             return None
         if row is None:

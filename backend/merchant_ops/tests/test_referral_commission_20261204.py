@@ -187,6 +187,32 @@ class ReferralCommissionRuleTests(TestCase):
         self.assertEqual(row.shipped_amount, Decimal("12000.00"))
         self.assertEqual(ReferralCommission.objects.count(), 1)
 
+    def test_zero_amount_records_are_removed_not_payable(self):
+        """0 元记录不会留下可点的【发放】：核算/实时刷新都会清理未发放的 0 元行。"""
+
+        legacy = ReferralCommission.objects.create(
+            referral=self.referral,
+            period=self.period,
+            shipped_amount=Decimal("12000.00"),
+            rate=Decimal("1.000"),
+            amount=Decimal("120.00"),
+            state=ReferralCommission.State.PENDING_PAY,
+        )
+        calculate_commissions(self.period)
+        self.assertFalse(ReferralCommission.objects.filter(pk=legacy.pk).exists())
+
+        zero_accruing = ReferralCommission.objects.create(
+            referral=self.referral,
+            period=self.period,
+            shipped_amount=Decimal("0.00"),
+            rate=Decimal("0.000"),
+            amount=Decimal("0.00"),
+            state=ReferralCommission.State.ACCRUING,
+        )
+        refresh_current_accruals(referrer=self.referrer, now=_mid_month(self.period))
+        self.assertFalse(ReferralCommission.objects.filter(pk=zero_accruing.pk).exists())
+        self.assertEqual(ReferralCommission.objects.count(), 0)
+
     def test_valid_months_expired_referee_not_counted(self):
         # 入驻 13 个月前 → 超过默认 12 个月有效期，不再计佣
         Merchant.objects.filter(pk=self.referee.pk).update(
