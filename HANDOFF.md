@@ -515,6 +515,8 @@ npx vitest run --config storefront/vitest.config.js PdpImportantInfoTable.test.j
 
 > **回滚**：`git revert c1e934d 3345f03 cb0e857`（HANDOFF 可不回）→ 重建 storefront/merchant + restart storefront；无迁移、无数据变更。
 
+> **⚠ 部署后产线 HEAD 已前移（2026-12-03 18:4x）**：同步 HANDOFF 时 `git pull` 把并行会话的 `60560e2`（语言 cookie 父域）、`b2732fa`（商家端成本价）与 `5f07b82`（本记录）一并快进到 `5f07b82`；**这三条未重建前端、未重启 api**，产线运行时仍是本次 `cf6e800` 的构建（storefront `.output` / merchant `dist` mtime 均为 10:25）。并行会话部署时需自行 build/restart 并跑冒烟。
+
 ## 0es. 关注商家空态改为统一图标 + 去掉「去逛商家」（2026-12-03，✅ 已修，未 commit）
 
 > **需求**（用户）：`/account/followed-merchants` 无数据时不要「去逛商家」按钮，空态与其它账号 tab 一致：图标 +「还没有关注的商家」。
