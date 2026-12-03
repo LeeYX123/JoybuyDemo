@@ -14052,3 +14052,27 @@ CRISP_ALLOW_UNSIGNED=1                    # ⚠️ 过渡开关，切完 Plugin 
 - 轮询触发后：列表请求 +2、红点数 0→1、未读 tab 出现该行（截图 `var/merchant_notice_fix/after_unread.png`）。
 - 混排顺序断言 `["好评通知-新","普通通知-中","好评通知-旧","普通通知-旧"]` = true（`order_by_time.png`）。
 - `eslint api.js` 0 error；`vite build` ✓；`test_merchant_modules` 13F+3E 与既有基线（HANDOFF 12875/13260 记录 11F+3E + 结算 2F）完全一致，非本次回归。
+
+## 全量部署上线（2026-12-03 17:1x，✅ 产线 `2ec54a0`）
+
+用户：「把这两天改动的，全部部署上线吧」。执行记录：
+
+1. **DB 备份**：`/srv/backups/db/joybuy_predeploy_20261203_0907.sql.gz`（297M，`gzip -t` OK）
+   - 坑：第一次用 `--ssl-ca="${MYSQL_SSL_CA:-}"`，变量为空导致 mysqldump 静默失败、产物只有 20 字节。
+     正确做法：`set -a; . /srv/joybuy/.env; set +a` 后按需追加 `--ssl-ca`，并 `set -o pipefail` 检查退出码。
+2. **代码**：`git pull --ff-only` → `c1aedc7` → **`2ec54a0`**（23 个提交 + 1 个补交修复）；`migrate` → **无迁移**。
+3. **构建**：storefront `npm run build` ✓、merchant `npm run build` ✓、
+   admin **必须** `node node_modules/vite/bin/vite.js build --base=/admin18vm6u4b83sf/` ✓（产物 index.html 引用 `/admin18vm6u4b83sf/assets/…`）。
+4. **重启**：`systemctl restart joybuy-api joybuy-storefront` → 均 active，`/api/v1/categories` 200、`:3000/` 200。
+5. **数据修正**（产线）
+   - `manage.py reroll_sold_counts --apply`：**affected 2272**（全是空值），CSV `/srv/joybuy/var/c17_sold_reroll_seed20261202_20261203-091407.csv`。
+   - `fix_stale_offer_costs.py --apply`：`mismatch 0 / updated 0`（11:00 已修过，无新增漂移）。
+6. **冒烟**：首轮 4 failed，全部是**本机网络** `ECONNRESET / page.goto timeout`（同 GitHub 22 端口不通那类问题）；
+   服务器内部 curl 全 200 且 <2s。`--retries=2` 复跑 → **17 passed / 2 skipped / 2 flaky / 0 failed**。
+7. **产线实测**：`/api/v1/products/6c428f31…` → `sale_amount: "1k+"`、`review_summary.average: "4.26"`（统一口径生效）。
+
+### ⚠️ 部署中踩的坑（必须记住）
+- **`storefront/utils/noAutofill.js` 漏提交**：批次4 只提交了 `AuthForm.vue`/`PasswordField.vue` 等，没提交这个文件 →
+  产线 `npm run build` 报 `"noAutofillIdentity" is not exported by "utils/noAutofill.js"`。已补提交 `2ec54a0` 后重建通过。
+  **教训**：`git add` 要按「改动的完整文件集」核对一遍（`git status` 里 M 的都要过目），不能只挑记得的文件。
+- 前端构建失败时**不要**跳过继续部署后端，先修到三端都 build 通过再重启。
