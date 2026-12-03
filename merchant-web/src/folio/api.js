@@ -15,6 +15,7 @@ import {
   merchantUpload,
   setCurrentShop,
   getCurrentShop,
+  withSilentLoading,
 } from '../lib/api.js'
 // G-01：时间显示统一口径（docs/datetime-format.md §2）。本模块同时把
 // window.formatDateTime / window.formatDate 挂好，供 folio 经典脚本取用。
@@ -5019,7 +5020,11 @@ function installDoc05() {
     return sig.join('\n')
   }
 
-  async function refreshChatFromRest(options = {}) {
+  function refreshChatFromRest(options = {}) {
+    return withSilentLoading(() => refreshChatFromRestInner(options))
+  }
+
+  async function refreshChatFromRestInner(options = {}) {
     // 进入消息中心的骨架重拉期间让位给 refreshRouteData(9)，避免两路数据互相覆盖。
     if (state.chatEntering === true) return
     const before = chatRenderSignature()
@@ -5582,7 +5587,11 @@ function unreadTotalOf(conversationsPayload, threadsPayload) {
   return support + buyers + threads
 }
 
-export async function pollNavCounts() {
+export function pollNavCounts() {
+  return withSilentLoading(pollNavCountsInner)
+}
+
+async function pollNavCountsInner() {
   if (navPollBusy || document.hidden) return
   navPollBusy = true
   try {
@@ -5738,7 +5747,11 @@ function paintNoticeCounts() {
   }
 }
 
-export async function pollNoticeCounts() {
+export function pollNoticeCounts() {
+  return withSilentLoading(pollNoticeCountsInner)
+}
+
+async function pollNoticeCountsInner() {
   if (noticePollBusy || document.hidden) return
   noticePollBusy = true
   try {

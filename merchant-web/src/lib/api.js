@@ -1,4 +1,5 @@
 import { uuidv4 } from './uuid.js'
+import { beginLoading, endLoading } from './loading.js'
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api/v1'
 
@@ -51,7 +52,7 @@ export function getApiLocale() {
 // 抛 ApiError（code=TIMEOUT），调用方按「发送超时，请重试」口径提示。
 export const REQUEST_TIMEOUT_MESSAGE = '请求超时，请稍后重试'
 
-export async function apiRequest(path, options = {}) {
+async function apiRequestRaw(path, options = {}) {
   const requestId = uuidv4()
   const headers = {
     Accept: 'application/json',
@@ -119,6 +120,43 @@ export async function apiRequest(path, options = {}) {
   }
 
   return payload
+}
+
+// 后台轮询/实时通道的请求不触发全局加载态（2026-12-03 用户反馈：
+// 消息走 WS + 定时轮询，会让页面隔一会儿闪一次 loading）。
+let silentLoadingDepth = 0
+
+// 消息/通知类接口天然是实时或轮询驱动，打开页面后不应再触发全屏 loading。
+const BACKGROUND_API_PATTERNS = [
+  /\/merchant\/chats?\b/,
+  /\/merchant\/conversations\b/,
+  /\/merchant\/notifications\b/,
+]
+
+export function withSilentLoading(fn) {
+  silentLoadingDepth += 1
+  try {
+    return fn()
+  } finally {
+    silentLoadingDepth -= 1
+  }
+}
+
+// 全局数据加载态：仅前台请求计数；轮询/消息类接口走静默，不弹遮罩。
+export async function apiRequest(path, options = {}) {
+  if (
+    options.silent
+    || silentLoadingDepth > 0
+    || BACKGROUND_API_PATTERNS.some((pattern) => pattern.test(path))
+  ) {
+    return apiRequestRaw(path, options)
+  }
+  beginLoading()
+  try {
+    return await apiRequestRaw(path, options)
+  } finally {
+    endLoading()
+  }
 }
 
 // 商家端写操作：/merchant/* 走同一套员工会话，CSRF 头不能少。

@@ -24,5 +24,6 @@ const cartCount = computed(() =>
     <!-- 需求 21：全站右下角【客服】入口（Crisp 原生挂件已由 plugins/crisp.client.js
          的开关默认关闭）。 -->
     <SupportChatLauncher />
+    <LoadingOverlay />
   </div>
 </template>

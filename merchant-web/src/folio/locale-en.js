@@ -1135,6 +1135,7 @@ export const PHRASES = {
   '请输入银行卡号（1–30 位数字）': 'Enter card number (1–30 digits)',
   '查看评论图片': 'View review image',
   '加载中…': 'Loading…',
+  '正在加载…': 'Loading…',
   '商品暂无图片': 'No product image',
   '商品图': 'Product image',
   '放大查看图片': 'Enlarge image',
