@@ -501,6 +501,36 @@ npx vitest run --config storefront/vitest.config.js PdpImportantInfoTable.test.j
 > **⚠️ 副作用**：该店有 **4 条超 1 天的 PENDING 子订单**（203/202/201/196 等），冷却清掉后，下一次 `run_order_sweeps`（`auto_suspend_overdue_merchants`）会按 `ban_after_days=1` 立即自动封店。若要保住 ACTIVE，需要先处理这些待处理订单或把封店天数置空。
 > **回滚**：`backend/var/merchant_cooldown_clear_20261202/merchant_backup.sql`（原行 INSERT），或把 `unsuspended_at` 写回 `2026-12-02 08:27:11.286900`。
 
+## 0es. 关注商家空态改为统一图标 + 去掉「去逛商家」（2026-12-03，✅ 已修，未 commit）
+
+> **需求**（用户）：`/account/followed-merchants` 无数据时不要「去逛商家」按钮，空态与其它账号 tab 一致：图标 +「还没有关注的商家」。
+
+> **改动**
+> - `storefront/components/account/FollowedMerchantsList.vue`：空态由自定义 div（文案 + 红色按钮）改为复用 `AccountEmpty`（灰底地图钉 + 红点插画，与地址/订单/优惠券等 tab 同款）；删除 `follow-list__empty` / `follow-list__browse` 样式与 focus 规则。
+> - 未登录/加载失败/加载中分支不变。
+> - `followedMerchants.browse` 文案成为未使用键（未删，避免动 7 语言文件）。
+
+> **验证**
+> - 用买家 216（关注数 0）临时会话 + `zh-CN` 打开页面：`.account-empty` 1 个、插画 SVG 1 个、文案「还没有关注的商家」、页面内 `/merchants` 链接 **0 个**；截图 `var/followed_empty.png`。
+> - ESLint 0；storefront build 成功。
+
+## 0er. 恢复商品卡「Joybuy自营」徽标 + icon（2026-12-03，✅ 已修，未 commit）
+
+> **现象**（用户反馈）：购物端所有非商家列表的商品卡都没有 Joybuy自营 文案和 icon。
+> **定位**：不是本次 loading 改动引入；`git log` 显示 **commit `a325866`（2026-12-01）「购物端：全站移除商家/自营标签」** 把 ProductCard 的 `showSelfOperated` prop、徽标行/CSS 和 `product.soldByJoybuy` 文案一起删除了（当时口径是「归属信息全站不展示」）。
+
+> **恢复范围**
+> - `storefront/components/ProductCard.vue`：恢复 `showSelfOperated`（默认 true）、18px icon + 文案、动作行 `--self` 两端布局（徽标左、【+】右）；传 `false` 可关闭。
+> - `storefront/components/activity/ActivityProductCard.vue`：恢复活动卡自营行与样式。
+> - `storefront/components/mobile/MobileHome.vue`：恢复移动首页推荐卡的自营文案。
+> - `storefront/locales/messages.js`：恢复 7 语言 `product.soldByJoybuy`（en Sold by Joybuy / zh Joybuy自营 / de / fr / nl / ja / ko）。
+> - 商家店铺页用的是自定义 `shop-product-card`，不受影响，仍只显评分+已售。
+> - `tests/minihome-channel-page.test.js` 断言由「没有徽标」改为「默认有、`showSelfOperated=false` 时没有」。
+
+> **验证**
+> - `vitest minihome-channel-page.test.js` → **35 passed**；ESLint 0；storefront build 成功。
+> - 浏览器 `/search?q=tv` 卡片：`.product-card__self-operated-left` 文本 `Sold by Joybuy`，icon 存在，【+】在右；截图 `var/card_self_operated.png`。
+
 ## 0eq. PDP 切规格不再弹全局 loading（2026-12-03，✅ 已修，未 commit）
 
 > **问题**（用户反馈）：商品详情页点击不同规格，频繁弹全屏 loading。
