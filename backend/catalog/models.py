@@ -613,6 +613,11 @@ class SpuDetail(models.Model):
     )
     #: [{title, columns: ["属性", "值"], rows: [{name, value}]}]
     specification_tables = models.JSONField(default=list, blank=True)
+    #: 「重要信息」表格（2026-12-03）：真站该区块是两列表格（表头
+    #: Specification/Details），不是一段纯文本。结构：
+    #: [{title, header: [列名...], rows: [{cells: [...], colspan?, spans?}]}]
+    #: 行序与跨列原样保留；老数据没有该字段时为空列表，前端不渲染表格。
+    important_info_tables = models.JSONField(default=list, blank=True)
     #: 平铺规格参数 [{group, name, value}]，保留兼容。
     specifications = models.JSONField(default=list, blank=True)
     #: [{name, values: [{value, image_url, sku_ids}]}]

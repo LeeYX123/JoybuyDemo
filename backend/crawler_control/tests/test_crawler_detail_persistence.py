@@ -77,6 +77,16 @@ def detail_payload(video_id="vid-1", video_url="https://cdn.test/v1.mp4"):
                 ],
             }
         ],
+        "important_info_tables": [
+            {
+                "title": "Important Information",
+                "header": ["Specification", "Details"],
+                "rows": [
+                    {"cells": ["Brand", "ASUS"]},
+                    {"cells": ["Long description that spans both columns."], "colspan": 2},
+                ],
+            }
+        ],
         "spec_options": [
             {
                 "name": "系列",
@@ -151,6 +161,12 @@ class DetailPersistenceImportTests(CrawlerControlTestBase):
             [row["name"] for row in detail.specification_tables[0]["rows"]],
             ["材质", "用途"],
         )
+        self.assertEqual(detail.important_info_tables[0]["header"], ["Specification", "Details"])
+        self.assertEqual(
+            [row["cells"] for row in detail.important_info_tables[0]["rows"]],
+            [["Brand", "ASUS"], ["Long description that spans both columns."]],
+        )
+        self.assertEqual(detail.important_info_tables[0]["rows"][1]["colspan"], 2)
         self.assertTrue(
             detail.spec_options[0]["values"][0]["image_url"].startswith("/media/products/original/")
         )

@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 
 import { useLocale } from '../../composables/useLocale'
+import PdpImportantInfoTable from '../PdpImportantInfoTable.vue'
 
 // Mobile product detail (docs/20 §2): full-width square gallery with dot
 // indicators (static display, no swipe gestures), a 16px/700 two-line title
@@ -29,6 +30,8 @@ const props = defineProps({
   wishPending: { type: Boolean, default: false },
   contentSections: { type: Array, default: () => [] },
   specificationTables: { type: Array, default: () => [] },
+  // 2026-12-03：「重要信息」结构化表格（真站两列表格；老数据为空）。
+  importantInfoTables: { type: Array, default: () => [] },
   // 批次 DB（Q9/Q10）：族内兄弟商品（型号轴）与当前规格的商家 list。
   familyMembers: { type: Array, default: () => [] },
   familyAxisName: { type: String, default: '' },
@@ -51,6 +54,26 @@ const emit = defineEmits([
 ])
 
 const { t } = useLocale()
+
+// 「重要信息」结构化表格（2026-12-03）：有表格时文本版整块抑制，不重复展示。
+const IMPORTANT_INFO_SECTION_TITLES = new Set([
+  'important information',
+  '重要信息',
+  'wichtige informationen',
+  'informations importantes',
+  'belangrijke informatie',
+  '重要情報',
+  '중요 정보',
+])
+function isImportantInfoSection(title) {
+  const normalized = String(title || '').trim().toLowerCase()
+  return (
+    IMPORTANT_INFO_SECTION_TITLES.has(normalized) || normalized.includes('important information')
+  )
+}
+const hasImportantInfoSection = computed(() =>
+  props.contentSections.some((section) => isImportantInfoSection(section.title)),
+)
 
 // Gallery: videos keep the static poster frame; every media item gets a dot.
 const activeMediaIndex = ref(0)
@@ -114,6 +137,7 @@ const detailsOpen = ref(false)
 const hasDetails = computed(
   () =>
     props.specificationTables.length > 0 ||
+    props.importantInfoTables.length > 0 ||
     props.contentSections.length > 0 ||
     Boolean(props.data?.description),
 )
@@ -331,25 +355,38 @@ const addLabel = computed(() =>
               class="m-pdp__content-section"
             >
               <h3 v-if="section.title" class="m-pdp__content-title">{{ section.title }}</h3>
-              <p
-                v-for="(block, blockIndex) in section.blocks || []"
-                :key="blockIndex"
-                class="m-pdp__content-paragraph"
-              >
-                {{ block.text }}
-              </p>
-              <img
-                v-for="(image, imageIndex) in section.images || []"
-                :key="image"
-                class="m-pdp__content-img"
-                :src="image"
-                :alt="`${section.title || data?.title || ''} ${imageIndex + 1}`"
-                loading="lazy"
-                decoding="async"
-              />
+              <template v-if="isImportantInfoSection(section.title) && importantInfoTables.length">
+                <PdpImportantInfoTable :tables="importantInfoTables" />
+              </template>
+              <template v-else>
+                <p
+                  v-for="(block, blockIndex) in section.blocks || []"
+                  :key="blockIndex"
+                  class="m-pdp__content-paragraph"
+                >
+                  {{ block.text }}
+                </p>
+                <img
+                  v-for="(image, imageIndex) in section.images || []"
+                  :key="image"
+                  class="m-pdp__content-img"
+                  :src="image"
+                  :alt="`${section.title || data?.title || ''} ${imageIndex + 1}`"
+                  loading="lazy"
+                  decoding="async"
+                />
+              </template>
             </article>
           </template>
           <p v-else-if="data?.description" class="m-pdp__description">{{ data.description }}</p>
+
+          <div
+            v-if="importantInfoTables.length && !hasImportantInfoSection"
+            class="m-pdp__important-info"
+          >
+            <h3 class="m-pdp__content-title">{{ t('detail.importantInformation') }}</h3>
+            <PdpImportantInfoTable :tables="importantInfoTables" />
+          </div>
 
           <div
             v-for="(table, tableIndex) in specificationTables"

@@ -732,6 +732,16 @@ def _sync_spu_detail(spu, payload: dict, *, observed_at) -> dict:
         else:
             fields["specification_tables"] = _tables_from_specifications(fields["specifications"])
 
+    tables = payload.get("important_info_tables")
+    if isinstance(tables, list) and tables:
+        # 「重要信息」表格（2026-12-03）：非空才写入，旧 payload / 解析失败
+        # 不会清空已有表格；内容按爬虫解析的原始行序与跨列原样保存。
+        clean_tables = [
+            table for table in tables if isinstance(table, dict) and table.get("rows")
+        ]
+        if clean_tables:
+            fields["important_info_tables"] = clean_tables
+
     options = payload.get("spec_options")
     if isinstance(options, list) and options:
         localized_options = _localize_spec_options(
@@ -774,6 +784,7 @@ def _sync_spu_detail(spu, payload: dict, *, observed_at) -> dict:
     return {
         "content_sections": len(fields.get("content_sections") or []),
         "specification_tables": len(fields.get("specification_tables") or []),
+        "important_info_tables": len(fields.get("important_info_tables") or []),
         "spec_options": len(fields.get("spec_options") or []),
         "ai_summary": bool(fields.get("ai_summary")),
         "rating_count": fields.get("rating_count", 0),

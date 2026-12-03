@@ -334,6 +334,81 @@ class DetailExtrasParserTests(unittest.TestCase):
         self.assertEqual(payload["video_urls"], ["https://video.example/1.mp4"])
         self.assertEqual(payload["joybuy"]["videos"][0]["url"], "https://video.example/1.mp4")
 
+    def test_important_information_table_keeps_header_order_and_colspan(self):
+        head = """
+        <div class="MuiAccordion-root Accordion_root">
+          <div class="Accordion_title">Important Information</div>
+          <div class="MuiAccordionDetails-root">
+            <div aria-label="rich text container">
+              <h3>Important Information</h3>
+              <table>
+                <tbody>
+                  <tr><th><p>Specification</p></th><th><p>Details</p></th></tr>
+                  <tr><td><p>Brand</p></td><td><p>ASUS</p></td></tr>
+                  <tr><td><p>Model</p></td><td><p>H7607BA-SE033W</p></td></tr>
+                  <tr><td colspan="2"><p>Long description that spans both columns.</p></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+        """
+        product = self._product(head=head)
+        tables = product.important_info_tables
+        self.assertEqual(len(tables), 1)
+        self.assertEqual(tables[0]["header"], ["Specification", "Details"])
+        self.assertEqual(
+            [row["cells"] for row in tables[0]["rows"]],
+            [
+                ["Brand", "ASUS"],
+                ["Model", "H7607BA-SE033W"],
+                ["Long description that spans both columns."],
+            ],
+        )
+        self.assertEqual(tables[0]["rows"][-1]["colspan"], 2)
+        # 旧文本区块语义保持不变（仍然拍平保存），前端按表格优先抑制它。
+        self.assertEqual(product.content_sections[0]["title"], "Important Information")
+        self.assertEqual(product.to_payload()["important_info_tables"], tables)
+
+    def test_important_information_wrapper_table_is_unwrapped(self):
+        """真站有的商品把整张表套在 ``<table><tr><td colspan=2>`` 里（2026-12-03）。
+
+        不做解包时 `css("tr")/css("th, td")` 会把内层单元格并进首行，解析出
+        一行几十列的垃圾结构。这里断言：只有内层表、行序与分组跨列都保留，
+        没有表头时 ``header`` 为空（不伪造 Column N）。
+        """
+
+        head = """
+        <div class="MuiAccordion-root Accordion_root">
+          <div class="Accordion_title">Important Information</div>
+          <div class="MuiAccordionDetails-root">
+            <div aria-label="rich text container">
+              <table><tbody><tr><td colspan="2"><table><tbody>
+                <tr><td colspan="2">Connection &amp; Ports</td></tr>
+                <tr><td>Connection Technology</td><td>Multi-mode switching</td></tr>
+                <tr><td colspan="2">Battery</td></tr>
+                <tr><td>Battery Capacity</td><td>1000mAh</td></tr>
+              </tbody></table></td></tr></tbody></table>
+            </div>
+          </div>
+        </div>
+        """
+        product = self._product(head=head)
+        tables = product.important_info_tables
+        self.assertEqual(len(tables), 1)
+        self.assertEqual(tables[0]["header"], [])
+        self.assertEqual(
+            [row["cells"] for row in tables[0]["rows"]],
+            [
+                ["Connection & Ports"],
+                ["Connection Technology", "Multi-mode switching"],
+                ["Battery"],
+                ["Battery Capacity", "1000mAh"],
+            ],
+        )
+        self.assertEqual(tables[0]["rows"][0]["colspan"], 2)
+        self.assertEqual(tables[0]["rows"][2]["colspan"], 2)
+
     def test_pc_accordion_strong_is_a_heading_and_images_are_kept(self):
         product = self._product(head=PC_SECTIONS_HEAD)
         titles = [section["title"] for section in product.content_sections]

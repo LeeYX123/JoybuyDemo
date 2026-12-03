@@ -408,6 +408,9 @@ def _translated_detail_payload(detail, translation) -> dict:
     payload = {
         "content_sections": detail.content_sections if detail else [],
         "specification_tables": detail.specification_tables if detail else [],
+        # 「重要信息」表格（2026-12-03）：翻译表没有该列，始终返回源站结构；
+        # 老数据为空列表，前端据此不渲染表格（继续走文本版区块）。
+        "important_info_tables": detail.important_info_tables if detail else [],
         "specifications": detail.specifications if detail else [],
         "ai_summary": detail.ai_summary if detail else "",
         "ai_summary_title": detail.ai_summary_title if detail else "",
@@ -481,6 +484,7 @@ def _variant_archive_payload(spu, sku_public_id, locale):
         detail_payload = {
             "content_sections": fields["content_sections"],
             "specification_tables": fields["specification_tables"],
+            "important_info_tables": fields["important_info_tables"],
             "specifications": fields["specifications"],
             "ai_summary": fields["ai_summary"],
             "ai_summary_title": fields["ai_summary_title"],
@@ -771,6 +775,7 @@ def product_detail(request, public_id):
     detail_payload = {
         "content_sections": translated_fields["content_sections"],
         "specification_tables": translated_fields["specification_tables"],
+        "important_info_tables": translated_fields["important_info_tables"],
         "specifications": translated_fields["specifications"],
         "spec_options": _spec_options_payload(spu, translated_options),
         "ai_summary": translated_fields["ai_summary"],

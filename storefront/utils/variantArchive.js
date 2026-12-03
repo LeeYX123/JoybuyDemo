@@ -76,3 +76,20 @@ export function variantQuery(routeQuery, skuId) {
   else delete next.sku
   return next
 }
+
+// 容量类规格（Capacity / Storage / 容量 / 存储）在 SPU 标题、描述里通常写死
+// 合并前某一个源商品的容量；切到其它容量后标题/描述仍显示旧值（如选 4TB
+// 仍写 2TB）。这里按「轴里真实出现过的值」做替换，不碰 RAM/型号数字。
+export function withSelectedCapacity(text, axisName, values, selected) {
+  if (!text || !selected) return text || ''
+  if (!/capacity|storage|容量|存储/i.test(String(axisName || ''))) return text
+  const target = String(selected)
+  const others = (Array.isArray(values) ? values : [])
+    .map((value) => String(value ?? ''))
+    .filter((value) => value && value !== target)
+  let output = String(text)
+  for (const value of others) {
+    if (output.includes(value)) output = output.split(value).join(target)
+  }
+  return output
+}

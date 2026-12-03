@@ -9,6 +9,7 @@ import {
   variantReviewSummary,
   variantSoldAmount,
   variantTitleText,
+  withSelectedCapacity,
 } from '../utils/variantArchive'
 
 const ARCHIVE_FULL = {
@@ -164,5 +165,29 @@ describe('variantQuery', () => {
   it('sku 为空时删除该参数（回到默认规格）', () => {
     expect(variantQuery({ offer: 'o1', sku: 'sku-1' }, '')).toEqual({ offer: 'o1' })
     expect(variantQuery(undefined, null)).toEqual({})
+  })
+})
+
+describe('withSelectedCapacity', () => {
+  it('选中 4TB 时把标题里的 2TB 替换掉', () => {
+    const title = 'ASUS Ascent GX10 – 128GB Unified Memory, 2TB SSD, Ubuntu Linux'
+    expect(withSelectedCapacity(title, 'Capacity', ['2TB', '4TB'], '4TB')).toBe(
+      'ASUS Ascent GX10 – 128GB Unified Memory, 4TB SSD, Ubuntu Linux',
+    )
+  })
+
+  it('只替换容量轴里出现过的值，不动 RAM', () => {
+    const title = 'Phone 16GB RAM + 128GB Storage'
+    expect(withSelectedCapacity(title, 'Storage', ['128GB', '256GB'], '256GB')).toBe(
+      'Phone 16GB RAM + 256GB Storage',
+    )
+  })
+
+  it('非容量轴或空文本原样返回', () => {
+    expect(withSelectedCapacity('Red / Blue', 'Colour', ['Red', 'Blue'], 'Blue')).toBe(
+      'Red / Blue',
+    )
+    expect(withSelectedCapacity('', 'Capacity', ['2TB'], '4TB')).toBe('')
+    expect(withSelectedCapacity(null, 'Capacity', ['2TB'], '4TB')).toBe('')
   })
 })

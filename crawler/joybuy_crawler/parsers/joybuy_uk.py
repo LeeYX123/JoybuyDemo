@@ -89,6 +89,18 @@ MOBILE_DETAIL_URL_TEMPLATE = "https://www.joybuy.co.uk/dg/{source_id}"
 #: ``specification_tables``（Joybuy 上是两列表格，见 docs/14 §7.6）。
 SPEC_SECTION_TITLES = {"规格参数", "材质与规格", "技术规格"}
 
+#: 「重要信息」折叠区块：真站渲染的是一张两列表格（表头 Specification /
+#: Details），不是纯文本段落。标题随站点语言不同，比较时统一小写。
+IMPORTANT_INFO_SECTION_TITLES = {
+    "important information",
+    "重要信息",
+    "wichtige informationen",
+    "informations importantes",
+    "belangrijke informatie",
+    "重要情報",
+    "중요 정보",
+}
+
 #: 店铺卡片上卖家名旁边的界面后缀（不是店铺名）。中文站显示
 #: 「三星 查看店铺」，英文站显示「Samsung View store」；旧实现只去掉英文，
 #: 导致同一卖家在中英文下被识别成两个商家（见 docs/14 §10）。
@@ -184,6 +196,11 @@ class UkProduct:
     specifications: list[dict] = field(default_factory=list)
     #: 规格参数表格：[{title, columns: ["属性", "值"], rows: [{name, value}]}]
     specification_tables: list[dict] = field(default_factory=list)
+    #: 「重要信息」表格（2026-12-03）：真站该区块是 ``<table>``，表头
+    #: Specification/Details，行序即源站顺序。结构：
+    #: ``[{title, header: [列名...], rows: [{cells: [...], colspan?, spans?}]}]``
+    #: 整行跨列（长描述）用 ``colspan``/``spans`` 保留，不拼成文本。
+    important_info_tables: list[dict] = field(default_factory=list)
     #: 画廊视频：[{url, duration, cover, video_id}]
     videos: list[dict] = field(default_factory=list)
     #: 变体列表（WP-45 阶段 1）：每规格组合一条，见 ``extract_variants``。
@@ -225,6 +242,7 @@ class UkProduct:
             "variants": self.variants,
             "specifications": self.specifications,
             "specificationTables": self.specification_tables,
+            "importantInfoTables": self.important_info_tables,
             "contentSections": self.content_sections,
             "videos": self.videos,
             "seller": {"name": self.seller_name, "storeUrl": self.seller_url},
@@ -280,6 +298,7 @@ class UkProduct:
             "variants": self.variants,
             "specifications": self.specifications,
             "specification_tables": self.specification_tables,
+            "important_info_tables": self.important_info_tables,
             "content_sections": self.content_sections,
             "videos": self.videos,
             "video_urls": [video.get("url", "") for video in self.videos],
@@ -1289,6 +1308,171 @@ def build_specification_tables(specifications: list[dict]) -> list[dict]:
     return tables
 
 
+def _cell_text(cell) -> str:
+    """One table cell -> plain text, keeping paragraph breaks (never truncates)."""
+
+    paragraphs = [_text(paragraph) for paragraph in cell.css("p")]
+    paragraphs = [paragraph for paragraph in paragraphs if paragraph]
+    if paragraphs:
+        return "\n".join(paragraphs)
+    return _text(cell)
+
+
+#: 表格行的直接子节点选择器（``thead``/``tbody``/``tfoot``/裸 ``tr``）。
+_TABLE_ROWS_XPATH = "./thead/tr | ./tbody/tr | ./tfoot/tr | ./tr"
+
+
+def _unwrap_wrapper_table(table):
+    """「只有一个单元格、里面再嵌一张表」的包装表 -> 内层表（2026-12-03）。
+
+    真站有些商品（实测 SKU 100015315166196 手柄）的「重要信息」是
+    ``<table><tbody><tr><td colspan="2"><table>…</table></td></tr></tbody></table>``。
+    外层只是 wrapper；``css("tr")``/``css("th, td")`` 是后代选择，会把内层
+    39 个单元格全算进首行，解析出一行 46 列的垃圾结构。
+    """
+
+    seen = 0
+    while seen < 3:
+        seen += 1
+        trs = table.xpath(_TABLE_ROWS_XPATH)
+        if len(trs) != 1:
+            break
+        cells = trs[0].xpath("./th | ./td")
+        if len(cells) != 1:
+            break
+        inner = cells[0].xpath("./table | .//table")
+        if not inner:
+            break
+        table = inner[0]
+    return table
+
+
+def _parse_html_table(table, title: str) -> dict | None:
+    """``<table>`` 节点 -> ``{title, header, rows}``，保持源站行序与跨列。
+
+    2026-12-03 修正三点（重抓批量时实测）：
+    * 外层 wrapper 表先解包（``_unwrap_wrapper_table``）；
+    * 行 / 单元格只取**直接子节点**，避免后代选择把嵌套表的单元格并进首行；
+    * 源站没有 ``<th>`` 表头时 ``header`` 返回空列表（前端不渲染 thead），
+      不再伪造 ``Column 1..N`` —— 真站这类表本来就没有表头行。
+    """
+
+    table = _unwrap_wrapper_table(table)
+    trs = table.xpath(_TABLE_ROWS_XPATH)
+    if not trs:
+        return None
+    first_cells = trs[0].xpath("./th | ./td")
+    header_cells = trs[0].xpath("./th")
+    has_header = bool(header_cells) and len(header_cells) == len(first_cells)
+    header = [_cell_text(cell) for cell in header_cells] if has_header else []
+    rows: list[dict] = []
+    for tr in (trs[1:] if has_header else trs):
+        cells = tr.xpath("./th | ./td")
+        if not cells:
+            continue
+        texts = [_cell_text(cell) for cell in cells]
+        spans = []
+        for cell in cells:
+            try:
+                span = int(cell.attrib.get("colspan") or 1)
+            except (TypeError, ValueError):
+                span = 1
+            spans.append(max(1, span))
+        if not any(text.strip() for text in texts):
+            continue
+        row: dict = {"cells": texts}
+        if len(spans) == 1 and spans[0] > 1:
+            row["colspan"] = spans[0]
+        elif any(span > 1 for span in spans):
+            row["spans"] = spans
+        rows.append(row)
+    if not rows:
+        return None
+    return {"title": title, "header": header, "rows": rows}
+
+
+def _important_info_tables_from_nodes(root, title: str) -> list[dict]:
+    tables = []
+    index = 0
+    for table in root.css("table"):
+        # 嵌套表由外层解包后解析，避免同一张表被重复计入两份。
+        if table.xpath("ancestor::table"):
+            continue
+        parsed = _parse_html_table(table, title if index == 0 else f"{title} ({index + 1})")
+        index += 1
+        if parsed:
+            tables.append(parsed)
+    return tables
+
+
+def extract_dom_important_info_tables(selector) -> list[dict]:
+    """PC 端「重要信息」折叠区块里的 ``<table>``（2026-12-03）。
+
+    真站把该区块渲染成 ``<h3>`` + 两列表格（``th`` 表头 Specification /
+    Details，``td`` 属性/值），不是段落。旧解析器按 ``p`` 取文本，把表格
+    拍平成一长串段落；这里直接读原始 DOM 表格，保留表头、行序与跨列。
+    """
+
+    tables = []
+    for accordion in selector.css('[class*="MuiAccordion-root"]'):
+        title = " ".join(
+            accordion.css('[class*="Accordion_title"] ::text').getall()
+        ).strip()
+        if title.lower() not in IMPORTANT_INFO_SECTION_TITLES and (
+            "important information" not in title.lower()
+        ):
+            continue
+        details = accordion.css('[class*="MuiAccordionDetails"]')
+        container = details.css('[aria-label="rich text container"]')
+        if container:
+            root = container[0]
+        elif details:
+            root = details[0]
+        else:
+            root = accordion
+        tables.extend(_important_info_tables_from_nodes(root, title))
+    return tables
+
+
+def _important_info_tables_from_flight(html: str) -> list[dict]:
+    """从 flight 的 ``wareTextImportantInfo`` 读原始 HTML 表格。
+
+    该值是 flight 的一个 ``T<hex-length>,<text>`` 文本块（不是 JSON 字符串
+    字面量），先按 ``$ref`` 找到块再按声明长度截取；老页面直接给 HTML
+    字符串时走原来那条。解析原始 HTML，绝不从拍平后的段落反解。
+    """
+
+    text = _flight_text(html)
+    title = str(_json_after(text, "wareTextImportantInfoTitle") or "").strip()
+    if not title:
+        title = "Important Information"
+    raw = None
+    ref = re.search(r'"wareTextImportantInfo":"\$([0-9a-fA-F]+)"', text)
+    if ref:
+        slot = re.search(
+            rf'(?<![\w"]){re.escape(ref.group(1))}:T([0-9a-fA-F]+),', text
+        )
+        if slot:
+            length = int(slot.group(1), 16)
+            raw = text[slot.end() : slot.end() + length]
+    if not raw:
+        value = _json_after(text, "wareTextImportantInfo")
+        if isinstance(value, str) and "<table" in value.lower():
+            raw = value
+    if not raw or "<table" not in raw.lower():
+        return []
+    return _important_info_tables_from_nodes(Selector(raw), title)
+
+
+def parse_uk_mobile_important_info(html: str) -> list[dict]:
+    """移动端详情页的「重要信息」表格（DOM 优先，flight HTML 兜底）。"""
+
+    tables = extract_dom_important_info_tables(Selector(html))
+    if tables:
+        return tables
+    return _important_info_tables_from_flight(html)
+
+
 def parse_uk_mobile_detail(html: str) -> tuple[list[dict], list[dict]]:
     """移动端详情 SSR：``structuredFloors`` 图文区块 + 规格参数。
 
@@ -1437,6 +1621,8 @@ def merge_mobile_detail(product: UkProduct, mobile_html: str) -> UkProduct:
     product.detail_images = _dedupe_images(
         list(product.detail_images or []) + _section_images(merged)
     )
+    if not product.important_info_tables:
+        product.important_info_tables = parse_uk_mobile_important_info(mobile_html)
     if specifications:
         product.specifications = specifications
         product.specification_tables = build_specification_tables(specifications)
@@ -1767,6 +1953,12 @@ def parse_uk_product_detail(html: str, *, source_url: str = "") -> UkProduct:
     description = _description_from_sections(content_sections)
     detail_images = _section_images(content_sections)
 
+    # 「重要信息」表格（2026-12-03）：真站是两列表格，旧解析器已拍平成段落。
+    # 优先读 PC DOM 的 <table>，读不到再从 flight 的原始 HTML 表格读。
+    important_info_tables = extract_dom_important_info_tables(selector)
+    if not important_info_tables:
+        important_info_tables = _important_info_tables_from_flight(html)
+
     seller_anchor = selector.css('a[href*="/store/"]')
     seller_name = ""
     if seller_anchor:
@@ -1868,6 +2060,7 @@ def parse_uk_product_detail(html: str, *, source_url: str = "") -> UkProduct:
         content_sections=content_sections,
         specifications=[],  # 移动端详情补齐（merge_mobile_detail）
         specification_tables=[],
+        important_info_tables=important_info_tables,
         videos=videos,
         variants=variants,
         sale_amount=sale_info.get("sale_amount", ""),

@@ -9,6 +9,7 @@ import { useChatUnread } from '../../composables/useChatUnread'
 import { useLocale } from '../../composables/useLocale'
 import { useMarketLocale } from '../../composables/useMarketLocale'
 import { useWishlist } from '../../composables/useWishlist'
+import PdpImportantInfoTable from '../../components/PdpImportantInfoTable.vue'
 import { formatDisplayPrice } from '../../utils/display'
 import { categoryHref } from '../../utils/categoryLinks'
 import { findSkuForOffer, resolveSelectedSku } from '../../utils/offerSelection'
@@ -35,6 +36,7 @@ import {
   variantReviewSummary,
   variantSoldAmount,
   variantTitleText,
+  withSelectedCapacity,
 } from '../../utils/variantArchive'
 
 // Product detail aligned to docs/12 §6: breadcrumb row, full-width 24px/700
@@ -316,7 +318,6 @@ const router = useRouter()
 const variantArchive = computed(() =>
   resolveVariantArchive(data.value, selectedSku.value?.public_id),
 )
-const displayTitle = computed(() => variantTitleText(variantArchive.value, data.value?.title))
 
 // 需求 20.3：PDP 右下角【联系商家】。仅「已登录 + 白名单 + 来自商家店铺页
 // 且能从 offer 确定商家」时显示；面板必须绑定该商品 offer 的商家，不能用
@@ -471,12 +472,15 @@ const variantAxes = computed(() => {
           .filter((value) => resolvesToPurchasableSku(option.name, value)),
       }))
       .filter((axis) => axis.values.length)
-      .map((axis) => ({
-        ...axis,
+      .map((axis) => {
         // 真站按「该维度有没有规格图」决定渲染图片卡还是文字胶囊
         // （var/pdp_spec_ui_20261127/measurements.md §3/§4）。
-        has_image: axis.values.some((value) => Boolean(value.image_url)),
-      }))
+        // 2026-12-03：所有值共用同一张图时不渲染图片卡——否则 2TB/4TB
+        // 两张卡看起来一模一样（源站 spec_options 把同一张图套给了所有值）。
+        const images = new Set(axis.values.map((value) => value.image_url).filter(Boolean))
+        const distinct = images.size >= 2 || (axis.values.length === 1 && images.size === 1)
+        return { ...axis, has_image: distinct }
+      })
     // 同款多规格合并（批次 CB2）后，保留 SPU 的 spec_options 可能仍是源站
     // 单规格残留（或详情译文行残留），过滤后一个可购规格值都不剩。此时必须
     // 回退到 SKU 规格反推，否则多 SKU 商品规格区一片空白、无法切换。
@@ -506,6 +510,43 @@ function axisSelectedValue(axis) {
   const spec = matchSpec(selectedSku.value) || {}
   const value = spec[axis.name]
   return value === undefined || value === null ? '' : String(value)
+}
+
+// 容量类规格：SPU 标题/描述写死的是合并前某个源商品的容量，切到其它容量时
+// 仍显示旧值（如选 4TB 标题仍写 2TB）。这里按当前轴值替换，只信任轴里真实
+// 出现过的值，避免误改 RAM/型号数字。
+const capacityAxis = computed(
+  () => variantAxes.value.find((axis) => /capacity|storage|容量|存储/i.test(axis.name)) || null,
+)
+const capacityValues = computed(() =>
+  capacityAxis.value ? capacityAxis.value.values.map((value) => value.value) : [],
+)
+function applySelectedCapacity(text) {
+  const axis = capacityAxis.value
+  if (!axis) return text || ''
+  return withSelectedCapacity(text, axis.name, capacityValues.value, axisSelectedValue(axis))
+}
+const baseTitle = computed(() =>
+  variantTitleText(variantArchive.value, data.value?.title),
+)
+const displayTitle = computed(() => {
+  // 变体档案自带标题（整套切换）时以档案为准，不做容量替换。
+  if (variantArchive.value?.title) return variantArchive.value.title
+  return applySelectedCapacity(baseTitle.value)
+})
+const displayDescription = computed(() => applySelectedCapacity(data.value?.description || ''))
+
+// 图文详情/重要信息/规格表里也会写死合并前的容量（如 "2TB M.2 SSD"）。
+// 这些是嵌套 JSON（blocks / rows），递归替换其中的字符串。
+function applySelectedCapacityDeep(value) {
+  if (typeof value === 'string') return applySelectedCapacity(value)
+  if (Array.isArray(value)) return value.map(applySelectedCapacityDeep)
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [key, applySelectedCapacityDeep(item)]),
+    )
+  }
+  return value
 }
 
 function selectVariant(axisName, optionValue) {
@@ -771,18 +812,52 @@ const { isMobileHost } = useMobileView()
 const selectedSkuSpec = computed(() => matchSpec(selectedSku.value))
 
 const contentSections = computed(() =>
-  variantDetailField(
-    variantArchive.value,
-    'content_sections',
-    Array.isArray(data.value?.content_sections) ? data.value.content_sections : [],
+  applySelectedCapacityDeep(
+    variantDetailField(
+      variantArchive.value,
+      'content_sections',
+      Array.isArray(data.value?.content_sections) ? data.value.content_sections : [],
+    ),
   ),
 )
 const specificationTables = computed(() =>
-  variantDetailField(
-    variantArchive.value,
-    'specification_tables',
-    Array.isArray(data.value?.specification_tables) ? data.value.specification_tables : [],
+  applySelectedCapacityDeep(
+    variantDetailField(
+      variantArchive.value,
+      'specification_tables',
+      Array.isArray(data.value?.specification_tables) ? data.value.specification_tables : [],
+    ),
   ),
+)
+// 「重要信息」结构化表格（2026-12-03）：真站是两列表格，后端从原始 DOM
+// 表格解析；老数据没有该字段时为空数组，继续按原文本区块渲染。
+const importantInfoTables = computed(() =>
+  applySelectedCapacityDeep(
+    variantDetailField(
+      variantArchive.value,
+      'important_info_tables',
+      Array.isArray(data.value?.important_info_tables) ? data.value.important_info_tables : [],
+    ),
+  ),
+)
+const IMPORTANT_INFO_SECTION_TITLES = new Set([
+  'important information',
+  '重要信息',
+  'wichtige informationen',
+  'informations importantes',
+  'belangrijke informatie',
+  '重要情報',
+  '중요 정보',
+])
+function isImportantInfoSection(title) {
+  const normalized = String(title || '').trim().toLowerCase()
+  return (
+    IMPORTANT_INFO_SECTION_TITLES.has(normalized) || normalized.includes('important information')
+  )
+}
+// 有表格时文本版「重要信息」整块抑制，避免同一份数据展示两遍。
+const hasImportantInfoSection = computed(() =>
+  contentSections.value.some((section) => isImportantInfoSection(section.title)),
 )
 const aiSummaryText = computed(
   () => variantDetailField(variantArchive.value, 'ai_summary', data.value?.ai_summary || '') || '',
@@ -850,6 +925,7 @@ const displayData = computed(() => {
     sale_amount: soldAmount.value,
     content_sections: contentSections.value,
     specification_tables: specificationTables.value,
+    important_info_tables: importantInfoTables.value,
     ai_summary: aiSummaryText.value,
   }
 })
@@ -965,6 +1041,7 @@ useHead(() => ({ title: displayTitle.value || 'Product' }))
     :wish-pending="wishPending"
     :content-sections="contentSections"
     :specification-tables="specificationTables"
+    :important-info-tables="importantInfoTables"
     :family-members="familyMemberList"
     :family-axis-name="familyAxisName"
     :offer-notice="merchantUnavailable ? merchantUnavailableText : ''"
@@ -1426,22 +1503,27 @@ useHead(() => ({ title: displayTitle.value || 'Product' }))
           class="detail__content-section"
         >
           <h3 v-if="section.title" class="detail__content-title">{{ section.title }}</h3>
-          <template v-for="(block, blockIndex) in section.blocks || []" :key="blockIndex">
-            <h4 v-if="block.type === 'heading'" class="detail__content-heading">
-              {{ block.text }}
-            </h4>
-            <p v-else class="detail__content-paragraph">{{ block.text }}</p>
+          <template v-if="isImportantInfoSection(section.title) && importantInfoTables.length">
+            <PdpImportantInfoTable :tables="importantInfoTables" />
           </template>
-          <div v-if="section.images?.length" class="detail__content-images">
-            <img
-              v-for="(image, imageIndex) in section.images"
-              :key="image"
-              :src="image"
-              :alt="`${section.title || displayTitle} ${imageIndex + 1}`"
-              loading="lazy"
-              decoding="async"
-            />
-          </div>
+          <template v-else>
+            <template v-for="(block, blockIndex) in section.blocks || []" :key="blockIndex">
+              <h4 v-if="block.type === 'heading'" class="detail__content-heading">
+                {{ block.text }}
+              </h4>
+              <p v-else class="detail__content-paragraph">{{ block.text }}</p>
+            </template>
+            <div v-if="section.images?.length" class="detail__content-images">
+              <img
+                v-for="(image, imageIndex) in section.images"
+                :key="image"
+                :src="image"
+                :alt="`${section.title || displayTitle} ${imageIndex + 1}`"
+                loading="lazy"
+                decoding="async"
+              />
+            </div>
+          </template>
         </article>
       </section>
 
@@ -1452,7 +1534,18 @@ useHead(() => ({ title: displayTitle.value || 'Product' }))
         aria-labelledby="detail-heading"
       >
         <h2 id="detail-heading">{{ t('detail.productDetails') }}</h2>
-        <p class="detail__description-text">{{ data.description }}</p>
+        <p class="detail__description-text">{{ displayDescription }}</p>
+      </section>
+
+      <!-- 「重要信息」表格但旧区块已不存在时（回填/源站缺文本块）单独渲染；
+           有同名区块时已在上面的循环里原位替换，不会重复。 -->
+      <section
+        v-if="importantInfoTables.length && !hasImportantInfoSection"
+        class="detail__description detail__important-info"
+        aria-labelledby="important-info-heading"
+      >
+        <h2 id="important-info-heading">{{ t('detail.importantInformation') }}</h2>
+        <PdpImportantInfoTable :tables="importantInfoTables" />
       </section>
 
       <!-- 规格参数：每个分组一张两列表格（属性 | 值），行序按源站。 -->
