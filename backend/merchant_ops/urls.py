@@ -341,6 +341,11 @@ urlpatterns = [
         views_service.AdminReferralCommissionActionsView.as_view(),
         name="admin-referral-commission-actions",
     ),
+    path(
+        "api/v1/admin/referrals/commissions/<uuid:public_id>/orders",
+        views_service.AdminReferralCommissionOrdersView.as_view(),
+        name="admin-referral-commission-orders",
+    ),
     # A10 商城首页轮播图
     path(
         "api/v1/admin/banners",

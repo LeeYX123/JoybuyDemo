@@ -200,6 +200,7 @@ ORDER_STATUS_TONES = {
     "COMPLETED": "ok",
 }
 REFERRAL_STATUS_TONES = {
+    "ACCRUING": "info",
     "PENDING_CALC": "warn",
     "PENDING_PAY": "warn",
     "PAID": "ok",
@@ -360,9 +361,7 @@ class AdminWithdrawalCountsView(OpsAPIView):
     view_permissions = ["finance.view"]
 
     def get(self, request):
-        pending = MerchantWithdrawal.objects.filter(
-            state=MerchantWithdrawal.State.PENDING
-        ).count()
+        pending = MerchantWithdrawal.objects.filter(state=MerchantWithdrawal.State.PENDING).count()
         transferring = MerchantWithdrawal.objects.filter(
             state=MerchantWithdrawal.State.TRANSFERRING
         ).count()
@@ -392,9 +391,7 @@ class AdminWithdrawalsView(OpsAPIView):
             )
         rows, meta = paginate(queryset.order_by("-created_at", "-pk"), request)
         # 列表页同时返回待审核待办数：默认全量后，前端仍能显示待办徽标（A2-05）。
-        pending = MerchantWithdrawal.objects.filter(
-            state=MerchantWithdrawal.State.PENDING
-        ).count()
+        pending = MerchantWithdrawal.objects.filter(state=MerchantWithdrawal.State.PENDING).count()
         return Response(
             {
                 "items": [_withdrawal_payload(row) for row in rows],
@@ -713,9 +710,7 @@ class AdminWalletLedgerExportView(OpsAPIView):
 
     def get(self, request):
         queryset = (
-            MerchantWalletEntry.objects.select_related(
-                "merchant", "order", "withdrawal"
-            )
+            MerchantWalletEntry.objects.select_related("merchant", "order", "withdrawal")
             .prefetch_related("referral_commissions", "finance_nodes")
             .order_by("-occurred_at", "-pk")[:2000]
         )

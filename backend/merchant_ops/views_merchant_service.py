@@ -1,5 +1,7 @@
 """商家端 M07 售后中心 / M08 平台活动中心与推荐返佣。"""
 
+from decimal import Decimal
+
 from django.db.models import Q
 from django.utils import timezone
 from rest_framework.response import Response
@@ -18,7 +20,17 @@ from merchant_ops.models import (
     ReferralCommission,
     ReferralProgram,
 )
-from merchant_ops.services import append_after_sale_event
+from merchant_ops.services import (
+    append_after_sale_event,
+    commission_state_label,
+    commission_tier_label,
+    completed_order_counts_by_period,
+    completed_orders_by_period,
+    current_period,
+    order_detail_row,
+    rate_text,
+    refresh_current_accruals,
+)
 from merchants.services import ensure_referral_code
 from orders.commerce_payloads import refund_payloads
 
@@ -397,9 +409,7 @@ def _participation_records(request):
     product_count = _merchant_product_count(request.merchant)
     return Response(
         {
-            "items": [
-                _participation_payload(row, product_count=product_count) for row in rows
-            ],
+            "items": [_participation_payload(row, product_count=product_count) for row in rows],
             "summary": {"product_count": product_count},
             **meta,
         }
@@ -416,7 +426,9 @@ class MerchantActivitiesView(MerchantAPIView):
             return _participation_records(request)
         # 惰性到期检查（生产由 run_order_sweeps 兜底）。
         _expire_due_activities()
-        queryset = MerchantActivity.objects.filter(is_referral=False, state=MerchantActivity.State.ONGOING)
+        queryset = MerchantActivity.objects.filter(
+            is_referral=False, state=MerchantActivity.State.ONGOING
+        )
         kind = (request.query_params.get("kind") or "").strip().upper()
         if kind in (MerchantActivity.Kind.PERMANENT, MerchantActivity.Kind.LIMITED):
             queryset = queryset.filter(kind=kind)
@@ -565,19 +577,103 @@ class MerchantReferralView(MerchantAPIView):
         merchant = request.merchant
         code = ensure_referral_code(merchant)
         program = ReferralProgram.load()
-        commissions = (
+        # 实时累计：先把本人名下被邀请商家的当月 ACCRUING 刷成最新。
+        refresh_current_accruals(referrer=merchant)
+        commissions = list(
             ReferralCommission.objects.select_related("referral__referee", "referral__referrer")
             .filter(referral__referrer=merchant)
             .order_by("-period", "-pk")
         )
-        referrals = MerchantReferral.objects.filter(referrer=merchant).select_related("referee")
+        referrals = list(
+            MerchantReferral.objects.filter(referrer=merchant).select_related("referee")
+        )
+        period = current_period()
+        record_keys = {(item.period, item.referral.referee_id): item for item in commissions}
+        counts = completed_order_counts_by_period(
+            [item.referee_id for item in referrals],
+            [item.period for item in commissions] + [period],
+        )
+
+        # 本月概览：按被邀请商家分别累计后再汇总（档位每商家独立）。
+        current_rows = [
+            item
+            for item in commissions
+            if item.period == period and item.state == ReferralCommission.State.ACCRUING
+        ]
+        current_labels = {commission_tier_label(item, program) for item in current_rows}
+        if len(current_labels) == 1:
+            current_tier_label = current_labels.pop()
+        elif current_labels:
+            current_tier_label = "多档位（按被邀请商家分别计算）"
+        else:
+            current_tier_label = "—"
+        current_month = {
+            "period": period,
+            "accrued_total": money_str(
+                sum((item.shipped_amount for item in current_rows), Decimal("0"))
+            ),
+            "tier_label": current_tier_label,
+            "estimated_amount": money_str(
+                sum((item.amount for item in current_rows), Decimal("0"))
+            ),
+            "order_count": sum(
+                counts.get((item.period, item.referral.referee_id), 0) for item in current_rows
+            ),
+            "referees": [
+                {
+                    "referee": {
+                        "id": str(item.referral.referee.public_id),
+                        "name": item.referral.referee.display_name,
+                    },
+                    "accrued_total": money_str(item.shipped_amount),
+                    "rate": rate_text(item.rate),
+                    "tier_label": commission_tier_label(item, program),
+                    "estimated_amount": money_str(item.amount),
+                    "order_count": counts.get((item.period, item.referral.referee_id), 0),
+                }
+                for item in current_rows
+            ],
+        }
+
+        # 订单级明细：按 (月份 × 被邀请商家) 分组，只含已完成订单（一次查询）。
+        grouped_orders = completed_orders_by_period(
+            [item.referee_id for item in referrals],
+            [item.period for item in commissions] + [period],
+        )
+        order_details = []
+        for (group_period, merchant_id), orders in grouped_orders.items():
+            record = record_keys.get((group_period, merchant_id))
+            if record is None:
+                # 不在返佣范围内的月份/商家（超有效月数、未绑定推荐关系）不展示。
+                continue
+            rate = Decimal(str(record.rate or "0"))
+            order_details.append(
+                {
+                    "period": group_period,
+                    "referee": {
+                        "id": str(record.referral.referee.public_id),
+                        "name": record.referral.referee.display_name,
+                    },
+                    "commission_id": str(record.public_id),
+                    "state": record.state,
+                    "state_label": commission_state_label(record.state),
+                    "rate": rate_text(rate),
+                    "order_count": len(orders),
+                    "items_total": money_str(record.shipped_amount),
+                    "amount": money_str(record.amount),
+                    "orders": [order_detail_row(order, rate) for order in orders],
+                }
+            )
+        order_details.sort(key=lambda row: (row["period"], row["referee"]["name"]), reverse=True)
+
         return Response(
             {
                 "referral_code": code,
                 "valid_months": program.valid_months,
                 "tiers": list(program.tiers or []),
+                "current_month": current_month,
                 "stats": {
-                    "referred_count": referrals.count(),
+                    "referred_count": len(referrals),
                     "paid_amount": money_str(
                         sum(
                             c.amount
@@ -590,6 +686,13 @@ class MerchantReferralView(MerchantAPIView):
                             c.amount
                             for c in commissions
                             if c.state == ReferralCommission.State.PENDING_PAY
+                        )
+                    ),
+                    "accruing_amount": money_str(
+                        sum(
+                            c.amount
+                            for c in commissions
+                            if c.state == ReferralCommission.State.ACCRUING
                         )
                     ),
                 },
@@ -607,14 +710,22 @@ class MerchantReferralView(MerchantAPIView):
                         "id": str(commission.public_id),
                         "period": commission.period,
                         "referee": commission.referral.referee.display_name,
+                        "referee_id": str(commission.referral.referee.public_id),
+                        # 2026-12-04 口径：当月已完成订单的订单金额合计（items_total）。
                         "shipped_amount": money_str(commission.shipped_amount),
-                        "rate": str(commission.rate),
+                        "rate": rate_text(commission.rate),
+                        "tier_label": commission_tier_label(commission, program),
+                        "order_count": counts.get(
+                            (commission.period, commission.referral.referee_id), 0
+                        ),
                         "amount": money_str(commission.amount),
                         "state": commission.state,
+                        "state_label": commission_state_label(commission.state),
                         "calculated_at": iso(commission.calculated_at),
                         "paid_at": iso(commission.paid_at),
                     }
                     for commission in commissions[:100]
                 ],
+                "order_details": order_details,
             }
         )

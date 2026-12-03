@@ -1475,31 +1475,40 @@ class ReferralApiTests(CommerceTestBase):
             referrer=self.merchant, referee=referee, code_used=self.merchant.referral_code
         )
 
-        # 上个月发货 20000，落在 2% 档
-        shipped_order = self.make_merchant_order(
+        # 上个月完成 20000（售价合计），落在 2% 档
+        completed_order = self.make_merchant_order(
             quantity=1000, unit_price="20.00", unit_cost="10.00"
         )
-        shipped_order.merchant = referee
-        shipped_order.shipped_at = timezone.localtime().replace(day=1).replace(
-            hour=0, minute=0, second=0
-        ) - timedelta(days=1)
-        shipped_order.save(update_fields=["merchant", "shipped_at"])
+        completed_order.merchant = referee
+        month_start = timezone.localtime().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        settled_at = month_start - timedelta(days=1)
+        completed_order.status = MerchantOrder.Status.COMPLETED
+        completed_order.settled = True
+        completed_order.settled_at = settled_at
+        completed_order.shipped_at = settled_at
+        completed_order.save(
+            update_fields=["merchant", "status", "settled", "settled_at", "shipped_at"]
+        )
 
         response = self.post_json("/api/v1/admin/referrals/calculate", {})
         self.assertEqual(response.status_code, 200, response.content)
         self.assertEqual(response.json()["count"], 1)
 
         commission = ReferralCommission.objects.get()
-        # 迭代02：计佣基数 = 发货成功订单的成本价合计（10000），不是零售额。
+        # 2026-12-04：计佣基数 = 已完成订单的订单金额合计（20000），不是成本价。
         self.assertEqual(commission.rate, Decimal("2.000"))
-        self.assertEqual(commission.shipped_amount, Decimal("10000.0000"))
-        self.assertEqual(commission.amount, Decimal("200.0000"))
+        self.assertEqual(commission.shipped_amount, Decimal("20000.0000"))
+        self.assertEqual(commission.amount, Decimal("400.0000"))
 
         url = f"/api/v1/admin/referrals/commissions/{commission.public_id}/actions"
-        self.assertEqual(self.post_json(url, {"action": "pay"}).status_code, 200)
+        first_pay = self.post_json(url, {"action": "pay"})
+        self.assertEqual(first_pay.status_code, 200)
+        self.assertEqual(
+            first_pay.json()["commission"]["paid_by_name"], self.staff.display_name
+        )
         self.assertEqual(self.post_json(url, {"action": "pay"}).status_code, 200)
         self.merchant.refresh_from_db()
-        self.assertEqual(self.merchant.wallet_balance, Decimal("200.00"))
+        self.assertEqual(self.merchant.wallet_balance, Decimal("400.00"))
         self.assertEqual(
             MerchantWalletEntry.objects.filter(
                 merchant=self.merchant,

@@ -40,9 +40,10 @@ class TierLabelTests(SimpleTestCase):
         return _tier_label(commission, _Program())
 
     def test_hit_tier_includes_interval_and_rate(self):
-        self.assertEqual(self._label("52000", "3"), "≥ ¥50,000 · 3%")
-        self.assertEqual(self._label("10000", "2"), "≥ ¥10,000 · 2%")
-        self.assertEqual(self._label("0", "1"), "≥ ¥0 · 1%")
+        # 2026-12-04：档位改为左闭右开区间展示（docs/25 推荐返佣细则）。
+        self.assertEqual(self._label("52000", "3"), "50,000+ · 3%")
+        self.assertEqual(self._label("10000", "2"), "10,000–49,999 · 2%")
+        self.assertEqual(self._label("0", "1"), "0–9,999 · 1%")
 
     def test_missing_or_changed_tier_falls_back_to_rate(self):
         # 规则已改成 2%，而快照是 3% → 不展示新档位区间，避免把旧快照说错。

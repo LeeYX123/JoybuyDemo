@@ -175,7 +175,9 @@ class ActivityTests(Doc02Round2Base):
 
 
 class ReferralTests(Doc02Round2Base):
-    def test_commission_basis_is_cost_total(self):
+    def test_commission_basis_is_items_total_on_settlement(self):
+        """2026-12-04 推荐返佣细则：基数=已完订单 items_total，归月=settled_at。"""
+
         referrer = Merchant.objects.create(
             slug="doc02r2-referrer", display_name="邀请人店", onboarding_status="ACTIVE"
         )
@@ -190,26 +192,22 @@ class ReferralTests(Doc02Round2Base):
         MerchantReferral.objects.filter(pk=MerchantReferral.objects.get(referee=referee).pk).update(
             created_at=timezone.now() - timedelta(days=65)
         )
-        # 上月发货成功订单（挂在被邀请店）：零售 200 / 成本 150 → 计佣基数应为 150
+        # 上月已完成订单（挂在被邀请店）：售价 200 / 成本 150 → 计佣基数应为 200（不是成本）。
         suborder = self._make_completed_suborder(items="200.00", cost="150.00")
         last_month = (timezone.now() - timedelta(days=35)).strftime("%Y-%m")
-        started = timezone.now() - timedelta(days=35)
-        MerchantOrder.objects.filter(pk=suborder.pk).update(merchant=referee, shipped_at=started)
+        settled_at = timezone.now() - timedelta(days=35)
+        MerchantOrder.objects.filter(pk=suborder.pk).update(
+            merchant=referee, shipped_at=settled_at, settled_at=settled_at
+        )
 
         from merchant_ops.services import calculate_commissions
 
         created = calculate_commissions(last_month)
         self.assertEqual(len(created), 1)
         commission = ReferralCommission.objects.get(referral__referee=referee, period=last_month)
-        self.assertEqual(commission.shipped_amount, Decimal("150.00"))
-        expected_rate = (
-            Decimal("3.00")
-            if Decimal("150.00") >= Decimal("50000")
-            else Decimal("2.00")
-            if Decimal("150.00") >= Decimal("10000")
-            else Decimal("1.00")
-        )
-        self.assertEqual(commission.rate, expected_rate)
+        self.assertEqual(commission.shipped_amount, Decimal("200.00"))
+        self.assertEqual(commission.rate, Decimal("1.00"))
+        self.assertEqual(commission.amount, Decimal("2.00"))
         self.assertEqual(commission.state, ReferralCommission.State.PENDING_PAY)
 
     def test_create_merchant_binds_referral_by_code(self):

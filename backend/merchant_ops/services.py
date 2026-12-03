@@ -4,17 +4,20 @@
 且同一业务重复提交不会二次入账（幂等键 / settled 标记）。
 """
 
+import logging
 from datetime import datetime, time
-from decimal import ROUND_CEILING, Decimal
+from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
 
 from django.db import transaction
-from django.db.models import Min, Q, Sum
+from django.db.models import Count, Min, Q, Sum
 from django.utils import timezone
 
+from common.platform_time import iso_platform
 from merchant_ops.models import (
     AfterSale,
     AfterSaleEvent,
     MerchantDepositEntry,
+    MerchantReferral,
     MerchantWalletEntry,
     MerchantWithdrawal,
     ReferralCommission,
@@ -22,6 +25,8 @@ from merchant_ops.models import (
 )
 from merchants.models import Merchant
 from orders.models import MerchantOrder
+
+logger = logging.getLogger(__name__)
 
 MONEY = Decimal("0.0001")
 CENT = Decimal("0.01")
@@ -82,9 +87,7 @@ def compute_listing_cost(merchant, spu):
     ``retail_price`` 为 NULL 时返回 None（商家端 can_list=False 行为保持不变）。
     """
 
-    return compute_listing_cost_for_base(
-        merchant, spu.retail_price, is_activity=spu.is_activity
-    )
+    return compute_listing_cost_for_base(merchant, spu.retail_price, is_activity=spu.is_activity)
 
 
 def spec_base_price(sku, spu=None):
@@ -371,8 +374,7 @@ def return_withdrawal(withdrawal: MerchantWithdrawal, *, actor=None, reason: str
         # 两类入口分别保留 REJECTED / FAILED。
         locked.state = (
             MerchantWithdrawal.State.REJECTED
-            if locked.state
-            in {MerchantWithdrawal.State.PENDING, MerchantWithdrawal.State.REJECTED}
+            if locked.state in {MerchantWithdrawal.State.PENDING, MerchantWithdrawal.State.REJECTED}
             else MerchantWithdrawal.State.FAILED
         )
         locked.reason = reason or locked.reason
@@ -534,12 +536,12 @@ def _ensure_node_times(merchant_order: MerchantOrder) -> list:
 # 下标 i 的区间控制「节点 i → 节点 i+1」的流转时长（小时，含端点）。
 # --------------------------------------------------------------------------
 PROGRESS_INTERVAL_HOURS = (
-    (4, 8),      # 待出库 → 已出库
-    (6, 12),     # 已出库 → 已揽收
-    (3, 6),      # 已揽收 → 运输中
-    (48, 120),   # 运输中 → 到达网点
-    (10, 18),    # 到达网点 → 派送中
-    (6, 16),     # 派送中 → 已签收
+    (4, 8),  # 待出库 → 已出库
+    (6, 12),  # 已出库 → 已揽收
+    (3, 6),  # 已揽收 → 运输中
+    (48, 120),  # 运输中 → 到达网点
+    (10, 18),  # 到达网点 → 派送中
+    (6, 16),  # 派送中 → 已签收
 )
 AUTO_CONFIRM_DAYS = 14  # 已签收 → 用户确认收货：手动更新，或最长 14 天自动收货
 
@@ -714,6 +716,7 @@ def advance_progress(
     - 推进自动写该节点时间（沿用既有 ``node_times`` 口径，不改时序校验逻辑）。
     """
 
+    newly_completed = False
     with transaction.atomic():
         locked = MerchantOrder.objects.select_for_update().get(pk=merchant_order.pk)
         if locked.status == MerchantOrder.Status.PENDING:
@@ -745,6 +748,7 @@ def advance_progress(
         if reference:
             locked.tracking_reference = reference
         if node_index == 7:
+            newly_completed = locked.status != MerchantOrder.Status.COMPLETED
             locked = _settle_locked(locked, actor=actor)
         locked.save(
             update_fields=[
@@ -762,7 +766,10 @@ def advance_progress(
             from orders.payment_services import sync_shipments_delivered
 
             sync_shipments_delivered(locked, at=now)
-        return locked
+    # 推荐返佣：订单完成后实时补入 A 的当月累计（事务外，失败不影响结算）。
+    if newly_completed:
+        _safe_refresh_referral(locked)
+    return locked
 
 
 def complete_all_nodes(merchant_order: MerchantOrder, *, actor=None):
@@ -772,6 +779,7 @@ def complete_all_nodes(merchant_order: MerchantOrder, *, actor=None):
     统一记当前时刻，不扣发货成本（没发货），只生成回款。
     """
 
+    completed = False
     with transaction.atomic():
         locked = MerchantOrder.objects.select_for_update().get(pk=merchant_order.pk)
         if locked.progress >= 7:
@@ -783,6 +791,7 @@ def complete_all_nodes(merchant_order: MerchantOrder, *, actor=None):
                 times[index] = now.isoformat()
         locked.node_times = times
         locked.progress = 7
+        completed = locked.status != MerchantOrder.Status.COMPLETED
         locked = _settle_locked(locked, actor=actor)
         locked.save(
             update_fields=[
@@ -798,7 +807,9 @@ def complete_all_nodes(merchant_order: MerchantOrder, *, actor=None):
         from orders.payment_services import sync_shipments_delivered
 
         sync_shipments_delivered(locked, at=now)
-        return locked
+    if completed:
+        _safe_refresh_referral(locked)
+    return locked
 
 
 def auto_advance_progress(*, now=None) -> dict:
@@ -828,6 +839,7 @@ def auto_advance_progress(*, now=None) -> dict:
         # 已签收（进度 6）后看 14 天自动确认截止（planned[6]）。
         if row.progress >= 6:
             if planned[6] <= now:
+                completed_order = None
                 with transaction.atomic():
                     locked = MerchantOrder.objects.select_for_update().get(pk=row.pk)
                     if locked.status == MerchantOrder.Status.SHIPPED and locked.progress == 6:
@@ -850,7 +862,11 @@ def auto_advance_progress(*, now=None) -> dict:
                         from orders.payment_services import sync_shipments_delivered
 
                         sync_shipments_delivered(locked, at=now)
+                        completed_order = locked
                         confirmed += 1
+                # 事务提交后再补推荐返佣累计（失败不影响结算）。
+                if completed_order is not None:
+                    _safe_refresh_referral(completed_order)
             continue
         # 计算当前应达的最新节点：最大的 i（1..6）使 planned[i-1] <= now。
         target = 0
@@ -940,18 +956,81 @@ def _settle_locked(merchant_order: MerchantOrder, *, actor=None) -> MerchantOrde
 # --------------------------------------------------------------------------
 
 
-def resolve_tier_rate(program: ReferralProgram, shipped_amount: Decimal) -> Decimal:
-    """按整月金额匹配单一档位（不累进）。"""
+def resolve_tier(program: ReferralProgram, amount: Decimal) -> dict | None:
+    """按整月金额匹配唯一档位（左闭右开 [min, next_min)，不累进）。"""
 
-    tiers = sorted(
+    matched = None
+    for tier in _sorted_tiers(program):
+        if Decimal(amount) >= Decimal(str(tier["min"])):
+            matched = tier
+    return matched
+
+
+def resolve_tier_rate(program: ReferralProgram, shipped_amount: Decimal) -> Decimal:
+    """按整月金额匹配单一档位费率（不累进）。"""
+
+    tier = resolve_tier(program, shipped_amount)
+    return Decimal(str(tier.get("rate") or 0)) if tier is not None else Decimal("0")
+
+
+def _sorted_tiers(program: ReferralProgram) -> list:
+    return sorted(
         (tier for tier in (program.tiers or []) if "min" in tier),
         key=lambda tier: Decimal(str(tier["min"])),
     )
-    rate = Decimal("0")
-    for tier in tiers:
-        if shipped_amount >= Decimal(str(tier["min"])):
-            rate = Decimal(str(tier.get("rate") or 0))
-    return rate
+
+
+def _tier_amount_text(value: Decimal) -> str:
+    value = Decimal(value)
+    if value == value.to_integral_value():
+        return f"{value:,.0f}"
+    return f"{value:,.2f}"
+
+
+def rate_text(rate) -> str:
+    """费率文本：``1.000`` → ``1``（接口里前端会自行拼 ``%``）。"""
+
+    normalized = Decimal(str(rate or "0")).normalize()
+    return f"{normalized:f}"
+
+
+def tier_label_for_amount(program: ReferralProgram, amount: Decimal, *, rate=None) -> str:
+    """档位标签：``0–9,999 · 1%`` / ``10,000–49,999 · 2%`` / ``50,000+ · 3%``。
+
+    档位为左闭右开 ``[min, next_min)``，所以中间档上界展示为 ``next_min - 1``
+    （整数档位）或 ``next_min``（带小数档位，避免编造 ``.99`` 之类边界）。
+    """
+
+    tiers = _sorted_tiers(program)
+    if not tiers:
+        return "—"
+    matched_index = None
+    for index, tier in enumerate(tiers):
+        if Decimal(amount) >= Decimal(str(tier["min"])):
+            matched_index = index
+    if matched_index is None:
+        return "—"
+    matched = tiers[matched_index]
+    rate_value = Decimal(str(matched.get("rate") or 0)) if rate is None else Decimal(str(rate))
+    minimum = Decimal(str(matched["min"]))
+    if matched_index + 1 >= len(tiers):
+        interval = f"{_tier_amount_text(minimum)}+"
+    else:
+        next_min = Decimal(str(tiers[matched_index + 1]["min"]))
+        upper = next_min - Decimal("1") if next_min == next_min.to_integral_value() else next_min
+        interval = f"{_tier_amount_text(minimum)}–{_tier_amount_text(upper)}"
+    return f"{interval} · {rate_text(rate_value)}%"
+
+
+def commission_state_label(state: str) -> str:
+    """三端统一状态文案（模型里 PAID 是「已到账」，返佣页按业务叫「已发放」）。"""
+
+    return {
+        ReferralCommission.State.ACCRUING: "累计中",
+        ReferralCommission.State.PENDING_CALC: "待核算",
+        ReferralCommission.State.PENDING_PAY: "待发放",
+        ReferralCommission.State.PAID: "已发放",
+    }.get(state, state)
 
 
 def _month_bounds(period: str) -> tuple:
@@ -972,52 +1051,360 @@ def previous_period(now=None) -> str:
     return f"{year}-{month - 1:02d}"
 
 
-def calculate_commissions(period: str, *, merchant_filter=None) -> list:
-    """核算某月返佣：只生成「待发放」，绝不直接入钱包。"""
+def current_period(now=None) -> str:
+    now = now or timezone.localtime()
+    return f"{now.year}-{now.month:02d}"
 
-    from merchant_ops.models import MerchantReferral
+
+def _cents(value) -> Decimal:
+    """金额统一 2 位小数（四舍五入，不用 float）。"""
+
+    return Decimal(str(value or 0)).quantize(CENT, rounding=ROUND_HALF_UP)
+
+
+def _referral_valid_in_period(referral, period: str, program: ReferralProgram) -> bool:
+    """有效月数：自被邀请商家入驻月起算，超过 ``valid_months`` 不再计佣。"""
+
+    _, end = _month_bounds(period)
+    if referral.referee.created_at >= end:
+        return False
+    joined = timezone.localtime(referral.referee.created_at)
+    months = (int(period[:4]) - joined.year) * 12 + (int(period[5:7]) - joined.month)
+    return months < program.valid_months
+
+
+def _completed_orders_queryset(merchant_ids, start, end):
+    """计佣口径：被邀请商家已【完成】且 ``settled_at`` 落在目标月的订单。"""
+
+    return MerchantOrder.objects.filter(
+        merchant_id__in=list(merchant_ids),
+        status=MerchantOrder.Status.COMPLETED,
+        settled_at__isnull=False,
+        settled_at__gte=start,
+        settled_at__lt=end,
+    )
+
+
+def _accrual_payload(period: str, total, order_count: int, program: ReferralProgram) -> dict:
+    total = _cents(total)
+    rate = resolve_tier_rate(program, total) if total > 0 else Decimal("0")
+    amount = _cents(total * rate / Decimal("100")) if rate > 0 else Decimal("0.00")
+    return {
+        "period": period,
+        "total": total,
+        "rate": rate,
+        "amount": amount,
+        "order_count": order_count or 0,
+        "tier_label": tier_label_for_amount(program, total, rate=rate) if total > 0 else "—",
+    }
+
+
+def compute_referral_accrual(
+    referral, period: str | None = None, *, program: ReferralProgram | None = None, now=None
+) -> dict:
+    """单个 (被邀请商家, 月份) 的累计口径 —— 实时累计与月末核算共用。"""
+
+    period = period or current_period(now)
+    program = program or ReferralProgram.load()
+    start, end = _month_bounds(period)
+    aggregate = _completed_orders_queryset([referral.referee_id], start, end).aggregate(
+        total=Sum("items_total"), count=Count("pk")
+    )
+    return _accrual_payload(period, aggregate["total"], aggregate["count"], program)
+
+
+def _apply_accrual(referral, accrual: dict, *, close: bool = False) -> ReferralCommission | None:
+    """把一份累计口径落到唯一一条 (referral, period) 记录上。
+
+    - ``close=False``（实时累计）：只维护 ACCRUING，绝不动 PENDING_PAY / PAID；
+    - ``close=True``（月末核算）：未发放记录统一置 PENDING_PAY 并刷新金额，已 PAID 原样返回；
+    - 金额为 0 不建新记录；核算时把当月遗留的 0 元 ACCRUING/废弃行删掉。
+    """
+
+    now = timezone.now()
+    with transaction.atomic():
+        MerchantReferral.objects.select_for_update().get(pk=referral.pk)
+        row = (
+            ReferralCommission.objects.select_for_update()
+            .filter(referral=referral, period=accrual["period"])
+            .first()
+        )
+        if row is not None and row.state == ReferralCommission.State.PAID:
+            return row
+        if row is not None and row.state == ReferralCommission.State.PENDING_PAY and not close:
+            return row
+        if accrual["order_count"] <= 0 or accrual["amount"] <= 0:
+            if (
+                close
+                and row is not None
+                and row.state
+                in (ReferralCommission.State.ACCRUING, ReferralCommission.State.PENDING_CALC)
+            ):
+                row.delete()
+            return None
+        if row is None:
+            row = ReferralCommission(
+                referral=referral,
+                period=accrual["period"],
+                state=ReferralCommission.State.ACCRUING,
+            )
+        row.shipped_amount = accrual["total"]
+        row.rate = accrual["rate"]
+        row.amount = accrual["amount"]
+        if close:
+            row.state = ReferralCommission.State.PENDING_PAY
+            row.calculated_at = now
+        row.save()
+        return row
+
+
+def refresh_referral_accrual(
+    referral, period: str | None = None, *, program: ReferralProgram | None = None, now=None
+):
+    """刷新单个 (referral, period) 的 ACCRUING 记录（月末/已发放记录不动）。"""
+
+    period = period or current_period(now)
+    program = program or ReferralProgram.load()
+    if not _referral_valid_in_period(referral, period, program):
+        return None
+    accrual = compute_referral_accrual(referral, period, program=program)
+    return _apply_accrual(referral, accrual, close=False)
+
+
+def refresh_current_accruals(*, referrer=None, referee=None, now=None) -> list:
+    """实时累计入口：一次性聚合所有被邀请商家当月订单，再逐个 upsert。
+
+    供订单完成、商家端/管理端读路径与定时任务调用；无 N+1。
+    """
+
+    period = current_period(now)
+    program = ReferralProgram.load()
+    start, end = _month_bounds(period)
+    queryset = MerchantReferral.objects.select_related("referrer", "referee")
+    if referrer is not None:
+        queryset = queryset.filter(referrer=referrer)
+    if referee is not None:
+        queryset = queryset.filter(referee=referee)
+    referrals = [row for row in queryset if _referral_valid_in_period(row, period, program)]
+    if not referrals:
+        return []
+    totals = {
+        row["merchant_id"]: row
+        for row in _completed_orders_queryset(
+            [referral.referee_id for referral in referrals], start, end
+        )
+        .values("merchant_id")
+        .annotate(total=Sum("items_total"), count=Count("pk"))
+    }
+    rows = []
+    for referral in referrals:
+        data = totals.get(referral.referee_id) or {"total": 0, "count": 0}
+        accrual = _accrual_payload(period, data["total"], data["count"], program)
+        row = _apply_accrual(referral, accrual, close=False)
+        if row is not None:
+            rows.append(row)
+    return rows
+
+
+def sync_referral_accrual_for_order(merchant_order, *, now=None):
+    """订单完成后的实时补入（best-effort：返佣失败不回滚订单结算）。"""
+
+    referral = MerchantReferral.objects.filter(referee_id=merchant_order.merchant_id).first()
+    if referral is None:
+        return None
+    return refresh_referral_accrual(referral, now=now)
+
+
+def _safe_refresh_referral(merchant_order) -> None:
+    """结算事务提交后再刷新 A 的当月累计；失败只记日志，不污染订单。"""
+
+    try:
+        sync_referral_accrual_for_order(merchant_order)
+    except Exception:  # 返佣是附加账务，绝不能把已完成订单回滚
+        logger.exception("referral accrual refresh failed: %s", merchant_order.public_id)
+
+
+def recalculate_commission(commission: ReferralCommission, *, apply: bool = False) -> dict:
+    """存量记录按新口径就地重算（保留记录与 public_id，状态不动）。
+
+    只给一次性迁移脚本用：不校验有效月数（历史记录已经存在就重算），
+    也不改 state / paid_at / wallet_entry。
+    """
+
+    accrual = compute_referral_accrual(commission.referral, commission.period)
+    before = {
+        "shipped_amount": str(commission.shipped_amount),
+        "rate": str(commission.rate),
+        "amount": str(commission.amount),
+    }
+    after = {
+        "shipped_amount": str(accrual["total"]),
+        "rate": str(accrual["rate"]),
+        "amount": str(accrual["amount"]),
+        "order_count": accrual["order_count"],
+        "tier_label": accrual["tier_label"],
+    }
+    if apply:
+        commission.shipped_amount = accrual["total"]
+        commission.rate = accrual["rate"]
+        commission.amount = accrual["amount"]
+        commission.save(update_fields=["shipped_amount", "rate", "amount", "updated_at"])
+    return {"before": before, "after": after}
+
+
+def preview_commissions(period: str, *, merchant_filter=None) -> list:
+    """核算预演（不写库）：返回目标月每笔应生成的返佣口径。"""
 
     program = ReferralProgram.load()
     start, end = _month_bounds(period)
-    created = []
-    referrals = MerchantReferral.objects.select_related("referrer", "referee")
+    queryset = MerchantReferral.objects.select_related("referrer", "referee")
     if merchant_filter is not None:
-        referrals = referrals.filter(referee=merchant_filter)
-
-    for referral in referrals:
-        if referral.referee.created_at >= end:
-            continue
-        # 有效月数：从入驻月起算
-        joined = timezone.localtime(referral.created_at)
-        months = (int(period[:4]) - joined.year) * 12 + (int(period[5:7]) - joined.month)
-        if months >= program.valid_months:
-            continue
-
-        # 迭代02 拍板：计佣基数 = 被邀请商家当月【发货成功订单的成本价合计】
-        # （按成本价，不按零售价；明细列名"发货成功金额"沿用此口径）。
-        shipped = MerchantOrder.objects.filter(
-            merchant=referral.referee,
-            shipped_at__gte=start,
-            shipped_at__lt=end,
-        ).aggregate(total=Sum("cost_total"))["total"] or Decimal("0")
-        shipped = money(shipped)
-        rate = resolve_tier_rate(program, shipped)
-        if shipped <= 0 or rate <= 0:
-            continue
-        amount = money(shipped * rate / Decimal("100"))
-        commission, _ = ReferralCommission.objects.update_or_create(
-            referral=referral,
-            period=period,
-            defaults={
-                "shipped_amount": shipped,
-                "rate": rate,
-                "amount": amount,
-                "state": ReferralCommission.State.PENDING_PAY,
-                "calculated_at": timezone.now(),
-            },
+        queryset = queryset.filter(referee=merchant_filter)
+    referrals = [row for row in queryset if _referral_valid_in_period(row, period, program)]
+    if not referrals:
+        return []
+    totals = {
+        row["merchant_id"]: row
+        for row in _completed_orders_queryset(
+            [referral.referee_id for referral in referrals], start, end
         )
-        created.append(commission)
+        .values("merchant_id")
+        .annotate(total=Sum("items_total"), count=Count("pk"))
+    }
+    preview = []
+    for referral in referrals:
+        data = totals.get(referral.referee_id) or {"total": 0, "count": 0}
+        accrual = _accrual_payload(period, data["total"], data["count"], program)
+        if accrual["amount"] <= 0 or accrual["order_count"] <= 0:
+            continue
+        preview.append(
+            {
+                "referral_id": referral.pk,
+                "referrer": referral.referrer.display_name,
+                "referee": referral.referee.display_name,
+                "period": period,
+                "shipped_amount": str(accrual["total"]),
+                "rate": str(accrual["rate"]),
+                "amount": str(accrual["amount"]),
+                "order_count": accrual["order_count"],
+                "tier_label": accrual["tier_label"],
+            }
+        )
+    return preview
+
+
+def calculate_commissions(period: str, *, merchant_filter=None) -> list:
+    """核算某月返佣：把未发放记录置「待发放」，绝不直接入钱包。
+
+    2026-12-04 推荐返佣细则（docs/25-推荐返佣活动细则.md）：
+    基数 = 被邀请商家当月【已完成】订单的 ``items_total`` 合计（归月按
+    ``settled_at``），不是成本价、不是发货时间。幂等；已 PAID 的记录不动。
+    """
+
+    program = ReferralProgram.load()
+    start, end = _month_bounds(period)
+    queryset = MerchantReferral.objects.select_related("referrer", "referee")
+    if merchant_filter is not None:
+        queryset = queryset.filter(referee=merchant_filter)
+    referrals = [row for row in queryset if _referral_valid_in_period(row, period, program)]
+    if not referrals:
+        return []
+    totals = {
+        row["merchant_id"]: row
+        for row in _completed_orders_queryset(
+            [referral.referee_id for referral in referrals], start, end
+        )
+        .values("merchant_id")
+        .annotate(total=Sum("items_total"), count=Count("pk"))
+    }
+    created = []
+    for referral in referrals:
+        data = totals.get(referral.referee_id) or {"total": 0, "count": 0}
+        accrual = _accrual_payload(period, data["total"], data["count"], program)
+        commission = _apply_accrual(referral, accrual, close=True)
+        if commission is not None and commission.state == ReferralCommission.State.PENDING_PAY:
+            created.append(commission)
     return created
+
+
+def commission_tier_label(
+    commission: ReferralCommission, program: ReferralProgram | None = None
+) -> str:
+    """记录展示用档位标签：按发放快照 ``rate`` + 当前规则区间。
+
+    规则已改过（命中档位比例与快照不一致）时只展示比例，避免把旧快照说错。
+    """
+
+    program = program or ReferralProgram.load()
+    rate = Decimal(str(commission.rate or "0"))
+    amount = Decimal(str(commission.shipped_amount or "0"))
+    if rate <= 0:
+        return "—"
+    tier = resolve_tier(program, amount)
+    if tier is not None and Decimal(str(tier.get("rate") or 0)) == rate:
+        return tier_label_for_amount(program, amount, rate=rate)
+    return f"{rate_text(rate)}%"
+
+
+def order_detail_row(order: MerchantOrder, rate: Decimal) -> dict:
+    """订单级明细一行：贡献金额 = 该笔订单金额 × 记录当前费率。"""
+
+    items_total = _cents(order.items_total)
+    rate = Decimal(str(rate or "0"))
+    contribution = _cents(items_total * rate / Decimal("100")) if rate > 0 else Decimal("0.00")
+    return {
+        "order_public_id": order.public_id,
+        "settled_at": iso_platform(order.settled_at),
+        "items_total": str(items_total),
+        "rate": rate_text(rate),
+        "contribution": str(contribution),
+        "status": order.status,
+    }
+
+
+def completed_orders_by_period(merchant_ids, periods) -> dict:
+    """一次查询取回多个商家、多个月份的已完成订单，按 (period, merchant_id) 分组。"""
+
+    periods = sorted({period for period in periods if period})
+    if not periods or not merchant_ids:
+        return {}
+    condition = Q()
+    for period in periods:
+        start, end = _month_bounds(period)
+        condition |= Q(settled_at__gte=start, settled_at__lt=end)
+    rows = (
+        MerchantOrder.objects.filter(
+            merchant_id__in=list(set(merchant_ids)),
+            status=MerchantOrder.Status.COMPLETED,
+            settled_at__isnull=False,
+        )
+        .filter(condition)
+        .order_by("settled_at", "pk")
+    )
+    grouped: dict = {}
+    for order in rows:
+        period = timezone.localtime(order.settled_at).strftime("%Y-%m")
+        grouped.setdefault((period, order.merchant_id), []).append(order)
+    return grouped
+
+
+def completed_order_counts_by_period(merchant_ids, periods) -> dict:
+    """按月聚合已完成订单数：``{(period, merchant_id): count}``，按月份批量查。"""
+
+    counts: dict = {}
+    merchant_ids = list(set(merchant_ids))
+    if not merchant_ids:
+        return counts
+    for period in sorted({period for period in periods if period}):
+        start, end = _month_bounds(period)
+        rows = (
+            _completed_orders_queryset(merchant_ids, start, end)
+            .values("merchant_id")
+            .annotate(count=Count("pk"))
+        )
+        for row in rows:
+            counts[(period, row["merchant_id"])] = row["count"]
+    return counts
 
 
 def pay_commission(commission: ReferralCommission, *, actor=None):
@@ -1255,9 +1642,7 @@ def request_withdrawal(
                 "WITHDRAWAL_BANK_ACCOUNT_INVALID", "银行卡号只能包含数字，请勿输入字母或符号。"
             )
         if len(account) > 30:
-            raise MerchantOpsError(
-                "WITHDRAWAL_BANK_ACCOUNT_INVALID", "银行卡号最多 30 位数字。"
-            )
+            raise MerchantOpsError("WITHDRAWAL_BANK_ACCOUNT_INVALID", "银行卡号最多 30 位数字。")
         bank["account"] = account
         chain = {}
     elif method == MerchantWithdrawal.Method.CHAIN:
@@ -1268,9 +1653,7 @@ def request_withdrawal(
         chain["network"] = str(chain.get("network") or "").strip()
         address = str(chain.get("address") or "").strip()
         if not address:
-            raise MerchantOpsError(
-                "WITHDRAWAL_CHAIN_ADDRESS_REQUIRED", "请填写收款钱包地址。"
-            )
+            raise MerchantOpsError("WITHDRAWAL_CHAIN_ADDRESS_REQUIRED", "请填写收款钱包地址。")
         if len(address) > WITHDRAWAL_CHAIN_ADDRESS_MAX:
             raise MerchantOpsError(
                 "WITHDRAWAL_CHAIN_ADDRESS_TOO_LONG",
@@ -1307,7 +1690,9 @@ def request_withdrawal(
             bank_code=str((bank or {}).get("code", "")).strip()[:40],
             coin=str((chain or {}).get("coin", "")).strip()[:8],
             network=str((chain or {}).get("network", "")).strip()[:16],
-            chain_address=str((chain or {}).get("address", "")).strip()[:WITHDRAWAL_CHAIN_ADDRESS_MAX],
+            chain_address=str((chain or {}).get("address", "")).strip()[
+                :WITHDRAWAL_CHAIN_ADDRESS_MAX
+            ],
         )
         reserve_withdrawal(locked, withdrawal=withdrawal, actor=actor)
         return withdrawal

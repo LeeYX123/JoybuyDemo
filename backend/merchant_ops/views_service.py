@@ -31,8 +31,17 @@ from merchant_ops.models import (
 from merchant_ops.services import (
     append_after_sale_event,
     calculate_commissions,
+    commission_state_label,
+    commission_tier_label,
+    completed_order_counts_by_period,
+    completed_orders_by_period,
+    current_period,
+    order_detail_row,
     pay_commission,
     previous_period,
+    rate_text,
+    refresh_current_accruals,
+    refresh_referral_accrual,
 )
 from orders.commerce_payloads import refund_payloads
 
@@ -601,41 +610,28 @@ class AdminReferralCalculateView(OpsAPIView):
 
 
 def _tier_label(commission: ReferralCommission, program: ReferralProgram) -> str:
-    """返佣档位标签：``≥ ¥50,000 · 3%``；档位已删除/比例不一致时退回 ``3%``。
+    """返佣档位标签：``10,000–49,999 · 2%``；规则改过时退回比例。
 
-    比例以发放快照 ``commission.rate`` 为准（2026-12-03 用户拍板：发放实现不变，
+    比例以记录快照 ``commission.rate`` 为准（2026-12-03 用户拍板：发放实现不变，
     只补展示需要的档位标签）。命中档位的比例与快照不一致 = 规则已改过，此时
     不再展示新规则的区间（会把旧快照说错），只展示比例。
+
+    实现收敛到 :func:`merchant_ops.services.commission_tier_label`，管理端与
+    商家端共用同一口径。
     """
 
-    rate = Decimal(str(commission.rate or "0"))
-    amount = Decimal(str(commission.shipped_amount or "0"))
-    tiers = sorted(
-        (tier for tier in (program.tiers or []) if "min" in tier),
-        key=lambda tier: Decimal(str(tier["min"])),
-    )
-    matched = None
-    for tier in tiers:
-        if amount >= Decimal(str(tier["min"])):
-            matched = tier
-    if matched is not None and Decimal(str(matched.get("rate") or 0)) == rate:
-        minimum = Decimal(str(matched["min"]))
-        min_text = (
-            f"{minimum:,.0f}" if minimum == minimum.to_integral_value() else f"{minimum:,.2f}"
-        )
-        return f"≥ ¥{min_text} · {_rate_text(rate)}"
-    return _rate_text(rate)
+    return commission_tier_label(commission, program)
 
 
 def _rate_text(rate: Decimal) -> str:
-    normalized = Decimal(str(rate or "0")).normalize()
-    if normalized == normalized.to_integral_value():
-        return f"{int(normalized)}%"
-    return f"{normalized}%"
+    return f"{rate_text(rate)}%"
 
 
 def _commission_payload(
-    commission: ReferralCommission, program: ReferralProgram | None = None
+    commission: ReferralCommission,
+    program: ReferralProgram | None = None,
+    *,
+    order_count: int | None = None,
 ) -> dict:
     program = program or ReferralProgram.load()
     return {
@@ -649,13 +645,20 @@ def _commission_payload(
             "id": str(commission.referral.referee.public_id),
             "name": commission.referral.referee.display_name,
         },
+        # 2026-12-04 口径：shipped_amount 现在是「当月已完成订单的订单金额合计」
+        # （items_total，不含运费税费），字段名保留兼容前端。
         "shipped_amount": money_str(commission.shipped_amount),
-        "rate": str(commission.rate),
+        "rate": rate_text(commission.rate),
         "tier_label": _tier_label(commission, program),
         "amount": money_str(commission.amount),
         "state": commission.state,
+        "state_label": commission_state_label(commission.state),
+        "order_count": order_count,
         "calculated_at": iso(commission.calculated_at),
         "paid_at": iso(commission.paid_at),
+        # 发放人：列表用 select_related("paid_by") 批量带出，避免 N+1。
+        "paid_by": commission.paid_by.display_name if commission.paid_by_id else None,
+        "paid_by_name": commission.paid_by.display_name if commission.paid_by_id else None,
     }
 
 
@@ -665,20 +668,92 @@ class AdminReferralCommissionsView(OpsAPIView):
     view_permissions = ["activities.view"]
 
     def get(self, request):
-        queryset = ReferralCommission.objects.select_related(
-            "referral__referrer", "referral__referee"
-        )
         state = (request.query_params.get("state") or "").strip().upper()
+        period = (request.query_params.get("period") or "").strip()
+        # 实时累计：看「累计中」时先把当月记录刷成最新（写操作只动 ACCRUING）。
+        if (not state or state in ("ALL", "ACCRUING")) and (
+            not period or period == current_period()
+        ):
+            refresh_current_accruals()
+        queryset = ReferralCommission.objects.select_related(
+            "referral__referrer", "referral__referee", "paid_by"
+        )
         if state and state != "ALL":
             queryset = queryset.filter(state=state)
-        period = (request.query_params.get("period") or "").strip()
         if period:
             queryset = queryset.filter(period=period)
         rows, meta = paginate(queryset, request)
         # 档位标签共用一份规则（避免逐行 ReferralProgram.load()）。
         program = ReferralProgram.load()
+        counts = completed_order_counts_by_period(
+            [row.referral.referee_id for row in rows], [row.period for row in rows]
+        )
         return Response(
-            {"items": [_commission_payload(row, program) for row in rows], **meta}
+            {
+                "items": [
+                    _commission_payload(
+                        row,
+                        program,
+                        order_count=counts.get((row.period, row.referral.referee_id), 0),
+                    )
+                    for row in rows
+                ],
+                **meta,
+            }
+        )
+
+
+class AdminReferralCommissionOrdersView(OpsAPIView):
+    """某条返佣记录对应 (被邀请商家, 月份) 的已完成订单明细（只读）。"""
+
+    permission_classes = [StaffRbacPermission]
+    required_permissions = ["activities.manage"]
+    view_permissions = ["activities.view"]
+
+    def get(self, request, public_id):
+        commission = (
+            ReferralCommission.objects.select_related(
+                "referral__referrer", "referral__referee", "paid_by"
+            )
+            .filter(public_id=public_id)
+            .first()
+        )
+        if commission is None:
+            raise StaffApiError(
+                business_code="COMMISSION_NOT_FOUND", message="返佣记录不存在。", status_code=404
+            )
+        # 累计中的记录先按最新订单重算一次，保证明细与金额/费率一致。
+        if commission.state == ReferralCommission.State.ACCRUING and (
+            commission.period == current_period()
+        ):
+            refresh_referral_accrual(commission.referral, commission.period)
+            commission.refresh_from_db()
+
+        grouped = completed_orders_by_period([commission.referral.referee_id], [commission.period])
+        orders = grouped.get((commission.period, commission.referral.referee_id), [])
+        rate = Decimal(str(commission.rate or "0"))
+        items = [order_detail_row(order, rate) for order in orders]
+        items_total = sum((Decimal(item["items_total"]) for item in items), Decimal("0"))
+        contribution_total = sum((Decimal(item["contribution"]) for item in items), Decimal("0"))
+        return Response(
+            {
+                "id": str(commission.public_id),
+                "period": commission.period,
+                "referral_id": str(commission.referral.referrer.public_id),
+                "referee": {
+                    "id": str(commission.referral.referee.public_id),
+                    "name": commission.referral.referee.display_name,
+                },
+                "state": commission.state,
+                "rate": rate_text(rate),
+                "amount": money_str(commission.amount),
+                "shipped_amount": money_str(commission.shipped_amount),
+                "order_count": len(items),
+                "items_total": money_str(items_total),
+                "contribution_total": money_str(contribution_total),
+                "rounding_diff": money_str(Decimal(commission.amount) - contribution_total),
+                "orders": items,
+            }
         )
 
 
@@ -713,7 +788,18 @@ class AdminReferralCommissionActionsView(OpsAPIView):
             tenant_id=str(commission.referral.referrer_id),
         )
         commission.refresh_from_db()
-        return Response({"commission": _commission_payload(commission, ReferralProgram.load())})
+        counts = completed_order_counts_by_period(
+            [commission.referral.referee_id], [commission.period]
+        )
+        return Response(
+            {
+                "commission": _commission_payload(
+                    commission,
+                    ReferralProgram.load(),
+                    order_count=counts.get((commission.period, commission.referral.referee_id), 0),
+                )
+            }
+        )
 
 
 class AdminReferralsView(OpsAPIView):

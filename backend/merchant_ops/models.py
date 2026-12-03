@@ -522,6 +522,7 @@ class GrowthSlice(models.Model):
 
 class ReferralProgram(models.Model):
     """推荐返佣规则，单行配置（阶梯 + 有效月数）。"""
+
     tiers = models.JSONField(default=list)
     valid_months = models.PositiveSmallIntegerField(default=12)
     updated_by = models.ForeignKey(
@@ -581,6 +582,10 @@ class MerchantReferral(models.Model):
 
 class ReferralCommission(models.Model):
     class State(models.TextChoices):
+        # 2026-12-04 推荐返佣细则（docs/25-推荐返佣活动细则.md）：
+        # 当月实时累计（ACCRUING）→ 每月 1 日核算（PENDING_PAY）→ 发放（PAID）。
+        # PENDING_CALC 已废弃，只为兼容历史行保留，不再产生。
+        ACCRUING = "ACCRUING", "累计中"
         PENDING_CALC = "PENDING_CALC", "待核算"
         PENDING_PAY = "PENDING_PAY", "待发放"
         PAID = "PAID", "已到账"
@@ -595,7 +600,7 @@ class ReferralCommission(models.Model):
     shipped_amount = _money(default=Decimal("0"))
     rate = models.DecimalField(max_digits=6, decimal_places=3, default=Decimal("0"))
     amount = _money(default=Decimal("0"))
-    state = models.CharField(max_length=16, choices=State.choices, default=State.PENDING_CALC)
+    state = models.CharField(max_length=16, choices=State.choices, default=State.ACCRUING)
     calculated_at = models.DateTimeField(null=True, blank=True)
     paid_at = models.DateTimeField(null=True, blank=True)
     paid_by = models.ForeignKey(
@@ -1051,8 +1056,4 @@ class CrispDeleteJob(models.Model):
     class Meta:
         db_table = "crisp_delete_job"
         ordering = ["scheduled_at", "pk"]
-        indexes = [
-            models.Index(
-                fields=["status", "scheduled_at"], name="crisp_delete_job_due_idx"
-            )
-        ]
+        indexes = [models.Index(fields=["status", "scheduled_at"], name="crisp_delete_job_due_idx")]
