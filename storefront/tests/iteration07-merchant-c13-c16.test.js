@@ -256,7 +256,9 @@ describe('C-14 商家页面【关注商家】', () => {
 })
 
 describe('C-16 商家页面商品卡销量/评价不留空白', () => {
-  it('评分与销量都缺失时显示「暂无评价」和 0', async () => {
+  // 2026-12-03（批次5）：已售口径统一到 utils/saleLabel——缺值返回空串、整段不渲染
+  // （不造假也不用 0 顶替），有值时与详情页逐字符相同（真实数据由 reroll_sold_counts 补库）。
+  it('评分与销量都缺失时只显示「暂无评价」，不出现已售数字', async () => {
     state.detail = merchantPayload({
       products: [
         {
@@ -274,7 +276,10 @@ describe('C-16 商家页面商品卡销量/评价不留空白', () => {
     wrapper = await mountPage(MerchantPage)
     const meta = wrapper.get('[data-testid="merchant-product-meta"]')
     expect(meta.text()).toContain('No reviews yet')
-    expect(meta.text()).toContain('0 sold')
+    // 已售段整段不渲染：文案里没有 sold，也没有任何数字。
+    expect(meta.text()).not.toContain('sold')
+    expect(meta.find('.shop-product-card__sold').exists()).toBe(false)
+    expect(meta.find('.shop-product-card__divider').exists()).toBe(false)
   })
 
   it('有展示口径的销量串原样展示（不当数字重排）', async () => {

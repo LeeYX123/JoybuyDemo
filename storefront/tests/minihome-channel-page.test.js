@@ -2,6 +2,7 @@ import { mount, flushPromises } from '@vue/test-utils'
 import { computed, defineComponent, h, ref, Suspense } from 'vue'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
+
 // The page reads the route param, resolves the channel against the shared
 // category tree and fires two search pools. All three are mocked here; the
 // route param is mutable per test through `routeState`.
@@ -791,7 +792,8 @@ describe('minihome channel page', () => {
     expect(soldOnly.get('.product-card__sold').text()).toBe('60+ sold')
     soldOnly.unmount()
 
-    // 评分与已售全空 → 整行不渲染；徽标移除后同样无归属行。
+    // 评分与已售全空：已售为空串不渲染（2026-12-03 批次5：不造假、不用 0 顶替），
+    // 整行随之不渲染；徽标移除后同样无归属行。
     const plain = mountCard({
       spu_public_id: 'plain',
       title: 'No data',
@@ -800,6 +802,7 @@ describe('minihome channel page', () => {
       sold_amount: null,
     })
     expect(plain.find('.product-card__rating-row').exists()).toBe(false)
+    expect(plain.find('.product-card__sold').exists()).toBe(false)
     expect(plain.find('.product-card__self-operated').exists()).toBe(false)
     expect(plain.text()).not.toContain('Sold by Joybuy')
     plain.unmount()

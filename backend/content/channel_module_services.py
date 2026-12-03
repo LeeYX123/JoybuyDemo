@@ -103,8 +103,13 @@ def _fallback_product(spu, image_path: str) -> dict:
     price = str(offer.current_price) if offer else None
     translation = spu.translations.first()
     detail = getattr(spu, "detail", None)
-    rating_average = str(detail.rating_average) if detail and detail.rating_average is not None else None
-    rating_count = detail.rating_count if detail else 0
+    # 2026-12-03（批次5）：评分走全平台统一口径（本地 ACTIVE 评价优先、快照兜底，
+    # 见 catalog/review_stats.py），与详情页/店铺页/活动楼层同一条规则。
+    from catalog.review_stats import review_summaries_for_spus
+
+    review = review_summaries_for_spus([spu.pk]).get(spu.pk) or {}
+    rating_average = review.get("average")
+    rating_count = review.get("count", 0)
     return {
         "spu_public_id": str(spu.public_id),
         "title": translation.title if translation else "",

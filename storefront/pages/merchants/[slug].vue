@@ -39,14 +39,16 @@ function toggleFollow() {
   return toggle(merchant.value?.id)
 }
 
-// 文档07 C-16：销量/评价必须有展示口径——缺失时显示 0 /「暂无评价」，不留空白。
-// 口径函数在 utils/merchantProductStats（sold_amount 是展示串，不能 Number 化）。
+// 文档07 C-16：评分缺失显示「暂无评价」；已售走全站统一口径（与 PDP 同一个值），
+// 没有真实销量数据时返回空串 → 模板整段不渲染（2026-12-03 批次5：不编数字、
+// 也不用 0 顶替）。
 function ratingText(product) {
   return merchantRatingLabel(product) || t('merchant.noReviews')
 }
 
 function soldText(product) {
-  return t('product.soldCount', { n: merchantSoldLabel(product) || 0 })
+  const label = merchantSoldLabel(product)
+  return label ? t('product.soldCount', { n: label }) : ''
 }
 
 useHead(() => ({
@@ -113,8 +115,9 @@ useHead(() => ({
               <template v-else>···</template>
             </span>
             <span class="shop-product-card__name">{{ product.name }}</span>
-            <!-- 文档07 C-16：评分/评价与销量两处**恒有内容**——评分缺失显示
-                 「暂无评价」，销量缺失按 0 展示（不再整行隐藏成空白）。 -->
+            <!-- 文档07 C-16：评分缺失显示「暂无评价」；已售走全站统一口径
+                 （与 PDP 同一个值），没有真实销量数据时整段不渲染（2026-12-03
+                 批次5：不编数字、也不用 0 顶替）。 -->
             <span class="shop-product-card__meta" data-testid="merchant-product-meta">
               <span
                 class="shop-product-card__rating"
@@ -123,8 +126,8 @@ useHead(() => ({
                 {{ ratingText(product) }}
               </span>
               <!-- 评分与已售之间的灰色竖线，与其他列表页同口径（2026-11-27）。 -->
-              <span class="shop-product-card__divider" aria-hidden="true"></span>
-              <span class="shop-product-card__sold">{{ soldText(product) }}</span>
+              <span v-if="soldText(product)" class="shop-product-card__divider" aria-hidden="true"></span>
+              <span v-if="soldText(product)" class="shop-product-card__sold">{{ soldText(product) }}</span>
             </span>
             <b class="shop-product-card__price-row">
               <span class="shop-product-card__price">{{ formatDisplayPrice(product.price) }}</span>

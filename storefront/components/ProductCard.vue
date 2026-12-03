@@ -8,6 +8,7 @@ import { useWishlist } from '../composables/useWishlist'
 const { t } = useLocale()
 
 import { formatDisplayPrice, isDeliveryLabel, isPromoLabel } from '../utils/display'
+import { soldDisplayLabel } from '../utils/saleLabel'
 
 // Shared product card aligned to the joybuy.co.uk card spec (sampled from
 // the Bestsellers floor, 2026-11-04): white 12px-radius card, full-width
@@ -124,10 +125,12 @@ const showRatingStars = computed(
 )
 
 // 已售快照（SpuDetail.sale_amount，如 "1.5k+"/"60+"）。
-const soldAmount = computed(() => {
-  const raw = props.product.sold_amount
-  return typeof raw === 'string' && raw.trim() ? raw.trim() : ''
-})
+// 2026-12-03（批次5）：与详情页/店铺页共用 utils/saleLabel 的同一口径——
+// 同一商品在卡片与 PDP 上得到同一个串；没有数据时为空串、整段不渲染，
+// 不再出现「卡片不渲染 / 店铺 0 / 详情 27k+」三套口径。
+const soldAmount = computed(() =>
+  soldDisplayLabel(props.product.sold_amount),
+)
 const showSold = computed(() => Boolean(soldAmount.value))
 
 const badge = computed(() => {

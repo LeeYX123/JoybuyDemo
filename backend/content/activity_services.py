@@ -152,19 +152,23 @@ def serialize_section_items(items, *, market, locale_code: str = "en-GB") -> lis
     images = _image_for_spus(spu_ids)
     prices_spu = _prices_for_spus(spu_ids, market=market)
     prices_sku = _prices_for_skus(sku_ids, market=market)
-    # 评分/已售（2026-11-27 ADR-0003）：楼层卡与搜索/推荐同一口径——评分回退
-    # 源站快照（SpuDetail.rating_*），已售取导入快照（sale_amount，"1.5k+"）。
+    # 评分/已售（2026-11-27 ADR-0003 / 2026-12-03 批次5）：楼层卡与详情页同一
+    # 口径——评分走全平台统一规则（本地 ACTIVE 评价优先、快照兜底，见
+    # catalog/review_stats.py），已售取导入快照（sale_amount，"1.5k+"）。
     detail_stats: dict[int, dict] = {}
     from catalog.models import SpuDetail
+    from catalog.review_stats import review_summaries_for_spus
 
-    for row in SpuDetail.objects.filter(spu_id__in=spu_ids).only(
-        "spu_id", "rating_average", "rating_count", "sale_amount"
-    ):
-        detail_stats[row.spu_id] = {
-            "rating_average": str(row.rating_average) if row.rating_average is not None else None,
-            "rating_count": row.rating_count or 0,
-            "sold_amount": row.sale_amount or None,
-        }
+    reviews = review_summaries_for_spus(spu_ids)
+    for row in SpuDetail.objects.filter(spu_id__in=spu_ids).only("spu_id", "sale_amount"):
+        detail_stats[row.spu_id] = {"sold_amount": row.sale_amount or None}
+    for spu_id, summary in reviews.items():
+        detail_stats.setdefault(spu_id, {"sold_amount": None}).update(
+            {
+                "rating_average": summary.get("average"),
+                "rating_count": summary.get("count", 0),
+            }
+        )
     spus = {
         spu.pk: spu
         for spu in Spu.objects.filter(pk__in=spu_ids)

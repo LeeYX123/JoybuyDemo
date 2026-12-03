@@ -7,6 +7,7 @@
 import { computed } from 'vue'
 
 import { useLocale } from '../../composables/useLocale'
+import { soldDisplayLabel } from '../../utils/saleLabel'
 
 const props = defineProps({
   product: {
@@ -28,10 +29,10 @@ function priceLabel(product) {
 
 const ratingValue = computed(() => Number(props.product.rating_average ?? 0))
 const showRating = computed(() => ratingValue.value > 0)
-const soldAmount = computed(() => {
-  const raw = props.product.sold_amount
-  return typeof raw === 'string' && raw.trim() ? raw.trim() : ''
-})
+// 已售与详情页/店铺页同一口径（2026-12-03 批次5，见 utils/saleLabel）。
+const soldAmount = computed(() =>
+  soldDisplayLabel(props.product.sold_amount),
+)
 const showSold = computed(() => Boolean(soldAmount.value))
 </script>
 

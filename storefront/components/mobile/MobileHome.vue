@@ -3,6 +3,7 @@ import { computed } from 'vue'
 import { useFetch, useRuntimeConfig } from '#imports'
 
 import { useLocale } from '../../composables/useLocale'
+import { soldDisplayLabel } from '../../utils/saleLabel'
 
 import MobileBestsellers from './MobileBestsellers.vue'
 
@@ -109,6 +110,11 @@ function priceOf(item) {
   if (typeof raw === 'string' && raw.trim()) return raw.trim()
   const price = item?.family_max_price ?? item?.price_min ?? item?.price
   return price == null ? '' : String(price)
+}
+// 已售与其他入口同一口径（2026-12-03 批次5，见 utils/saleLabel）：
+// 推荐卡与详情页/店铺页对同一 SPU 显示同一个串。
+function soldOf(item) {
+  return soldDisplayLabel(item?.sold_amount)
 }
 
 // Welcome floor bullet icons reuse the About floor SVGs.
@@ -312,17 +318,17 @@ const aboutBullets = computed(() => [
               <span class="m-reco__name">{{
                 locale === 'zh' && item.title_zh ? item.title_zh : item.title
               }}</span>
-              <span v-if="Number(item.rating_average) > 0 || item.sold_amount" class="m-reco__meta">
+              <span v-if="Number(item.rating_average) > 0 || soldOf(item)" class="m-reco__meta">
                 <span v-if="Number(item.rating_average) > 0" class="m-reco__rating">
                   ★ {{ Number(item.rating_average).toFixed(1) }}
                 </span>
                 <span
-                  v-if="Number(item.rating_average) > 0 && item.sold_amount"
+                  v-if="Number(item.rating_average) > 0 && soldOf(item)"
                   class="m-reco__divider"
                   aria-hidden="true"
                 ></span>
-                <span v-if="item.sold_amount" class="m-reco__sold">
-                  {{ t('product.soldCount', { n: item.sold_amount }) }}
+                <span v-if="soldOf(item)" class="m-reco__sold">
+                  {{ t('product.soldCount', { n: soldOf(item) }) }}
                 </span>
               </span>
               <span class="m-reco__price">{{ priceOf(item) }}</span>

@@ -5,8 +5,11 @@
 // `rating_average` 在没有评分快照时同样为 `null`。旧模板用
 // `v-if="rating > 0 || sold_amount"` 把整行藏掉 → 卡片两处都是空白。
 //
-// 现在的口径：两处**恒有内容**——评分缺失显示「暂无评价」，销量缺失按 0 展示。
+// 现在的口径：两处**恒有内容**——评分缺失显示「暂无评价」，销量走
+// `utils/saleLabel` 的全站统一口径（与详情页/商品卡同一个值，无数据则空串）。
 // 这两个纯函数只负责"有没有值/值是什么"，文案由页面用 t() 拼（7 语种）。
+
+import { soldDisplayLabel } from './saleLabel'
 
 /** 有效评分（0 表示没有评分，不参与展示）。 */
 export function merchantRatingValue(product) {
@@ -21,13 +24,12 @@ export function merchantRatingLabel(product) {
 }
 
 /**
- * 已售展示串（原样返回后端的展示口径，如 "8.3k+"、"20+"、"224"）。
- * 缺失/空串返回空串，由调用方按 0 展示——**绝不能**把 "8.3k+" 转成数字。
+ * 已售展示串（全站统一口径，见 utils/saleLabel.js）。
+ *
+ * 同一个 `SpuDetail.sale_amount`，店铺列表与详情页**逐字符相同**；没有数据时返回
+ * 空串，由页面 `v-if` 整段不渲染（2026-12-03 批次5 用户拍板：不造假，真实数据由
+ * reroll_sold_counts 补库，也不用 0 顶替）。
  */
 export function merchantSoldLabel(product) {
-  const raw = product?.sold_amount
-  if (typeof raw === 'string') return raw.trim()
-  if (raw === null || raw === undefined) return ''
-  const text = String(raw).trim()
-  return text
+  return soldDisplayLabel(product?.sold_amount)
 }

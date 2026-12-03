@@ -300,17 +300,31 @@ def merchant_detail(request, identifier):
     picks = _dedupe_by_family(offers, family_by_spu, limit=50)
     gallery_paths = _gallery_paths(offer.sku.spu_id for offer, _family in picks)
     # 评分/已售（ADR-0003）：一次批量取 SpuDetail 快照。
+    # 2026-12-03（批次5）：评分改走全平台统一口径（本地 ACTIVE 评价优先、快照
+    # 兜底），与 PDP 的 review_summary 同一条规则；已售仍取 SpuDetail.sale_amount。
     from catalog.models import SpuDetail
+    from catalog.review_stats import review_summaries_for_spus
 
+    spu_ids = {offer.sku.spu_id for offer, _family in picks}
+    reviews = review_summaries_for_spus(spu_ids)
     detail_stats = {}
-    for row in SpuDetail.objects.filter(
-        spu_id__in={offer.sku.spu_id for offer, _family in picks}
-    ).only("spu_id", "rating_average", "rating_count", "sale_amount"):
+    for row in SpuDetail.objects.filter(spu_id__in=spu_ids).only("spu_id", "sale_amount"):
+        summary = reviews.get(row.spu_id) or {}
         detail_stats[row.spu_id] = {
-            "rating_average": str(row.rating_average) if row.rating_average is not None else None,
-            "rating_count": row.rating_count or 0,
+            "rating_average": summary.get("average"),
+            "rating_count": summary.get("count", 0),
             "sold_amount": row.sale_amount or None,
         }
+    for spu_id, summary in reviews.items():
+        # 没有 SpuDetail 行的 SPU 也要给出统一口径的评分（sold 才是 null）。
+        detail_stats.setdefault(
+            spu_id,
+            {
+                "rating_average": summary.get("average"),
+                "rating_count": summary.get("count", 0),
+                "sold_amount": None,
+            },
+        )
     payload["products"] = [
         _product_payload(
             offer,

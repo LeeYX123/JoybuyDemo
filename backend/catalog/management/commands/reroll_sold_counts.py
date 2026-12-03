@@ -2,7 +2,8 @@
 
 口径（文档 07 §6.5.2 C-17）：
 
-1. **只处理** ``sale_amount`` 解析后 < 10 的商品（≥10 的一律不动，避免二次污染）；
+1. **处理** ``sale_amount`` 为空/无法解析、或解析后 < 10 的商品（≥10 的一律不动，
+   避免二次污染）；``--skip-empty`` 可恢复旧行为（跳过空值）；
 2. 按**类目热度分档**随机，取整到营销档位 100 / 200 / 500 / 1k / 2k / 5k / 12k，
    展示串沿用源站格式（``100+`` / ``1k+`` / ``12k+``）；
 3. 评分同批重跑：评价数与销量档位匹配（不会出现「12K 销量、0 条评价」）；
@@ -93,6 +94,11 @@ class Command(BaseCommand):
         parser.add_argument("--apply", action="store_true", help="真正写库（写库前必定先导出 CSV）")
         parser.add_argument("--limit", type=int, default=0, help="最多处理多少条（0 = 不限）")
         parser.add_argument(
+            "--skip-empty",
+            action="store_true",
+            help="跳过 sale_amount 为空/无法解析的商品（默认会把它们也补上，2026-12-03 用户口径）",
+        )
+        parser.add_argument(
             "--csv", default="", help="CSV 输出路径（默认 var/c17_sold_reroll_*.csv）"
         )
 
@@ -121,10 +127,16 @@ class Command(BaseCommand):
         candidates = []
         already_ok = 0
         empty = 0
+        skip_empty = bool(options.get("skip_empty"))
         for row in rows:
             parsed = parse_sold_amount(row["sale_amount"])
             if parsed is None:
+                # 2026-12-03（用户口径）：销量为空的商品也要补销量（原来直接跳过，
+                # 于是前端只能靠 public_id 哈希编一个 10k~30k 的假数）。
                 empty += 1
+                if skip_empty:
+                    continue
+                candidates.append(row)
                 continue
             if parsed >= THRESHOLD:
                 already_ok += 1

@@ -830,14 +830,15 @@ const breadcrumbNodes = computed(() => {
 
 // 需求 22.1-5 / 23.1-2：商品名下方「评分 | 已售 x+ 件」，评价条数不展示。
 // 评分用 review_summary（本地评价优先、爬虫快照兜底）；销量用后端已落库的
-// sale_amount，接口返回 null 时才用确定性展示占位值（见 utils/pdpDisplay.js）。
+// sale_amount，与店铺页/商品卡共用 utils/saleLabel 的同一口径（空值即 0，
+// 2026-12-03 用户拍板不再生成任何占位数字）。
 // 批次 DA：share_metadata=false 的档案优先用自己的评分/已售快照（缺数据回退）。
 const reviewSummary = computed(() =>
   variantReviewSummary(variantArchive.value, data.value?.review_summary || null),
 )
 const ratingAverage = computed(() => ratingAverageLabel(reviewSummary.value))
 const soldAmount = computed(() => variantSoldAmount(variantArchive.value, data.value?.sale_amount))
-const soldCount = computed(() => soldCountLabel(publicId.value, soldAmount.value))
+const soldCount = computed(() => soldCountLabel(soldAmount.value))
 // 移动端复用同一份 payload：把档案里的标题/评分/已售/详情覆盖进去，避免
 // MobilePDP 读 base data 时「桌面变了、手机没变」。
 const displayData = computed(() => {
@@ -1017,8 +1018,10 @@ useHead(() => ({ title: displayTitle.value || 'Product' }))
             />
           </svg>
           <span class="detail__rating-average">{{ ratingAverage }}</span>
-          <span class="detail__rating-divider" aria-hidden="true"></span>
+          <!-- 已售为空（没有真实销量数据）时整段不渲染：不编数字、也不用 0 顶替。 -->
+          <span v-if="soldCount" class="detail__rating-divider" aria-hidden="true"></span>
           <span
+            v-if="soldCount"
             class="detail__sold-block"
             @mouseenter="soldTipOpen = true"
             @mouseleave="soldTipOpen = false"
