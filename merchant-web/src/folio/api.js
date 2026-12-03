@@ -3851,7 +3851,8 @@ function installDoc05() {
         const old = previousReviews.get(String(fresh.id))
         if (!old) return fresh
         if (Array.isArray(old.replies) && old.replies.length) fresh.replies = old.replies
-        if (old.merchantRead) fresh.merchantRead = true
+        // 已读态**必须听服务端的**：之前这里把本地 merchantRead=true 合并回去，
+        // 导致平台回复把通知重新置未读后，列表仍显示已读（红点不出现、未读 tab 也筛不到）。
         if (Array.isArray(old.images) && old.images.length && !fresh.images.length) {
           fresh.images = old.images
         }
@@ -3865,6 +3866,9 @@ function installDoc05() {
       }
     }
   }
+
+  // pollNoticeCounts 在模块顶层，拿不到这里的 loadNotices/noticeType，挂个桥。
+  window.__joybuyReloadNotices = () => loadNotices(noticeType)
 
   async function loadNotices(tab = noticeType) {
     const stateParam = NOTICE_STATE_OF_TAB[tab] || 'ALL'
@@ -3917,13 +3921,27 @@ function installDoc05() {
   function noticePageDoc05() {
     ensureNoticesLoaded()
     const matched = (read) => noticeType === '全部通知' || (noticeType === '已读' ? read : !read)
-    const normalRows = systemNotices
+    // 2026-12-03（用户口径）：全部通知按**时间倒序**混排，不再「普通通知在前、好评在后」。
+    const createdAtById = new Map(
+      (state.notifications || []).map((n) => [String(n.id), String(n.created_at || '')]),
+    )
+    const rows = []
+    systemNotices
       .map((n, i) => ({ n, i }))
       .filter(({ i }) => matched(readNotices.includes(i)))
-      .map(({ n, i }) => `<div class="system-notice ${readNotices.includes(i) ? 'isread' : ''}"><div><div class="notification-title">${readNotices.includes(i) ? '' : '<i class="dot" style="background:#df2636"></i>'}<b>${n[1]}</b></div><p>${n[2]}</p><time>${n[3]}</time></div>${action('查看详情', `viewNotice(${i})`)}</div>`)
-      .join('')
-    const reviewRows = (state.reviews || []).filter((r) => matched(r.merchantRead)).map(noticeReviewCardHtml).join('')
-    const body = normalRows + reviewRows
+      .forEach(({ n, i }) => {
+        rows.push({
+          ts: createdAtById.get(String(n.__nid || '')) || '',
+          html: `<div class="system-notice ${readNotices.includes(i) ? 'isread' : ''}"><div><div class="notification-title">${readNotices.includes(i) ? '' : '<i class="dot" style="background:#df2636"></i>'}<b>${n[1]}</b></div><p>${n[2]}</p><time>${n[3]}</time></div>${action('查看详情', `viewNotice(${i})`)}</div>`,
+        })
+      })
+    ;(state.reviews || [])
+      .filter((r) => matched(r.merchantRead))
+      .forEach((r) => {
+        rows.push({ ts: createdAtById.get(String(r.id)) || '', html: noticeReviewCardHtml(r) })
+      })
+    rows.sort((a, b) => (a.ts === b.ts ? 0 : a.ts < b.ts ? 1 : -1))
+    const body = rows.map((row) => row.html).join('')
     return head('平台通知中心', '', action('全部标记已读', 'markAllPushedNoticesRead()'))
       + `<section class="card">${noticeTabsHtml()}${body || `<div class="empty-state">暂无${noticeType === '全部通知' ? '' : noticeType}通知</div>`}</section>`
   }
@@ -5727,12 +5745,19 @@ export async function pollNoticeCounts() {
     // 只取 counts：page_size=1，最小响应体，绝不替换正在展示的列表。
     const payload = await safe(apiRequest('/merchant/notifications?state=ALL&page=1&page_size=1'), null)
     if (!payload || !payload.counts) return
+    const previousUnread = state.noticeCounts ? num(state.noticeCounts.UNREAD) : null
     state.noticeCounts = {
       ALL: num(payload.counts.ALL),
       UNREAD: num(payload.counts.UNREAD),
       READ: num(payload.counts.READ),
     }
     paintNoticeCounts()
+    // 2026-12-03（用户实测）：轮询只画了徽标，没刷新列表 —— 于是「侧栏有数字、
+    // 通知中心里那条没有红点、【未读】tab 里也看不到」。未读数一变就静默重拉当前 tab，
+    // 让列表与 counts 永远同一次口径（不置 loading，不打断输入）。
+    if (previousUnread !== null && previousUnread !== state.noticeCounts.UNREAD && current === 10) {
+      if (typeof window.__joybuyReloadNotices === 'function') window.__joybuyReloadNotices()
+    }
   } catch (error) {
     console.warn('[folio] 通知未读轮询失败（忽略）:', error && error.message)
   } finally {

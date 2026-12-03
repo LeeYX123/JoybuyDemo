@@ -492,6 +492,11 @@ class MerchantNotificationReplyView(MerchantAPIView):
             content=content,
             images=images,
         )
+        # 2026-12-03（用户口径：回复就置为未读）：回复产生新内容 ⇒ 该通知回到未读，
+        # 列表出现红点、进入【未读】tab、侧栏计数 +1，三处口径一致。
+        # 之前只有平台回复会重置 read_at，商家自己回复不会，导致「有计数没红点」。
+        record.read_at = None
+        record.save(update_fields=["read_at", "updated_at"])
         return Response(
             {
                 "reply": {
