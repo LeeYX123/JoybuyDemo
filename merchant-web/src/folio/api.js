@@ -2595,7 +2595,10 @@ function overrideActions() {
   const prevOpenPushedProductReview = openPushedProductReview
   openPushedProductReview = async function (id) {
     const r = state.reviews.find((item) => item.id === id)
-    if (r && !state.reviewDetailLoaded[id]) {
+    // 2026-12-03（用户实测）：**每次打开都重拉详情**。原来只在首次打开时拉，
+    // 关掉再打开就复用本地对象；一旦列表轮询把 replies 清空，就会"只看到通知正文、
+    // 后续回复全没了"，而且此时发回复也渲染不出来（列表对象已不是详情那份）。
+    if (r) {
       const payload = await safe(apiRequest(`/merchant/notifications/${id}`), null)
       if (payload && payload.notification) {
         const detail = payload.notification
@@ -2641,6 +2644,8 @@ function overrideActions() {
       // 已发送：清掉输入框，否则弹窗重建时会被「输入草稿回填」原样填回来。
       const replyBox = document.getElementById('pushedReviewReply')
       if (replyBox) replyBox.value = ''
+      // 以服务端返回为准重拉一次详情（本地 push 只用于兜底），避免"提示发送成功
+      // 但对话记录里看不到新行"。
       openPushedProductReview(id)
       toast('回复已发送')
     } catch (error) {
@@ -3819,9 +3824,26 @@ function installDoc05() {
     const built = buildNotices()
     systemNotices.splice(0, systemNotices.length, ...built.notices)
     readNotices = built.readIdx
+    // 2026-12-03（用户实测）：列表轮询会重建 state.reviews，而 reviewFromNotification
+    // 固定给 replies: []，于是「关闭详情 → 轮询一次 → 再打开」回复全被清空，
+    // 且 reviewDetailLoaded 仍是 true 导致详情不再重拉 ⇒ 只剩通知正文。
+    // 这里按 id 把本地已拉到的回复/已读/图片并回去（真正的权威仍以详情接口为准）。
+    const previousReviews = new Map(
+      (Array.isArray(state.reviews) ? state.reviews : []).map((item) => [String(item.id), item]),
+    )
     state.reviews = state.notifications
       .filter((n) => n.kind === 'REVIEW')
-      .map((n) => reviewFromNotification(n))
+      .map((n) => {
+        const fresh = reviewFromNotification(n)
+        const old = previousReviews.get(String(fresh.id))
+        if (!old) return fresh
+        if (Array.isArray(old.replies) && old.replies.length) fresh.replies = old.replies
+        if (old.merchantRead) fresh.merchantRead = true
+        if (Array.isArray(old.images) && old.images.length && !fresh.images.length) {
+          fresh.images = old.images
+        }
+        return fresh
+      })
     if (payload && payload.counts) {
       state.noticeCounts = {
         ALL: num(payload.counts.ALL),
