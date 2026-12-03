@@ -13989,3 +13989,45 @@ CRISP_ALLOW_UNSIGNED=1                    # ⚠️ 过渡开关，切完 Plugin 
 - 38 tests OK；本地 8000 已重启；探针会话已撤销。
 
 **待部署清单（产线仍 `c1aedc7`）**：`b2180e1`（折扣变更重算含已下架）+ `6ed84dc`（成本取本店）+ `38147a8`（无报价时按本店折扣折算）。
+
+## 批次5（7 项）完成 + 三端独立验收全过（2026-12-03 16:4x，✅ 已提交，**未部署**）
+
+### 提交
+| commit | 范围 |
+|---|---|
+| `4bb2d3e` | 购物端：已售/评分统一 + 删除哈希造假 + 补量脚本覆盖空值 |
+| `df324b6` | 商家端：侧栏通知红标 / 活动标签位置 / 断连零提示 / 活动英文日期 |
+| `8392452` | 管理端：活动商品一级加【派对装饰品】/ 用户名同步刷新 / no-store |
+
+### 关键发现（重要，别忘）
+- **「已售 27k+」是前端编的**：`soldCountLabel()` 在 `sale_amount` 为空时用 **public_id 做 FNV 哈希**生成 10k–30k。
+  全站曾有 **532 条**销量为空（ACTIVE 421），列表走 `|| 0`、详情走哈希、卡片走 v-if —— 同一空字段三套兜底。
+  已删除哈希（函数签名里连 spu id 都去掉），空值**不渲染**已售段；数据用 `reroll_sold_counts` 补齐
+  （脚本扩展为默认覆盖空值，`--skip-empty` 可回退）：dev `affected 540`（空值 532），全库空值归 0。
+- **评分**同批统一：新增 `backend/catalog/review_stats.py`（本地 ACTIVE 评价优先 → 爬虫快照兜底，无商家维度），
+  店铺页/活动楼层/频道/搜索同规则。
+- **通知红标漏的是侧栏**：上一批 `paintNoticeCounts()` 只画了 tab/顶栏/手机模块，桌面左侧导航没画；
+  本次给侧栏按钮加 `data-route` 并复用同一个 `.navbadge`。
+- **买家改名本来就是同步的**（同一列 `BuyerAccount.display_name`，无快照/缓存）；只有「页面停留」时不会自己变，
+  已加 focus/visibilitychange 静默刷新（2s 节流，`composables/useRefreshOnFocus.js`）。
+  注：管理端「评价人」是 `VirtualReviewer`，与买家账号名无关，改名不该影响它。
+
+### 验收（独立 agent，自写探针）
+- 购物端 5/5：`6c428f31` 列表与详情均 `★4.3 / 2k+`（逐字符相同）；全仓 `FNV/hash/10k/30k` 0 命中；
+  置空后列表与详情已售段均消失且无报错（已还原 `2k+`，断言 `RESTORED/ASSERT_OK`）。
+- 商家端 4/4：侧栏红标 18.6s 出现、样式与订单徽标一致（`rgb(223,38,54)`/11px）；徽标 `insideImage=false`、桌面 10/10 移动 9/9；
+  WS 必败下 70 次采样 title 不变、toast/弹窗 0、兜底轮询照跑；英文 `21/11/2026 — 05/12/2026`、中文 `2026.11.21 — 2026.12.05`。
+- 管理端 2/2：一级下拉 `全部品类/家居生活/派对装饰品`，活动 43 / 全部 87 与二级路径 id 集合完全一致，商品池无此项；
+  改名后列表/详情/搜索均新名，focus 后自动刷新；`Cache-Control: no-store` 实测。
+
+### 非阻塞建议（未做，待定）
+1. 商家端通知轮询固定 20s，最坏实测 19.75s，建议降到 15–18s。
+2. 商家端中文带时分输出 `2026.11.21T10:00`（后端 `start_date` 是 DateField 不下发时分，当前无影响）。
+3. 搜索索引 `catalog/search_services.py` 自带一份同规则评分聚合，未复用 `review_stats.py`（规则一致，需重建索引才反映新评价）。
+4. 既有失败（与本批无关）：`test_admin_round2.NotificationApiTests` 2 条（REVIEW 通知现在必须带 `order_id`）、
+   admin `LoginView.test.js`/`router/auth.test.js` 3 条、`SupportChatLauncher.test.js` 5 条（他人未提交改动）。
+
+### 待部署（产线仍 `c1aedc7`）
+后端三条 + 本批：`b2180e1`（折扣变更重算含已下架）、`6ed84dc`（成本取本店）、`38147a8`（无报价按本店折扣折算）、
+`4bb2d3e`/`df324b6`/`8392452` 的前后端改动；部署后需在产线跑 `reroll_sold_counts --apply`（补齐空销量）与
+`fix_stale_offer_costs.py --apply`（如期间又改过折扣）。
