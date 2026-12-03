@@ -150,6 +150,13 @@ export function readLocaleCookie() {
 
 export function writeLocaleCookie(locale) {
   if (typeof document === 'undefined') return
+  // 2026-12-03：先清掉可能存在的 host-only 同名 cookie，再写父域 cookie。
+  // 否则浏览器对同一主机同时带两个 joybuy-locale，读到旧的那个 → 切语言不生效。
+  try {
+    document.cookie = `${LOCALE_COOKIE}=; path=/; max-age=0; samesite=lax`
+  } catch {
+    /* 隐私模式忽略 */
+  }
   const value = normalizeLocale(locale) || 'zh-CN'
   document.cookie = `${LOCALE_COOKIE}=${encodeURIComponent(value)}; path=/; max-age=${
     60 * 60 * 24 * 365

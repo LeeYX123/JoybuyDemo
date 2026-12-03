@@ -21,6 +21,40 @@ import { messages, pickName } from '../locales/messages'
 // SSR 与客户端读同一份时序：cookie 在服务端由 useCookie 从请求头读取，两端一致，
 // 不会水合后闪回（本文件在服务端不碰 localStorage）。
 export const LOCALE_COOKIE_NAME = 'joybuy-locale'
+
+/**
+ * 跨端共享语言 cookie 必须写**父域**。
+ *
+ * 2026-12-03 用户实测：商家端切英文后回购物端仍是中文。原因是商家端写的是
+ * `domain=.joyfumi.com` 的 cookie，而购物端 `useCookie` 没带 domain → 写的是
+ * www 的 host-only cookie。浏览器随后对 www 同时带两个同名 cookie，服务端解析取
+ * 第一个（host-only 那个旧的 zh-CN），于是「切了但没生效」。
+ *
+ * 规则与 `merchant-web/src/folio/i18n.js` 的 cookieDomain() 完全一致：
+ * localhost / IP / 无点主机名不写 domain（host-only，不同端口天然共享）。
+ */
+export function localeCookieDomain(hostname) {
+  const host = String(hostname || '')
+  if (!host || host === 'localhost' || /^\d+(\.\d+){3}$/.test(host) || !host.includes('.')) {
+    return undefined
+  }
+  return `.${host.split('.').slice(-2).join('.')}`
+}
+
+/**
+ * 清掉历史遗留的 host-only 同名 cookie（只在浏览器端有效）。
+ *
+ * 不清理的话，即使新 cookie 写了父域，旧的 host-only 仍会被优先读到，
+ * 表现就是「改了语言没反应」，只能靠用户手动清 cookie 才恢复。
+ */
+export function clearHostOnlyLocaleCookie() {
+  if (import.meta.server || typeof document === 'undefined') return
+  try {
+    document.cookie = `${LOCALE_COOKIE_NAME}=; path=/; max-age=0; samesite=lax`
+  } catch {
+    /* 隐私模式忽略 */
+  }
+}
 export const LOCALE_STORAGE_KEY = 'joybuy-locale'
 export const DEFAULT_LOCALE_CODE = 'en-GB'
 
@@ -161,6 +195,10 @@ export function useLocale() {
   const cookie = useCookie(LOCALE_COOKIE_NAME, {
     maxAge: 60 * 60 * 24 * 365,
     sameSite: 'lax',
+    path: '/',
+    // 与商家端共用同一个 cookie：必须写父域，否则两端各写一份同名 cookie，
+    // 浏览器同时带上两个，解析取到旧的那个 → 「切了语言不生效」。
+    domain: localeCookieDomain(import.meta.client ? window.location.hostname : ''),
   })
   // 与 useBuyerAuth 共用同一份会话状态（key 必须一致），只读不写业务字段。
   const session = useState('buyer-session-data', () => null)
@@ -191,6 +229,8 @@ export function useLocale() {
   function setLocale(value, options = {}) {
     const code = normalizeLocaleCode(value)
     if (!code) return localeCode.value
+    // 先清掉可能存在的 host-only 旧 cookie，再写父域 cookie（顺序不能反）。
+    clearHostOnlyLocaleCookie()
     cookie.value = code
     if (import.meta.client) {
       try {
