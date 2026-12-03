@@ -11,7 +11,7 @@ WP-42（文档 M03 §2，2026-11-10 最终口径）：零售价 = 抓取到的�
 「平台成本价 × (1 - 折扣%)」口径）。
 """
 
-from django.db.models import Count, Exists, Max, Min, OuterRef, Prefetch, Q
+from django.db.models import Case, Count, Exists, IntegerField, Max, Min, OuterRef, Prefetch, Q, When
 from rest_framework.response import Response
 
 from accounts_staff.api_exceptions import StaffApiError
@@ -167,7 +167,17 @@ def _grouped_listing_queryset(request):
         grouped = grouped.filter(active_count__gt=0)
     elif status == "INACTIVE":
         grouped = grouped.filter(active_count=0)
-    return grouped.order_by("-first_listed_at", "-sku__spu_id")
+    # 2026-12-03（用户口径）：【全部品类】时把【电子产品】排在前面；选了具体品类就不改顺序。
+    if category and category.upper() != "ALL":
+        return grouped.order_by("-first_listed_at", "-sku__spu_id")
+    grouped = grouped.annotate(
+        _category_rank=Case(
+            When(sku__spu__merchant_category=Spu.MerchantCategory.ELECTRONICS, then=0),
+            default=1,
+            output_field=IntegerField(),
+        )
+    )
+    return grouped.order_by("_category_rank", "-first_listed_at", "-sku__spu_id")
 
 
 def _spu_offer_variants(merchant, spu_ids: list) -> dict:
@@ -393,7 +403,15 @@ class MerchantCatalogProductsView(MerchantAPIView):
         queryset = queryset.exclude(Q(merchant_category__isnull=True) | Q(merchant_category=""))
 
         query = (request.query_params.get("q") or "").strip()
+        # 2026-12-03（用户口径）：【全部品类】时电子产品排前面（搜索仍按相关度）。
+        electronics_first = Case(
+            When(merchant_category=Spu.MerchantCategory.ELECTRONICS, then=0),
+            default=1,
+            output_field=IntegerField(),
+        )
         ordering = ("-created_at", "-pk")
+        if not (category and category.upper() != "ALL"):
+            ordering = (electronics_first, "-created_at", "-pk")
         if query:
             # 2026-11-28：标题匹配改子查询，不再 JOIN translations + DISTINCT。
             # 原写法要无条件 ``.distinct()`` 去重，COUNT 变成
