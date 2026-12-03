@@ -501,6 +501,20 @@ npx vitest run --config storefront/vitest.config.js PdpImportantInfoTable.test.j
 > **⚠️ 副作用**：该店有 **4 条超 1 天的 PENDING 子订单**（203/202/201/196 等），冷却清掉后，下一次 `run_order_sweeps`（`auto_suspend_overdue_merchants`）会按 `ban_after_days=1` 立即自动封店。若要保住 ACTIVE，需要先处理这些待处理订单或把封店天数置空。
 > **回滚**：`backend/var/merchant_cooldown_clear_20261202/merchant_backup.sql`（原行 INSERT），或把 `unsuspended_at` 写回 `2026-12-02 08:27:11.286900`。
 
+## 0et. 部署 cf6e800：loading / 自营徽标 / 关注商家空态上产线（2026-12-03，✅ 已部署，冒烟 19 passed + 1 flaky）
+
+> **范围**：4 个 commit（`cb0e857` loading、`c1e934d` 自营徽标、`3345f03` 关注商家空态、`cf6e800` HANDOFF）已 push 到 `origin/main`；产线 `9cd31b7 → cf6e800`（`git pull --ff-only`，工作树只有 untracked var 产物）。
+> **迁移/后端**：`migrate --plan` = **No planned migration operations**；`makemigrations --check` = No changes；本轮无后端代码变更（9cd31b7 的商家端排序在产线已有），**未重启 joybuy-api**。
+> **前端**：`storefront pnpm build` ✅（`.output` 5.78 MB）、`merchant-web npm run build` ✅（450ms）；`systemctl restart joybuy-storefront` → active；`joybuy-api`/storefront 均 active；health/www/merchant 全 200。
+> **产线验证**：首页 30 张 `.product-card` 全部渲染 `.product-card__self-operated-left`（首张文本 `Sold by Joybuy`）；merchant.joyfumi.com 200、无 pageerror；首页/搜索响应 6–13s（偏慢，非本轮引入）。
+
+> **冒烟（按硬性纪律，带 `SMOKE_STAFF_*`，无管理员凭据）**
+> - 连续 3 次严格全量：每次 19 passed / 1 failed，失败点随机（S01/S05/A01/M04/M01/A04），错误全是 **本地网络层**：`ECONNRESET before TLS` 或 `page.goto timeout 45s`；单条重跑全部通过（S01、S05、A01、M04 均单独 passed）。
+> - 第 4 次加 `--retries=2 --timeout=90000`（不改配置）：**19 passed / 1 flaky（S12，TLS ECONNRESET 后重试通过）/ 1 skipped**；skip = A05（未提供 `SMOKE_ADMIN_EMAIL/PASSWORD`，按纪律不算通过）；M04 使用 `123456789@joybuy.com/123456789` 已通过。
+> - 结论：功能面无失败；失败均为本机到产线的 TLS 抖动。若要求「0 flaky」严格全绿，需在网络稳定环境重跑。
+
+> **回滚**：`git revert c1e934d 3345f03 cb0e857`（HANDOFF 可不回）→ 重建 storefront/merchant + restart storefront；无迁移、无数据变更。
+
 ## 0es. 关注商家空态改为统一图标 + 去掉「去逛商家」（2026-12-03，✅ 已修，未 commit）
 
 > **需求**（用户）：`/account/followed-merchants` 无数据时不要「去逛商家」按钮，空态与其它账号 tab 一致：图标 +「还没有关注的商家」。
