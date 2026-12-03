@@ -14430,6 +14430,21 @@ PDP 数量可输入（1–99）、商家页一级品类 + 10/页分页、删除�
   提交时用独立 `GIT_INDEX_FILE` 只纳入本任务路径，`views_catalog.py` 只提交
   「status 多值」这一 hunk，避免把对方未完成的改动一起提交。
 
+### 追加修复（23:1x）：商家页页码越界纠正 + useFetch 固定 key 导致翻页不刷新
+- 需求确认「商家页保持 10/页」（12 款 = 2 页，不改页大小）。
+- **真 bug**：`useFetch(detailUrl, { key: 'merchant-<slug>' })` 的固定 key 让客户端
+  命中 SSR 缓存——翻页/切品类只改 URL，**不发请求、数据仍是第 1 页**（此前只看
+  URL/卡片数没发现，卡片数每页都是 10）。已去掉固定 key，改为按 URL 自动生成。
+- 新增页码越界纠正（仅 `serverPaged` 拿到 total 后、且 `onMounted` 之后执行，避免
+  SSR/hydration 期间误跳）：`page > totalPages` → 最后一页（保留 `category`）；
+  `page < 1` / 非数字 → 第 1 页并清掉 URL 上的非法 `page`；切品类仍回第 1 页。
+- dev 实测（merchant-3，12 款）：
+  - `?page=10` → `?page=2`，2 件商品、页码高亮 2；
+  - `?page=0` / `?page=abc` → URL 无 page、第 1 页、10 件；
+  - `?page=2&category=electronics` → `?category=electronics`、第 1 页（该品类 1 页）；
+  - 正常翻页（第 2 页 2 件）、页码输入跳转、从第 2 页点品类回第 1 页均正常。
+- `iteration07-merchant-c13-c16` 12 passed；eslint 0；`nuxt build` 通过。
+
 ## 2026-12-03 需求后端部分：商品名搜索全线加速 / 商家商品参数双分支 / 店铺页真分页+品类 / 返佣档位标签（2026-12-03 22:3x，✅ `76e6c6d` 已提交并推送，**未部署**）
 
 ### 我们在做什么
