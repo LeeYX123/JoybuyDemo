@@ -15036,3 +15036,65 @@ UUID 与名称、商家店铺页真分页 + 一级品类、返佣列表补 `tier
   `ownReferralRecords().status` 改掉，否则钱包返佣流水会消失。
 - folio 是多代定义：只改 `merchant-web/src/folio/api.js` 覆盖层，不要改 `base-*.js`，**不要跑 prettier**。
 - 分享/交接文档路径是 `docs/25-推荐返佣活动细则.md`（`23-` 已被 `23-policy-link-audit.md` 占用）。
+
+### 追加：真实新契约 e2e（2026-12-04 01:1x，✅ `9797a5a` 已提交并推送，**未部署**）
+
+#### 真数据 e2e 怎么跑的（为什么不直接用 8000）
+- 8000 是 00:36 的 `--noreload` 旧进程、新代码 00:53 后才落盘，协调人要求不要重启；
+  因此**用同一份工作树代码在 8001 起第二个实例**（`runserver 127.0.0.1:8001 --noreload`，
+  `DJANGO_CSRF_TRUSTED_ORIGINS` 临时加 5176/5177），再用临时 Vite dev server
+  （`merchant-web` → 5176、`admin-web` → 5177，`/api` 代理到 8001）跑浏览器 e2e。
+  数据库、代码、构建产物与 5174/5173 完全一致；验完已停掉 8001/5176/5177 并删除临时 config。
+- 造数：只用 dev 已有真实数据（电子星星 推荐的「橙子店」2026-12 有一笔已完成订单
+  `JYO20261203QKHW4R`，items_total 289.00）。未新增/修改业务数据。
+  ACCRUING 记录由后端读接口 `refresh_current_accruals()` 正常生成（业务预期）。
+
+#### 商家端实测（430×932，real data）
+- 概览三块：`$289.00` / `0–9,999 · 1%` / `$2.89`，并显示「已完成订单 1 笔」；
+- 月度返佣记录：`2026-12 | 橙子店 | $289.00 | 0–9,999 · 1% | $2.89 | 1 | 累计中 | —`；
+- 订单级明细：`2026-12 · 橙子店` 一行 `JYO20261203QKHW4R | 2026-12-03 07:58:48 | $289.00 | 1% | $2.89`，
+  「合计贡献 $2.89（记录返佣 $2.89）」；无 PENDING 订单；
+- 推荐码复制/返佣规则/我推荐的新商家 均保留；console error 0。
+- 与后端 `GET /merchant/referral` 原始响应逐字段核对：
+  `current_month={accrued_total:289.00, tier_label:0–9,999 · 1%, estimated_amount:2.89, order_count:1}`，
+  `order_details[0].orders[0]={items_total:289.00, rate:"1", contribution:"2.89"}`，一致。
+
+#### 管理端实测（1440×1000，real data）
+- 累计中行：`橙子店/JYMNJBRU7TJZ0 | $ 289.00 | 0–9,999 · 1% | $ 2.89 预估 | 已完成订单数 1 | 累计中 | — | 月底核算/订单明细`，
+  **无发放按钮**；展开明细：`JYO20261203QKHW4R | 2026-12-03 07:58:48 | $ 289.00 | 1% | $ 2.89`，
+  合计 `$ 2.89 == 记录金额 $ 2.89`；与商家端同额（2.89）；
+- `GET /admin/referrals/commissions/<id>/orders` 实测：
+  `{order_count:1, items_total:"289.00", contribution_total:"2.89", rounding_diff:"0.00",
+  orders:[{order_public_id:"JYO20261203QKHW4R", settled_at:"2026-12-03T07:58:48…", items_total:"289.00",
+  rate:"1", contribution:"2.89", status:"COMPLETED"}]}` —— 前端按 `orders` 键读取；
+- **发放实测（完整还原）**：把橙子店 ACCRUING 记录临时改为 PENDING_PAY（仅 state），
+  在 5177 点【发放】→ 记录变 PAID（已发放），显示 `2026-12-03 17:12:26`、`发放人：Platform Admin`，
+  金额保持 2.89；后端侧 `wallet_entry=265`（2.89）、电子星星余额 13244.59 → **13247.48**、审计 1 行。
+  随后用快照还原：记录回 `ACCRUING / 2.89`、`paid_at/paid_by/wallet_entry = NULL`、余额回 **13244.59**、
+  删除钱包流水与本次审计行，`VERIFY` 全等；已发放筛选页也核对过（状态/时间/发放人/金额）。
+- console error 0（发放测试后同样 0）。
+
+#### 顺手修的真 bug（`9797a5a`）
+- 管理端 `load()` 没有请求序号：首屏「平台活动」慢响应可能晚于「返佣活动」响应，
+  把 `state.items` 覆盖成活动行 → 返佣表 `row.referee` 为空，页面报错/行消失（快速切 tab 必现）。
+- 修法：`loadSeq` 递增，过期响应直接丢弃（含 error/loading 收尾）。修后 admin stub 套件连跑 3 次全过。
+
+#### 数据现状 / 需要后端关注（不是前端 bug）
+- 后端按期重算存量后，两条 2026-10 旧记录变成 `PENDING_PAY / 0.00 / 0% / 0 单`
+  （HFHOME、HOMCOM 各一条）。管理端仍会给这种 0 元记录显示【发放】，
+  但点下去 `record_wallet_entry` 会抛 `AMOUNT_REQUIRED`（金额不能为 0）→ 建议后端
+  核算/重算时删掉 0 元 PENDING_PAY 记录，或管理端对 `amount<=0` 不显示发放按钮（前端待后端口径确认再动）。
+- 2026-12 橙子店 ACCRUING 2.89 为真实实时累计记录（业务预期，保留）。
+
+#### 真 e2e 后的清理
+- 8001 / 5176 / 5177 已停止；`merchant-web/vite.verify8001.config.mjs`、
+  `admin-web/vite.verify8001.config.mjs` 已删除（未提交）。
+- 临时密码（`admin@joybuy.test` staff、`123456789@joybuy.com` buyer）已按原 hash 写回并校验；
+  发放测试的钱包流水/余额/审计/记录状态均已还原（见上）。
+- 验证脚本保留在 `var/referral_ui_20261204/`（未跟踪）：`verify.mjs`（stub 双端）、
+  `real_check.mjs`、`real_merchant_8001.mjs`、`real_admin_8001.mjs`、`real_admin_paid_view.mjs`、
+  `pay_snapshot.py`、`pay_revert.py`。
+
+#### 8000 重启后还需要做什么
+- 用 `verify.mjs`/`real_check.mjs` 在 5173/5174 同源再跑一遍即可（预期与 8001 结果相同）；
+  发放用例若再跑，仍按 `pay_snapshot.py` → 操作 → `pay_revert.py` 的顺序还原。
