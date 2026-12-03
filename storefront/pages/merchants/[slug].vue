@@ -1,7 +1,7 @@
 <script setup>
 // 商家主页（WP-42）：顶部商家头像/名称 + 右侧总关注/总曝光度，
 // 下方为该商家当前上架的全部商品，可直接购买。
-import { computed, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useFetch, useHead, useRoute, useRouter, useRuntimeConfig } from '#imports'
 
 import { useLocale } from '../../composables/useLocale'
@@ -22,11 +22,24 @@ const PAGE_SIZE = 10
 
 const slug = computed(() => String(route.params.slug || ''))
 
-const page = ref(Math.max(1, Number.parseInt(String(route.query.page || '1'), 10) || 1))
+// URL 里的 page 先宽松解析：非数字 / < 1 一律按第 1 页处理；越界（> 总页数）
+// 由下面的 watcher 在拿到服务端 total 后纠正到最后一页。
+function parseInitialPage(value) {
+  const parsed = Number.parseInt(String(value ?? '').trim(), 10)
+  return Number.isFinite(parsed) && parsed >= 1 ? parsed : 1
+}
+
+const page = ref(parseInitialPage(route.query.page))
 const category = ref(String(route.query.category || ''))
 const jumpPage = ref('')
 // 是否已确认后端支持服务端分页（拿到 total/categories 后置 true）。
 const serverPaged = ref(false)
+// 是否已完成 hydration。越界纠正必须等 mounted 后再改 page：hydration 期间改
+// useFetch 的 URL 源不会触发重新拉取，会停在旧数据（空页）。
+const pageReady = ref(false)
+onMounted(() => {
+  pageReady.value = true
+})
 
 // SSR 直连后端（apiBaseInternal），客户端走 devProxy（与 useSearch 同一模式）。
 const config = useRuntimeConfig()
@@ -41,7 +54,10 @@ const detailUrl = computed(() => {
   return `${base}?${params.toString()}`
 })
 
-const { data, status, error } = await useFetch(detailUrl, { key: `merchant-${slug.value}` })
+// 2026-12-03：不要给 useFetch 固定 key——固定 key 会让客户端命中 SSR 缓存，
+// 翻页/切品类只改 URL 不重新请求（实测 page=2 仍是第 1 页数据）。让默认 key
+// 按 URL 生成，page/category 变化才会真正拉新数据。
+const { data, status, error } = await useFetch(detailUrl)
 
 const merchant = computed(() => data.value?.merchant || null)
 const rawProducts = computed(() => merchant.value?.products || [])
@@ -101,6 +117,28 @@ const products = computed(() => {
 })
 
 const pageList = computed(() => buildPageList(page.value, totalPages.value))
+
+// 2026-12-03 稳健性：页码越界自动纠正（只在拿到服务端 total 后、且仅在客户端执行，
+// 避免 SSR 首屏用未校正的页码误跳）。
+//   - page > totalPages（如 ?page=10 但只有 2 页）→ 最后一页（保留 category）；
+//   - page < 1 / 非数字 → 初始化时已回 1，这里再把 URL 上的非法值清掉；
+//   - 品类筛选后当前页超出该品类总页数 → 同样纠到最后一页。
+watch(
+  [serverPaged, totalPages, page, pageReady],
+  () => {
+    if (!serverPaged.value || !import.meta.client || !pageReady.value) return
+    const last = totalPages.value
+    const target = Math.min(Math.max(1, page.value), last)
+    const urlPage = String(route.query.page ?? '').trim()
+    // URL 上还挂着非法/过期的 page 也要清掉（例如 ?page=0、?page=2 但已切到 1 页品类）。
+    const urlNeedsFix = Boolean(urlPage) && urlPage !== String(target)
+    if (target === page.value && !urlNeedsFix) return
+    page.value = target
+    jumpPage.value = ''
+    syncQuery()
+  },
+  { immediate: true },
+)
 
 function syncQuery() {
   const query = { ...route.query }
