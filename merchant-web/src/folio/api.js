@@ -2843,7 +2843,7 @@ function overrideActions() {
     id: c.id,
     month: c.period,
     name: referralRefereeName(c.referee),
-    refereeId: referralRefereeId(c.referee),
+    refereeId: c.referee_id || referralRefereeId(c.referee),
     newMerchant: '',
     shipped: num(c.shipped_amount),
     rate: num(c.rate),
@@ -2893,7 +2893,7 @@ function overrideActions() {
         period: period || '',
         name: referralRefereeName(referee),
         refereeId: referralRefereeId(referee),
-        orders: list.filter((o) => !o || !o.status || o.status === 'COMPLETED'),
+        orders: list.filter((o) => o && (!o.status || o.status === 'COMPLETED')),
       })
     }
     if (Array.isArray(raw)) {
