@@ -451,15 +451,16 @@ class MerchantCatalogProductsView(MerchantAPIView):
             active_skus = [sku for sku in skus if sku.status == Sku.Status.ACTIVE]
             primary_image = images.get(spu.pk)
             rep_sku = representative_skus.get(spu.pk)
+            # 商品卡片的成本价按当前商家折扣折算（文档 M03 §2），与上架快照一致。
+            discount_cost = compute_listing_cost(merchant, spu)
             payload = _spu_payload(
                 spu,
                 images=[primary_image] if primary_image else [],
                 locale=locale,
                 sku=rep_sku,
                 offer_stats=offer_stats.get(rep_sku.pk) if rep_sku is not None else None,
+                cost_fallback=discount_cost,
             )
-            # 商品卡片的成本价按当前商家折扣折算（文档 M03 §2），与上架快照一致。
-            discount_cost = compute_listing_cost(merchant, spu)
             payload["cost"] = money_str(discount_cost) if discount_cost is not None else None
             payload["merchant_category"] = spu.merchant_category
             payload["merchant_category_label"] = Spu.merchant_category_label(spu.merchant_category)
@@ -549,7 +550,11 @@ class MerchantCatalogProductDetailView(MerchantAPIView):
         )
         rep_sku = (active_skus or skus)[0] if skus else None
         if rep_sku is not None:
-            payload.update(_sku_price_fields(offer_stats.get(rep_sku.pk), spu))
+            payload.update(
+                _sku_price_fields(
+                    offer_stats.get(rep_sku.pk), spu, cost_fallback=discount_cost
+                )
+            )
         sku_payloads = []
         for sku in skus[:50]:
             offer = offers_by_sku.get(sku.pk)

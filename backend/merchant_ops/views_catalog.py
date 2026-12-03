@@ -304,6 +304,7 @@ def _spu_payload(
     locale=None,
     sku: Sku | None = None,
     offer_stats: dict | None = None,
+    cost_fallback=None,
 ) -> dict:
     images = images or []
     summary = detail_summary or _detail_summary(None)
@@ -336,11 +337,11 @@ def _spu_payload(
     # ``price`` / ``cost`` 保持 SPU 建议价语义不变。商家端商品池卡片/详情
     # 用这两个字段展示「每个规格自己的价」。
     if sku is not None:
-        payload.update(_sku_price_fields(offer_stats, spu))
+        payload.update(_sku_price_fields(offer_stats, spu, cost_fallback=cost_fallback))
     return payload
 
 
-def _sku_price_fields(stats: dict | None, spu: Spu) -> dict:
+def _sku_price_fields(stats: dict | None, spu: Spu, *, cost_fallback=None) -> dict:
     """算出某一行（某规格）的规格级零售价 / 成本价。
 
     取值优先级（2026-12-01，用户口径「自营 → 最低 ACTIVE 报价 → SPU 兜底」）：
@@ -366,7 +367,9 @@ def _sku_price_fields(stats: dict | None, spu: Spu) -> dict:
         price = spu.retail_price
         price_source = SKU_PRICE_SOURCE_SPU
 
-    cost = stats["self_operated_cost"]
+    # 商家端视角（scope=merchant）不能拿自营店的成本当本店成本，直接从本店快照开始取。
+    merchant_scope = stats.get("scope") == "merchant"
+    cost = None if merchant_scope else stats["self_operated_cost"]
     cost_source = SKU_PRICE_SOURCE_SELF_OPERATED
     # 2026-12-03（用户实测）：商家端【商品上架中心】活动商品卡片显示的是**自营店**
     # 的成本（202.30），而本店自己的成本是 144.50，店铺管理里显示才是对的。
@@ -377,6 +380,11 @@ def _sku_price_fields(stats: dict | None, spu: Spu) -> dict:
         cost_source = SKU_COST_SOURCE_OFFER
     elif stats.get("scope_cost_any") is not None:
         cost = stats["scope_cost_any"]
+        cost_source = SKU_COST_SOURCE_OFFER
+    if cost is None and cost_fallback is not None:
+        # 本店还没上架过这个规格：按**本店折扣**折算出来的成本才是商家关心的数字
+        # （2026-12-03 用户实测：活动折扣 50% 应得 17.50，却显示别家 30% 的 24.50）。
+        cost = cost_fallback
         cost_source = SKU_COST_SOURCE_OFFER
     if cost is None:
         cost = spu.cost_price
@@ -477,6 +485,7 @@ def _offer_stats_for_skus(sku_pks, merchant_id=None) -> dict:
             "self_operated_cost": self_operated_cost,
             "lowest_active_price": lowest_active_price,
             "lowest_active_cost": lowest_active_cost,
+            "scope": "merchant" if merchant_id else "platform",
             "scope_cost_active": scope_cost_active if merchant_id else None,
             "scope_cost_any": scope_cost_any if merchant_id else None,
         }
