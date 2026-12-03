@@ -501,6 +501,24 @@ npx vitest run --config storefront/vitest.config.js PdpImportantInfoTable.test.j
 > **⚠️ 副作用**：该店有 **4 条超 1 天的 PENDING 子订单**（203/202/201/196 等），冷却清掉后，下一次 `run_order_sweeps`（`auto_suspend_overdue_merchants`）会按 `ban_after_days=1` 立即自动封店。若要保住 ACTIVE，需要先处理这些待处理订单或把封店天数置空。
 > **回滚**：`backend/var/merchant_cooldown_clear_20261202/merchant_backup.sql`（原行 INSERT），或把 `unsuspended_at` 写回 `2026-12-02 08:27:11.286900`。
 
+## 0eo. loading 排除后台轮询/WS 消息（2026-12-03，✅ 已修，未 commit）
+
+> **问题**（用户反馈）：0en 的全局 loading 对 WebSocket 消息和定时轮询也生效，页面每隔几秒闪一次遮罩。
+> **根因**：购物端 fetch 拦截只跳过 `/chat`、`/notifications`、`/cart`、`/session`，漏了 `/support-chat`、`/merchant-chat`；商家端 `apiRequest` 全部计数，而 nav/通知/聊天轮询每 20~45s 各跑一次。
+
+> **修复**
+> - 购物端：新增 `utils/loadingRequest.js::shouldTrackLoadingRequest()`，跳过 `/chat`、`/support-chat`、`/merchant-chat`、`/notifications`、`/cart`、`/session`；`plugins/loading.client.js` 改为调用它。新增 `tests/loadingRequest.test.js` 3 条。
+> - 商家端：`lib/api.js` 增加 `withSilentLoading(fn)` 静默作用域 + `BACKGROUND_API_PATTERNS`（`/merchant/chats?`、`/merchant/conversations`、`/merchant/notifications`）。
+>   - `pollNavCounts`、`pollNoticeCounts`、`refreshChatFromRest` 全部包进 `withSilentLoading`（含订单详情静默刷新）；
+>   - 实时消息/通知接口即使被其它调用方直接请求也不会触发遮罩。
+> - 前台数据请求（搜索、PDP、订单列表等）行为不变。
+
+> **验证**
+> - `vitest` loadingRequest → **3 passed**；ESLint 0；两端 build 成功。
+> - 商家端（临时 staff 会话，merchant 1042、已删除）：把 `/merchant/notifications`、`/merchant/orders` 人为延迟 800ms，登录后观察 **26s**（覆盖 20s 通知轮询），遮罩 **0 次闪现**。
+> - 购物端：延迟搜索接口 900ms，遮罩仍正常出现并在请求结束后消失（未误伤前台加载态）。
+> - 临时 staff session（pk 774）已删除。
+
 ## 0en. 购物端 + 商家端全局数据加载态（Joyplay 三点脉冲，2026-12-03，✅ 已完成，未 commit）
 
 > **用户口径**：按给定 HTML/CSS 的三点脉冲 + 「正在加载…」，给购物端、商家端的数据加载加 loading；文案要多语言。
@@ -14107,3 +14125,22 @@ CRISP_ALLOW_UNSIGNED=1                    # ⚠️ 过渡开关，切完 Plugin 
   产线 `npm run build` 报 `"noAutofillIdentity" is not exported by "utils/noAutofill.js"`。已补提交 `2ec54a0` 后重建通过。
   **教训**：`git add` 要按「改动的完整文件集」核对一遍（`git status` 里 M 的都要过目），不能只挑记得的文件。
 - 前端构建失败时**不要**跳过继续部署后端，先修到三端都 build 通过再重启。
+
+## 规格数据（重要信息表 / 规格表）同步到产线（2026-12-03 17:5x，✅ 产线 `b76a9ee`）
+
+用户：「昨天别的 agent 重抓的规格数据也同步到产线，按商品 id 相同的再同步」。
+
+1. **代码+迁移**：产线 `git pull` → **`b76a9ee`**（含 `3d148b6` 重要信息表格化：新字段 + 真站 table 解析 + 前端组件）；
+   `migrate` → `catalog.0030_spudetail_important_info_tables` **OK**；storefront 重建 ✓；重启 api/storefront 均 active。
+2. **数据**：新脚本 `scripts/ops/sync_spec_detail_from_dev.py`
+   - `export`（dev，`--since 2026-12-02`）→ **37 条**明细（`important_info_tables` / `specification_tables`，键为 SPU public_id）
+   - `import`（产线，默认预演）：`in_file 37 / matched 37 / missing_in_target 0 / unchanged 3 / updated 34`（**只按 public_id 对齐，找不到就跳过，不新建不改名**）
+   - 复核：产线 `important_info_tables` 非空 **34**（与 dev 一致）、`specification_tables` 非空 16036（+2）。
+3. **产线实测**：`/api/v1/products/3ff6c0d2…` 返回 1 组重要信息表（22 行）；`/p/3ff6c0d2…` SSR 输出 `pdp-important-info__table` 与 `Specification` 表头。
+4. **冒烟**：`--retries=2` → **17 passed / 2 skipped / 2 flaky / 0 failed**。
+
+**注意（未同步的差额）**：dev `specification_tables` 非空 16151 vs 产线 16036，**差 115 条不属于这次重抓**
+（那 37 条之外的历史差异）。要补需要另做一次全量对齐，先确认口径再动。
+
+**并行工作流提醒**：`merchant-web/src/lib/{api,loading}.js`、`storefront/layouts/*.vue`、`storefront/locales/messages.js`、
+`storefront/tests/supportChatLauncher.test.js` 仍是**未提交**状态（另一路在改客服/加载态），本次部署未包含。
