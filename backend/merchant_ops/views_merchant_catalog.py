@@ -442,7 +442,8 @@ class MerchantCatalogProductsView(MerchantAPIView):
             active_skus = [sku for sku in skus if sku.status == Sku.Status.ACTIVE]
             representative_skus[spu.pk] = (active_skus or skus)[0] if skus else None
         offer_stats = _offer_stats_for_skus(
-            [sku.pk for sku in representative_skus.values() if sku is not None]
+            [sku.pk for sku in representative_skus.values() if sku is not None],
+            merchant_id=request.merchant.pk,
         )
         items = []
         for spu in rows:
@@ -543,7 +544,9 @@ class MerchantCatalogProductDetailView(MerchantAPIView):
         # 规格级价格（2026-12-01）：一条 IN 聚合批量取每个规格的
         # sku_price / sku_cost（自营价 → 最低 ACTIVE 报价 → SPU 兜底），
         # 顶部字段 = 代表规格（第一个在售规格），skus[] 每条也带自己的值。
-        offer_stats = _offer_stats_for_skus([sku.pk for sku in skus[:50]])
+        offer_stats = _offer_stats_for_skus(
+            [sku.pk for sku in skus[:50]], merchant_id=request.merchant.pk
+        )
         rep_sku = (active_skus or skus)[0] if skus else None
         if rep_sku is not None:
             payload.update(_sku_price_fields(offer_stats.get(rep_sku.pk), spu))

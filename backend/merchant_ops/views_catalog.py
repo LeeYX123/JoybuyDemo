@@ -368,6 +368,16 @@ def _sku_price_fields(stats: dict | None, spu: Spu) -> dict:
 
     cost = stats["self_operated_cost"]
     cost_source = SKU_PRICE_SOURCE_SELF_OPERATED
+    # 2026-12-03（用户实测）：商家端【商品上架中心】活动商品卡片显示的是**自营店**
+    # 的成本（202.30），而本店自己的成本是 144.50，店铺管理里显示才是对的。
+    # 商家端传了 merchant_id 时，成本优先用「本店」的报价快照（ACTIVE → 含已下架），
+    # 不能再落到自营/平台建议成本上；售价口径保持原样（自营 → 最低 → SPU）。
+    if stats.get("scope_cost_active") is not None:
+        cost = stats["scope_cost_active"]
+        cost_source = SKU_COST_SOURCE_OFFER
+    elif stats.get("scope_cost_any") is not None:
+        cost = stats["scope_cost_any"]
+        cost_source = SKU_COST_SOURCE_OFFER
     if cost is None:
         cost = spu.cost_price
         cost_source = SKU_PRICE_SOURCE_SPU
@@ -383,7 +393,7 @@ def _sku_price_fields(stats: dict | None, spu: Spu) -> dict:
     }
 
 
-def _offer_stats_for_skus(sku_pks) -> dict:
+def _offer_stats_for_skus(sku_pks, merchant_id=None) -> dict:
     """批量算一组 SKU 的在售统计 + 规格级价格（一条聚合 SQL）。
 
     返回 ``{sku_id: stats}``，``stats`` 的键与 ``_EMPTY_OFFER_STATS`` 一致：
@@ -406,6 +416,8 @@ def _offer_stats_for_skus(sku_pks) -> dict:
         self_operated_cost,
         lowest_active_price,
         lowest_active_cost,
+        scope_cost_active,
+        scope_cost_any,
     ) in (
         Offer.objects.filter(sku_id__in=sku_pks)
         .values("sku_id")
@@ -432,6 +444,17 @@ def _offer_stats_for_skus(sku_pks) -> dict:
             ),
             lowest_active_price=Min("current_price", filter=Q(status=Offer.Status.ACTIVE)),
             lowest_active_cost=Min("cost_price", filter=Q(status=Offer.Status.ACTIVE)),
+            # 本店（merchant_id）的成本：ACTIVE 的与任意状态（含已下架）的最低值。
+            # 只有商家端传了 merchant_id 才用；管理端不传 → 下面置 None，行为不变。
+            scope_cost_active=Min(
+                "cost_price",
+                filter=Q(status=Offer.Status.ACTIVE, merchant_id=merchant_id),
+            )
+            if merchant_id
+            else Min("cost_price", filter=Q(pk__in=[])),
+            scope_cost_any=Min("cost_price", filter=Q(merchant_id=merchant_id))
+            if merchant_id
+            else Min("cost_price", filter=Q(pk__in=[])),
         )
         .values_list(
             "sku_id",
@@ -442,6 +465,8 @@ def _offer_stats_for_skus(sku_pks) -> dict:
             "self_operated_cost",
             "lowest_active_price",
             "lowest_active_cost",
+            "scope_cost_active",
+            "scope_cost_any",
         )
     ):
         stats[sku_id] = {
@@ -452,6 +477,8 @@ def _offer_stats_for_skus(sku_pks) -> dict:
             "self_operated_cost": self_operated_cost,
             "lowest_active_price": lowest_active_price,
             "lowest_active_cost": lowest_active_cost,
+            "scope_cost_active": scope_cost_active if merchant_id else None,
+            "scope_cost_any": scope_cost_any if merchant_id else None,
         }
     return stats
 
