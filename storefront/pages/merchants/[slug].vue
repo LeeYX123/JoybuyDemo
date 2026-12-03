@@ -1,33 +1,138 @@
 <script setup>
 // 商家主页（WP-42）：顶部商家头像/名称 + 右侧总关注/总曝光度，
 // 下方为该商家当前上架的全部商品，可直接购买。
-import { computed, watch } from 'vue'
-import { useFetch, useHead, useRoute, useRuntimeConfig } from '#imports'
+import { computed, ref, watch } from 'vue'
+import { useFetch, useHead, useRoute, useRouter, useRuntimeConfig } from '#imports'
 
 import { useLocale } from '../../composables/useLocale'
 import { useMerchantFollow } from '../../composables/useMerchantFollow'
 import { formatDisplayPrice } from '../../utils/display'
 import { merchantRatingLabel, merchantSoldLabel } from '../../utils/merchantProductStats'
+import { buildPageList } from '../../utils/pagination'
 const route = useRoute()
+const router = useRouter()
 const { t } = useLocale()
+
+// 2026-12-03：一级品类筛选 + 分页（10/页，5 列 × 2 行）。
+// 接口契约（后端并行实现）：GET /merchants/<slug>?page=&page_size=10&category=<key>
+// → 原字段 + total/page/page_size/has_next/categories[{key,label,count}]。
+// 后端未返回分页字段时退化为「对当前返回的商品做客户端分页 + 按 merchant_category
+// 归类」，保证页面在契约落地前后都能用；后端字段到位后自动切到服务端分页。
+const PAGE_SIZE = 10
 
 const slug = computed(() => String(route.params.slug || ''))
 
-// 2026-11-27 用户要求：商家主页头部不再出现【联系商家】入口（总曝光度右侧）；
-// 买家只能从本页商品卡进入 PDP（?offer=&from=merchant）后在那里联系商家。
+const page = ref(Math.max(1, Number.parseInt(String(route.query.page || '1'), 10) || 1))
+const category = ref(String(route.query.category || ''))
+const jumpPage = ref('')
+// 是否已确认后端支持服务端分页（拿到 total/categories 后置 true）。
+const serverPaged = ref(false)
 
 // SSR 直连后端（apiBaseInternal），客户端走 devProxy（与 useSearch 同一模式）。
 const config = useRuntimeConfig()
-const detailUrl = computed(() =>
-  import.meta.server
+const detailUrl = computed(() => {
+  const base = import.meta.server
     ? `${config.apiBaseInternal}/merchants/${slug.value}`
-    : `/api/v1/merchants/${slug.value}`,
-)
+    : `/api/v1/merchants/${slug.value}`
+  const params = new URLSearchParams({ page_size: String(PAGE_SIZE) })
+  // page / category 直接上送（后端契约已实现）；第 1 页不带 page，保持 URL 稳定。
+  if (page.value > 1) params.set('page', String(page.value))
+  if (category.value) params.set('category', category.value)
+  return `${base}?${params.toString()}`
+})
 
 const { data, status, error } = await useFetch(detailUrl, { key: `merchant-${slug.value}` })
 
 const merchant = computed(() => data.value?.merchant || null)
-const products = computed(() => merchant.value?.products || [])
+const rawProducts = computed(() => merchant.value?.products || [])
+
+watch(
+  merchant,
+  (value) => {
+    if (
+      value &&
+      Number.isFinite(Number(value.total)) &&
+      Array.isArray(value.categories)
+    ) {
+      serverPaged.value = true
+    }
+  },
+  { immediate: true },
+)
+
+// 客户端的品类归类兜底：一级品类 = merchant_category（商品已带 label）。
+const fallbackCategories = computed(() => {
+  const seen = new Map()
+  for (const product of rawProducts.value) {
+    const key = product.merchant_category || ''
+    if (!key) continue
+    const entry = seen.get(key) || {
+      key,
+      label: product.merchant_category_label || key,
+      count: 0,
+    }
+    entry.count += 1
+    seen.set(key, entry)
+  }
+  return Array.from(seen.values()).sort(
+    (a, b) => b.count - a.count || String(a.label).localeCompare(String(b.label)),
+  )
+})
+
+const categories = computed(() =>
+  serverPaged.value ? merchant.value?.categories || [] : fallbackCategories.value,
+)
+
+const filteredProducts = computed(() => {
+  if (serverPaged.value || !category.value) return rawProducts.value
+  return rawProducts.value.filter((product) => (product.merchant_category || '') === category.value)
+})
+
+const total = computed(() =>
+  serverPaged.value ? Number(merchant.value?.total) || 0 : filteredProducts.value.length,
+)
+
+const totalPages = computed(() => Math.max(1, Math.ceil(total.value / PAGE_SIZE)))
+
+const products = computed(() => {
+  if (serverPaged.value) return rawProducts.value
+  const start = (page.value - 1) * PAGE_SIZE
+  return filteredProducts.value.slice(start, start + PAGE_SIZE)
+})
+
+const pageList = computed(() => buildPageList(page.value, totalPages.value))
+
+function syncQuery() {
+  const query = { ...route.query }
+  if (category.value) query.category = category.value
+  else delete query.category
+  if (page.value > 1) query.page = String(page.value)
+  else delete query.page
+  // 测试环境 / 极端情况下 router 可能没有 replace，兜底只更新本地状态。
+  router?.replace?.({ query })
+}
+
+function selectCategory(key) {
+  category.value = category.value === key ? '' : key
+  page.value = 1
+  jumpPage.value = ''
+  syncQuery()
+}
+
+function goPage(target) {
+  const next = Math.min(Math.max(1, Number(target) || 1), totalPages.value)
+  if (next === page.value) return
+  page.value = next
+  jumpPage.value = ''
+  syncQuery()
+}
+
+function submitJump() {
+  const parsed = Number.parseInt(String(jumpPage.value || '').trim(), 10)
+  jumpPage.value = ''
+  if (!Number.isFinite(parsed)) return
+  goPage(parsed)
+}
 
 // 文档07 C-14：商家信息区（商家名右侧）的【关注商家】/【已关注】。
 // 关注数走 useMerchantFollow 的单一状态源（服务端口径），不读本地缓存。
@@ -101,8 +206,32 @@ useHead(() => ({
           </dl>
         </header>
 
+        <!-- 2026-12-03：标题下的一级品类行（chips）。点击即按该品类筛选，
+             再点同一个 chip 取消筛选（与分页联动，切换品类回到第 1 页）。 -->
+        <nav
+          v-if="categories.length"
+          class="shop-categories"
+          :aria-label="t('merchant.categoryFilter')"
+        >
+          <button
+            v-for="item in categories"
+            :key="item.key"
+            type="button"
+            class="shop-categories__chip"
+            :class="{ 'is-active': category === item.key }"
+            :aria-pressed="category === item.key"
+            @click="selectCategory(item.key)"
+          >
+            {{ item.label }}
+            <span v-if="item.count != null" class="shop-categories__count">{{ item.count }}</span>
+          </button>
+        </nav>
+
         <h2 class="shop-products__title">{{ t('merchant.productsTitle') }}</h2>
-        <p v-if="!products.length" class="shop-page__hint">{{ t('merchant.noProducts') }}</p>
+        <!-- 2026-12-03：空态分两种——店铺本身无商品 / 该品类筛选无结果。 -->
+        <p v-if="!products.length" class="shop-page__hint">
+          {{ category ? t('merchant.noCategoryProducts') : t('merchant.noProducts') }}
+        </p>
         <div v-else class="shop-products">
           <NuxtLink
             v-for="product in products"
@@ -134,6 +263,60 @@ useHead(() => ({
             </b>
           </NuxtLink>
         </div>
+
+        <!-- 2026-12-03：分页器（1 2 3 … 56 57 58 + 页码输入跳转 + 上一页/下一页）。 -->
+        <nav v-if="totalPages > 1" class="shop-pager" :aria-label="t('pagination.label')">
+          <button
+            type="button"
+            class="shop-pager__btn shop-pager__btn--arrow"
+            :disabled="page <= 1"
+            :aria-label="t('pagination.previous')"
+            @click="goPage(page - 1)"
+          >
+            ‹
+          </button>
+          <template v-for="(entry, index) in pageList" :key="`${entry}-${index}`">
+            <span v-if="entry === 'gap'" class="shop-pager__ellipsis" aria-hidden="true">…</span>
+            <span
+              v-else-if="entry === page"
+              class="shop-pager__btn shop-pager__btn--active"
+              aria-current="page"
+              :aria-label="t('listing.pageCurrentAria', { page: entry })"
+              >{{ entry }}</span
+            >
+            <button
+              v-else
+              type="button"
+              class="shop-pager__btn"
+              :aria-label="t('listing.pageAria', { page: entry })"
+              @click="goPage(entry)"
+            >
+              {{ entry }}
+            </button>
+          </template>
+          <button
+            type="button"
+            class="shop-pager__btn shop-pager__btn--arrow"
+            :disabled="page >= totalPages"
+            :aria-label="t('pagination.next')"
+            @click="goPage(page + 1)"
+          >
+            ›
+          </button>
+          <form class="shop-pager__jump" @submit.prevent="submitJump">
+            <input
+              v-model="jumpPage"
+              type="text"
+              inputmode="numeric"
+              maxlength="4"
+              class="shop-pager__input"
+              :aria-label="t('merchant.pageJumpAria')"
+            />
+            <button type="submit" class="shop-pager__btn shop-pager__btn--jump">
+              {{ t('merchant.pageJump') }}
+            </button>
+          </form>
+        </nav>
       </template>
     </div>
   </div>
@@ -274,10 +457,133 @@ useHead(() => ({
   margin: 24px 0 12px;
 }
 
+/* 2026-12-03：一级品类 chips（标题上方）。 */
+.shop-categories {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 18px;
+}
+
+.shop-categories__chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px;
+  border: 1px solid #e5e7eb;
+  border-radius: 999px;
+  background: #fff;
+  color: #1a1a1a;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.shop-categories__chip:hover {
+  border-color: #e1251b;
+  color: #e1251b;
+}
+
+.shop-categories__chip.is-active {
+  border-color: #e1251b;
+  background: #e1251b;
+  color: #fff;
+}
+
+.shop-categories__count {
+  font-size: 12px;
+  opacity: 0.7;
+}
+
+/* 2026-12-03：分页器。 */
+.shop-pager {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  margin-top: 26px;
+}
+
+.shop-pager__btn {
+  min-width: 36px;
+  height: 36px;
+  padding: 0 10px;
+  border: 1px solid #e5e7eb;
+  border-radius: 6px;
+  background: #fff;
+  color: #1a1a1a;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.shop-pager__btn:hover:not(:disabled) {
+  border-color: #e1251b;
+  color: #e1251b;
+}
+
+.shop-pager__btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.shop-pager__btn--active {
+  border-color: #e1251b;
+  background: #e1251b;
+  color: #fff;
+  cursor: default;
+}
+
+.shop-pager__ellipsis {
+  min-width: 28px;
+  text-align: center;
+  color: #707070;
+}
+
+.shop-pager__jump {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 6px;
+}
+
+.shop-pager__input {
+  width: 56px;
+  height: 36px;
+  padding: 0 8px;
+  border: 1px solid #e5e7eb;
+  border-radius: 6px;
+  background: #fff;
+  color: #1a1a1a;
+  font: inherit;
+  font-size: 13px;
+  text-align: center;
+  -moz-appearance: textfield;
+}
+
+.shop-pager__btn--jump {
+  height: 36px;
+  padding: 0 14px;
+}
+
 .shop-products {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  /* 2026-12-03：桌面 5 列 × 2 行 = 10 个/页；窄屏按既有断点降列。 */
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 14px;
+}
+
+@media (max-width: 64rem) {
+  .shop-products {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 40rem) {
+  .shop-products {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 .shop-product-card {

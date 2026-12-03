@@ -206,8 +206,13 @@ const { searching, submit: submitSearch } = usePickerSearch({
     product: productPicker.value?.getQuery(),
   }),
   applyTyped: ({ merchant, product }) => {
-    if (typeof merchant === 'string') state.merchantQuery = merchant
-    if (typeof product === 'string') state.productQuery = product
+    // 选中候选后 getQuery 为空：不要用空串覆盖已选中的商家/商品。
+    if (typeof merchant === 'string' && (merchant || !state.merchantQuery)) {
+      state.merchantQuery = merchant
+    }
+    if (typeof product === 'string' && (product || !state.productQuery)) {
+      state.productQuery = product
+    }
   },
   run: () => load(true),
 })
@@ -248,7 +253,6 @@ onMounted(load)
           :fetcher="fetchListingMerchantOptions"
           placeholder="选择商家（名称 / 编号搜索）"
           @submit="submitSearch"
-          @change="load(true)"
         />
         <AppPicker
           ref="productPicker"
@@ -257,7 +261,6 @@ onMounted(load)
           placeholder="选择商品（名称 / 商品编号搜索）"
           :option-meta="(option) => (option.price ? `$ ${option.price}` : '')"
           @submit="submitSearch"
-          @change="load(true)"
         />
         <button type="button" class="btn" :disabled="searching || state.loading" @click="submitSearch">
           {{ searching || state.loading ? '查询中…' : '查询' }}

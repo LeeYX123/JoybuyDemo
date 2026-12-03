@@ -18,7 +18,6 @@ const drawerOpen = ref(false)
     <UiToast />
     <MobileDrawer :open="drawerOpen" @close="drawerOpen = false" />
     <SupportChatLauncher />
-    <LoadingOverlay />
   </div>
 </template>
 

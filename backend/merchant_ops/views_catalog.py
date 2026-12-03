@@ -635,9 +635,14 @@ class AdminProductPoolView(OpsAPIView):
                 return queryset.none()
             queryset = queryset.filter(**{f"{prefix}local_category__path__startswith": node.path})
 
-        status = (request.query_params.get("status") or "").strip().upper()
-        if status and status != "ALL":
-            queryset = queryset.filter(**{f"{prefix}status": status})
+        # 2026-12-03：status 支持逗号分隔多值（「全部商品」tab = ACTIVE,DRAFT，
+        # 已下架只在「已下架」tab）。单值与 ALL 的旧语义保持不变。
+        raw_status = (request.query_params.get("status") or "").strip().upper()
+        statuses = [item for item in raw_status.split(",") if item and item != "ALL"]
+        if len(statuses) == 1:
+            queryset = queryset.filter(**{f"{prefix}status": statuses[0]})
+        elif statuses:
+            queryset = queryset.filter(**{f"{prefix}status__in": statuses})
         if request.query_params.get("activity") in {"1", "true"}:
             queryset = queryset.filter(**{f"{prefix}is_activity": True})
         return queryset

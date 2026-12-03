@@ -368,7 +368,8 @@ const merchantPicker = ref(null)
 const { searching, submit: submitSearch } = usePickerSearch({
   readTyped: () => merchantPicker.value?.getQuery(),
   applyTyped: (text) => {
-    state.q = text
+    // 选中候选后 getQuery 为空：不要用空串覆盖已选中的店铺。
+    if (text || !state.q) state.q = text
   },
   run: () => load(true),
 })
@@ -591,7 +592,6 @@ onMounted(() => {
           :fetcher="fetchMerchantFilterOptions"
           placeholder="选择店铺（名称 / 编号搜索）"
           @submit="submitSearch"
-          @change="load(true)"
         />
         <button type="button" class="btn" :disabled="searching || state.loading" @click="submitSearch">
           {{ searching || state.loading ? '查询中…' : '查询' }}

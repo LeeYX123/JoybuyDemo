@@ -46,6 +46,8 @@ const props = defineProps({
 const emit = defineEmits([
   'select-variant',
   'change-quantity',
+  // 2026-12-03：数量输入框回填（父页 quantity 是唯一数据源），限 1–99。
+  'set-quantity',
   'add-to-cart',
   'buy-now',
   'toggle-wishlist',
@@ -54,6 +56,19 @@ const emit = defineEmits([
 ])
 
 const { t } = useLocale()
+
+function clampQuantity(value) {
+  const parsed = Number.parseInt(String(value ?? '').trim(), 10)
+  // 与桌面端同一口径：0 / 100 / 非数字都属于非法值，回 1（不钳制到 99）。
+  if (!Number.isFinite(parsed) || parsed < 1 || parsed > 99) return 1
+  return parsed
+}
+
+function commitQuantity(event) {
+  const next = clampQuantity(event?.target?.value)
+  if (event?.target) event.target.value = String(next)
+  emit('set-quantity', next)
+}
 
 // 「重要信息」结构化表格（2026-12-03）：有表格时文本版整块抑制，不重复展示。
 const IMPORTANT_INFO_SECTION_TITLES = new Set([
@@ -276,7 +291,16 @@ const addLabel = computed(() =>
             >
               −
             </button>
-            <span class="m-pdp__stepper-value" aria-live="polite">{{ quantity }}</span>
+            <input
+              class="m-pdp__stepper-input"
+              type="text"
+              inputmode="numeric"
+              maxlength="3"
+              :value="quantity"
+              :aria-label="t('detail.quantity')"
+              @change="commitQuantity"
+              @blur="commitQuantity"
+            />
             <button
               type="button"
               :aria-label="t('detail.increaseQty')"
@@ -785,15 +809,30 @@ const addLabel = computed(() =>
   font-size: 16px;
 }
 
-.m-pdp__stepper-value {
+/* 2026-12-03：移动端数量可输入（限 1–99），外观与原只读数值一致。 */
+.m-pdp__stepper-input {
+  width: 44px;
   min-width: 44px;
   height: 36px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+  border: 0;
+  background: #fff;
   color: #1a1a1a;
+  font: inherit;
   font-size: 14px;
   font-weight: var(--font-weight-bold);
+  text-align: center;
+  -moz-appearance: textfield;
+}
+
+.m-pdp__stepper-input:focus {
+  outline: 2px solid #1a1a1a;
+  outline-offset: -2px;
+}
+
+.m-pdp__stepper-input::-webkit-outer-spin-button,
+.m-pdp__stepper-input::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
 }
 
 /* --- Guarantee rows --- */

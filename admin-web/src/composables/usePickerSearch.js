@@ -7,7 +7,9 @@
 //   - applyTyped：把关键字写回页面的筛选状态（原样写，不做去空格等预处理，A-01/G-05）；
 //   - run：发请求（通常是 load(true)）；
 //   - searching：查询期间为 true，连点只发一次（按钮同时置灰）。
-// 选中下拉候选项时不走这里——AppPicker 的 change 事件本身就已经带上了选中值。
+// 2026-12-03：选中候选不再立即查询（只回填）。此时 AppPicker 的 getQuery 为空，
+// 调用方必须自己保证「空关键字不要覆盖已选中的实体 ID」——见各页 applyTyped
+// 的 `if (text || !state.q)` 保护。
 import { ref } from 'vue'
 
 export function usePickerSearch({ readTyped, applyTyped, run }) {

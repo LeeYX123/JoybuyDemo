@@ -1,5 +1,4 @@
 import { uuidv4 } from './uuid.js'
-import { beginLoading, endLoading } from './loading.js'
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api/v1'
 
@@ -122,41 +121,10 @@ async function apiRequestRaw(path, options = {}) {
   return payload
 }
 
-// 后台轮询/实时通道的请求不触发全局加载态（2026-12-03 用户反馈：
-// 消息走 WS + 定时轮询，会让页面隔一会儿闪一次 loading）。
-let silentLoadingDepth = 0
-
-// 消息/通知类接口天然是实时或轮询驱动，打开页面后不应再触发全屏 loading。
-const BACKGROUND_API_PATTERNS = [
-  /\/merchant\/chats?\b/,
-  /\/merchant\/conversations\b/,
-  /\/merchant\/notifications\b/,
-]
-
-export function withSilentLoading(fn) {
-  silentLoadingDepth += 1
-  try {
-    return fn()
-  } finally {
-    silentLoadingDepth -= 1
-  }
-}
-
-// 全局数据加载态：仅前台请求计数；轮询/消息类接口走静默，不弹遮罩。
+// 2026-12-03：全屏 loading 遮罩已按用户要求删除（后台轮询/实时请求不需要再
+// 做 silent 特殊处理），apiRequest 保持原签名，直接透传到底层请求。
 export async function apiRequest(path, options = {}) {
-  if (
-    options.silent
-    || silentLoadingDepth > 0
-    || BACKGROUND_API_PATTERNS.some((pattern) => pattern.test(path))
-  ) {
-    return apiRequestRaw(path, options)
-  }
-  beginLoading()
-  try {
-    return await apiRequestRaw(path, options)
-  } finally {
-    endLoading()
-  }
+  return apiRequestRaw(path, options)
 }
 
 // 商家端写操作：/merchant/* 走同一套员工会话，CSRF 头不能少。

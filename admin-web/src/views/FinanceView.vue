@@ -419,7 +419,7 @@ async function submitRecharge() {
 function onLedgerMerchantChange(option) {
   ledgerMerchantOption.value = option || null
   state.ledgerMerchant = option ? String(option.id) : ''
-  load(true)
+  // 2026-12-03：选中候选只回填，列表查询交给【查询】/回车。
 }
 
 function clearLedgerMerchant() {

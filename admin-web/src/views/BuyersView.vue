@@ -305,7 +305,8 @@ const buyerPicker = ref(null)
 const { searching, submit: submitSearch } = usePickerSearch({
   readTyped: () => buyerPicker.value?.getQuery(),
   applyTyped: (text) => {
-    state.q = text
+    // 选中候选后 getQuery 为空：不要用空串覆盖已选中的用户。
+    if (text || !state.q) state.q = text
   },
   run: () => load(true),
 })
@@ -342,7 +343,6 @@ onMounted(load)
           :fetcher="fetchBuyerFilterOptions"
           placeholder="选择用户（用户名 / 邮箱 / 手机号 / 编号）"
           @submit="submitSearch"
-          @change="load(true)"
         />
         <select v-model="state.whitelisted" @change="load(true)">
           <option value="">全部账号</option>

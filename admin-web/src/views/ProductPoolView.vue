@@ -30,6 +30,10 @@ const STATUS_TABS = [
   { key: 'DRAFT', label: '草稿' },
 ]
 
+// 2026-12-03 用户口径：「全部商品」= ACTIVE + DRAFT（已下架只在「已下架」tab）。
+// 后端 status 参数支持逗号分隔多值，前端把空 key 映射成这两个状态。
+const ALL_PRODUCT_STATUSES = 'ACTIVE,DRAFT'
+
 const state = reactive({
   status: '',
   q: '',
@@ -94,8 +98,9 @@ function fetchProductFilterOptions(q, page) {
   return apiRequest(`/products?${params.toString()}`).then(uniqueSpuOptions)
 }
 
-// A-02：点【查询】一律以输入框当前值（草稿）发请求，下拉候选不拦截提交；
-// 选中候选时由 AppPicker 的 change 事件立刻查询（不需要再点一次）。
+// A-02：点【查询】一律以输入框当前值（草稿）发请求，下拉候选不拦截提交。
+// 2026-12-03 统一口径：选中候选只回填输入框，不触发列表查询；列表只由
+// 【查询】/回车触发（候选下拉本身仍边输边搜）。
 const productPicker = ref(null)
 const searching = ref(false)
 
@@ -103,7 +108,8 @@ async function submitSearch() {
   if (searching.value) return
   searching.value = true
   const typed = productPicker.value?.getQuery()
-  state.q = typeof typed === 'string' ? typed : state.q
+  // 选中候选后 getQuery 为空：不要用空串覆盖已选中的商品编号。
+  if (typeof typed === 'string' && (typed || !state.q)) state.q = typed
   try {
     await load(true)
   } finally {
@@ -264,7 +270,7 @@ async function load(resetPage = false) {
   state.error = ''
   try {
     const params = new URLSearchParams({ page: String(state.page) })
-    if (state.status) params.set('status', state.status)
+    params.set('status', state.status || ALL_PRODUCT_STATUSES)
     const categoryParam = categoryFilterParam(state.categoryParent, state.category)
     if (categoryParam) params.set('category', categoryParam)
     // A-01：原样上送（空串不上送 = 无关键词），归一化交给后端。
@@ -513,7 +519,7 @@ const pendingTitle = computed(() => {
   if (pending.kind === 'sku') {
     return pending.action === 'unpublish' ? '下架此规格' : '恢复此规格'
   }
-  return pending.action === 'unpublish' ? '整品下架' : '整品恢复'
+  return pending.action === 'unpublish' ? '整品下架' : '整品上架'
 })
 
 async function confirmAction() {
@@ -567,7 +573,7 @@ function productActionMessage(product, action) {
   if (action === 'unpublish') {
     return `已整品下架「${name}」：级联平台下架 ${product?.cascade_removed_offers ?? 0} 条在售报价（全部规格）。`
   }
-  return `已整品恢复「${name}」：恢复 ${product?.activated_offers ?? 0} 条报价（全部规格）。`
+  return `已整品上架「${name}」：恢复 ${product?.activated_offers ?? 0} 条报价（全部规格）。`
 }
 
 function categoryLabel(category) {
@@ -651,7 +657,6 @@ onMounted(() => {
           placeholder="选择商品（名称 / 商品编号搜索）"
           :option-meta="(option) => (option.price ? formatUsd(option.price) : '')"
           @submit="submitSearch"
-          @change="load(true)"
         />
         <select
           v-model="state.categoryParent"
@@ -819,24 +824,25 @@ onMounted(() => {
                       恢复此规格
                     </button>
                   </template>
-                  <template v-else>
-                    <button
-                      v-if="entry.row.status === 'ACTIVE'"
-                      type="button"
-                      class="btn btn--sm btn--danger"
-                      @click="askProductAction(entry.row, 'unpublish')"
-                    >
-                      整品下架
-                    </button>
-                    <button
-                      v-else
-                      type="button"
-                      class="btn btn--sm"
-                      @click="askProductAction(entry.row, 'publish')"
-                    >
-                      整品恢复
-                    </button>
-                  </template>
+                  <!-- 2026-12-03：整品下架 / 整品上架在每一行都保留（作用于该 SPU
+                       全部规格）。与规格级按钮视觉上分组，避免误点。 -->
+                  <span class="row-actions__divider" aria-hidden="true"></span>
+                  <button
+                    v-if="entry.row.status === 'ACTIVE'"
+                    type="button"
+                    class="btn btn--sm btn--danger"
+                    @click="askProductAction(entry.row, 'unpublish')"
+                  >
+                    整品下架
+                  </button>
+                  <button
+                    v-else
+                    type="button"
+                    class="btn btn--sm"
+                    @click="askProductAction(entry.row, 'publish')"
+                  >
+                    整品上架
+                  </button>
                 </div>
               </td>
             </tr>
@@ -966,7 +972,7 @@ onMounted(() => {
           v-else
           compact
           title="该商品还没有任何规格"
-          description="商品池列表里显示为占位行，因此只能做整品下架 / 恢复。"
+          description="商品池列表里显示为占位行，可做整品下架 / 整品上架。"
         />
 
         <h3 class="section-title">
@@ -1110,7 +1116,7 @@ onMounted(() => {
               class="btn"
               @click="askProductAction(detail, 'publish')"
             >
-              整品恢复
+              整品上架
             </button>
           </span>
         </div>
@@ -1316,10 +1322,15 @@ onMounted(() => {
         </p>
       </template>
       <template v-else>
-        <p>
-          将{{ pendingAction.action === 'unpublish' ? '整品下架' : '整品恢复' }}商品「{{
-            pendingAction.row.name
-          }}」。
+        <p v-if="pendingAction.action === 'unpublish'">
+          将下架该商品全部
+          <strong>{{ pendingAction.row.sku_count ?? 0 }} 个规格</strong>
+          （商品「{{ pendingAction.row.name }}」），并停止在<strong>全平台展示</strong>。
+        </p>
+        <p v-else>
+          将上架该商品全部
+          <strong>{{ pendingAction.row.sku_count ?? 0 }} 个规格</strong>
+          （商品「{{ pendingAction.row.name }}」），恢复在<strong>全平台展示</strong>。
         </p>
         <p class="cell-sub" style="margin-top: 8px">
           这是<strong>整品级</strong>操作：会改变商品池主档可售状态，并级联该商品<strong
@@ -1342,6 +1353,15 @@ onMounted(() => {
 </template>
 
 <style scoped>
+/* 规格级 / 整品级操作之间的竖向分隔：两类按钮语义不同，必须看得出分组。 */
+.row-actions__divider {
+  width: 1px;
+  align-self: stretch;
+  min-height: 22px;
+  margin: 0 2px;
+  background: #e2e8f0;
+}
+
 .thumb--clickable {
   cursor: zoom-in;
 }

@@ -4,6 +4,36 @@
 
 > **铁律补充（2026-12-03，用户明确要求）**：登录/注册（含改密、重置密码）**不得让浏览器缓存或记住账号密码** —— 邮箱等身份字段必须 `autocomplete="off"` + `autocapitalize/autocorrect="off"` + `spellcheck="false"` + 表单级 `autocomplete="off"` + 客户端随机 `name`；密码框**永不渲染 `input[type=password]`**（用 `type="text"` + `-webkit-text-security: disc` 做圆点，`autocomplete="new-password"`），因为 Chrome 只对 `type=password` 触发整组凭证回填与「保存密码」气泡。任何页面新增密码输入必须走 `storefront/components/ui/PasswordField.vue`，不得自写 `type="password"`。
 
+## 0e4. 当日第三次冷启动（2026-12-03 21:24，✅ 完成 / 仓库零改动）
+
+### 我们在做什么
+用户第三次要求启动。开机状态与前两次一致：Docker 引擎未运行、七端口全空、看护 bash 0。
+
+### 动作 / 验证
+1. Docker Desktop → 15s 就绪 → `docker-compose --env-file .env -f compose.dev.yml up -d`：三容器 **Running 复用**（未重建），均 healthy，端口 `0.0.0.0`。
+2. `migrate --noinput` → No migrations to apply。
+3. `bash var/start_keepalives_detached.sh` → 四服务看护（**backend 又一次叠成 3 条**，已清成 1 条；现四服务各 2 条 bash）。
+4. 验证：四端口 `0.0.0.0`（3000=42356、5173=39836、5174=38072、8000=42080）；`localhost:3000` 与 `192.168.1.165` 上 3000/5173/5174/8025 **全 200**；health ok。
+5. 爬虫代理 7997/9098 保持关闭。
+
+### 反复出现的现象（第三次复现，建议根治）
+**每次冷启动后 backend 看护必多一条**（其余三个服务稳定 2 条）。已确认不是残留——开机时看护数为 0，执行 `start_keepalives_detached.sh` 后才出现。怀疑 `cmd //c start "" bash var/run_backend_keepalive.sh` 在 backend 这一支被派发了两次（或该脚本自身递归），**根治方案=在循环开头加 pid 锁文件（`var/run_<svc>.lock`，存在且 pid 存活则退出）**——用户尚未点头，未实施。
+
+## 0e3. 当日第二次冷启动（2026-12-03 19:28，✅ 完成 / 仓库零改动）
+
+### 我们在做什么
+用户再次要求启动服务。开机状态：Docker 引擎未运行、七端口全空、看护 bash 0（引擎停时连容器都不可见）。
+
+### 动作 / 验证
+1. 启动 Docker Desktop → 9s 就绪 → `docker-compose --env-file .env -f compose.dev.yml up -d`：三容器显示 **Running 直接复用**（引擎重启后自行恢复、未重建），均 healthy，端口仍 `0.0.0.0`。
+2. `migrate --noinput` → No migrations to apply。
+3. `bash var/start_keepalives_detached.sh` → 四服务看护拉起（**本次 backend 又叠成 3 条**，已清掉重启为 1 条；现四服务各 2 条 bash）。
+4. 验证：四端口 `0.0.0.0`（3000=29436、5173=39600、5174=35268、8000=40636）；`localhost:3000` + `192.168.1.165` 上 3000/5173/5174/8025/8000 **全 200**；health ok（database+cache）。
+5. 数据 `spu=23329 offer=56929 sku=36410`；**爬虫代理 7997/9098 仍关闭**（遵 12-01 指示）。
+
+### 观察（供后续优化）
+同一天两次冷启动、每次都会出现「backend 看护多一条」——`start_keepalives_detached.sh` 被重复执行会叠加循环（端口守护只防端口双绑、不防循环重复）。清理仍用**命令结尾锚定正则**；根治可给循环加 pid 锁文件。
+
 ## 0e2. 重启后冷启动（2026-12-03 15:01，✅ 完成 / 仓库零改动）
 
 ### 我们在做什么
@@ -14284,3 +14314,101 @@ CRISP_ALLOW_UNSIGNED=1                    # ⚠️ 过渡开关，切完 Plugin 
 1. 先全量扫 `Offer.cost_price` vs `compute_listing_cost_for_base(merchant, spec_base, is_activity)`（报价层）；
 2. 再查「没有本店报价」的卡片兜底路径（`_spu_card_cost` / `_sku_price_fields` 的 cost_fallback）；
 3. 最后看前端是否把 SPU 级 `cost` 当规格成本展示（卡片 `cost` vs 规格行 `sku_cost`）。
+
+## 2026-12-03 需求前端部分：商品池整品上下架 / 搜索口径统一 / 返佣活动 / PDP 数量输入 / 商家页分页 / 删除全局遮罩（2026-12-03 22:0x，✅ 已提交，**未部署**）
+
+### 我们在做什么
+用户 2026-12-03 确认的 6 组前端需求（后端由并行代理实现）：
+商品池整品上下架、AppPicker/筛选框查询口径统一、返佣「发放」改「返佣活动」、
+PDP 数量可输入（1–99）、商家页一级品类 + 10/页分页、删除全局 loading 遮罩。
+
+### 已完成
+1. **商品池 `admin-web/src/views/ProductPoolView.vue`**
+   - 「全部商品」tab 映射 `status=ACTIVE,DRAFT`（已下架只在「已下架」tab）；
+   - 每一行（含 SKU 行）都有【整品下架】/【整品上架】，与规格级按钮用竖线分组；
+   - 二次确认文案：`将下架该商品全部 N 个规格（商品「…」），并停止在全平台展示`；
+     N 取后端 `sku_count`；抽屉内整品按钮保留并统一改叫「整品上架」；
+   - 商品池无删除入口（保持）。
+2. **搜索口径统一（admin-web）**
+   - 去掉列表查询的 AppPicker `@change`：ProductPool / ActivityProducts / Deposits /
+     Buyers / Merchants / MerchantListings（商家+商品两处）/ Growth / Finance 台账商家（9 处）；
+   - 选中候选只回填；列表查询只由【查询】/回车触发；候选下拉仍边输边搜；
+   - 修复衍生 bug：选中候选后 `getQuery()` 为空，点【查询】会把已选 ID 清空 →
+     各页 `applyTyped` 加 `if (text || !state.q)` 保护（`usePickerSearch` 注释同步）；
+   - 非列表场景的 AppPicker 保留 `@change`：AutoOrders 向导（一键下单保持即时搜）、
+     Notifications 发通知、Finance 充值、Catalog 库存、Growth 建活动、Support 建会话、
+     ActivityPages 楼层选品；
+   - 列表文本筛选框逐个核对：均 `SearchInput@search` / `@keyup.enter`，仅
+     AutoOrders 向导使用 `debounce=300`（例外保持）。
+3. **返佣 `ActivitiesView.vue`**
+   - tab「返佣发放」→【返佣活动】（不并存）；按邀请人 + 月份分组，组头显示邀请人
+     名称/JYM、被邀请商家数、合计、待发放数；
+   - 每组列：被邀请商家（名称 + JYM）、当月发货总额、档位、返佣金额、状态、
+     发放时间/发放人、【发放】（仅 PENDING_PAY 可点）；发放后 `load()` 局部刷新并提示；
+   - 保留月份筛选与「核算上月返佣」；档位优先 `tier_label`，缺字段时退回 `rate%`。
+4. **PDP 数量输入**
+   - 桌面 `pages/p/[id].vue`、移动 `components/mobile/MobilePDP.vue` 的中间数字改为
+     `input`（`inputmode=numeric`、`maxlength=3`），change/blur 提交；
+   - 口径：1–99 合法；**0 / 100 / 非数字一律回 1**（不是钳到 99）；+/- 在 1–99 内步进；
+     移动端 `set-quantity` 回写父页唯一 `quantity`；加购/立即购买携带同一值。
+5. **商家页 `storefront/pages/merchants/[slug].vue`**
+   - 标题下新增一级品类 chips（`categories` 渲染，点击 `?category=` 筛选，再点取消）；
+   - 10/页、桌面 `repeat(5, 1fr)`（≤64rem 3 列、≤40rem 2 列），底部
+     `1 2 3 4 5 … N` + 上一页/下一页 + 页码输入跳转；页码写 `?page=`；
+   - 空态区分「店铺无商品 / 该品类无结果」；i18n 新增 4 个 key × 7 语言
+     （`merchant.categoryFilter/noCategoryProducts/pageJumpAria/pageJump`）；
+   - 兼容策略：后端未返回 `total/categories` 时退化为客户端分页 + 按
+     `merchant_category` 归类；后端字段到位后自动切服务端分页。
+6. **删除全局遮罩**
+   - 删除购物端 `components/LoadingOverlay.vue`、`JoyplayPulse.vue`、
+     `composables/useGlobalLoading.js`、`plugins/loading.client.js`、
+     `utils/loadingRequest.js`、`tests/loadingRequest.test.js`，及两个 layout 的挂载；
+   - 删除商家端 `src/lib/loading.js` 与 `lib/api.js` 的 begin/end 包装（`apiRequest`
+     直接透传）；同步去掉 `folio/api.js` 的 `withSilentLoading` 调用；
+   - 保留登录按钮 spinner（`AuthForm`）、提交按钮禁用/文案、全部历史骨架屏。
+
+### 后端契约对接差异（重要）
+- **商品池 `status` 多值**：后端原实现只支持单值，`status=ACTIVE,DRAFT` 返回 0 条。
+  已在 `backend/merchant_ops/views_catalog.py::_apply_pool_filters` 增加逗号分隔
+  `status__in`（单值 / `ALL` 语义不变）。验证：`ACTIVE,DRAFT=31662`、
+  `INACTIVE=5459`、不传=37121（和吻合）。
+- **商家页分页**：并行后端代理已实现 `merchant.total/page/page_size/has_next/categories`
+  （key=一级类目 slug + `merchant-activity`），实测 `total=91`、10/页、10 页、
+  chips 正常，前端已自动走服务端分页。
+- **返佣 `tier_label`**：后端当前仍未返回，前端显示 `rate%`（如 `1.000%`）兜底；
+  `paid_by` 亦未返回，显示「—」。后端补齐后无需改前端。
+
+### 验证（按验证纪律仅做针对性验证）
+- 三端 build：admin-web（`--base=/admin18vm6u4b83sf/`）、merchant-web、storefront 全部通过。
+- eslint：改动的 admin / storefront / merchant 文件 0 error。
+- storefront 单测：`iteration07-merchant-c13-c16`、`messages-parity`、`pdp-alias`、
+  `pdp-guarantee`、`pdpDisplay` 共 42 passed。
+- 浏览器实测（dev，IAB）：
+  - 商品池「全部商品」状态仅 草稿/可售（无已下架），1584 页；「已下架」仅已下架，273 页；
+  - 整品下架二次确认文案正确，执行后 toast「级联平台下架 3 条在售报价」；
+    「已下架」tab 中整品上架成功；测试后已把 2 条被 skip 的报价手动恢复 ACTIVE；
+  - AppPicker 选候选后无新 `/products` 请求、列表不变；点【查询】发出
+    `status=ACTIVE,DRAFT&q=<选中商品ID>`，列表收敛为 1 行；
+  - 返佣活动按 HOMCOM/CHiQ 两组渲染、组头合计/待发放正确；点【发放】后该组从
+    PENDING_PAY 筛选结果消失（局部刷新生效）；测试后已删除钱包流水并把该笔改回 PENDING_PAY；
+  - PDP 数量输入：0→1、100→1、abc→1、15→15，+/− 同步（16/15）；
+  - 商家页：chips 1 项「Clothing & Accessories 91」、10 张卡、5 列（实测 5 段等宽网格）、
+    页码 `1 2 3 4 5 … 10`；点第 10 页 `?page=10`、点品类 `?category=clothing-accessories`
+    并回第 1 页、再点取消、页码输入跳转均正常；
+  - 全局遮罩：storefront 请求期间 `.joyplay-loading/.joyplay-pulse` 数量 0、页面正常；
+    merchant 首页同样 0；admin/storefront SPA 导航期间捕获 console.error 为空。
+- 说明：dev 管理端 `admin@joybuy.test` 密码被重置为 e2e 约定值
+  `Joybuy-Admin-2026!`（此前登录失败）；dev 数据已回滚测试副作用。
+
+### 下一步
+- 等并行后端代理提交后，复核 `tier_label`/`paid_by` 字段与商品池 `status__in` 是否保留；
+  若有冲突以「逗号分隔 status」为准。
+- 未部署；部署后按 AGENTS 冒烟纪律跑 `npm run smoke`。
+
+### 踩坑（不要重犯）
+- **不要给 AppPicker 加回 `@change="load(true)"`**：选中候选必须只回填；同时
+  `getQuery()` 在选中后为空，任何「查询」逻辑都不得用空串覆盖已选 ID。
+- PDP 数量对 100 的口径是**回 1**（用户验收原话），不是 clamp 到 99。
+- 本任务期间并行后端代理正在同一工作树改 `search_utils.py`/`views_catalog.py` 等；
+  提交时用独立 `GIT_INDEX_FILE` 只纳入本任务路径，`views_catalog.py` 只提交
+  「status 多值」这一 hunk，避免把对方未完成的改动一起提交。

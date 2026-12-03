@@ -188,7 +188,8 @@ async function runSearch(useTyped = true) {
   try {
     if (useTyped) {
       const typed = productPicker.value?.getQuery()
-      if (typeof typed === 'string') state.q = typed
+      // 选中候选后 getQuery 为空：不要用空串覆盖已选中的商品编号。
+      if (typeof typed === 'string' && (typed || !state.q)) state.q = typed
     }
     await load(true)
   } finally {
@@ -200,11 +201,8 @@ function search() {
   return runSearch(true)
 }
 
-function searchPicked() {
-  return runSearch(false)
-}
-
 // 2026-11-28 可搜索下拉框：筛选改为选商品（名称/UUID 均可搜，服务端分页搜索）。
+// 2026-12-03：选中候选只回填输入框，列表查询只由【查询】/回车触发。
 // 下拉候选跟随当前视图：活动页签只搜活动商品，全部页签搜全量。
 function fetchActivityProductOptions(q, page) {
   const params = new URLSearchParams({ page: String(page) })
@@ -316,7 +314,7 @@ onMounted(() => {
           @change="onCategoryChange"
         />
         <div class="toolbar__search">
-          <!-- A-02：候选只是候选——【查询】读输入框当前值，选中候选则立即查询。 -->
+          <!-- A-02：候选只是候选——【查询】读输入框当前值；选中候选只回填，不查询。 -->
           <AppPicker
             ref="productPicker"
             v-model="state.q"
@@ -324,7 +322,6 @@ onMounted(() => {
             placeholder="选择商品（名称 / 商品编号搜索）"
             :option-meta="(option) => (option.price ? `$ ${option.price}` : '')"
             @submit="search"
-            @change="searchPicked"
           />
           <button type="button" class="btn" :disabled="searching || state.loading" @click="search">
             {{ searching || state.loading ? '查询中…' : '查询' }}

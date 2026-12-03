@@ -1015,8 +1015,28 @@ const paymentIcons = [
   { src: '/images/pdp-services/payment-klarna.svg', alt: 'Klarna' },
 ]
 
+// 2026-12-03：数量支持直接输入（桌面/移动共用同一份 quantity），限 1–99。
+// 输入 0 / 100 / 非数字都按「非法值」回 1（不是钳制到边界）；+/- 在 1–99 内步进。
+function clampQuantity(value) {
+  const parsed = Number.parseInt(String(value ?? '').trim(), 10)
+  if (!Number.isFinite(parsed) || parsed < 1 || parsed > 99) return 1
+  return parsed
+}
+
+function commitQuantity(event) {
+  const next = clampQuantity(event?.target?.value)
+  quantity.value = next
+  // 值没变时 Vue 不会重写 DOM（例如输入 0、quantity 本来就是 1），手动回填。
+  if (event?.target) event.target.value = String(next)
+}
+
 function changeQuantity(delta) {
   quantity.value = Math.max(1, Math.min(99, quantity.value + delta))
+}
+
+// 移动端输入框回填：父页 quantity 是唯一数据源，再统一钳制一次。
+function setQuantity(value) {
+  quantity.value = clampQuantity(value)
 }
 
 useHead(() => ({ title: displayTitle.value || 'Product' }))
@@ -1049,6 +1069,7 @@ useHead(() => ({ title: displayTitle.value || 'Product' }))
     :show-warranty="showWarranty"
     @select-variant="selectVariant"
     @change-quantity="changeQuantity"
+    @set-quantity="setQuantity"
     @add-to-cart="onAddToCart"
     @buy-now="onBuyNow"
     @toggle-wishlist="toggle(publicId)"
@@ -1379,7 +1400,16 @@ useHead(() => ({ title: displayTitle.value || 'Product' }))
                 >
                   −
                 </button>
-                <span class="detail__stepper-value" aria-live="polite">{{ quantity }}</span>
+                <input
+                  class="detail__stepper-input"
+                  type="text"
+                  inputmode="numeric"
+                  maxlength="3"
+                  :value="quantity"
+                  :aria-label="t('detail.quantity')"
+                  @change="commitQuantity"
+                  @blur="commitQuantity"
+                />
                 <button
                   type="button"
                   :aria-label="t('detail.increaseQty')"
@@ -2271,15 +2301,30 @@ useHead(() => ({ title: displayTitle.value || 'Product' }))
   background: var(--colour-hover);
 }
 
-.detail__stepper-value {
-  min-width: 47px;
+/* 2026-12-03：数量改为可输入（限 1–99），外观与原来的只读数值一致。 */
+.detail__stepper-input {
+  width: 47px;
   height: 34px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+  min-width: 47px;
+  border: 0;
   background: #f5f7fa;
+  color: inherit;
+  font: inherit;
   font-size: var(--font-size-sm);
   font-weight: var(--font-weight-bold);
+  text-align: center;
+  -moz-appearance: textfield;
+}
+
+.detail__stepper-input:focus {
+  outline: 2px solid var(--colour-border-strong, #9aa4b2);
+  outline-offset: -2px;
+}
+
+.detail__stepper-input::-webkit-outer-spin-button,
+.detail__stepper-input::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
 }
 
 /* 三段间距按真站实测调大（需求文档03 11.7）：真站相邻区块 12px + 数量块自带

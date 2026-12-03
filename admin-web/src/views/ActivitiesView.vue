@@ -20,7 +20,8 @@ const ACTIVITY_IMAGE_SIZE_HINT = '推荐尺寸 150×100 像素（3:2 等比）�
 const TABS = [
   { key: 'activities', label: '平台活动' },
   { key: 'program', label: '返佣规则' },
-  { key: 'commissions', label: '返佣发放' },
+  // 2026-12-03：原「返佣发放」改为【返佣活动】（不并存），按邀请人分组就地发放。
+  { key: 'commissions', label: '返佣活动' },
 ]
 
 const state = reactive({
@@ -216,12 +217,59 @@ async function calculate() {
 }
 
 async function payCommission(row) {
+  if (payingId.value) return
+  payingId.value = row.id
+  state.error = ''
   try {
     await adminWrite(`/referrals/commissions/${row.id}/actions`, { action: 'pay' })
+    // 只刷新当前 tab 的列表（局部刷新），不跳页、不重置筛选。
     await load()
+    // load() 开头会清空 notice，所以成功提示放在刷新之后。
+    state.notice = `已发放「${row.referee?.name || '该商家'}」的返佣。`
   } catch (error) {
     state.error = error.message
+  } finally {
+    payingId.value = null
   }
+}
+
+// 2026-12-03【返佣活动】：按邀请人（referrer）分组；月份筛选叠加时再按 period
+// 分组，避免同一位邀请人不同月份的记录混在一组里（每行金额都是「当月」口径）。
+const commissionGroups = computed(() => {
+  const groups = new Map()
+  for (const row of state.items || []) {
+    const referrerId = row.referrer?.id || row.referrer?.name || 'unknown'
+    const key = `${referrerId}|${row.period || ''}`
+    let group = groups.get(key)
+    if (!group) {
+      group = {
+        key,
+        id: referrerId,
+        name: row.referrer?.name || '—',
+        period: row.period || '',
+        rows: [],
+        amount: 0,
+        pending: 0,
+      }
+      groups.set(key, group)
+    }
+    group.rows.push(row)
+    group.amount += Number(row.amount) || 0
+    if (row.state === 'PENDING_PAY') group.pending += 1
+  }
+  return Array.from(groups.values())
+})
+
+const payingId = ref('')
+
+// 档位：后端新增 tier_label；未返回时退回比例（不编造档位名）。
+function tierText(row) {
+  return row.tier_label || (row.rate != null && row.rate !== '' ? `${row.rate}%` : '—')
+}
+
+// 发放人：后端若返回 paid_by（姓名或账号）就显示，缺失显示「—」。
+function paidByText(row) {
+  return row.paid_by_name || row.paid_by || '—'
 }
 
 // G-01：时间显示统一走 lib/datetime（locale = 当前界面语言），解析失败原样透传。
@@ -495,63 +543,82 @@ onMounted(load)
           <button type="button" class="btn" @click="load(true)">查询</button>
         </div>
 
-        <div class="data-table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>月份</th>
-                <th>推荐商家</th>
-                <th>新人商家</th>
-                <th>新人月发货额</th>
-                <th>比例</th>
-                <th>返佣金额</th>
-                <th>状态</th>
-                <th>核算 / 到账</th>
-                <th>操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="row in state.items" :key="row.id">
-                <td>{{ row.period }}</td>
-                <td>{{ row.referrer.name }}</td>
-                <td>{{ row.referee.name }}</td>
-                <td class="num">$ {{ row.shipped_amount }}</td>
-                <td class="num">{{ row.rate }}%</td>
-                <td class="num">$ {{ row.amount }}</td>
-                <td><StatusTag :value="row.state" /></td>
-                <td>
-                  {{ formatTime(row.calculated_at) }}
-                  <span class="cell-sub">{{
-                    row.paid_at ? `到账 ${formatTime(row.paid_at)}` : '未到账'
-                  }}</span>
-                </td>
-                <td>
-                  <div class="row-actions">
-                    <button
-                      v-if="row.state === 'PENDING_PAY'"
-                      type="button"
-                      class="btn btn--sm btn--primary"
-                      @click="payCommission(row)"
-                    >
-                      确认发放
-                    </button>
-                  </div>
-                </td>
-              </tr>
-              <tr v-if="!state.loading && state.items.length === 0">
-                <td colspan="9">
-                  <EmptyState
-                    :variant="state.error ? 'error' : commissionHasFilters ? 'filtered' : 'empty'"
-                    :title="state.error || commissionHasFilters ? '' : '还没有返佣记录。'"
-                    @action="state.error ? load(true) : clearCommissionFilters()"
-                  />
-                </td>
-              </tr>
-              <tr v-if="state.loading">
-                <td colspan="9" class="data-table__empty">加载中…</td>
-              </tr>
-            </tbody>
-          </table>
+        <div v-if="state.loading" class="data-table__empty">加载中…</div>
+        <div v-else-if="!commissionGroups.length" class="commission-empty">
+          <EmptyState
+            :variant="state.error ? 'error' : commissionHasFilters ? 'filtered' : 'empty'"
+            :title="state.error || commissionHasFilters ? '' : '还没有返佣记录。'"
+            @action="state.error ? load(true) : clearCommissionFilters()"
+          />
+        </div>
+        <div v-else class="commission-groups">
+          <section v-for="group in commissionGroups" :key="group.key" class="commission-group">
+            <header class="commission-group__head">
+              <div class="commission-group__who">
+                <span class="cell-strong">{{ group.name }}</span>
+                <span class="cell-sub mono">{{ group.id }}</span>
+                <span v-if="!commissionPeriod && group.period" class="cell-sub">
+                  {{ group.period }}
+                </span>
+              </div>
+              <div class="commission-group__stats">
+                <span>被邀请商家 <b>{{ group.rows.length }}</b></span>
+                <span>合计 <b>$ {{ group.amount.toFixed(2) }}</b></span>
+                <span v-if="group.pending" class="commission-group__pending">
+                  待发放 <b>{{ group.pending }}</b>
+                </span>
+              </div>
+            </header>
+            <div class="data-table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>被邀请商家</th>
+                    <th>当月发货总额</th>
+                    <th>档位</th>
+                    <th>返佣金额</th>
+                    <th>状态</th>
+                    <th>发放时间 / 发放人</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="row in group.rows" :key="row.id">
+                    <td>
+                      <span class="cell-strong">{{ row.referee.name }}</span>
+                      <span class="cell-sub mono">{{ row.referee.id }}</span>
+                    </td>
+                    <td class="num">$ {{ row.shipped_amount }}</td>
+                    <td>{{ tierText(row) }}</td>
+                    <td class="num">$ {{ row.amount }}</td>
+                    <td><StatusTag :value="row.state" /></td>
+                    <td>
+                      <span class="cell-sub">
+                        {{ row.paid_at ? formatTime(row.paid_at) : '未发放' }}
+                      </span>
+                      <span class="cell-sub">发放人：{{ paidByText(row) }}</span>
+                    </td>
+                    <td>
+                      <div class="row-actions">
+                        <button
+                          v-if="row.state === 'PENDING_PAY'"
+                          type="button"
+                          class="btn btn--sm btn--primary"
+                          :disabled="Boolean(payingId)"
+                          @click="payCommission(row)"
+                        >
+                          {{ payingId === row.id ? '发放中…' : '发放' }}
+                        </button>
+                        <span v-else class="cell-sub">{{
+                          row.state === 'PAID' ? '已发放' : '待核算'
+                        }}</span>
+                      </div>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
         </div>
 
         <AppPager
@@ -664,5 +731,59 @@ onMounted(load)
 <style scoped>
 .thumb--clickable {
   cursor: zoom-in;
+}
+
+/* 2026-12-03【返佣活动】：按邀请人分组的卡片式列表。 */
+.commission-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 0 20px 20px;
+}
+
+.commission-group {
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  overflow: hidden;
+  background: #fff;
+}
+
+.commission-group__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  padding: 10px 14px;
+  background: #f7f9fc;
+  border-bottom: 1px solid #e2e8f0;
+}
+
+.commission-group__who {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.commission-group__stats {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 14px;
+  font-size: 12px;
+  color: #5b6b82;
+}
+
+.commission-group__stats b {
+  color: #243751;
+}
+
+.commission-group__pending b {
+  color: #c31324;
+}
+
+.commission-empty {
+  padding: 0 20px;
 }
 </style>
