@@ -14031,3 +14031,24 @@ CRISP_ALLOW_UNSIGNED=1                    # ⚠️ 过渡开关，切完 Plugin 
 后端三条 + 本批：`b2180e1`（折扣变更重算含已下架）、`6ed84dc`（成本取本店）、`38147a8`（无报价按本店折扣折算）、
 `4bb2d3e`/`df324b6`/`8392452` 的前后端改动；部署后需在产线跑 `reroll_sold_counts --apply`（补齐空销量）与
 `fix_stale_offer_costs.py --apply`（如期间又改过折扣）。
+
+## 商家端通知：回复后回未读 / 列表与计数同步 / 按时间倒序（2026-12-03 17:0x，✅ `c9d1707`，未部署）
+
+**用户现象**：好评通知被（平台代买家）回复后，只看到侧栏数量红标；通知中心那条**没有红点**，点【未读】也看不到它。另：全部通知要按时间倒序，不要按类型分段。
+
+**根因（三条叠加）**
+1. `applyNotifications()` 合并旧对象时写了 `if (old.merchantRead) fresh.merchantRead = true` —— 服务端已把通知置回未读，前端又强行改回已读（红点不出现、未读 tab 筛不到）。**这是批次4 我自己加的合并逻辑引入的**。
+2. 商家自己回复**不重置 `read_at`**（只有平台/买家回复会）→ 「有计数没红点」。
+3. 20s 计数轮询只画徽标、不刷新列表 → 徽标与列表不是同一次数据。
+
+**改法**
+- `applyNotifications`：已读态**一律以服务端为准**，不再合并本地 `merchantRead`（回复/图片仍合并）。
+- `MerchantNotificationReplyView`：回复成功后 `read_at=None`（用户口径「回复就置为未读」）。
+- `pollNoticeCounts`：发现 `UNREAD` 变化且当前在通知中心 → 静默重拉当前 tab（桥 `window.__joybuyReloadNotices`，不置 loading）。
+- 全部通知：按 `created_at` **倒序混排**，不再 `normalRows + reviewRows` 分段。
+
+**验证**
+- 商家回复：`UNREAD counts 0→1`、列表含该条；平台代买家回复（测试客户端 201）：`read_at → None`。
+- 轮询触发后：列表请求 +2、红点数 0→1、未读 tab 出现该行（截图 `var/merchant_notice_fix/after_unread.png`）。
+- 混排顺序断言 `["好评通知-新","普通通知-中","好评通知-旧","普通通知-旧"]` = true（`order_by_time.png`）。
+- `eslint api.js` 0 error；`vite build` ✓；`test_merchant_modules` 13F+3E 与既有基线（HANDOFF 12875/13260 记录 11F+3E + 结算 2F）完全一致，非本次回归。
