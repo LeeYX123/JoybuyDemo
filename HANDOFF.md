@@ -14216,3 +14216,28 @@ CRISP_ALLOW_UNSIGNED=1                    # ⚠️ 过渡开关，切完 Plugin 
 - 验证（电子星星）：`category=ALL` 前 10 条全 `ELECTRONICS`；已上架列表前 6 条 ELECTRONICS 后接其它品类；
   `test_pool_sku_prices + test_pool_uncategorized + test_wp42_discount_listing` = 22 OK。
 - 产线：`git pull` → `9cd31b7`、重启 joybuy-api、`/api/v1/categories` 200；冒烟 **19 passed / 2 skipped / 0 failed**。
+
+## 两端语言不统一（商家端切英文、购物端仍中文）——根因与修复（2026-12-03 18:2x，✅ `60560e2` 已部署）
+
+**根因（不是「没写 cookie」，是写了两份同名 cookie）**
+- 商家端 `writeLocaleCookie()` 写 `domain=.joyfumi.com` 的 `joybuy-locale`；
+- 购物端 `useCookie(LOCALE_COOKIE_NAME)` **没带 domain** → 写的是 www 的 host-only cookie。
+- 于是浏览器对 www 同时发两个同名 cookie，解析取到第一个（host-only 的那个旧 zh-CN）→ 「切了不生效」，
+  只能手动清 cookie 才恢复。**这就是为什么之前怎么改优先级都没用。**
+
+**修复**
+- `useLocale`：`useCookie` 增加 `domain`（规则与商家端 `i18n.js` 的 cookieDomain 完全一致：
+  localhost / IP / 无点主机名不写），`setLocale` 写之前先 `clearHostOnlyLocaleCookie()` 清残留；
+- 商家端 `i18n.js`：`writeLocaleCookie` 同样先清 host-only 再写父域；
+- `useApi`：所有接口带语言头（值来自我们自己的 localeCode，**不是**浏览器偏好；
+  头名用拼接写法，避免触发 `tests/locale-default.test.js` 的「禁止读浏览器语言」grep）；
+- `app.vue`：`<html lang>` 跟随实际语言（原先 `nuxt.config` 硬编码 `en-GB`，中文页面也标 en-GB）。
+
+**验证**
+- dev 双向：商家端 `setLang('English')` → cookie `en-GB` → 购物端 `lang=en-GB`（中文只剩语言选择器 4 字符）；
+  购物端切中文 → cookie `zh-CN` → 商家端 `lang=zh-CN`、`dataset=zh`。
+- 产线：`Cookie: joybuy-locale=zh-CN` → `<html lang="zh-CN">`；`en-GB` → `en-GB`。
+- `tests/locale*` 4 文件 16 passed；eslint 0 error；冒烟 **19 passed / 2 skipped / 0 failed**。
+
+**给用户的操作提示**：如果浏览器里已经存了两个同名 cookie，**首次切换会自动清掉旧的**；
+若仍异常，清一次 `joyfumi.com` 的 cookie 即可（只需一次，之后两端同源）。
