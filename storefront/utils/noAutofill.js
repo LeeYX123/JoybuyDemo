@@ -28,6 +28,20 @@ export const noAutofill = {
   autocomplete: 'new-password',
 }
 
+// 登录/注册的「身份」字段（邮箱 / 手机号）——2026-12-03：必须用 off。
+//
+// 这里**不能**沿用 noAutofill 的 `new-password`：那个令牌会把字段标成「密码上下文」，
+// Chrome 的密码管理器反而更愿意把它和后面的密码框配成一组凭证，于是
+//   ① 邮箱框聚焦时弹出上次输入的邮箱历史（表单历史按 name 记忆）；
+//   ② 密码框被自动回填整组凭证；
+//   ③ 提交后弹「保存密码」。
+// off + 随机 name（plugins/no-autofill.client.js 客户端补）+ 表单级 off 三件套才是
+// 干净的口径；密码框本身另见 ui/PasswordField.vue 的「无 type=password」方案。
+export const noAutofillIdentity = {
+  ...COMMON,
+  autocomplete: 'off',
+}
+
 // 搜索 / 筛选 / 日期 / 数量类：只是不要历史记忆，用 off 保留语义。
 export const noAutofillSearch = {
   ...COMMON,
