@@ -13950,3 +13950,24 @@ CRISP_ALLOW_UNSIGNED=1                    # ⚠️ 过渡开关，切完 Plugin 
 
 **顺带**：本机出口 IP `50.7.250.53` 今天被产线 sshd 封过（kex 阶段直接断/超时），用户解封后恢复；
 再遇到先让用户在服务器 `fail2ban-client unban 50.7.250.53` 或 `systemctl restart ssh`。
+
+### 商家端活动商品成本价显示成「自营店」成本（2026-12-03 15:5x，✅ 已提交 `6ed84dc`，未部署）
+
+**用户现象**：商家端【商品上架中心】活动商品成本价错误；同商品在「店铺管理」里显示正确。
+
+**根因**：`_sku_price_fields()` 的成本兜底顺序是「**自营** ACTIVE 成本 → `spu.cost_price`（平台建议成本）→ 最低 ACTIVE 成本」，
+商家端商品池/上架中心直接复用了这套管理端口径 → 非自营商家看到的是**自营店的成本**。
+实测同一 SKU（活动 SPU `Vispera 50" 4K…`）：自营成本 202.30、电子星星 144.50，商家端卡片显示 **202.30**，而店铺管理显示 144.50（正确）。
+
+**改法**
+- `_offer_stats_for_skus(sku_pks, merchant_id=None)`：传 merchant_id 时额外聚合 `scope_cost_active`（本店 ACTIVE）与 `scope_cost_any`（本店含已下架）。
+- `_sku_price_fields()`：成本优先取**本店**快照（ACTIVE → 含已下架 → 平台建议 → 最低在售）；**售价口径不变**（自营 → 最低 → SPU）。
+- 商家端两处调用（商品池列表 / 商品池详情）传 `merchant_id`；管理端不传 → 行为完全不变。
+
+**验证**
+- 商家端 `GET /merchant/catalog/products?q=738cb861…`：`sku_cost 202.30 → **144.50**`（source OFFER），`cost 144.50`，`sku_price 289.00` 不变。
+- 管理端同商品仍 202.30（`_offer_stats_for_skus()` 不传 merchant_id）。
+- `test_pool_sku_prices + test_pool_uncategorized + test_wp42_discount_listing + test_per_spec_pricing` = **38 OK**。
+- 本地后端已 `taskkill` 让看护重启（`--noreload`）；探针 staff 会话已撤销。
+
+**⚠️ 未部署**：产线仍是 `c1aedc7`，这条修复与 `b2180e1`（reprice 覆盖已下架）都要等整体部署才生效。
