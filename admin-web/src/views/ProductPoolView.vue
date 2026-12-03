@@ -440,16 +440,6 @@ function removeSpec(index) {
   editor.specs.splice(index, 1)
 }
 
-// A-07：零售价低于成本价只做非阻断提示，**不再拦截保存**（后端同步放行）。
-// 成本价在弹窗内不可编辑，取该行 SPU 建议成本；没有成本价（爬虫商品）时不提示。
-const editorPriceBelowCost = computed(() => {
-  const price = Number(editor.price)
-  const cost = Number(editor.cost)
-  return (
-    Number.isFinite(price) && Number.isFinite(cost) && price > 0 && cost > 0 && price < cost
-  )
-})
-
 async function saveProduct() {
   editorBusy.value = true
   editorError.value = ''
@@ -486,7 +476,7 @@ async function saveProduct() {
       await adminWrite(`/products/${productId}`, { content_sections: sections }, 'PATCH')
     }
     editorOpen.value = false
-    // A-07：零售价低于成本价也允许保存，保存成功后给出成功反馈（后端会写操作日志）。
+    // 零售价低于成本价也允许保存（后端只记审计，不做任何界面提示）。
     notify(isNew ? '商品已创建。' : '商品已保存。')
     await load()
     if (productId && detail.value?.id === productId) {
@@ -1172,10 +1162,6 @@ onMounted(() => {
         <div class="field">
           <label for="product-price">零售价（$）</label>
           <input id="product-price" v-model="editor.price" type="number" min="0.01" step="0.01" />
-          <!-- A-07：非阻断提示（黄色），仍允许保存。 -->
-          <p v-if="editorPriceBelowCost" class="price-warning">
-            零售价低于成本价，商家端成本价按 零售价×(1−折扣) 计算，可能出现负毛利
-          </p>
         </div>
         <div class="field">
           <label for="product-status">状态</label>
@@ -1397,18 +1383,6 @@ onMounted(() => {
 
 .pool-table tbody tr.pool-row--group-start:first-child td {
   border-top: 0;
-}
-
-/* A-07：零售价低于成本价的非阻断提示（黄色），不阻止保存。 */
-.price-warning {
-  margin: 6px 0 0;
-  padding: 6px 8px;
-  border: 1px solid #f4e5bd;
-  border-radius: 4px;
-  background: #fff8e9;
-  color: #a97922;
-  font-size: 12px;
-  line-height: 1.5;
 }
 
 /* 成本价来源提示（商家报价成本 / 商品建议成本）：弱化到最小字号。 */
