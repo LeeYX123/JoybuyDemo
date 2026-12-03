@@ -4,6 +4,28 @@
 
 > **铁律补充（2026-12-03，用户明确要求）**：登录/注册（含改密、重置密码）**不得让浏览器缓存或记住账号密码** —— 邮箱等身份字段必须 `autocomplete="off"` + `autocapitalize/autocorrect="off"` + `spellcheck="false"` + 表单级 `autocomplete="off"` + 客户端随机 `name`；密码框**永不渲染 `input[type=password]`**（用 `type="text"` + `-webkit-text-security: disc` 做圆点，`autocomplete="new-password"`），因为 Chrome 只对 `type=password` 触发整组凭证回填与「保存密码」气泡。任何页面新增密码输入必须走 `storefront/components/ui/PasswordField.vue`，不得自写 `type="password"`。
 
+## 0e2. 重启后冷启动（2026-12-03 15:01，✅ 完成 / 仓库零改动）
+
+### 我们在做什么
+机器重启后用户要求启动本地开发环境。开机时 Docker 引擎未运行、四端口全空、看护 bash 数 0（重启会清掉看护，属预期）。
+
+### 动作（实跑）
+1. 启动 Docker Desktop → 引擎 9s 就绪 → `cd infra && docker-compose --env-file .env -f compose.dev.yml up -d` → 三容器 Running/healthy，端口仍 `0.0.0.0`（33060/63790/1025/8025）。
+2. `migrate --noinput` → **No migrations to apply**。
+3. `bash var/start_keepalives_detached.sh` → 四服务脱管看护全部拉起。
+4. 发现 backend 看护叠成 3 条，已清掉重启为 1 条（现四服务各 2 条 bash = 一条循环）。
+
+### 验证（按验证纪律仅针对性验证）
+- 四端口 `0.0.0.0` LISTENING：3000=21852、5173=18740、5174=34808、8000=30368。
+- `/api/v1/health` = ok（database + cache）。
+- `localhost:3000` + `192.168.1.165` 上 3000/5173/5174/8025/8000 **全部 200**。
+- 数据：`spu=23329 offer=56927 sku=36410`（offer 较 11-26 的 34807 明显增长，是爬虫补自营 Offer 的正常增量）。
+- **爬虫出站代理 7997/9098 仍按用户 12-01 的指示保持关闭**（未擅自启动）。
+
+### 下一步
+无遗留。跑爬虫前需先起代理或显式走直连（见 0e1）。
+
+
 ## 0em. spu 3620 / 24251 规格轴名变更放行改绑 + 重要信息表格补抓（2026-12-03，✅ 已改库 + 已重抓，未 commit/未部署）
 
 > **任务**：0el 遗留的 2 个 `ImportSourceConflict`（源站改了规格轴名），用户 2026-12-03 **明确授权「放行改绑」**，并要求补抓详情把「重要信息」表格补进 `SpuDetail.important_info_tables`。
@@ -13902,3 +13924,29 @@ CRISP_ALLOW_UNSIGNED=1                    # ⚠️ 过渡开关，切完 Plugin 
 - 第 1 次打开：3 条回复；关闭 → 切 tab 触发 **4 次**列表重拉 → 第 2 次打开：**仍 3 条**（修复前会是 0）。
 - 发送后：`POST` 1 次、回复数 **4**、新行可见（截图 `var/merchant_review_fix/detail_after_reply.png`）。
 - `eslint api.js` 0 error；`base-3.js` 89（基线不变）；`vite build` ✓。
+
+## 活动折扣改了但成本价仍按旧折扣（2026-12-03 15:2x，数据已修，**代码待部署**）
+
+**用户现象**：管理端把商家活动折扣改成 50%，商家端【商品上架中心】成本价仍按 30% 算。
+
+**根因**：`reprice_listed_offers()` 只重算 `status=ACTIVE` 的报价；而商家端上架中心/商品池对
+「有报价但当前不在售（INACTIVE / 平台下架）」的规格**同样展示 `cost_price` 快照**。
+折扣一改，这些行永远停在旧折扣算出的成本。
+
+**产线实测**：57,965 条非草稿报价中 **2,134 条**与当前折扣不一致（INACTIVE 2,132 / ACTIVE 2；
+按商家 Joybuy自营 1,610、MONSTER ENERGY 32、FRESHASIA 30…）。
+
+**已做的数据修正（产线 + dev）**
+- 脚本 `scripts/ops/fix_stale_offer_costs.py`（预演/`--apply`，备份 JSON）：按当前折扣重算**全部非草稿**报价成本。
+- 产线：`mismatch 2134 → updated 2134`，复核 **0 不一致**；备份 `/srv/joybuy/var/ops_20261203/cost_fix_backup.json`。
+- dev：全量重算 1,880 行后复核 56,736 条 0 不一致。
+
+**代码修复（已提交 `b2180e1`，⚠️ 未部署）**
+- `reprice_listed_offers` 改为覆盖 `ACTIVE + INACTIVE`（DRAFT 不参与）；新增测试 `test_reprice_covers_inactive_offers`（`test_per_spec_pricing` 16 OK）。
+- 另有 `scripts/ops/reprice_all_merchant_offers.py`（按商家全量重算，默认预演）可复跑。
+
+**⚠️ 未部署的后果**：产线仍是 `c1aedc7`，**下次在管理端改折扣，已下架规格的成本还会停在旧值**，需要再跑一次
+`fix_stale_offer_costs.py`。用户 2026-12-03 15:2x 明确选择「等整体部署」，所以现在不做热修。
+
+**顺带**：本机出口 IP `50.7.250.53` 今天被产线 sshd 封过（kex 阶段直接断/超时），用户解封后恢复；
+再遇到先让用户在服务器 `fail2ban-client unban 50.7.250.53` 或 `systemctl restart ssh`。
