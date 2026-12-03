@@ -58,7 +58,8 @@ const programBusy = ref(false)
 const programError = ref('')
 const programForm = reactive({ tiers: [], valid_months: 12 })
 
-const commissionState = ref('PENDING_PAY')
+// 2026-12-04：返佣三态同 tab 展示（累计中 / 待发放 / 已发放），默认不过滤。
+const commissionState = ref('')
 const commissionPeriod = ref('')
 const calculating = ref(false)
 
@@ -249,18 +250,112 @@ const commissionGroups = computed(() => {
         period: row.period || '',
         rows: [],
         amount: 0,
+        accruing: 0,
         pending: 0,
       }
       groups.set(key, group)
     }
     group.rows.push(row)
     group.amount += Number(row.amount) || 0
+    if (row.state === 'ACCRUING') group.accruing += 1
     if (row.state === 'PENDING_PAY') group.pending += 1
   }
   return Array.from(groups.values())
 })
 
 const payingId = ref('')
+
+// 2026-12-04：订单级明细（新接口 /referrals/commissions/<id>/orders）。
+// 每行独立展开，明细按记录 id 缓存，避免重复请求；失败只影响该行。
+const expandedCommissionId = ref('')
+const commissionDetails = reactive({})
+const detailLoading = ref('')
+const detailError = reactive({})
+
+function detailRows(commissionId) {
+  const payload = commissionDetails[commissionId]
+  if (!payload) return []
+  const rows = Array.isArray(payload) ? payload : payload.orders || payload.items || []
+  return Array.isArray(rows) ? rows : []
+}
+
+async function toggleCommissionDetails(row) {
+  if (expandedCommissionId.value === row.id) {
+    expandedCommissionId.value = ''
+    return
+  }
+  expandedCommissionId.value = row.id
+  detailError[row.id] = ''
+  if (commissionDetails[row.id]) return
+  detailLoading.value = row.id
+  try {
+    commissionDetails[row.id] = await apiRequest(
+      `/referrals/commissions/${row.id}/orders?page_size=200`,
+    )
+  } catch (error) {
+    detailError[row.id] = error.message
+    delete commissionDetails[row.id]
+  } finally {
+    detailLoading.value = ''
+  }
+}
+
+function orderNo(row) {
+  return row.order_public_id || row.order_id || row.public_id || row.order_no || '—'
+}
+
+function orderAmount(row) {
+  const value = row.items_total ?? row.amount ?? row.order_amount
+  return value == null || value === '' ? '—' : `$ ${value}`
+}
+
+function orderRate(row) {
+  return row.rate == null || row.rate === '' ? '—' : `${row.rate}%`
+}
+
+function orderContribution(row) {
+  const value = row.contribution ?? row.commission_amount ?? row.amount
+  return value == null || value === '' ? '—' : `$ ${value}`
+}
+
+function detailTotal(rows, key) {
+  return rows.reduce((sum, row) => {
+    const value = Number(
+      key === 'contribution'
+        ? row.contribution ?? row.commission_amount ?? row.amount
+        : row.items_total ?? row.order_amount ?? 0,
+    )
+    return sum + (Number.isFinite(value) ? value : 0)
+  }, 0)
+}
+
+// 后端 /orders 会直接给贡献合计与四舍五入差额；优先用它，缺字段时本地累加。
+function detailContributionTotal(commissionId, rows) {
+  const payload = commissionDetails[commissionId]
+  if (payload && !Array.isArray(payload) && payload.contribution_total != null) {
+    const value = Number(payload.contribution_total)
+    if (Number.isFinite(value)) return value
+  }
+  return detailTotal(rows, 'contribution')
+}
+
+function detailRoundingDiff(commissionId) {
+  const payload = commissionDetails[commissionId]
+  if (payload && !Array.isArray(payload) && payload.rounding_diff != null) {
+    const value = Number(payload.rounding_diff)
+    if (Number.isFinite(value)) return value
+  }
+  return 0
+}
+
+// 金额合计与记录金额是否一致（有后端差额字段时以后端为准）。
+function detailMatchesRecord(row) {
+  const rows = detailRows(row.id)
+  if (!rows.length) return true
+  const diff = Math.abs(detailRoundingDiff(row.id))
+  if (diff > 0) return diff <= 0.02
+  return Math.abs(detailContributionTotal(row.id, rows) - Number(row.amount || 0)) <= 0.02
+}
 
 // 档位：后端新增 tier_label；未返回时退回比例（不编造档位名）。
 function tierText(row) {
@@ -531,8 +626,9 @@ onMounted(load)
         <div class="toolbar">
           <select v-model="commissionState" @change="load(true)">
             <option value="">全部状态</option>
+            <option value="ACCRUING">累计中</option>
             <option value="PENDING_PAY">待发放</option>
-            <option value="PAID">已到账</option>
+            <option value="PAID">已发放</option>
           </select>
           <input
             v-model="commissionPeriod"
@@ -564,6 +660,9 @@ onMounted(load)
               <div class="commission-group__stats">
                 <span>被邀请商家 <b>{{ group.rows.length }}</b></span>
                 <span>合计 <b>$ {{ group.amount.toFixed(2) }}</b></span>
+                <span v-if="group.accruing" class="commission-group__accruing">
+                  累计中 <b>{{ group.accruing }}</b>
+                </span>
                 <span v-if="group.pending" class="commission-group__pending">
                   待发放 <b>{{ group.pending }}</b>
                 </span>
@@ -574,47 +673,114 @@ onMounted(load)
                 <thead>
                   <tr>
                     <th>被邀请商家</th>
-                    <th>当月发货总额</th>
-                    <th>档位</th>
+                    <th>累计订单金额</th>
+                    <th>当前档位</th>
                     <th>返佣金额</th>
+                    <th>已完成订单数</th>
                     <th>状态</th>
                     <th>发放时间 / 发放人</th>
                     <th>操作</th>
                   </tr>
                 </thead>
                 <tbody>
-                  <tr v-for="row in group.rows" :key="row.id">
-                    <td>
-                      <span class="cell-strong">{{ row.referee.name }}</span>
-                      <span class="cell-sub mono">{{ row.referee.id }}</span>
-                    </td>
-                    <td class="num">$ {{ row.shipped_amount }}</td>
-                    <td>{{ tierText(row) }}</td>
-                    <td class="num">$ {{ row.amount }}</td>
-                    <td><StatusTag :value="row.state" /></td>
-                    <td>
-                      <span class="cell-sub">
-                        {{ row.paid_at ? formatTime(row.paid_at) : '未发放' }}
-                      </span>
-                      <span class="cell-sub">发放人：{{ paidByText(row) }}</span>
-                    </td>
-                    <td>
-                      <div class="row-actions">
-                        <button
-                          v-if="row.state === 'PENDING_PAY'"
-                          type="button"
-                          class="btn btn--sm btn--primary"
-                          :disabled="Boolean(payingId)"
-                          @click="payCommission(row)"
-                        >
-                          {{ payingId === row.id ? '发放中…' : '发放' }}
-                        </button>
-                        <span v-else class="cell-sub">{{
-                          row.state === 'PAID' ? '已发放' : '待核算'
-                        }}</span>
-                      </div>
-                    </td>
-                  </tr>
+                  <template v-for="row in group.rows" :key="row.id">
+                    <tr>
+                      <td>
+                        <span class="cell-strong">{{ row.referee?.name || '—' }}</span>
+                        <span class="cell-sub mono">{{ row.referee?.id || '' }}</span>
+                      </td>
+                      <td class="num">$ {{ row.shipped_amount }}</td>
+                      <td>{{ tierText(row) }}</td>
+                      <td class="num">
+                        $ {{ row.amount }}
+                        <span v-if="row.state === 'ACCRUING'" class="cell-sub">预估</span>
+                      </td>
+                      <td class="num">{{ row.order_count == null ? '—' : row.order_count }}</td>
+                      <td>
+                        <StatusTag
+                          :value="row.state"
+                          :labels="{ ACCRUING: ['累计中', 'info'], PAID: '已发放' }"
+                        />
+                      </td>
+                      <td>
+                        <template v-if="row.state === 'PAID'">
+                          <span class="cell-sub">
+                            {{ row.paid_at ? formatTime(row.paid_at) : '未发放' }}
+                          </span>
+                          <span class="cell-sub">发放人：{{ paidByText(row) }}</span>
+                        </template>
+                        <span v-else class="cell-sub">—</span>
+                      </td>
+                      <td>
+                        <div class="row-actions">
+                          <button
+                            v-if="row.state === 'PENDING_PAY'"
+                            type="button"
+                            class="btn btn--sm btn--primary"
+                            :disabled="Boolean(payingId)"
+                            @click="payCommission(row)"
+                          >
+                            {{ payingId === row.id ? '发放中…' : '发放' }}
+                          </button>
+                          <!-- 累计中：只展示预估，不提供发放入口。 -->
+                          <span v-else-if="row.state === 'ACCRUING'" class="cell-sub">
+                            月底核算
+                          </span>
+                          <button
+                            type="button"
+                            class="btn btn--sm"
+                            @click="toggleCommissionDetails(row)"
+                          >
+                            {{ expandedCommissionId === row.id ? '收起明细' : '订单明细' }}
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                    <tr v-if="expandedCommissionId === row.id" class="commission-detail-row">
+                      <td colspan="8">
+                        <div v-if="detailLoading === row.id" class="cell-sub">明细加载中…</div>
+                        <div v-else-if="detailError[row.id]" class="notice notice--error">
+                          {{ detailError[row.id] }}
+                        </div>
+                        <template v-else>
+                          <div v-if="!detailRows(row.id).length" class="cell-sub">
+                            本月还没有已完成订单。
+                          </div>
+                          <template v-else>
+                            <table class="data-table data-table--nested">
+                              <thead>
+                                <tr>
+                                  <th>订单号</th>
+                                  <th>完成时间</th>
+                                  <th>订单金额</th>
+                                  <th>费率</th>
+                                  <th>贡献金额</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                <tr v-for="order in detailRows(row.id)" :key="orderNo(order)">
+                                  <td class="mono">{{ orderNo(order) }}</td>
+                                  <td>{{ order.settled_at ? formatTime(order.settled_at) : '—' }}</td>
+                                  <td class="num">{{ orderAmount(order) }}</td>
+                                  <td>{{ orderRate(order) }}</td>
+                                  <td class="num">{{ orderContribution(order) }}</td>
+                                </tr>
+                                <tr class="commission-detail-row__total">
+                                  <td colspan="4">合计（记录金额 $ {{ row.amount }}）</td>
+                                  <td class="num">
+                                    $ {{ detailContributionTotal(row.id, detailRows(row.id)).toFixed(2) }}
+                                  </td>
+                                </tr>
+                              </tbody>
+                            </table>
+                            <p v-if="!detailMatchesRecord(row)" class="notice notice--error">
+                              订单明细合计与记录金额不一致（差额可能来自逐笔四舍五入）。
+                            </p>
+                          </template>
+                        </template>
+                      </td>
+                    </tr>
+                  </template>
                 </tbody>
               </table>
             </div>
@@ -781,6 +947,26 @@ onMounted(load)
 
 .commission-group__pending b {
   color: #c31324;
+}
+
+.commission-group__accruing b {
+  color: #1f6feb;
+}
+
+/* 订单级明细（2026-12-04）：嵌套表格 + 合计行。 */
+.data-table--nested {
+  margin: 8px 0 10px;
+  background: #fbfcfe;
+}
+
+.data-table--nested th {
+  font-size: 12px;
+  color: #5b6b82;
+}
+
+.commission-detail-row__total td {
+  font-weight: 600;
+  background: #f4f7fb;
 }
 
 .commission-empty {
