@@ -63,31 +63,41 @@ const commissionState = ref('')
 const commissionPeriod = ref('')
 const calculating = ref(false)
 
+// 2026-12-04：切换 tab 会立刻发新请求，而首屏「平台活动」的慢响应可能后到，
+// 把返佣 tab 的 items 覆盖成活动行（row.referee 为空 → 页面报错/行消失）。
+// 用递增序号丢弃过期响应，只让最后一次 load 写入状态。
+let loadSeq = 0
+
 async function load(resetPage = false) {
   if (resetPage) state.page = 1
+  const seq = ++loadSeq
+  const tab = state.tab
   state.loading = true
   state.error = ''
   state.notice = ''
   try {
-    if (state.tab === 'activities') {
+    if (tab === 'activities') {
       const params = new URLSearchParams({ page: String(state.page) })
       if (state.kind) params.set('kind', state.kind)
       if (state.state) params.set('state', state.state)
       const payload = await apiRequest(`/activities?${params}`)
+      if (seq !== loadSeq) return
       state.items = payload.items
       state.meta = payload
-    } else if (state.tab === 'commissions') {
+    } else if (tab === 'commissions') {
       const params = new URLSearchParams({ page: String(state.page) })
       if (commissionState.value) params.set('state', commissionState.value)
       if (commissionPeriod.value) params.set('period', commissionPeriod.value)
       const payload = await apiRequest(`/referrals/commissions?${params}`)
+      if (seq !== loadSeq) return
       state.items = payload.items
       state.meta = payload
     }
   } catch (error) {
+    if (seq !== loadSeq) return
     state.error = error.message
   } finally {
-    state.loading = false
+    if (seq === loadSeq) state.loading = false
   }
 }
 
