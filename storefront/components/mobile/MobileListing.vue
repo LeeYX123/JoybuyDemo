@@ -98,11 +98,12 @@ function goToPage(page) {
 }
 
 // Card value helpers: same data contract as ProductCard.
+// 2026-12-04 规格价：最低规格价（price_min）优先，缺价才回退族内价 / 零售价。
 function priceOf(item) {
+  const price = item?.price_min ?? item?.family_max_price ?? item?.price
+  if (price != null && price !== '') return formatDisplayPrice(price)
   const raw = item?.retail_price
-  if (typeof raw === 'string' && raw.trim()) return raw.trim()
-  const price = item?.family_max_price ?? item?.price_min ?? item?.price
-  return price == null ? '' : formatDisplayPrice(price)
+  return typeof raw === 'string' ? raw.trim() : ''
 }
 
 function titleOf(item) {

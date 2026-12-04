@@ -93,14 +93,15 @@ def compute_listing_cost(merchant, spu):
 def spec_base_price(sku, spu=None):
     """单个规格（SKU）的**规格级基价**（2026-12-01 多规格同价修复）。
 
-    取值优先级（与商品池 ``sku_price`` 展示口径一致）：
+    取值优先级（2026-12-04 起按 AGENTS.md「定价铁律」）：
 
-    1. 该 SKU 的**自营**（``SELF_OPERATED_MERCHANT_ID``）ACTIVE Offer 最低
+    1. 该 SKU 的 ``variant_price``（源站变体价 = 该规格自己的报价价）；
+    2. 该 SKU 的**自营**（``SELF_OPERATED_MERCHANT_ID``）ACTIVE Offer 最低
        ``current_price``；
-    2. 该 SKU 全部 ACTIVE Offer 最低 ``current_price``；
-    3. ``spu.retail_price`` 兜底。
+    3. 该 SKU 全部 ACTIVE Offer 最低 ``current_price``；
+    4. ``catalog.pricing.resolve_listing_price`` 兜底（=SPU 零售价）。
 
-    全部缺失（无报价且 SPU 无零售价）返回 None。批量场景用
+    全部缺失（无变体价、无报价且 SPU 无零售价）返回 None。批量场景用
     ``spec_base_prices``（一条 SQL）。
     """
 
@@ -112,8 +113,11 @@ def spec_base_prices(skus, spu=None) -> dict:
 
     ``skus`` 的每个元素需要带 ``pk``；``spu`` 用于无报价 SKU 的兜底（缺省时用
     ``sku.spu``，调用方需保证已取到该关系）。自营价 / 最低价都取 ACTIVE Offer。
+    优先级见 ``spec_base_price``：``variant_price`` → 自营 ACTIVE → 最低 ACTIVE
+    → ``catalog.pricing.resolve_listing_price``（AGENTS.md 定价铁律，=SPU 零售价）。
     """
 
+    from catalog.pricing import resolve_listing_price
     from merchants.services import SELF_OPERATED_MERCHANT_ID
     from offers.models import Offer
 
@@ -136,16 +140,17 @@ def spec_base_prices(skus, spu=None) -> dict:
 
     result: dict = {}
     for sku in skus:
-        row = aggregates.get(sku.pk)
-        base = None
-        if row is not None:
-            if row["self_operated_price"] is not None:
-                base = row["self_operated_price"]
-            elif row["lowest_active_price"] is not None:
-                base = row["lowest_active_price"]
+        # 1) 源站规格价优先（避免为了 SPU 兜底去取 sku.spu → N+1）。
+        base = sku.variant_price
         if base is None:
-            resolved_spu = spu if spu is not None else getattr(sku, "spu", None)
-            base = resolved_spu.retail_price if resolved_spu is not None else None
+            row = aggregates.get(sku.pk)
+            if row is not None:
+                base = row["self_operated_price"]
+                if base is None:
+                    base = row["lowest_active_price"]
+        if base is None:
+            # 定价铁律的唯一兜底出口（变体价为空 → SPU 零售价）。
+            base = resolve_listing_price(sku, spu=spu)
         result[sku.pk] = base
     return result
 
@@ -209,11 +214,16 @@ def sync_spu_offer_prices(spu, *, previous_retail_price=None) -> dict:
     * 有**多档价**（逐规格定价 / 商家自主定价）→ 只让「售价 == 旧零售价」的报价
       跟随（这类报价上架时就是跟着 SPU 价定的），其余保持原价，`kept` 计数回报。
 
+    2026-12-04 规格价：``Sku.variant_price`` 是源站规格价，优先于 SPU 零售价。
+    「跟随旧零售价」的规格价一并跟随到新零售价（否则平台改价对这些规格永远
+    无效）；已有**独立变体价**（≠ 旧零售价）的规格保持不动。
+
     最后统一 ``reprice_listed_offers`` 按新基价重算成本价。
 
     返回 ``{"priced", "kept", "cost_updated", "mode"}``。
     """
 
+    from catalog.models import Sku  # noqa: PLC0415
     from offers.models import Offer  # noqa: PLC0415
 
     result = {"priced": 0, "kept": 0, "cost_updated": 0, "mode": "NO_OFFERS"}
@@ -232,6 +242,20 @@ def sync_spu_offer_prices(spu, *, previous_retail_price=None) -> dict:
     old_price = money(previous_retail_price) if previous_retail_price is not None else None
     result["mode"] = "SINGLE_PRICE" if single_price_point else "PER_SPEC_PRICE"
 
+    # 规格价跟随：variant_price == 旧零售价的规格 = 上架时跟着 SPU 价定的，
+    # 平台改零售价后同步；独立变体价（≠ 旧价）保持不动。
+    # 用 dict 承接（select_related 会给每条 offer 造独立的 sku 实例，直接改
+    # 一个实例其它实例读到的仍是旧值）。
+    variant_price_by_sku = {offer.sku_id: offer.sku.variant_price for offer in offers}
+    if old_price is not None and money(old_price) != new_price:
+        for sku_id, variant_price in variant_price_by_sku.items():
+            if variant_price is None or money(variant_price) != old_price:
+                continue
+            variant_price_by_sku[sku_id] = new_price
+            Sku.objects.filter(pk=sku_id).update(
+                variant_price=new_price, updated_at=timezone.now()
+            )
+
     for offer in offers:
         follows = single_price_point or (
             old_price is not None and money(offer.current_price) == old_price
@@ -239,10 +263,12 @@ def sync_spu_offer_prices(spu, *, previous_retail_price=None) -> dict:
         if not follows:
             result["kept"] += 1
             continue
-        if money(offer.current_price) == new_price and money(offer.list_price) == new_price:
+        variant_price = variant_price_by_sku.get(offer.sku_id)
+        target = money(variant_price) if variant_price is not None else new_price
+        if money(offer.current_price) == target and money(offer.list_price) == target:
             continue
         Offer.objects.filter(pk=offer.pk).update(
-            current_price=new_price, list_price=new_price, updated_at=timezone.now()
+            current_price=target, list_price=target, updated_at=timezone.now()
         )
         result["priced"] += 1
 

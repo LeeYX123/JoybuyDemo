@@ -32,7 +32,7 @@ const mobileItems = computed(() =>
   items.value.map((item) => ({
     spuId: item.spu_public_id,
     title: item.title,
-    price: formatDisplayPrice(item.retail_price ?? item.price_min) ?? '',
+    price: formatDisplayPrice(item.price_min ?? item.retail_price) ?? '',
     image: item.image_path || '',
   })),
 )
@@ -94,7 +94,7 @@ useHead(() => ({ title: t('accountMenu.favourites') }))
             {{ item.title }}
           </NuxtLink>
           <span class="fav-card__price">
-            {{ formatDisplayPrice(item.retail_price ?? item.price_min) ?? 'Price unavailable' }}
+            {{ formatDisplayPrice(item.price_min ?? item.retail_price) ?? 'Price unavailable' }}
           </span>
         </li>
       </ul>

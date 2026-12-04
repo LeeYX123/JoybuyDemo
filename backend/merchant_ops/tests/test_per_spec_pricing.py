@@ -31,6 +31,7 @@ from django.test import TestCase, override_settings
 
 from accounts_staff.models import StaffAccount
 from accounts_staff.services import create_staff_session
+from catalog.models import Sku
 from merchant_ops.services import (
     compute_listing_cost_for_base,
     reprice_listed_offers,
@@ -323,6 +324,35 @@ class RepricePerSpecCommandTests(MerchantSessionMixin, MultiSkuDataMixin, TestCa
         offer_a = Offer.objects.get(merchant=self.merchant, sku=skus_a[0])
         self.assertEqual(offer_a.current_price, Decimal("110.00"))
 
+    def test_pricing_iron_rule_variant_price_wins_not_reset_to_retail(self):
+        """防复发核心用例（AGENTS.md 定价铁律）：有变体价时不得改回 retail_price。"""
+
+        spu, skus = self.make_spu(title="规格价防复发", price="999.00", sku_count=2)
+        Sku.objects.filter(pk=skus[0].pk).update(variant_price=Decimal("649.00"))
+        Sku.objects.filter(pk=skus[1].pk).update(variant_price=Decimal("1499.00"))
+        # 复刻被拉平后的存量：商家两条报价都是 retail（999）。
+        for sku in skus:
+            self.make_offer(
+                spu,
+                sku=sku,
+                merchant=self.merchant,
+                price=str(spu.retail_price),
+                cost=str(spu.retail_price),
+            )
+
+        call_command("reprice_offers_per_spec", "--apply")
+
+        offer_a = Offer.objects.get(merchant=self.merchant, sku=skus[0])
+        offer_b = Offer.objects.get(merchant=self.merchant, sku=skus[1])
+        self.assertEqual(offer_a.current_price, Decimal("649.00"))  # 不是 999
+        self.assertEqual(offer_b.current_price, Decimal("1499.00"))
+        self.assertEqual(offer_a.list_price, Decimal("649.00"))
+        self.assertEqual(offer_b.list_price, Decimal("1499.00"))
+        self.assertEqual(
+            offer_a.cost_price,
+            compute_listing_cost_for_base(self.merchant, Decimal("649.00")),
+        )
+
 
 class MerchantCatalogPayloadTests(MerchantSessionMixin, MultiSkuDataMixin, TestCase):
     """商家端商品池列表/详情 payload 的 sku_price / sku_cost（转达前端的字段）。"""
@@ -359,3 +389,72 @@ class MerchantCatalogPayloadTests(MerchantSessionMixin, MultiSkuDataMixin, TestC
         self.assertEqual(rows[str(skus[1].public_id)]["sku_price"], "1899.00")
         # 旧字段保留：price 仍是本店报价/SPU 兜底口径。
         self.assertEqual(rows[str(skus[0].public_id)]["price"], "1499.00")
+
+
+
+class PricingIronRuleTests(MultiSkuDataMixin, TestCase):
+    """AGENTS.md「定价铁律 2026-12-04」：报价价 = variant_price，为空才回退 retail。"""
+
+    def setUp(self):
+        super().setUp()
+        self.self_operated = Merchant.objects.get(pk=SELF_OPERATED_MERCHANT_ID)
+
+    def test_resolve_listing_price_prefers_variant_price(self):
+        from catalog.pricing import resolve_listing_price
+
+        spu, skus = self.make_spu(price="999.00", sku_count=1)
+        Sku.objects.filter(pk=skus[0].pk).update(variant_price=Decimal("649.00"))
+        skus[0].refresh_from_db()
+        self.assertEqual(resolve_listing_price(skus[0], spu=spu), Decimal("649.00"))
+
+    def test_resolve_listing_price_falls_back_to_retail_price(self):
+        from catalog.pricing import resolve_listing_price
+
+        spu, skus = self.make_spu(price="999.00", sku_count=1)
+        self.assertIsNone(skus[0].variant_price)
+        self.assertEqual(resolve_listing_price(skus[0], spu=spu), Decimal("999.00"))
+
+    def test_spec_base_price_variant_price_wins_over_offers(self):
+        spu, skus = self.make_spu(price="30.00", sku_count=2)
+        Sku.objects.filter(pk=skus[0].pk).update(variant_price=Decimal("11.00"))
+        self.make_offer(spu, sku=skus[0], merchant=self.self_operated, price="22.00")
+        self.make_offer(spu, sku=skus[0], merchant=self.other_merchant, price="5.00")
+        skus[0].refresh_from_db()
+        self.assertEqual(spec_base_price(skus[0], spu), Decimal("11.00"))
+
+        # 没有变体价的规格仍按「自营 ACTIVE → 最低 ACTIVE」口径。
+        self.make_offer(spu, sku=skus[1], merchant=self.self_operated, price="33.00")
+        self.assertEqual(spec_base_price(skus[1], spu), Decimal("33.00"))
+
+    def test_spec_base_price_falls_back_to_retail_when_variant_missing(self):
+        spu, skus = self.make_spu(price="30.00", sku_count=1)
+        self.assertIsNone(skus[0].variant_price)
+        self.assertEqual(spec_base_price(skus[0], spu), Decimal("30.00"))
+
+
+class ListingVariantPriceTests(AdminSessionMixin, MerchantSessionMixin, MultiSkuDataMixin, TestCase):
+    """商家上架：成交价/划线价 = 规格变体价，成本 = 变体价 × (1 − 折扣)。"""
+
+    def setUp(self):
+        super().setUp()
+        self._login_merchant()
+
+    def test_listing_uses_variant_price_per_spec(self):
+        spu, skus = self.make_spu(price="999.00", sku_count=2)
+        Sku.objects.filter(pk=skus[0].pk).update(variant_price=Decimal("649.00"))
+        Sku.objects.filter(pk=skus[1].pk).update(variant_price=Decimal("1499.00"))
+
+        response = self._post_listing(spu)
+        self.assertEqual(response.status_code, 201, response.content)
+        offers = {
+            offer.sku_id: offer
+            for offer in Offer.objects.filter(merchant=self.merchant, sku__spu=spu)
+        }
+        for sku, price in zip(skus, ("649.00", "1499.00"), strict=True):
+            offer = offers[sku.pk]
+            self.assertEqual(offer.current_price, Decimal(price))
+            self.assertEqual(offer.list_price, Decimal(price))
+            self.assertEqual(
+                offer.cost_price,
+                compute_listing_cost_for_base(self.merchant, Decimal(price), is_activity=False),
+            )

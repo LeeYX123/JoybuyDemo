@@ -65,11 +65,11 @@ const viewAllTarget = computed(
 )
 
 function priceOf(item) {
-  // Same price contract as ProductCard: retail_price string, fallback price_min.
+  // Same price contract as ProductCard: lowest spec price first, then retail.
+  const price = item?.price_min ?? item?.family_max_price ?? item?.price
+  if (price != null && price !== '') return formatDisplayPrice(price)
   const raw = item?.retail_price
-  if (typeof raw === 'string' && raw.trim()) return raw.trim()
-  const price = item?.family_max_price ?? item?.price_min ?? item?.price
-  return price == null ? '' : formatDisplayPrice(price)
+  return typeof raw === 'string' ? raw.trim() : ''
 }
 
 function titleOf(item) {

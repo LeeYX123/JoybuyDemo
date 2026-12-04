@@ -2,6 +2,180 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+## 0eg2. SKU 级规格价落地：数据模型 + 定价铁律 + 回写（2026-12-04，✅ dev 已改库，**未部署**；待 commit）
+
+### 我们在做什么
+用户 2026-12-04 拍板三项全同意，把「同 SPU 多规格同价」彻底修掉：
+① 回写 3,371 个「被拉平但快照仍有真实变体价」的 SKU；② 一并回写 30 个「快照价与零售价 >5 倍」的 SKU
+（多件装/高容量按真实价）；③ 235 个「无快照」SKU 一律不动、只出 `pending_recrawl.csv` 等重抓。
+同时把定价口径升级为用户**铁律**（见 `AGENTS.md`「定价铁律（2026-12-04）」）：报价价 = `sku.variant_price`，
+为空才回退 `spu.retail_price`，且**必须走同一个公共函数**。
+
+### 已完成（代码）
+1. **字段 + 迁移**：`catalog.Sku.variant_price = Decimal(18,4) null`；迁移
+   `catalog/0032_sku_variant_price.py`（`dependencies=[("catalog","0031_spu_translation_title_fulltext_ngram")]`）。
+   **dev 已 `migrate` 成功**；`makemigrations --check` = `No changes detected`。
+2. **导入写入**：`crawler_control/import_services.py`
+   - 新增 `_trusted_variant_prices(variants)` / `_apply_sku_variant_price(sku, price)`；
+   - 只在 `price_source ∈ VARIANT_TRUSTED_PRICE_SOURCES`（`variant_page` / `detail_page`）且价格可解析时写入；
+     不可信/空价**保留原值**（新 SKU 即空），绝不用 SPU 价填充；
+   - **主 SKU 也写**（主变体在 `variants[]` 里以 `price_source=detail_page` 出现，之前被 `main_sku_source_ids` 提前 `continue` 掉）；
+   - 导入摘要新增 `variants.variant_prices_written`。
+3. **定价铁律公共函数**：`backend/catalog/pricing.py::resolve_listing_price(sku, *, spu=None)`，
+   实现就是 `sku.variant_price or sku.spu.retail_price`；docstring 写明「见 AGENTS.md 定价铁律，变更需用户批准」。
+   调用点：`merchant_ops/views_catalog.py`（`_restored_offer_values` 的价格/成本、`_sku_price_fields` 兜底）、
+   `merchant_ops/services.py::spec_base_prices`（最终兜底）、`merchant_ops/views_merchant_catalog.py`（无报价行的价）、
+   `merchant_ops/management/commands/seed_merchant_demo.py`、`backend/var/self_operated_backfill_20261130/backfill_self_offers.py`。
+4. **规格级基价优先级**（`merchant_ops/services.py::spec_base_prices`）：
+   `variant_price` → 自营 ACTIVE 报价 → 该 SKU 全部 ACTIVE 报价最低 → `resolve_listing_price`（=SPU 零售价）。
+   后两层保留 2026-12-01 的既有口径（历史一次性脚本与存量商家报价依赖它），最终兜底已收敛到铁律函数。
+   受此影响：商家上架（`listing_services.list_spu_for_merchant`）、`reprice_offers_per_spec`、`reprice_listed_offers`、
+   商家端卡片成本全部自动按变体价走。
+5. **管理端改零售价**（`services.sync_spu_offer_prices`）：跟随旧零售价的 `variant_price` 一并跟随新价；
+   独立变体价（≠旧价）保持不动；报价目标价改用该规格的 `variant_price`（没有才用新零售价），不会把多规格重新拉平。
+6. **卡片/列表价**：`storefront/components/ProductCard.vue` 改为优先 `price_min`（= 后端按 ACTIVE Offer 聚合的最低价，
+   回写后即最低规格价），缺价才回退 `family_max_price` → `retail_price` → `price`；频道页 `useRetailPrice` 仍显零售价。
+   同口径同步 `MobileListing/MobileBestsellers/MobileHome.vue`、`pages/account/favourites.vue`、`recently-viewed.vue`。
+   后端 `catalog/search_services._cart_offer_public_ids` 的「显示价对应 Offer」由 `family_max_price` 改为 `min_price`，
+   保证【+】加购价 = 卡上价。
+   **`rebuild_search_document` 的 `min_price/max_price` 本来就按 ACTIVE Offer 聚合，天然正确**，不需要改逻辑；
+   但存量文档会过期（实测拖鞋文档还是回写前的 39.96/75.96、报价却已拉平），所以回写脚本必须刷新文档（已做）。
+7. **回写脚本**：`backend/var/variant_price_backfill_20261204/apply_backfill.py`（默认 DRY_RUN）：
+   读 `plan_sku_level.csv`，目标 = `建议动作=回写` ∪ `|快照/零售|>5 倍`（30 条），跳过无快照；500/批 + 事务；
+   apply 前写 `backup_before.json`；`--rollback` / `--verify`；幂等（第二轮 0 行，且**无变更时不覆盖备份**）。
+
+### 已完成（dev 写库，2026-12-04 15:40）
+```
+DRY_RUN: targets=3401（>5倍 30）、pending_recrawl=235、skus_to_update=3401、offers_to_update=6802、affected_spus=1014
+APPLY  : sku_updated=3401、offer_updated=6802、search_documents={spus_refreshed:1014, documents_deleted:0}
+二次 APPLY（幂等）: skus_to_update=0、offers_to_update=0、backup=SKIPPED（保留原备份）
+VERIFY : variant_price_ok=3401/3401、active_offers_ok=6802/6802、pending_skus_touched=0、price_min_mismatch=0
+```
+- 备份/证据：`backup_before.json`（2.5MB，回滚依据）、`apply_summary_apply_run.json`、`verify_after.json`、
+  `pending_recrawl.csv`（235 行）。
+- **成本价口径（最终采用，务必按此理解）**：商家 Offer（`merchant_id != 1`）一律
+  `compute_listing_cost_for_base(merchant, 新价, is_activity)` = `ceil(新价×(1−rate%))`；
+  **自营 Offer（merchant=1）**`spu.cost_price` 有值时写它（115 条），**为空时沿用同一折扣公式**（3,286 条）。
+  **没有采用「为空仍为空」**：目标集 948/1,010 个 SPU 的 `spu.cost_price` 为 NULL，清空会（a）把 3,371 条成本快照清掉、
+  （b）`orders/order_services.py` 用 `offer.cost_price or 0` 计利润 → 之后的订单利润会被算成全额；（c）破坏库内
+  「6,742 条报价 100% 满足 cost=ceil(price×(1−rate))」的不变量。回写后 `price_below_cost=11`（这 11 条是 SPU 真实成本高于新售价，属真实亏损，已如实保留）。
+- 未动：`Spu.retail_price`（1,014 个 SPU 一个没改）、235 个无快照 SKU（`variant_price` 仍为 NULL）。
+
+### 5 例三价对照（回写后，来源：PDP API + 搜索 API + ORM）
+| SPU | retail_price | Sku.variant_price（各规格） | ACTIVE Offer current/list | 卡片 price_min |
+|---|---|---|---|---|
+| Sony BRAVIA 3 `88834190…` | 999 | 43"=649 / 50"=799 / 55"=NULL(跳过) / 65"=1199 / 75"=1499 | 与变体价逐条相同；55" 两商家=999 | **649.00**（原 999） |
+| TCL 75V6D `16e69945…` | 649 | 43"=199.01 / 259、50"=279、55"=379、65"=499、75"=499 / 649 | 同上，两商家逐条相同 | **199.01**（原 649） |
+| Samsung QN80F `bfd125cc…` | 1099 | 55"=849 / 65"=1099 / 75"=1599 | 同上 | **849.00**（原 1099） |
+| BOSE QC `27a02484…` | 179.95 | Earbuds=179.95 / 三色头戴=229.95 | 同上 | **179.95**（原 179.95，不变） |
+| 格子拖鞋 `25f2a8f0…` | 67.92 | 73 个规格 39.96～67.92（47.56/50.96/54.36/60.76/…） | 同上 | **39.96**（原 67.92）；文档 max=75.96 |
+
+### 验证（按验证纪律只做针对性验证）
+- **PDP（浏览器真点，localhost:3000）**：Sony 默认 55" `$999.00` → 点 43" `$649.00`（URL 带 `?sku=…&offer=532c9c03…`）→ 点 75" `$1,499.00` → 回 55" `$999.00`。
+- **卡片（搜索页）**：`/search?q=Sony BRAVIA 3 Direct LED` 卡片 `$649.00`（不再 999）；TCL/Samsung/BOSE/拖鞋 API `price_min` 见上表；
+  `cart_offer_public_id` 五例全部等于卡片最低价（ORM 反查：Sony 649/43"、TCL 199.01/43"、Samsung 849/55"、BOSE 179.95、拖鞋 39.96）。
+- **结算**：临时买家加购 Sony 43"（offer `532c9c03…`）→ `POST /checkout/quote`：item price / subtotal / total 全 `649.0000`；
+  用完删买家/地址/购物车/会话，复查 buyers 237→237、无残留（脚本 `/tmp/checkout_variant_price.py`，未入库）。
+- **商家端展示口径**：`_sku_price_fields`（管理端商品池/商家端共用）对 Sony 实测
+  `43" 649(SKU_VARIANT_PRICE)/50" 799/65" 1199/75" 1499/55" 999(SELF_OPERATED 兜底)`，成本随新价重算（×0.8）；
+  商家端 `GET /api/v1/merchant/catalog/products` 200，`sku_price/sku_cost` 正常（用 `123456789@joybuy.com` 走真实 console 登录，已 logout 204）。
+- **后端测试（全部 OK）**：
+  `manage.py test crawler_control.tests.test_crawler_import_variants` 5/5；
+  `merchant_ops.tests.test_per_spec_pricing` 22/22（含 4 条铁律用例 + 1 条 `..._pricing_iron_rule_variant_price_wins_not_reset_to_retail`）；
+  `merchant_ops.tests.test_multi_sku_consistency + test_pool_sku_prices + test_wp42_discount_listing` 37/37；
+  `merchant_ops.tests.test_admin_commerce` 67/67；`catalog.tests.test_search` 33/33。
+- **前端**：`npx vitest run components/ProductCard.test.js components/ChannelPickedForYou.test.js components/mobile/MobileListing.test.js components/mobile/MobileBestsellers.test.js components/home/HomeBestsellers.test.js` = 21/21；
+  `npx eslint` 改动的 7 个前端文件 exit 0；`npm run build:storefront` = `Build complete! 5.79 MB` exit 0。
+- **后端静态检查**：`manage.py check` 无问题；`makemigrations --check` 干净；`ruff check` 本次改动文件全过
+  （仅 `catalog/models.py` 的 F401 与 `crawler_control/import_services.py` 的 I001 为 HEAD 既有问题，未顺手改）。
+
+### 定价铁律落实自检（grep）
+```bash
+cd backend
+grep -rn "current_price\s*=.*retail_price\|list_price\s*=.*retail_price" --include=*.py . | grep -v /tests/ | grep -v var/
+# → 0 命中（管线内）；残留只有 2 个 2026-11-29 历史一次性补数脚本（已执行完毕、不在任何定价入口链路）：
+#   var/merchant_listing_backfill_20261129/report_partial_listings.py、var/multi_sku_align_20261129/align_partial.py
+#   （后者被 test_multi_sku_consistency 用 importlib 加载，锁定的是当时行为，未改）
+```
+- 公共函数：`backend/catalog/pricing.py::resolve_listing_price`
+- 调用点：`views_catalog._restored_offer_values`（整品/规格 publish 恢复）、`services.spec_base_prices`（商家上架 + reprice 命令 + 成本重算的最终兜底）、
+  `views_catalog._sku_price_fields`、`views_merchant_catalog` 规格行、`seed_merchant_demo`、`var/self_operated_backfill…/backfill_self_offers.py`。
+- 回归测试：`PricingIronRuleTests`（variant 优先 / 为空回退 retail / spec_base_price 优先变体价）、
+  `ListingVariantPriceTests`（上架按变体价）、`RepricePerSpecCommandTests.test_pricing_iron_rule_variant_price_wins_not_reset_to_retail`（防复发）。
+
+### 当前状态 / 卡点
+- dev 数据与代码已就绪；**未部署、未 push**（本批提交见下）。
+- 产线部署时必须：`migrate`（新增 `catalog.0032`）→ 在产线跑 `apply_backfill.py`（先 DRY_RUN 复核计数应为 3,401/6,802/1,014，
+  再 `--apply`，脚本会刷新 1,014 个 SPU 的搜索文档）→ 重建 storefront → `npm run smoke`。
+  产线库若与 dev 快照不同，目标计数可能变化，以 DRY_RUN 为准。
+
+### 踩坑（勿再踩）
+1. **自营 Offer 是自营成本口径**：不要按用户口号的字面「为空仍为空」清空 `cost_price`，`orders` 会用 `cost_price or 0` 把利润算成全额（见上）。
+2. **`variant_price` 只写可信来源**（`variant_page` / `detail_page`）；主 SKU 的主变体在 `variants[]` 里是 `detail_page`，
+   但旧代码在 `main_sku_source_ids` 处 `continue`，不补这段就永远写不到主 SKU。
+3. **导入摘要 dict 是值拷贝**：`variant_summary` 初始化时复制计数，后续增量必须写回 `variant_summary[...]`，否则少计（本次已踩）。
+4. **`Sku` 实例缓存**：`Sku.objects.filter(...).update(variant_price=…)` 后，内存里的实例仍是旧值（单测要 `refresh_from_db()`）；
+   批量算价用 `spec_base_prices` 读的是传入实例的字段。
+5. **卡片价不要动 `useRetailPrice` 分支**：频道页/minihome 明确要「一律后台零售价」，改成最低价会违反 2026-11-23 口径。
+6. **同款族 `family_max_price` 不再用于展示价**（只在 `price_min` 缺失时兜底），`_cart_offer_public_ids` 同步改成 `min_price`，
+   否则卡上 649、加购 1499 的错位会复发。
+7. 回写脚本**第二次 `--apply` 不得覆盖 `backup_before.json`**（已加保护）；回滚验证如要做，务必先复制备份。
+
+### 下一步
+1. 部署（见上）；产线上先 DRY_RUN，再 apply，再 `--verify`。
+2. 235 个无快照 SKU：等源站风控解除后重抓（清单 `pending_recrawl.csv`，列 = spu_public_id/标题/sku_public_id/规格/当前展示价/备注）。
+3. 生产库若有 SKU 的 `spu.cost_price` 实际维护值，回写会把它写进自营成本（dev 115 条），部署前可先抽查这批。
+4. 提交：见本节末尾 commit 编号（路径限定）。
+
+## 0eg. 规格价回写清单（2026-12-04，**只读产出**，未写库、未改代码、未 commit）
+
+### 我们在做什么
+把 0eb / probe 结论落成用户可逐条核对的「按 PriceSnapshot 回写规格价」清单，
+**只出清单不执行回写**。产物目录 `backend/var/variant_price_backfill_20261204/`。
+
+### 已完成
+- `plan_sku_level.csv`：5,485 行（一行一个 ACTIVE SKU），14 列顺序照需求；
+- `plan_spu_summary.csv`：1,014 行（一行一个 SPU），9 列；
+- `plan_stats.json`：全部计数；`README.md`：口径/字段/动作计数/读快照 vs 重抓成本对比/5 例抽样；
+- `build_plan.py`、`verify_samples.py`：均只发 SELECT（已 grep 确认无 save/update/create/delete）。
+
+### 关键数字（与 probe 完全一致，无差异）
+- 总体 ACTIVE 多规格 SPU 3,311 / SKU 15,912；A 桶 1,403；已体现 389；**目标 1,014**。
+- 目标 1,014 个 SPU / 5,485 个 ACTIVE SKU；有快照 5,250，无快照 235（38 个 SPU）。
+- SKU 动作：**回写 3,371 / 跳过 1,849 / 待确认 265**；SPU 动作：**回写 1,010 / 跳过 0 / 待确认 4**。
+- 265 待确认 = 235 无快照（其中 221 个 StagingProduct 变体本来就空价，仅 4 个可补价）
+  + 30 个「快照价 vs 零售价 >5 倍」（13 个 SPU，多为 Pack of 10 / 300 Reams / 配件）。
+- 目标 SKU 全部有 `merchant_id=1` ACTIVE Offer 且价 = `retail_price`（故「当前规格报价」列 100% = 展示价）。
+
+### 验证（按验证纪律仅做针对性验证）
+```bash
+cd backend
+../.venv/Scripts/python.exe -I var/variant_price_backfill_20261204/build_plan.py
+../.venv/Scripts/python.exe -I var/variant_price_backfill_20261204/verify_samples.py
+```
+- 数量自证：`bucket_a_spus=1403`、`bucket_a_already_ok=389`、`bucket_a_need_restore=1014`、`target_spus=1014`、`target_skus=5485`；
+- 证据交叉：5,250 条首条快照的 Offer `source_id` **100%** 为 `主商品id#变体sku id`（变体页补抓 Offer）；
+  与 `StagingProduct.payload.variants[].price` 比对 4,683 条，仅 17 条差异 ≥1%；
+- 5 例人工核对（Sony BRAVIA 3 / TCL 75V6D / Samsung QN80F / BOSE QC / 家居拖鞋）三种价格与
+  `PriceSnapshot`、`StagingProduct` 原始值逐字段一致，详见 README §8 与 verify_samples 输出；
+- 最异常 5 条（差额百分比）：打印纸 300 Reams +6085.48%、床品 Pack of 10 +1077.45%（多色多条）、
+  +905.34%；均为多件装，已按规则标「待确认」。
+
+### 踩过的坑（勿再踩）
+1. **1,014 的口径必须按商家分组**（`orig_diff = any(len(set(prices))>=2 for prices in per_merchant.values())`）。
+   改成「跨商家混算快照价」会得到 1,017 / 1,012 等偏差值；本次目标集内每个 SKU 只有 1 家商家的快照，两种写法结果相近但计数对不上。
+2. **「快照变体价」要取 Offer 首条 PriceSnapshot**，且该 Offer 必须是 `source_id` 含 `#` 的变体 Offer；
+   用当前价或主商品页价会把 649/1499 之类的真实档位抹掉。
+3. **StagingProduct 取最新一行**（`order_by('-id').first()`）：按默认顺序取第一行会命中旧导入，变体为空，导致「无快照替代价」几乎全查不到。
+4. 清单里同一 SPU 出现多行「相同 spec 前缀」不是重复：`spec_values` 被 CSV 查看器截断后丢失了 Colour 等轴，实际 SKU 各异（已用 `sku_public_id` 验证 5,485/5,485 唯一）。
+5. **>5 倍 ≠ 坏数据**：多件装、高容量档、SPU 挂配件都会触发，所以只标「待确认」，不要批量当异常删掉。
+6. 快照时间实测是 **2026-11-05 ~ 2026-11-26**（4,829/5,250 在 11-16~11-26），不是需求里写的固定 11-16~11-26 区间；备注统一写「快照价非今日实时价」。
+
+### 下一步
+1. 用户逐条核对清单（尤其 265 条待确认）→ 拍板是否回写；
+2. 回写执行脚本尚未编写（需决定 `current_price/list_price/cost_price` 三者关系与搜索文档刷新），本目录不做；
+3. 235 个无快照 SKU 与 C 桶 297 个 SPU 仍要等源站风控解除后重抓（C 桶 ≈1.05h / 全量 ≈14.8h）。
+
 ## 0ef. 2026-12-04 夜间批次总览（✅ 全部已提交/推送，**未部署**；用户明早自行验收）
 
 > 本批 = 2026-12-03 第二轮需求 + 2026-12-04 增补，全部只在 dev 验证，**产线仍停在 `9952c81`（半部署态：后端+admin+merchant 新、storefront 旧）**，部署时必须重建 storefront 并按 `AGENTS.md` 跑 `npm run smoke`。
@@ -29,6 +203,7 @@
 - 全量 ACTIVE 多规格 SPU 3,311：**A 真实差价 1,403（389 已体现，1,014 被拉平但 `PriceSnapshot` 仍有真实价）**、B 真同价 1,611、C 从未抓 297。
 - 根因：11-30 自营报价补齐 + 12-01 `reprice_offers_per_spec` 用 `Spu.retail_price` 做规格基价 → 拉平。
 - 建议：①按 `PriceSnapshot` 回写 1,014 个 SPU（DRY_RUN 先出清单）②改定价逻辑优先用 SKU 变体价、`retail_price` 只兜底 ③要"今天的价"须等源站风控解除后重抓（约 15h）。产物 `backend/var/variant_price_probe_20261204/`。
+- **①的清单已于 2026-12-04 产出**：`backend/var/variant_price_backfill_20261204/`（见 §0eg；只读、未回写）。
 
 ### 明天要做
 1. 用户验收本批 → 部署（`pull` → `migrate`（`catalog.0031` + `merchant_ops.0020`）→ 重建三端 → 重启 api/storefront → **`npm run smoke` 全绿**）。

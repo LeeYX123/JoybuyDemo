@@ -202,6 +202,47 @@ def _apply_spu_retail_price(spu, payload: dict):
     spu.save(update_fields=["retail_price", "updated_at"])
 
 
+def _trusted_variant_prices(variants) -> dict[str, Decimal]:
+    """``{源站 sku id: 变体价}``：只收可信来源的变体价（2026-12-04 规格价）。
+
+    可信来源见 ``VARIANT_TRUSTED_PRICE_SOURCES``（``variant_page`` 变体页补抓 /
+    ``detail_page`` 主变体继承详情页价）。价格留空、来源不可信（开关关闭 /
+    补抓失败 / 超上限）或解析失败的变体不进映射 —— 调用方据此判定「这个规格
+    没有可信的源站价」，**不得用 SPU 零售价冒充**。
+    """
+
+    prices: dict[str, Decimal] = {}
+    for variant in variants:
+        if not isinstance(variant, dict):
+            continue
+        source_sku_id = str(variant.get("source_sku_id") or "").strip()
+        if not source_sku_id:
+            continue
+        price_source = str(variant.get("price_source") or "").strip()
+        if price_source not in VARIANT_TRUSTED_PRICE_SOURCES:
+            continue
+        # 与 Spu.retail_price 同一套解析/量化（Sku.variant_price 字段精度相同）。
+        price = _parse_spu_retail_price(variant.get("price"))
+        if price is None:
+            continue
+        prices[source_sku_id] = price
+    return prices
+
+
+def _apply_sku_variant_price(sku, price: Decimal | None) -> bool:
+    """把源站变体价写入 ``Sku.variant_price``（2026-12-04 规格价）。
+
+    ``price`` 为 None = 该规格没有可信源站价：**保留原值**（新 SKU 即空），
+    绝不用 SPU 零售价填充。返回是否发生写入。
+    """
+
+    if price is None or sku.variant_price == price:
+        return False
+    sku.variant_price = price
+    sku.save(update_fields=["variant_price", "updated_at"])
+    return True
+
+
 def _is_accessory_category_name(name: str) -> bool:
     """类目名是否含「配件 / Accessories」语义（2026-11-23 批次 A）。"""
 
@@ -1195,6 +1236,10 @@ def import_staging_product(
             for item in payload.get("skus") or []
             if isinstance(item, dict) and item.get("source_id")
         }
+        # 2026-12-04 规格价：可信变体价按源站 sku id 建索引，主 SKU 与其它变体
+        # 共用一份（主变体在 variants 里以 price_source=detail_page 出现）。
+        trusted_variant_prices = _trusted_variant_prices(same_source_variants)
+        variant_prices_written = 0
 
         skus = []
         offers = []
@@ -1242,6 +1287,12 @@ def import_staging_product(
                     ) from exc
                 sku = adopted
             skus.append(sku)
+            # 2026-12-04 规格价：主 SKU 的源站价（详情页原价）可信时记到
+            # ``variant_price``；没有可信价就保持空，由定价管线回退 SPU 零售价。
+            if _apply_sku_variant_price(
+                sku, trusted_variant_prices.get(str(sku_payload["source_id"]).strip())
+            ):
+                variant_prices_written += 1
             offer_source_id = f"{staging.source_id}#{sku_payload['source_id']}"
             try:
                 offer, offer_created = import_offer_from_source(
@@ -1307,6 +1358,7 @@ def import_staging_product(
             "skus_created": 0,
             "offers_created": 0,
             "offers_skipped_no_price": 0,
+            "variant_prices_written": variant_prices_written,
             "images_localized": 0,
             "images_failed": 0,
         }
@@ -1398,6 +1450,10 @@ def import_staging_product(
                 # 不建 Offer，SKU 保留但不可购；不得用 SPU 价格冒充变体价。
                 variant_summary["offers_skipped_no_price"] += 1
                 continue
+            # 2026-12-04 规格价：可信变体价同时落到 Sku.variant_price（定价管线
+            # 优先用它；为空才回退 SPU 零售价）。
+            if _apply_sku_variant_price(sku, trusted_variant_prices.get(variant_sku_id)):
+                variant_summary["variant_prices_written"] += 1
             variant_offer_source_id = f"{staging.source_id}#{variant_sku_id}"
             try:
                 variant_offer, variant_offer_created = import_offer_from_source(

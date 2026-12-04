@@ -28,6 +28,7 @@ from rest_framework.response import Response
 from accounts_staff.api_exceptions import StaffApiError
 from catalog.detail_views import _spec_options_payload
 from catalog.models import Sku, Spu, SpuTranslation
+from catalog.pricing import resolve_listing_price
 from common.platform_time import iso_platform
 from merchant_ops.api_utils import money_str, paginate, require
 from merchant_ops.listing_services import list_spu_for_merchant
@@ -437,6 +438,28 @@ class MerchantCatalogProductsView(MerchantAPIView):
         # 与 M10 不冲突——管理端商品池仍可见并标【未分类】，只是商家不能上架。
         queryset = queryset.exclude(Q(merchant_category__isnull=True) | Q(merchant_category=""))
 
+        # 2026-12-04（用户口径「下架 ≠ 删除」续）：上架中心不展示「没有任何可上架
+        # 规格」的商品。卡片徽标 listable_sku_count = 本店可上架的 ACTIVE 规格数
+        # （再扣除本店被平台下架的规格），为 0 时卡片只剩「0 个规格」、点【上架】
+        # 也会整批被跳过（REMOVED_BY_PLATFORM），属于无效商品。
+        # **在 SQL 里过滤而不是前端按页过滤**：保证 total / 页码与实际行数一致。
+        # 判定口径与下面逐行计算的 ``listable_sku_count`` 一致（同一个「平台下架」
+        # 定义）：只要存在「ACTIVE 且本店没有平台下架报价」的规格就保留。
+        # 本店没有该规格的报价 = 未被平台下架 = 可上架，所以字段缺失不会误伤；
+        # 只有「该 SPU 没有 ACTIVE 规格」或「全部 ACTIVE 规格都被平台下架」才排除。
+        blocked_offer_exists = Offer.objects.filter(
+            merchant=merchant,
+            sku=OuterRef("pk"),
+            status=Offer.Status.INACTIVE,
+            removed_by_platform=True,
+        )
+        listable_sku_exists = (
+            Sku.objects.filter(spu=OuterRef("pk"), status=Sku.Status.ACTIVE)
+            .annotate(blocked_by_platform=Exists(blocked_offer_exists))
+            .filter(blocked_by_platform=False)
+        )
+        queryset = queryset.filter(Exists(listable_sku_exists))
+
         query = (request.query_params.get("q") or "").strip()
         # 2026-12-03（用户口径）：【全部品类】时电子产品排前面（搜索仍按相关度）。
         electronics_first = Case(
@@ -623,7 +646,10 @@ class MerchantCatalogProductDetailView(MerchantAPIView):
         if rep_sku is not None:
             payload.update(
                 _sku_price_fields(
-                    offer_stats.get(rep_sku.pk), spu, cost_fallback=discount_cost
+                    offer_stats.get(rep_sku.pk),
+                    spu,
+                    sku=rep_sku,
+                    cost_fallback=discount_cost,
                 )
             )
         sku_payloads = []
@@ -631,7 +657,11 @@ class MerchantCatalogProductDetailView(MerchantAPIView):
             offer = offers_by_sku.get(sku.pk)
             removed_by_platform = bool(offer.removed_by_platform) if offer else False
             is_listable = sku.status == Sku.Status.ACTIVE and not removed_by_platform
-            price = offer.current_price if offer is not None else spu.retail_price
+            # 2026-12-04 规格价（AGENTS.md 定价铁律）：没有报价时走公共函数
+            # （变体价优先，为空回退 SPU 零售价），禁止在这里裸写 retail_price。
+            price = (
+                offer.current_price if offer is not None else resolve_listing_price(sku, spu=spu)
+            )
             cost = offer.cost_price if offer is not None else discount_cost
             sku_entry = {
                 "id": str(sku.public_id),
@@ -644,7 +674,7 @@ class MerchantCatalogProductDetailView(MerchantAPIView):
                 "listable": is_listable,
             }
             # 规格级价/成本 + 来源标记（与商品池 ``sku_price`` 口径一致）。
-            sku_entry.update(_sku_price_fields(offer_stats.get(sku.pk), spu))
+            sku_entry.update(_sku_price_fields(offer_stats.get(sku.pk), spu, sku=sku))
             sku_payloads.append(sku_entry)
         # 计数覆盖全部规格（不受上面 skus 截断 50 条影响），与列表徽标同口径。
         listable = sum(

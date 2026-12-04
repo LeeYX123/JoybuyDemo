@@ -15,6 +15,7 @@ from django.utils import timezone
 
 from accounts_buyers.models import BuyerAccount
 from catalog.models import Spu
+from catalog.pricing import resolve_listing_price
 from merchant_ops.models import (
     AfterSale,
     AfterSaleEvent,
@@ -156,13 +157,15 @@ class Command(BaseCommand):
             sku = spu.skus.filter(status="ACTIVE").order_by("pk").first()
             if sku is None:
                 continue
+            # AGENTS.md 定价铁律（2026-12-04）：报价价走公共函数。
+            demo_price = resolve_listing_price(sku, spu=spu)
             Offer.objects.create(
                 merchant=merchant,
                 sku=sku,
                 market=market,
                 currency=market.default_currency,
-                current_price=spu.retail_price,
-                list_price=spu.retail_price,
+                current_price=demo_price,
+                list_price=demo_price,
                 cost_price=spu.cost_price,
                 local_inventory=999,
                 source_availability=Offer.SourceAvailability.IN_STOCK,

@@ -1,0 +1,6 @@
+# 运行时产物 / 回滚依据 / 大体积清单（2026-12-04 回写执行时生成，不入库）
+backup_before*.json
+apply_summary*.json
+plan_sku_level.csv
+plan_spu_summary.csv
+__pycache__/

@@ -13,6 +13,7 @@
 
 import sys
 import unittest
+from decimal import Decimal
 from importlib.util import find_spec
 from pathlib import Path
 
@@ -197,10 +198,17 @@ class VariantImportTests(CrawlerControlTestBase):
                 "skus_created": 2,
                 "offers_created": 1,
                 "offers_skipped_no_price": 1,
+                "variant_prices_written": 2,
                 "images_localized": 0,
                 "images_failed": 1,  # fixture.invalid 下载失败 → 回退无图不阻断
             },
         )
+        # 2026-12-04 规格价：可信变体价写进 Sku.variant_price，无价变体保持空。
+        self.assertEqual(sku_1002.variant_price, Decimal("31.9900"))
+        sku_1001 = SkuSourceIdentity.objects.get(sku__spu=spu, source_id="1001").sku
+        self.assertEqual(sku_1001.variant_price, Decimal("29.9900"))
+        sku_1003 = SkuSourceIdentity.objects.get(sku__spu=spu, source_id="1003").sku
+        self.assertIsNone(sku_1003.variant_price)
         # 变体图下载失败不阻断：1002 SKU 仍然存在且 Offer 已建。
         self.assertTrue(SkuSourceIdentity.objects.filter(source_id="1002").exists())
 

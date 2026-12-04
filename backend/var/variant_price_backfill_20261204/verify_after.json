@@ -1,0 +1,1714 @@
+{
+  "generated_at": "2026-12-04T07:40:58.256626+00:00",
+  "db": "DB engine=django.db.backends.mysql name=joybuy host=127.0.0.1 port=33060",
+  "target_skus": 3401,
+  "variant_price_ok": 3401,
+  "variant_price_mismatch": [],
+  "active_offers_checked": 6802,
+  "active_offers_ok": 6802,
+  "active_offer_mismatch": [],
+  "pending_skus": 235,
+  "pending_skus_touched": [],
+  "price_min_mismatch": [],
+  "samples": [
+    {
+      "spu_public_id": "88834190-5661-43b3-9f28-96060c16ef59",
+      "retail_price": "999.0000",
+      "card_price_min": "649.0000",
+      "card_price_max": "1499.0000",
+      "skus": [
+        {
+          "sku_public_id": "4e00e1e2-3e16-4267-b788-b97d980c9b78",
+          "specification": {
+            "Size": "55 inch",
+            "Series": "BRAVIA 3 Direct-LED"
+          },
+          "variant_price": null,
+          "active_offers": [
+            {
+              "merchant_id": 429,
+              "price": "999.0000"
+            },
+            {
+              "merchant_id": 1,
+              "price": "999.0000"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "fe4a1843-b10c-4831-985e-863817bd48e7",
+          "specification": {
+            "Size": "43 Inch",
+            "Series": "BRAVIA 3 Direct-LED"
+          },
+          "variant_price": "649.0000",
+          "active_offers": [
+            {
+              "merchant_id": 429,
+              "price": "649.0000"
+            },
+            {
+              "merchant_id": 1,
+              "price": "649.0000"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "44b0da74-8c42-40a9-b3c0-5ebb7b44659f",
+          "specification": {
+            "Size": "65 inch",
+            "Series": "BRAVIA 3 Direct-LED"
+          },
+          "variant_price": "1199.0000",
+          "active_offers": [
+            {
+              "merchant_id": 429,
+              "price": "1199.0000"
+            },
+            {
+              "merchant_id": 1,
+              "price": "1199.0000"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "7c9ecfe0-6971-44d7-ade6-6181a7e2dbba",
+          "specification": {
+            "Size": "50 inch",
+            "Series": "BRAVIA 3 Direct-LED"
+          },
+          "variant_price": "799.0000",
+          "active_offers": [
+            {
+              "merchant_id": 429,
+              "price": "799.0000"
+            },
+            {
+              "merchant_id": 1,
+              "price": "799.0000"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "a33eec84-7bf9-46a4-a651-c53574b8decf",
+          "specification": {
+            "Size": "75 inch",
+            "Series": "BRAVIA 3 Direct-LED"
+          },
+          "variant_price": "1499.0000",
+          "active_offers": [
+            {
+              "merchant_id": 429,
+              "price": "1499.0000"
+            },
+            {
+              "merchant_id": 1,
+              "price": "1499.0000"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "spu_public_id": "16e69945-f38f-44b5-a29e-e7153b7b10c3",
+      "retail_price": "649.0000",
+      "card_price_min": "199.0100",
+      "card_price_max": "649.0000",
+      "skus": [
+        {
+          "sku_public_id": "7e473bed-e45b-4092-9c58-1f347b13edcc",
+          "specification": {
+            "Size": "75 inch",
+            "Model": "2026 Model (Fire TV)",
+            "Series": "V6C(DLED 60hz 2025 model)"
+          },
+          "variant_price": null,
+          "active_offers": [
+            {
+              "merchant_id": 21,
+              "price": "649.0000"
+            },
+            {
+              "merchant_id": 1,
+              "price": "649.0000"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "e45943fc-77cc-44f5-bf95-22a45a8d04d5",
+          "specification": {
+            "Size": "43 Inch",
+            "Model": "2025 Model (Google TV)",
+            "Series": "V6C(DLED 60hz 2025 model)"
+          },
+          "variant_price": "199.0100",
+          "active_offers": [
+            {
+              "merchant_id": 21,
+              "price": "199.0100"
+            },
+            {
+              "merchant_id": 1,
+              "price": "199.0100"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "43673d32-c193-4df7-82c1-8c09b5bec732",
+          "specification": {
+            "Size": "55 inch",
+            "Model": "2026 Model (Fire TV)",
+            "Series": "V6C(DLED 60hz 2025 model)"
+          },
+          "variant_price": "379.0000",
+          "active_offers": [
+            {
+              "merchant_id": 21,
+              "price": "379.0000"
+            },
+            {
+              "merchant_id": 1,
+              "price": "379.0000"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "11837843-ef41-4598-b9b3-5af52fa31ffd",
+          "specification": {
+            "Size": "50 inch",
+            "Model": "2025 Model (Google TV)",
+            "Series": "V6C(DLED 60hz 2025 model)"
+          },
+          "variant_price": "279.0000",
+          "active_offers": [
+            {
+              "merchant_id": 21,
+              "price": "279.0000"
+            },
+            {
+              "merchant_id": 1,
+              "price": "279.0000"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "3002b143-2fb0-4dae-835b-cc1896c131cf",
+          "specification": {
+            "Size": "43 Inch",
+            "Model": "2026 Model (Fire TV)",
+            "Series": "V6C(DLED 60hz 2025 model)"
+          },
+          "variant_price": "259.0000",
+          "active_offers": [
+            {
+              "merchant_id": 21,
+              "price": "259.0000"
+            },
+            {
+              "merchant_id": 1,
+              "price": "259.0000"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "bca6e074-36ae-4536-bdc1-f7760edbbef8",
+          "specification": {
+            "Size": "75 inch",
+            "Model": "2025 Model (Google TV)",
+            "Series": "V6C(DLED 60hz 2025 model)"
+          },
+          "variant_price": "499.0000",
+          "active_offers": [
+            {
+              "merchant_id": 21,
+              "price": "499.0000"
+            },
+            {
+              "merchant_id": 1,
+              "price": "499.0000"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "350665f5-99c1-4073-b1cd-249c54d06da0",
+          "specification": {
+            "Size": "65 inch",
+            "Model": "2026 Model (Fire TV)",
+            "Series": "V6C(DLED 60hz 2025 model)"
+          },
+          "variant_price": "499.0000",
+          "active_offers": [
+            {
+              "merchant_id": 21,
+              "price": "499.0000"
+            },
+            {
+              "merchant_id": 1,
+              "price": "499.0000"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "spu_public_id": "bfd125cc-0e67-4420-9ee3-def20f2ac6b3",
+      "retail_price": "1099.0000",
+      "card_price_min": "849.0000",
+      "card_price_max": "1599.0000",
+      "skus": [
+        {
+          "sku_public_id": "a466772e-bb69-41b6-9cd1-dc0479ba76f8",
+          "specification": {
+            "Series": "QN80F Mini-LED (120hz)",
+            "Size(TV)": "65 Inch"
+          },
+          "variant_price": null,
+          "active_offers": [
+            {
+              "merchant_id": 12,
+              "price": "1099.0000"
+            },
+            {
+              "merchant_id": 1,
+              "price": "1099.0000"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "a1f0a044-559d-4a2c-8bdc-50822029ff8e",
+          "specification": {
+            "Series": "QN80F Mini-LED (120hz)",
+            "Size(TV)": "55 Inch"
+          },
+          "variant_price": "849.0000",
+          "active_offers": [
+            {
+              "merchant_id": 12,
+              "price": "849.0000"
+            },
+            {
+              "merchant_id": 1,
+              "price": "849.0000"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "003e1565-d81b-4e7f-9ac3-b38ca780cca7",
+          "specification": {
+            "Series": "QN80F Mini-LED (120hz)",
+            "Size(TV)": "75 Inch"
+          },
+          "variant_price": "1599.0000",
+          "active_offers": [
+            {
+              "merchant_id": 12,
+              "price": "1599.0000"
+            },
+            {
+              "merchant_id": 1,
+              "price": "1599.0000"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "spu_public_id": "27a02484-8175-4172-a1cf-5310f071b549",
+      "retail_price": "179.9500",
+      "card_price_min": "179.9500",
+      "card_price_max": "229.9500",
+      "skus": [
+        {
+          "sku_public_id": "01ee97cd-8ea1-4bd0-9996-5e47ed76a631",
+          "specification": {
+            "Colour": "Earbuds Black"
+          },
+          "variant_price": null,
+          "active_offers": [
+            {
+              "merchant_id": 399,
+              "price": "179.9500"
+            },
+            {
+              "merchant_id": 1,
+              "price": "179.9500"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "61790353-c6e1-4c62-b2f8-55e42c380b55",
+          "specification": {
+            "Colour": "Headphones White Smoke"
+          },
+          "variant_price": "229.9500",
+          "active_offers": [
+            {
+              "merchant_id": 399,
+              "price": "229.9500"
+            },
+            {
+              "merchant_id": 1,
+              "price": "229.9500"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "bb186602-3d1d-4e3e-9095-d0f7c4161e56",
+          "specification": {
+            "Colour": "Headphones Twilight Blue"
+          },
+          "variant_price": "229.9500",
+          "active_offers": [
+            {
+              "merchant_id": 399,
+              "price": "229.9500"
+            },
+            {
+              "merchant_id": 1,
+              "price": "229.9500"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "082508b0-31f8-4073-bc1b-32495e36325b",
+          "specification": {
+            "Colour": "Headphones Black"
+          },
+          "variant_price": "229.9500",
+          "active_offers": [
+            {
+              "merchant_id": 399,
+              "price": "229.9500"
+            },
+            {
+              "merchant_id": 1,
+              "price": "229.9500"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "spu_public_id": "25f2a8f0-f835-465a-8eae-bfd5d83b62dd",
+      "retail_price": "67.9200",
+      "card_price_min": "39.9600",
+      "card_price_max": "75.9600",
+      "skus": [
+        {
+          "sku_public_id": "6246fcac-c9dc-4d1a-84e4-495d189e371b",
+          "specification": {
+            "Size": "12.5/13 UK",
+            "Colour": "Black 263"
+          },
+          "variant_price": null,
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "67.9200"
+            },
+            {
+              "merchant_id": 1,
+              "price": "67.9200"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "06e3d2d0-d035-4a80-b1e4-fd3caef446a0",
+          "specification": {
+            "Size": "2.5/3.5 UK",
+            "Colour": "Black 263"
+          },
+          "variant_price": "47.5600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "47.5600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "47.5600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "a542a72f-bf13-4c1d-b97e-d85b1a072cf4",
+          "specification": {
+            "Size": "4/5 UK",
+            "Colour": "Black 263"
+          },
+          "variant_price": "47.5600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "47.5600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "47.5600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "0c8b1eb2-072b-4017-ad70-d7fc91bbd484",
+          "specification": {
+            "Size": "5.5/6.5 UK",
+            "Colour": "Black 263"
+          },
+          "variant_price": "47.5600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "47.5600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "47.5600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "8114e20a-b1d4-416d-9dce-332151251984",
+          "specification": {
+            "Size": "7/8 UK",
+            "Colour": "Black 263"
+          },
+          "variant_price": "47.5600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "47.5600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "47.5600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "8f1da1b1-a96d-41c3-a933-e1bc2b126338",
+          "specification": {
+            "Size": "8.5/9.5 UK",
+            "Colour": "Black 263"
+          },
+          "variant_price": "50.9600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "50.9600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "50.9600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "d8277fac-df3f-4cff-bb8a-2b95883b7ff9",
+          "specification": {
+            "Size": "10/11 UK",
+            "Colour": "Black 263"
+          },
+          "variant_price": "54.3600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "54.3600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "54.3600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "55fec07a-d8de-44b5-a0ba-f531a26803e6",
+          "specification": {
+            "Size": "11.5/12 UK",
+            "Colour": "Black 263"
+          },
+          "variant_price": "60.7600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "60.7600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "60.7600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "8f46b3f1-c7f3-418b-a002-23a28fcad494",
+          "specification": {
+            "Size": "4/5 UK",
+            "Colour": "Blue 263"
+          },
+          "variant_price": "54.3200",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "54.3200"
+            },
+            {
+              "merchant_id": 1,
+              "price": "54.3200"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "ce9f020b-0c4e-4e2b-bc6e-a778e1c3add1",
+          "specification": {
+            "Size": "5.5/6.5 UK",
+            "Colour": "Blue 263"
+          },
+          "variant_price": "54.3200",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "54.3200"
+            },
+            {
+              "merchant_id": 1,
+              "price": "54.3200"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "efe11585-cb64-44e4-954a-030ef62a8fd6",
+          "specification": {
+            "Size": "7/8 UK",
+            "Colour": "Blue 263"
+          },
+          "variant_price": "50.9200",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "50.9200"
+            },
+            {
+              "merchant_id": 1,
+              "price": "50.9200"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "df7fbd92-82d3-467e-9f0d-6555a21f0785",
+          "specification": {
+            "Size": "8.5/9.5 UK",
+            "Colour": "Blue 263"
+          },
+          "variant_price": "54.3600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "54.3600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "54.3600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "b9731e4a-a945-4cfa-8458-6e6355016b5d",
+          "specification": {
+            "Size": "10/11 UK",
+            "Colour": "Blue 263"
+          },
+          "variant_price": "61.1600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "61.1600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "61.1600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "5326be30-f1bd-4714-97b4-2b088442cb58",
+          "specification": {
+            "Size": "11.5/12 UK",
+            "Colour": "Blue 263"
+          },
+          "variant_price": "71.9600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "71.9600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "71.9600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "72377482-6599-4549-b427-2f3674628a94",
+          "specification": {
+            "Size": "2.5/3.5 UK",
+            "Colour": "Brown 263"
+          },
+          "variant_price": "47.3600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "47.3600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "47.3600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "8eb8ec25-542b-4754-868e-5a33a9e0518b",
+          "specification": {
+            "Size": "4/5 UK",
+            "Colour": "Brown 263"
+          },
+          "variant_price": "47.4000",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "47.4000"
+            },
+            {
+              "merchant_id": 1,
+              "price": "47.4000"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "33119744-1f99-447a-bcc7-59d077ad3079",
+          "specification": {
+            "Size": "5.5/6.5 UK",
+            "Colour": "Brown 263"
+          },
+          "variant_price": "48.1600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "48.1600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "48.1600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "9038a882-a128-4670-abe3-c62fcc2c8fc7",
+          "specification": {
+            "Size": "7/8 UK",
+            "Colour": "Brown 263"
+          },
+          "variant_price": "54.3200",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "54.3200"
+            },
+            {
+              "merchant_id": 1,
+              "price": "54.3200"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "d3280d47-ddcc-48a3-809a-106056ac3bdb",
+          "specification": {
+            "Size": "8.5/9.5 UK",
+            "Colour": "Brown 263"
+          },
+          "variant_price": "47.3600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "47.3600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "47.3600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "364863c4-040e-40a6-a48c-300829e5f2ec",
+          "specification": {
+            "Size": "10/11 UK",
+            "Colour": "Brown 263"
+          },
+          "variant_price": "61.0800",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "61.0800"
+            },
+            {
+              "merchant_id": 1,
+              "price": "61.0800"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "afb53c0e-6bab-4c91-aa54-f88d9804f58d",
+          "specification": {
+            "Size": "11.5/12 UK",
+            "Colour": "Brown 263"
+          },
+          "variant_price": "71.9600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "71.9600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "71.9600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "f736db91-cd43-44eb-8b94-c1eb79712588",
+          "specification": {
+            "Size": "2.5/3.5 UK",
+            "Colour": "Christmas"
+          },
+          "variant_price": "39.9600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "39.9600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "39.9600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "60b693a1-21d8-4e99-9b3e-1bf3addc96c0",
+          "specification": {
+            "Size": "4/5 UK",
+            "Colour": "Christmas"
+          },
+          "variant_price": "39.9600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "39.9600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "39.9600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "483443aa-5c11-4d97-ad2c-4c75e03316aa",
+          "specification": {
+            "Size": "5.5/6.5 UK",
+            "Colour": "Christmas"
+          },
+          "variant_price": "39.9600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "39.9600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "39.9600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "6e4e724c-fe49-4c63-bb76-8b0533a0abb1",
+          "specification": {
+            "Size": "7/8 UK",
+            "Colour": "Christmas"
+          },
+          "variant_price": "39.9600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "39.9600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "39.9600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "4887051c-b71b-4673-b453-391e3fc4f616",
+          "specification": {
+            "Size": "8.5/9.5 UK",
+            "Colour": "Christmas"
+          },
+          "variant_price": "39.9600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "39.9600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "39.9600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "78d77132-aba4-4599-93f4-d90e8e7b166f",
+          "specification": {
+            "Size": "10/11 UK",
+            "Colour": "Christmas"
+          },
+          "variant_price": "64.5600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "64.5600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "64.5600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "48c4a085-1464-4dbd-ba9f-2177bf209c82",
+          "specification": {
+            "Size": "11.5/12 UK",
+            "Colour": "Christmas"
+          },
+          "variant_price": "75.9600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "75.9600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "75.9600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "9bd70201-9fc5-4476-abb7-402288bab3d3",
+          "specification": {
+            "Size": "2.5/3.5 UK",
+            "Colour": "Coffee 263"
+          },
+          "variant_price": "54.2800",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "54.2800"
+            },
+            {
+              "merchant_id": 1,
+              "price": "54.2800"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "0f9abad9-1485-4a55-97a3-3e85d7cc3a08",
+          "specification": {
+            "Size": "4/5 UK",
+            "Colour": "Coffee 263"
+          },
+          "variant_price": "50.9600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "50.9600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "50.9600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "40aefb65-76de-4d69-9ddf-075c9ff1f80c",
+          "specification": {
+            "Size": "5.5/6.5 UK",
+            "Colour": "Coffee 263"
+          },
+          "variant_price": "54.3600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "54.3600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "54.3600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "66cabdbe-503f-49d7-8891-fde5f1c38be3",
+          "specification": {
+            "Size": "7/8 UK",
+            "Colour": "Coffee 263"
+          },
+          "variant_price": "54.3600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "54.3600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "54.3600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "0284165e-f8db-44dd-b6b1-9d5ab0b14990",
+          "specification": {
+            "Size": "8.5/9.5 UK",
+            "Colour": "Coffee 263"
+          },
+          "variant_price": "54.3600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "54.3600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "54.3600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "4c7d219e-594c-43de-baa1-b44d1c163dae",
+          "specification": {
+            "Size": "10/11 UK",
+            "Colour": "Coffee 263"
+          },
+          "variant_price": "61.0400",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "61.0400"
+            },
+            {
+              "merchant_id": 1,
+              "price": "61.0400"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "6a3eb61b-6d06-4a3f-8584-29048ef66961",
+          "specification": {
+            "Size": "11.5/12 UK",
+            "Colour": "Coffee 263"
+          },
+          "variant_price": "71.9600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "71.9600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "71.9600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "c58e610e-8e1f-4428-9fa7-0f4a60105152",
+          "specification": {
+            "Size": "2.5/3.5 UK",
+            "Colour": "Green 263"
+          },
+          "variant_price": "51.8000",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "51.8000"
+            },
+            {
+              "merchant_id": 1,
+              "price": "51.8000"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "74fadb8f-58a5-4865-b771-62239759bded",
+          "specification": {
+            "Size": "4/5 UK",
+            "Colour": "Green 263"
+          },
+          "variant_price": "47.4400",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "47.4400"
+            },
+            {
+              "merchant_id": 1,
+              "price": "47.4400"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "9d435472-a799-4536-8d5c-68b111ab598b",
+          "specification": {
+            "Size": "5.5/6.5 UK",
+            "Colour": "Green 263"
+          },
+          "variant_price": "50.8000",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "50.8000"
+            },
+            {
+              "merchant_id": 1,
+              "price": "50.8000"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "3cc7546a-231d-4d52-b37e-6d100e72f90c",
+          "specification": {
+            "Size": "7/8 UK",
+            "Colour": "Green 263"
+          },
+          "variant_price": "47.3600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "47.3600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "47.3600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "ebbba2ce-e18b-4f4d-a620-93d3e12684eb",
+          "specification": {
+            "Size": "8.5/9.5 UK",
+            "Colour": "Green 263"
+          },
+          "variant_price": "47.4400",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "47.4400"
+            },
+            {
+              "merchant_id": 1,
+              "price": "47.4400"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "bd493714-a383-43f9-95fa-168adf724a7c",
+          "specification": {
+            "Size": "10/11 UK",
+            "Colour": "Green 263"
+          },
+          "variant_price": "60.6800",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "60.6800"
+            },
+            {
+              "merchant_id": 1,
+              "price": "60.6800"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "88dc17f2-2486-4263-9578-243e39e70f30",
+          "specification": {
+            "Size": "11.5/12 UK",
+            "Colour": "Green 263"
+          },
+          "variant_price": null,
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "67.9200"
+            },
+            {
+              "merchant_id": 1,
+              "price": "67.9200"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "0ed11581-7c8f-48dc-b11d-7742564c3fa3",
+          "specification": {
+            "Size": "2.5/3.5 UK",
+            "Colour": "Grey 263"
+          },
+          "variant_price": "53.1600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "53.1600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "53.1600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "2c2d465e-5218-449b-9065-142cfe985076",
+          "specification": {
+            "Size": "4/5 UK",
+            "Colour": "Grey 263"
+          },
+          "variant_price": "50.9200",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "50.9200"
+            },
+            {
+              "merchant_id": 1,
+              "price": "50.9200"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "bbe0adc3-82c7-4663-bf42-c4b025c982f7",
+          "specification": {
+            "Size": "5.5/6.5 UK",
+            "Colour": "Grey 263"
+          },
+          "variant_price": "54.3600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "54.3600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "54.3600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "58a27d99-6b6a-4c7e-a3c7-38999e1b307f",
+          "specification": {
+            "Size": "7/8 UK",
+            "Colour": "Grey 263"
+          },
+          "variant_price": "46.1200",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "46.1200"
+            },
+            {
+              "merchant_id": 1,
+              "price": "46.1200"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "8c565f65-860e-4d38-aa33-1057c41def31",
+          "specification": {
+            "Size": "8.5/9.5 UK",
+            "Colour": "Grey 263"
+          },
+          "variant_price": "54.3600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "54.3600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "54.3600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "7a21c940-1569-4c9f-b62c-294a1d6b1df0",
+          "specification": {
+            "Size": "10/11 UK",
+            "Colour": "Grey 263"
+          },
+          "variant_price": "61.1600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "61.1600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "61.1600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "bb35d916-ee2a-4ea7-9314-381192485528",
+          "specification": {
+            "Size": "11.5/12 UK",
+            "Colour": "Grey 263"
+          },
+          "variant_price": "71.9600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "71.9600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "71.9600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "d4bb70d2-1d30-4dd0-ad83-6b9e5e3e009a",
+          "specification": {
+            "Size": "2.5/3.5 UK",
+            "Colour": "Orange 263"
+          },
+          "variant_price": "53.1200",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "53.1200"
+            },
+            {
+              "merchant_id": 1,
+              "price": "53.1200"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "f8914c6a-44e0-4e3a-84f2-f11c2daf678f",
+          "specification": {
+            "Size": "4/5 UK",
+            "Colour": "Orange 263"
+          },
+          "variant_price": "50.9200",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "50.9200"
+            },
+            {
+              "merchant_id": 1,
+              "price": "50.9200"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "b450281b-e31d-4e0e-a674-1a8a34c1ec1e",
+          "specification": {
+            "Size": "5.5/6.5 UK",
+            "Colour": "Orange 263"
+          },
+          "variant_price": "50.9200",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "50.9200"
+            },
+            {
+              "merchant_id": 1,
+              "price": "50.9200"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "024deedd-5af9-4b95-a8ff-a4d312fd271a",
+          "specification": {
+            "Size": "7/8 UK",
+            "Colour": "Orange 263"
+          },
+          "variant_price": "50.9600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "50.9600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "50.9600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "9fbffa69-38d0-4362-a168-8d64c8bf5203",
+          "specification": {
+            "Size": "8.5/9.5 UK",
+            "Colour": "Orange 263"
+          },
+          "variant_price": "54.3600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "54.3600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "54.3600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "8e3a9723-745e-4a66-9c81-93ec255eb8d9",
+          "specification": {
+            "Size": "10/11 UK",
+            "Colour": "Orange 263"
+          },
+          "variant_price": "61.1600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "61.1600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "61.1600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "f11a5eb3-2f4e-4149-a790-0ba396ced7a1",
+          "specification": {
+            "Size": "2.5/3.5 UK",
+            "Colour": "Pink 263"
+          },
+          "variant_price": "54.3600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "54.3600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "54.3600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "55b2ef3b-8385-4338-a3aa-6051a072f26b",
+          "specification": {
+            "Size": "4/5 UK",
+            "Colour": "Pink 263"
+          },
+          "variant_price": "50.9200",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "50.9200"
+            },
+            {
+              "merchant_id": 1,
+              "price": "50.9200"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "8a9f3537-5598-4be2-bb24-8ab3fa03852b",
+          "specification": {
+            "Size": "5.5/6.5 UK",
+            "Colour": "Pink 263"
+          },
+          "variant_price": "50.3200",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "50.3200"
+            },
+            {
+              "merchant_id": 1,
+              "price": "50.3200"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "afa72483-a662-4a6d-b875-dcc98f986c6f",
+          "specification": {
+            "Size": "7/8 UK",
+            "Colour": "Pink 263"
+          },
+          "variant_price": "47.4400",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "47.4400"
+            },
+            {
+              "merchant_id": 1,
+              "price": "47.4400"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "1c1c78f7-58a6-4f0c-89f7-67188f4431d4",
+          "specification": {
+            "Size": "8.5/9.5 UK",
+            "Colour": "Pink 263"
+          },
+          "variant_price": "54.3600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "54.3600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "54.3600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "3d40630c-1729-4543-aca5-cbe9cb706fe0",
+          "specification": {
+            "Size": "10/11 UK",
+            "Colour": "Pink 263"
+          },
+          "variant_price": "61.1200",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "61.1200"
+            },
+            {
+              "merchant_id": 1,
+              "price": "61.1200"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "f5178d0e-87bd-454c-8e50-2abed33a1fca",
+          "specification": {
+            "Size": "2.5/3.5 UK",
+            "Colour": "Purple 263"
+          },
+          "variant_price": "54.3200",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "54.3200"
+            },
+            {
+              "merchant_id": 1,
+              "price": "54.3200"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "2ebb095e-db82-4a1a-9046-febe7a312909",
+          "specification": {
+            "Size": "4/5 UK",
+            "Colour": "Purple 263"
+          },
+          "variant_price": "63.9600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "63.9600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "63.9600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "abb37a57-1442-4acc-9989-928e9a688868",
+          "specification": {
+            "Size": "5.5/6.5 UK",
+            "Colour": "Purple 263"
+          },
+          "variant_price": "63.9600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "63.9600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "63.9600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "ea6f7bba-21f0-4a87-a8e8-8426db908fb4",
+          "specification": {
+            "Size": "7/8 UK",
+            "Colour": "Purple 263"
+          },
+          "variant_price": "54.3600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "54.3600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "54.3600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "72928f0d-62a9-4824-a1d6-ece34f62e406",
+          "specification": {
+            "Size": "8.5/9.5 UK",
+            "Colour": "Purple 263"
+          },
+          "variant_price": "54.3200",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "54.3200"
+            },
+            {
+              "merchant_id": 1,
+              "price": "54.3200"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "787dc8e8-3a1f-485b-9403-49954293cc29",
+          "specification": {
+            "Size": "10/11 UK",
+            "Colour": "Purple 263"
+          },
+          "variant_price": "61.1200",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "61.1200"
+            },
+            {
+              "merchant_id": 1,
+              "price": "61.1200"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "902ebd9e-d412-4253-8ef8-7eeeceb58454",
+          "specification": {
+            "Size": "2.5/3.5 UK",
+            "Colour": "Yellow 263"
+          },
+          "variant_price": "50.7600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "50.7600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "50.7600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "e8217e18-e271-4947-b2a9-3be4cae69900",
+          "specification": {
+            "Size": "4/5 UK",
+            "Colour": "Yellow 263"
+          },
+          "variant_price": "49.2400",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "49.2400"
+            },
+            {
+              "merchant_id": 1,
+              "price": "49.2400"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "865b2569-ea2c-496c-a88e-cd4a46a11671",
+          "specification": {
+            "Size": "5.5/6.5 UK",
+            "Colour": "Yellow 263"
+          },
+          "variant_price": "50.8400",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "50.8400"
+            },
+            {
+              "merchant_id": 1,
+              "price": "50.8400"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "3666bb2f-397f-4080-80c4-4206d918fea3",
+          "specification": {
+            "Size": "7/8 UK",
+            "Colour": "Yellow 263"
+          },
+          "variant_price": "54.2800",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "54.2800"
+            },
+            {
+              "merchant_id": 1,
+              "price": "54.2800"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "c2150f0f-7f69-405e-a7e8-bcd94864532e",
+          "specification": {
+            "Size": "8.5/9.5 UK",
+            "Colour": "Yellow 263"
+          },
+          "variant_price": "47.3600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "47.3600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "47.3600"
+            }
+          ]
+        },
+        {
+          "sku_public_id": "a059767f-2082-4309-979e-b04ba0acb854",
+          "specification": {
+            "Size": "10/11 UK",
+            "Colour": "Yellow 263"
+          },
+          "variant_price": "61.1600",
+          "active_offers": [
+            {
+              "merchant_id": 75,
+              "price": "61.1600"
+            },
+            {
+              "merchant_id": 1,
+              "price": "61.1600"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

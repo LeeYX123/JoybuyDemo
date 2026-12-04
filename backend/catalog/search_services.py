@@ -495,15 +495,18 @@ def _first_gallery_images(rows: list[ProductSearchDocument]) -> dict[int, str]:
 def _cart_offer_public_ids(rows: list[ProductSearchDocument], *, market) -> dict[int, str]:
     """本页每张卡【+】应加购的 Offer（2026-11-30 自营口径）。
 
-    业务口径（用户 2026-11-30 拍板）：全平台商品平台自营直售。卡片显示价 =
-    后台零售价（``ProductCard`` 优先 ``retail_price``），PDP 默认 offer/成交价
-    也必须是自营（``merchant_id=1``）Offer 的零售价，所以【+】直接加自营的
-    「ACTIVE + 有库存」Offer——卡上价格与购物车/订单价格同源，不会出现
+    业务口径（用户 2026-11-30 拍板）：全平台商品平台自营直售。PDP 默认
+    offer/成交价必须是自营（``merchant_id=1``）Offer 的零售价，所以【+】直接
+    加自营的「ACTIVE + 有库存」Offer——卡上价格与购物车/订单价格同源，不会出现
     「卡上商家折扣价、成交按自营零售价」的错位。
 
+    2026-12-04 规格价：卡片显示价改为**最低规格价**（``ProductCard`` 优先
+    ``price_min`` = 全部 ACTIVE Offer 的最低价），所以「显示价对应 Offer」的
+    匹配价也从族内最高价改为 ``min_price``，保证卡上价 = 加购价。
+
     * 本 SPU 有 ``retail_price`` 且自营有可购买 Offer → 用它（正常态）；
-    * 否则退回 2026-11-29 的显示价口径（``family_max_price`` 对应 Offer →
-      本 SPU 最低价 → 族内同价 Offer），保证没有自营报价的存量商品仍能加购
+    * 否则退回显示价口径（``min_price`` 对应 Offer → 族内同价 Offer），
+      保证没有自营报价的存量商品仍能加购
       （PDP 响应会带 ``self_operated_unavailable``，不静默变成商家单）。
 
     性能：全页固定 1 条 Offer 查询；只有存在「显示价不在本 SPU」的族卡时
@@ -554,7 +557,8 @@ def _cart_offer_public_ids(rows: list[ProductSearchDocument], *, market) -> dict
             if self_operated:
                 resolved[row.spu_id] = str(best(self_operated)["public_id"])
                 continue
-        display_price = row.family_max_price if row.family_max_price is not None else row.min_price
+        # 2026-12-04：卡片显示最低规格价（price_min），【+】匹配同一价格。
+        display_price = row.min_price
         matched = [
             offer
             for offer in own

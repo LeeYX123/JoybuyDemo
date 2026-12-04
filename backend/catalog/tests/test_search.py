@@ -312,19 +312,20 @@ class CartOfferPriceTests(SearchFixtureBase):
         rebuild_search_document(pricier.spu, market=self.market)
         return cheap, pricier
 
-    def test_cart_offer_public_id_follows_family_max_price(self):
-        cheap, pricier = self.seed_family()
+    def test_cart_offer_public_id_follows_min_price(self):
+        """2026-12-04 规格价：卡片显示最低规格价 → 【+】加同一价格的 Offer。"""
 
+        cheap, _pricier = self.seed_family()
         result = search_documents(market=self.market, category=self.phones)
         items = {item["spu_public_id"]: item for item in result["items"]}
         card = items[str(cheap.spu.public_id)]
         self.assertEqual(card["price_min"], "16.9900")
         self.assertEqual(card["family_max_price"], "17.9900")
 
-        # 加购 Offer 是显示价 17.99 那件（族内成员），不是本 SPU 最低价 16.99。
+        # 加购 Offer 是显示价 16.99 那件（本 SPU 最低规格价），不是族内最高价 17.99。
         offer = Offer.objects.get(public_id=card["cart_offer_public_id"])
-        self.assertEqual(offer.current_price, Decimal("17.9900"))
-        self.assertEqual(offer.sku.spu_id, pricier.spu_id)
+        self.assertEqual(offer.current_price, Decimal("16.9900"))
+        self.assertEqual(offer.sku.spu_id, cheap.spu_id)
 
     def test_non_family_item_cart_offer_is_lowest_price(self):
         document = self.seed_product(

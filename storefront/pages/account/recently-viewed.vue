@@ -35,7 +35,7 @@ useHead({ title: 'Recently viewed' })
                 {{ item.title }}
               </NuxtLink>
               <span class="activity__meta">
-                {{ formatDisplayPrice(item.retail_price ?? item.price_min) ?? 'Price unavailable' }}
+                {{ formatDisplayPrice(item.price_min ?? item.retail_price) ?? 'Price unavailable' }}
               </span>
             </div>
             <button type="button" class="activity__remove" @click="removeItem(item.spu_public_id)">

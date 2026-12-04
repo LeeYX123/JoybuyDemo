@@ -6,8 +6,10 @@
 已改为逐 SKU 取 ``spec_base_price``，本命令把存量 ACTIVE 的商家 Offer 一次性
 重算到同口径：
 
-- ``current_price`` = ``list_price`` = 该 SKU 当前规格级基价（自营 ACTIVE 价 →
-  该 SKU 全部 ACTIVE 价最低 → ``spu.retail_price`` 兜底；**不打折扣**，与
+- ``current_price`` = ``list_price`` = 该 SKU 当前规格级基价（2026-12-04 起按
+  AGENTS.md「定价铁律」：``sku.variant_price`` 源站规格价 → 自营 ACTIVE 价 →
+  该 SKU 全部 ACTIVE 价最低 → ``catalog.pricing.resolve_listing_price`` 兜底
+  （=SPU 零售价）；**有变体价时绝不改回 retail_price**，**不打折扣**，与
   「上架快照：成交价=划线价=基价」一致）；
 - ``cost_price`` = 基价 × (1 − 商家折扣%)（活动商品用活动折扣），即
   ``compute_listing_cost_for_base``；

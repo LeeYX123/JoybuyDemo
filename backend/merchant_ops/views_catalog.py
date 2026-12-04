@@ -68,6 +68,7 @@ MAX_IMAGES = 5
 # 都拿到同一个数字 → 运营看到「256G/512G/1TB/2TB 全部同价」。
 # 新增的 ``sku_price`` / ``sku_cost`` 才是规格级价格，``price`` / ``cost`` 保留
 # 原语义（SPU 建议价，商品选择器、活动商品页等消费方继续可用）。
+SKU_PRICE_SOURCE_VARIANT = "SKU_VARIANT_PRICE"  # 本规格的源站变体价（2026-12-04）
 SKU_PRICE_SOURCE_SELF_OPERATED = "SELF_OPERATED"  # 本规格的自营 ACTIVE 报价
 SKU_PRICE_SOURCE_LOWEST_OFFER = "LOWEST_ACTIVE_OFFER"  # 本规格全部 ACTIVE 报价最低价
 SKU_PRICE_SOURCE_SPU = "SPU_FALLBACK"  # 本规格没有任何 ACTIVE 报价 → SPU 兜底
@@ -337,17 +338,24 @@ def _spu_payload(
     # ``price`` / ``cost`` 保持 SPU 建议价语义不变。商家端商品池卡片/详情
     # 用这两个字段展示「每个规格自己的价」。
     if sku is not None:
-        payload.update(_sku_price_fields(offer_stats, spu, cost_fallback=cost_fallback))
+        payload.update(
+            _sku_price_fields(offer_stats, spu, sku=sku, cost_fallback=cost_fallback)
+        )
     return payload
 
 
-def _sku_price_fields(stats: dict | None, spu: Spu, *, cost_fallback=None) -> dict:
+def _sku_price_fields(
+    stats: dict | None, spu: Spu, *, sku: Sku | None = None, cost_fallback=None
+) -> dict:
     """算出某一行（某规格）的规格级零售价 / 成本价。
 
-    取值优先级（2026-12-01，用户口径「自营 → 最低 ACTIVE 报价 → SPU 兜底」）：
+    取值优先级（2026-12-01，用户口径「自营 → 最低 ACTIVE 报价 → SPU 兜底」；
+    2026-12-04 规格价：`sku.variant_price` 在自营报价之前）：
 
-    * ``sku_price``：本 SKU 的**自营**（``SELF_OPERATED_MERCHANT_ID``）ACTIVE
-      Offer 成交价 → 本 SKU 全部 ACTIVE Offer 最低成交价 → ``spu.retail_price``；
+    * ``sku_price``：本 SKU 的 ``variant_price``（源站规格价，AGENTS.md 定价铁律
+      最高优先）→ 本 SKU 的**自营**（``SELF_OPERATED_MERCHANT_ID``）ACTIVE Offer
+      成交价 → 本 SKU 全部 ACTIVE Offer 最低成交价 → ``resolve_listing_price``
+      兜底（=SPU 零售价）；
     * ``sku_cost``：本 SKU 自营 ACTIVE Offer 的成本快照 → ``spu.cost_price``
       （平台建议成本）→ 本 SKU 全部 ACTIVE Offer 的最低成本快照（商家自主录入，
       所以只在前面都没有时才用，并如实标出来源）。
@@ -358,13 +366,26 @@ def _sku_price_fields(stats: dict | None, spu: Spu, *, cost_fallback=None) -> di
 
     stats = stats or _EMPTY_OFFER_STATS
 
-    price = stats["self_operated_price"]
-    price_source = SKU_PRICE_SOURCE_SELF_OPERATED
+    from catalog.pricing import resolve_listing_price
+
+    price = None
+    price_source = SKU_PRICE_SOURCE_SPU
+    if sku is not None and sku.variant_price is not None:
+        price = sku.variant_price
+        price_source = SKU_PRICE_SOURCE_VARIANT
+    if price is None:
+        price = stats["self_operated_price"]
+        price_source = SKU_PRICE_SOURCE_SELF_OPERATED
     if price is None:
         price = stats["lowest_active_price"]
         price_source = SKU_PRICE_SOURCE_LOWEST_OFFER
     if price is None:
-        price = spu.retail_price
+        if sku is not None:
+            # AGENTS.md 定价铁律：兜底价只走公共函数（变体价为空 → SPU 零售价）。
+            price = resolve_listing_price(sku, spu=spu)
+        else:
+            # 无规格占位行（sku_id=null）没有 SKU 可定价，只能显示 SPU 建议价。
+            price = spu.retail_price
         price_source = SKU_PRICE_SOURCE_SPU
 
     # 商家端视角（scope=merchant）不能拿自营店的成本当本店成本，直接从本店快照开始取。
@@ -806,7 +827,7 @@ class AdminProductPoolView(OpsAPIView):
         skus = {
             sku.pk: sku
             for sku in Sku.objects.filter(pk__in=sku_pks).only(
-                "id", "public_id", "specification", "status", "spu_id"
+                "id", "public_id", "specification", "status", "spu_id", "variant_price"
             )
         }
         images = _primary_images(spu_pks)
@@ -878,7 +899,7 @@ class AdminProductPoolView(OpsAPIView):
             # 规格级价格（2026-12-01）：一行一个 SKU，价格必须来自该规格自己的
             # Offer，否则同一 SPU 的每个规格行都会显示 SPU 建议价（多规格同价）。
             # 无规格占位行（sku_id=null）没有 Offer，自然回落到 SPU 价格。
-            payload.update(_sku_price_fields(stats, spu))
+            payload.update(_sku_price_fields(stats, spu, sku=sku))
             items.append(payload)
         return Response({"items": items, **meta})
 
@@ -1198,12 +1219,14 @@ def _restored_offer_values(offer, spu, *, now) -> dict:
 
     新口径（用户 2026-12-01 拍板）：**Offer 上已有的价格一律保留**——下架只改
     状态，价格字段还在，恢复时不需要也不应该重新定价。只有 Offer 自身价格缺失
-    （None / ≤ 0，典型是导入异常或从未定过价的 DRAFT）才用 ``spu.retail_price``
-    初始化，此时 SPU 也没有零售价才报 400。成本快照同理：已有值保留，缺失才按
-    商家当前折扣用 ``compute_listing_cost`` 重算。
+    （None / ≤ 0，典型是导入异常或从未定过价的 DRAFT）才初始化，此时也**不写
+    SPU 零售价**：2026-12-04 规格价口径下取 ``sku.variant_price or spu.retail_price``
+    （该规格自己的源站价优先），两者都没有才报 400。成本快照同理：已有值保留，
+    缺失才按商家当前折扣、用该规格的基价（``compute_listing_cost_for_base``）重算。
     """
 
-    from merchant_ops.services import compute_listing_cost
+    from catalog.pricing import resolve_listing_price
+    from merchant_ops.services import compute_listing_cost_for_base
 
     values = {
         "status": Offer.Status.ACTIVE,
@@ -1213,15 +1236,18 @@ def _restored_offer_values(offer, spu, *, now) -> dict:
         "updated_at": now,
     }
     if offer.current_price is None or offer.current_price <= 0:
-        if spu.retail_price is None:
+        price = resolve_listing_price(offer.sku, spu=spu)
+        if price is None:
             raise StaffApiError(
                 business_code="PRODUCT_PRICE_MISSING",
                 message="商品缺少零售价，不能上架到购物端。",
                 status_code=400,
             )
-        values["current_price"] = spu.retail_price
+        values["current_price"] = price
     if offer.cost_price is None:
-        values["cost_price"] = compute_listing_cost(offer.merchant, spu)
+        values["cost_price"] = compute_listing_cost_for_base(
+            offer.merchant, resolve_listing_price(offer.sku, spu=spu), is_activity=spu.is_activity
+        )
     return values
 
 
@@ -1249,7 +1275,7 @@ def _activate_offers_on_publish(spu) -> int:
         offer
         for offer in Offer.objects.filter(sku__spu=spu)
         .exclude(status=Offer.Status.ACTIVE)
-        .select_related("merchant")
+        .select_related("merchant", "sku")
         if offer.status == Offer.Status.DRAFT or offer.removed_by_platform
     ]
     candidates = [
@@ -1388,7 +1414,7 @@ def _activate_sku_offers_on_publish(sku) -> tuple[int, int]:
         offer
         for offer in Offer.objects.filter(sku=sku, removed_by_platform=True)
         .exclude(status=Offer.Status.ACTIVE)
-        .select_related("merchant")
+        .select_related("merchant", "sku")
     ]
     eligible = [
         offer

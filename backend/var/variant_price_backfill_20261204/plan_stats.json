@@ -1,0 +1,31 @@
+{
+  "sku_no_offer": 0,
+  "sku_no_snapshot": 235,
+  "sku_no_snapshot_with_staging": 4,
+  "sku_zero_snapshot": 0,
+  "sku_ratio_over5": 30,
+  "sku_no_offer_multi_merchant": 0,
+  "sku_no_offer_min_used": 0,
+  "sku_snapshot_equals_current": 1849,
+  "sku_snapshot_equals_retail": 0,
+  "sku_staging_mismatch_ge_1pct": 17,
+  "sku_staging_matched": 4683,
+  "spu_partial_snapshot": 38,
+  "generated_at": "2026-12-04T14:25:34.520313+08:00",
+  "population_active_multi_sku_spus": 3311,
+  "population_active_skus": 15912,
+  "bucket_a_spus": 1403,
+  "bucket_a_already_ok": 389,
+  "bucket_a_need_restore": 1014,
+  "target_spus": 1014,
+  "target_skus": 5485,
+  "action_sku": {
+    "回写": 3371,
+    "跳过": 1849,
+    "待确认": 265
+  },
+  "action_spu": {
+    "回写": 1010,
+    "待确认": 4
+  }
+}

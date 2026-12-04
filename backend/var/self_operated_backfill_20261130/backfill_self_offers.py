@@ -5,8 +5,9 @@
 每个缺口 SKU 建一条自营 Offer：
 
 - ``status=ACTIVE``、``listed_at=now``、``removed_by_platform=False``；
-- ``current_price = list_price = spu.retail_price``（用户口径：价格一律用后台
-  零售价，不做成本/利润推算）；
+- ``current_price = list_price = sku.variant_price or spu.retail_price``
+  （2026-12-04 规格价口径：该规格的源站变体价优先，为空才用后台零售价；
+  不做成本/利润推算）；
 - ``cost_price = spu.cost_price``（为空就留 NULL，不套公式）；
 - ``local_inventory=999``、``source_availability=IN_STOCK``；
 - market/currency 取该 SKU 现有 ACTIVE Offer 的目标组合（``report_gap.py``
@@ -54,6 +55,7 @@ from django.db import transaction  # noqa: E402
 from django.utils import timezone  # noqa: E402
 
 from catalog.models import ProductSearchDocument, Sku, Spu  # noqa: E402
+from catalog.pricing import resolve_listing_price  # noqa: E402
 from catalog.search_services import refresh_spu_search_documents  # noqa: E402
 from merchants.services import SELF_OPERATED_MERCHANT_ID  # noqa: E402
 from offers.models import Currency, Market, Offer  # noqa: E402
@@ -210,7 +212,9 @@ def apply_rows(
                     )
                     continue
                 spu = sku.spu
-                if spu.retail_price is None:
+                # AGENTS.md 定价铁律（2026-12-04）：报价价一律走公共函数。
+                price = resolve_listing_price(sku, spu=spu)
+                if price is None:
                     skipped.append(
                         {
                             "sku_id": row["sku_id"],
@@ -253,8 +257,8 @@ def apply_rows(
                         existing_offer.removed_at = None
                         existing_offer.removed_by_platform = False
                         existing_offer.listed_at = timezone.now()
-                        existing_offer.current_price = spu.retail_price
-                        existing_offer.list_price = spu.retail_price
+                        existing_offer.current_price = price
+                        existing_offer.list_price = price
                         existing_offer.cost_price = spu.cost_price
                         existing_offer.save(
                             update_fields=[
@@ -307,8 +311,8 @@ def apply_rows(
                     sku=sku,
                     market=market_cache[row["market_code"]],
                     currency=currency_cache[row["currency_code"]],
-                    current_price=spu.retail_price,
-                    list_price=spu.retail_price,
+                    current_price=price,
+                    list_price=price,
                     cost_price=spu.cost_price,
                     local_inventory=DEFAULT_INVENTORY,
                     source_availability=Offer.SourceAvailability.IN_STOCK,

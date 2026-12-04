@@ -8,6 +8,10 @@
 
 这里不做权限判定（商家端由 ``MerchantAPIView`` 负责，管理端由
 ``StaffRbacPermission`` 负责），只做业务校验 + 落库。
+
+定价：逐 SKU 走 ``spec_base_prices``（内部最终兜底为 AGENTS.md「定价铁律」的
+``catalog.pricing.resolve_listing_price``，即 ``variant_price`` 优先、为空才用
+``retail_price``），成交价/划线价 = 该规格基价，成本 = 基价 × (1 − 折扣)。
 """
 
 from django.db import transaction
@@ -114,7 +118,8 @@ def list_spu_for_merchant(merchant, spu, *, request=None, actor=None, market=Non
         )
     # 成本价 = 向上取整(零售价 × (1 − 商家折扣%))；未设置折扣 = 零售价。
     # 2026-12-01 规格级口径：基价不再是 SPU 零售价，而是逐 SKU 的
-    # ``spec_base_price``（自营 ACTIVE 价 → 最低 ACTIVE 价 → SPU 兜底），
+    # ``spec_base_price``（2026-12-04 起：``sku.variant_price`` 源站规格价 →
+    # 自营 ACTIVE 价 → 最低 ACTIVE 价 → SPU 兜底），
     # 多规格商品上架后各规格各价（用户报的「所有规格同价」P0 就出在这里）。
     active_skus = list(spu.skus.filter(status="ACTIVE").order_by("pk"))
     if not active_skus:

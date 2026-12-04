@@ -106,10 +106,11 @@ function imgOf(item) {
   return typeof src === 'string' && src ? src : imgFallback
 }
 function priceOf(item) {
+  // 2026-12-04 规格价：最低规格价优先（与 ProductCard 同口径），缺价回退零售价。
+  const price = item?.price_min ?? item?.family_max_price ?? item?.price
+  if (price != null && price !== '') return String(price)
   const raw = item?.retail_price
-  if (typeof raw === 'string' && raw.trim()) return raw.trim()
-  const price = item?.family_max_price ?? item?.price_min ?? item?.price
-  return price == null ? '' : String(price)
+  return typeof raw === 'string' ? raw.trim() : ''
 }
 // 已售与其他入口同一口径（2026-12-03 批次5，见 utils/saleLabel）：
 // 推荐卡与详情页/店铺页对同一 SPU 显示同一个串。

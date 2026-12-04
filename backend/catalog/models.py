@@ -822,6 +822,12 @@ class Sku(models.Model):
     gtin = models.CharField(max_length=14, blank=True, default="")
     merchant_sku = models.CharField(max_length=120, blank=True, default="")
     weight_grams = models.DecimalField(max_digits=12, decimal_places=3, null=True, blank=True)
+    #: 源站变体价（2026-12-04 规格价）：该 SKU 在源站变体页上的**独立零售价**。
+    #: 为空表示「沿用 SPU 零售价」（``Spu.retail_price``）；定价管线取价口径为
+    #: ``sku.variant_price or spu.retail_price``。只由爬虫在变体价可信时写入
+    #: （``crawler_control.import_services.VARIANT_TRUSTED_PRICE_SOURCES``），
+    #: 绝不用 SPU 价填充——空值就是「源站没有给出这个规格的价」。
+    variant_price = models.DecimalField(max_digits=18, decimal_places=4, null=True, blank=True)
     length_mm = models.PositiveIntegerField(null=True, blank=True)
     width_mm = models.PositiveIntegerField(null=True, blank=True)
     height_mm = models.PositiveIntegerField(null=True, blank=True)

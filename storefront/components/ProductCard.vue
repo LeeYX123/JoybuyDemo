@@ -58,11 +58,11 @@ const props = defineProps({
   },
 })
 
-// 全站价格口径（2026-11-30 用户拍板）：商品卡一律展示**后台零售价**
-// （``retail_price``）——与 PDP 默认 offer / 成交价同源（自营 Offer 的
-// ``current_price = retail_price``），避免「卡上商家折扣价、点进去按零售价
-// 成交」。``retail_price`` 缺失（老载荷 / 未配零售价的商品）时回退
-// ``family_max_price`` → ``price_min`` → ``price``，渲染结果与改前一致。
+// 全站价格口径（2026-12-04 规格价更新）：商品卡展示**最低规格价**
+// ``price_min``（后端 = 该 SPU 全部在售 SKU 的最低成交价，回写后即「最低规格价」，
+// 与 PDP 默认规格价同源），价格缺失时依次回退 ``family_max_price`` →
+// ``retail_price`` → ``price``。频道页楼层（``useRetailPrice``）保持用户既定
+// 口径「一律后台零售价」，不走最低规格价。
 const retailPriceText = computed(() => {
   const raw = props.product.retail_price
   return raw === null || raw === undefined || String(raw).trim() === ''
@@ -71,14 +71,19 @@ const retailPriceText = computed(() => {
 })
 
 const price = computed(() => {
-  if (retailPriceText.value) {
+  if (props.useRetailPrice && retailPriceText.value) {
     // retail_price 契约是十进制字符串；万一带币种符号则原样展示。
     return formatDisplayPrice(retailPriceText.value) ?? retailPriceText.value
   }
-  return formatDisplayPrice(
-    // 批次 DB（2026-11-27）：同款族卡片显示族内最高价；不在族里/缺价回退 price_min。
-    props.product.family_max_price ?? props.product.price_min ?? props.product.price,
-  )
+  // 批次 DB（2026-11-27）：同款族卡片原本显示族内最高价；2026-12-04 起
+  // 最低规格价优先（卡片价 = PDP 默认规格价），族内价仅作为缺价兜底。
+  const display =
+    props.product.price_min ??
+    props.product.family_max_price ??
+    retailPriceText.value ??
+    props.product.price
+  if (display === null || display === undefined || display === '') return null
+  return formatDisplayPrice(display) ?? String(display)
 })
 
 // 划线原价：只在数据里真的带有更高的原价时渲染（真站折扣卡 14/500/20
