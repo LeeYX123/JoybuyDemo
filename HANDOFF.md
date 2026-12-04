@@ -17346,3 +17346,114 @@ locale 放进 key → PDP 标题/规格/详情、店铺、活动等切换后仍�
 - **未部署**：改了 merchant-web，部署商家端后按 `AGENTS.md` 跑 `npm run smoke`
   （`SMOKE_MERCHANT_URL` 指向该环境；缺 `SMOKE_ADMIN_*` / `SMOKE_STAFF_*` 凭据时在 HANDOFF 写明跳过）。
 - 本轮 commit：**`f5c9dee`**（仅 3 个文件：`merchant-desktop.js` / `boot.css` / `locale-en.js`），已 push 到 `origin/main`。
+
+## 0ej2. 提现处理明细删「单号+时间」行；商家端/购物端订单与记录时间去秒（2026-12-04，✅ 已提交 `e0a55e7` / **未部署**）
+
+### 我们在做什么（用户原话）
+- 「钱包管理：处理明细，【提现处理明细】下方的那一串订单和时间都去掉」
+- 「商城端和购物端，所以产生订单或记录的时间，全部都不要秒数」
+- 范围：**商家端（merchant-web）+ 购物端（storefront）的展示层**；不改后端、不改业务数据存储格式、
+  不动聊天气泡的 `formatTimeHM`（仍是 `HH:mm`）、不动时间输入控件（仍可精确到秒）。
+
+### 改了什么
+- `merchant-web/src/folio/datetime.js`
+  - `formatDateTime` 输出改为 **`YYYY-MM-DD HH:mm`（zh/ja/ko）/ `DD/MM/YYYY HH:mm`（其它）**，去掉秒。
+  - `parseParts` 新增「`DD/MM/YYYY HH:mm(:ss)`」分支：展示串就是日/月/年，幂等重排不能交给
+    `new Date()`（会把 `01/12/2026` 按美式读成 1 月 12 日）。
+  - 新增 `stripSeconds(value)`（只把时间片段的 `:ss` 裁掉，保留后续动作文字），并挂
+    `window.stripSeconds` 供 folio 经典脚本用。`formatDate` / `formatTimeHM` 未动。
+- `merchant-web/src/folio/api.js`
+  - `fmtDT` 幂等正则只认**分钟精度**产物；带秒的旧串（如本地 `platformNowText`）会走
+    `formatDateTime` 重新排版 → 去秒。新增 `window.fmtDT = fmtDT`（统一入口暴露给经典脚本）。
+- `merchant-web/src/folio/base-3.js`
+  - `payoutDetail`（287 行覆写版）与 `payoutDetail`（208 行函数版）**都删掉** `<p class="small">${w.id} · ${w.date}</p>`
+    ——「处理过程」`w.history` 时间**保留**（用户口径只删顶部那一行），但走 `stripSeconds` 去秒。
+  - 其余本地记录串渲染统一 `window.stripSeconds(...)`：`operationRows`（处理过程/售后/找回密码历史）、
+    订单列表「下单时间」、关注调整记录、保证金明细、资金明细时间、提现申请记录时间、资金明细弹窗时间、
+    订单进度节点时间、商品评价回复时间。
+- `merchant-web/src/folio/base-2.js`
+  - 旧版 `withdrawDetail`（72 行，被 base-3 的 `previousWithdrawDetail` 链调用）同样删掉顶部 `<p class="small">${w.id}</p>`；
+    评价详情/回复时间改走 `stripSeconds`。
+- `storefront/utils/datetime.js`：与商家端同一份 canonical 改动（去秒 + `DD/MM/YYYY` 分支）。
+- `docs/datetime-format.md`：§2 代码块同步（去秒 + 日/月/年分支）；§3 注明管理端 `admin-web/src/lib/datetime.js`
+  **仍带秒、待同步**；§4 格式串去秒；§5 补「输入框不变」「聊天气泡 `formatTimeHM` 不受影响」。
+- 测试
+  - `storefront/tests/datetime-format.test.js`：期望改分钟；新增「带秒输入去秒」「日/月/年幂等不换日月」用例。
+  - `storefront/tests/order-detail.test.js`、`storefront/tests/mobile-apply-shop.test.js`：期望改分钟。
+  - 新增 `merchant-web/vitest.config.js` + `merchant-web/tests/datetime-format.test.js`（商家端此前**没有任何
+    单测基建**）；根 `package.json` 的 `test:components` 追加 merchant-web 这一项。
+
+### 全局时间入口（改一处即全局生效）
+- 商家端：`api.js::fmtDT` → `datetime.js::formatDateTime`（订单列表/详情、钱包流水、提现记录、售后、评价、
+  活动、返佣、审计、通知都走它）；渲染层新入口 `window.stripSeconds` / `window.fmtDT`。
+- 购物端：`utils/datetime.js::formatDateTime`（订单列表/详情、余额、消息、入驻申请详情、`utils/orderDetail.js`）。
+
+### 绕过点（grep `:\d{2}:\d{2}` / `toLocaleString` / `created_at` 直插模板）
+- **已修**：商家端本地演示数据里带秒的串（`opsNow()` 的 `2026/12/4 14:05:33`、`OrderLifecycle.format()`
+  的 `2026-12-04 14:05:33`、confirmationReceipts、`submitReviewReply`/`merchantReviewNow` 评价回复时间、
+  提现 `date`）—— 这些不走 `fmtDT`，改为渲染时 `stripSeconds`；不改存储格式。
+- **未改（不显示秒，无需处理）**：`storefront/components/ProductReviews.vue` 的
+  `new Date(review.reviewed_at).toLocaleDateString('en-GB')` 只显示日期；`components/BaseRatingStars.vue`
+  的 `toLocaleString` 是数量千分位；商家端聊天 `sendChat` 的 `toLocaleTimeString(HH:mm)` 是气泡时间。
+- **未改（本轮范围外）**：`admin-web/src/lib/datetime.js` 仍 `HH:mm:ss`（管理端不在用户口径里），
+  已在 `docs/datetime-format.md` §3 标注「待同步」。
+
+### 验证（按验证纪律仅做针对性验证）
+**单测**
+- `npx vitest run merchant-web/tests/datetime-format.test.js --config merchant-web/vitest.config.js`
+  → **8 passed**。
+- `npx vitest run storefront/tests/{datetime-format,order-detail,mobile-apply-shop,messages-parity,order-numbers}.test.js --config storefront/vitest.config.js`
+  → **42 passed**（5 文件）；`iteration07-smoke.test.js` → 1 passed。
+
+**构建 / lint**
+- `cd merchant-web && npm run build` → **exit 0**（`built in 225ms`，`dist/index.html` 36.70 kB）。
+- `cd storefront && npm run build` → **exit 0**（nitro build complete，5.8 MB）。
+- `npx eslint` 改动文件：`base-2.js`+`base-3.js` **118 errors，与 HEAD 基线完全相同**（经典脚本历史问题，
+  非新增）；`api.js` 3 errors 与 HEAD 基线相同（996/1011 行，历史）；`datetime.js` / 新增测试 / 购物端改动文件 **0 error**。
+
+**dev 浏览器实测**（真实会话：购物端 `123456789@joybuy.com` / `123456789` 登录 → `POST /api/v1/account/merchant-console-session`
+→ 商家端 `127.0.0.1:5174`；扫描 `document.body.innerText` 的 `\d{2}:\d{2}:\d{2}`）
+- 商家端 `/wallet`（商家 1042 电子星星，真实 4 条提现单）：提现申请记录 `2026-12-02 08:37`、资金明细
+  `2026-12-01 06:22`；**秒数计数 0**。点【处理明细】→ 弹窗文本为
+  `提现处理明细 / 当前状态 待审核 / 申请金额 $2.00 / 收款方式 数字货币链上转账 / 币种 USDT / 链类型 ERC-20 /
+  钱包地址 … / 处理过程 2026-12-02 08:37 提交申请` —— **顶部『单号 · 时间』行已消失**，处理过程时间保留且无秒。
+  （改前该行由 `HEAD:base-3.js` 的 `<p class="small">${esc(w.id)} · ${esc(w.date)}</p>` 渲染单号+时间，
+  为**读代码确认**、未在改前拍对照截图；改后 DOM 已确认为首个子节点直接是 `.info`。）
+- 商家端 `/orders`：下单时间列 `03/12/2026 | 17:29`（en）/ `2026-12-03 17:29`（zh），秒数计数 0；
+  `/orders/JYO20261203I001YK` 详情 `2026-12-03 17:29`、订单进度节点无秒。
+- 商家端 `/after-sales`、`/activities`、`/notifications`、`/deposit`：秒数计数 0（保证金 `2026-11-05 15:24`）。
+- 商家端 `/messages`：气泡时间仍是 `18:10` / `09:18`（`HH:mm`，未受影响）。
+- 商家端英文（`joybuy.merchant.locale=en-GB`，`<html lang=en>`）：钱包 `02/12/2026 08:37`、订单
+  `03/12/2026 | 17:29` —— **`DD/MM/YYYY HH:mm`，无秒**。
+- 购物端 `/account/orders`：`2026-12-04 08:57` 等 10 条，秒数 0；`/account/orders/JYO202612042U0QQU`：
+  `下单时间 2026-12-04 08:57`、`2026-12-04 08:58`；`/account/apply-shop`：`2026-11-27 14:01` / `14:16`；
+  `/account/balance`、`/account/messages` 本账号暂无数据（代码路径同 `formatDateTime`）。
+- 购物端英文（cookie `joybuy-locale=en-GB`，`<html lang=en-GB>`）：`/account/orders` `04/12/2026 08:57`、
+  `/account/apply-shop` `27/11/2026 14:01` —— 无秒。
+- 收尾：商家端语言已切回「简体中文」（`joybuy.merchant.locale=zh-CN`、cookie `joybuy-locale=zh-CN`）；
+  未写任何业务数据（钱包/订单只读，弹窗只看不改）。
+
+### 踩坑（勿再踩）
+1. **商家端没有单测基建**：`merchant-web` 原本没有 vitest 配置/测试目录，`test:components` 也不含它。
+   本轮新加 `merchant-web/vitest.config.js`（node 环境，只测 `src/folio/datetime.js` 这类纯函数），
+   并把根脚本 `test:components` 补上这一项。
+2. **`operationRows` 的 time 单元格是「时间 + 动作」整串**（如 `2026-12-02 08:37 提交申请`），
+   不能整串交给 `formatDateTime`（会解析日期后丢掉动作文字）——必须用 `stripSeconds` 只裁 `:ss`。
+3. **`fmtDT` 的幂等正则不能再匹配带秒串**：旧串要交给 `formatDateTime` 重新排版才会去秒；
+   同时 `parseParts` 必须能拆 `DD/MM/YYYY`，否则幂等重排会日月互换（本轮补了分支）。
+4. **IAB 对 `getByRole("button", {name:"处理明细"})` 点击会 timeout**（表格里同名按钮多个/被行事件挡住）；
+   用 `evaluate` 找 `textContent === '处理明细'` 的 button 直接 `.click()` 更稳。
+5. 商家端 dev 路由只有 `/dashboard /store /catalog /orders /wallet /deposit /after-sales /activities /messages /notifications`；
+   `/reviews`、`/referral`、`/notices` 一律回落到 `/dashboard`。
+6. 商家 11（CHiQ，`chiq@joybuy.test` / `123456789`）dev 里**没有提现单、没有订单**；要看真实提现/订单
+   请用商家 **1042 电子星星**（`123456789@joybuy.com` / `123456789`，staff 131 有对应 BuyerAccount 403）。
+7. 文档 §2 代码块必须与 `storefront/utils/datetime.js` **逐字一致**（`storefront/tests/datetime-format.test.js`
+   有 `implementation.contains(canonical)` 断言），改一边必须同步另一边。
+
+### 下一步 / 待办
+- **未部署**：本次只改前端展示层，未部署、未跑 `npm run smoke`（按纪律「不部署」）。
+  部署购物端 + 商家端后按 `AGENTS.md` 跑 `npm run smoke`（`SMOKE_WWW_URL` / `SMOKE_MERCHANT_URL` 指向该环境；
+  有 `SMOKE_ADMIN_*` / `SMOKE_STAFF_*` 时跑带登录用例，缺凭据要在 HANDOFF 写明跳过）。
+- 可选待办：`admin-web/src/lib/datetime.js` 同步去秒（管理端不在本次用户口径内，未改）。
+- 本轮 commit：**`e0a55e7`**（12 文件：docs/datetime-format.md、merchant-web 的 api/base-2/base-3/datetime
+  + 新 vitest 配置与测试、storefront utils/datetime + 3 个测试、根 package.json），已 push 到 `origin/main`。
