@@ -17085,7 +17085,8 @@ cd /srv/joybuy/backend && set -a; . /srv/joybuy/.env; set +a
   `/srv/joybuy/backend/catalog/management/commands/reroll_sold_ratings_20261204.py` 与
   `/srv/joybuy/backend/var/sold_rating_reroll_20261204/{rollback,verify,snapshot,stock_counts}.py`
   （内容与将拉取的提交一致，删掉无损失）。
-- 本轮 commit（路径限定：`rollback.py` / `.gitignore` / `HANDOFF.md`）：**`292dd78`**。
+- 本轮 commit（路径限定：`rollback.py` / `.gitignore` / `HANDOFF.md`）：**`64981fd`**
+  （rollback.py + 本节；紧随一个只改本行 hash 的 docs 补提交）。
 
 ### 踩过的坑（勿再踩）
 1. **`python -I manage.py` 在产线/本机都会炸**（`ModuleNotFoundError: No module named 'config'`）：
