@@ -17003,3 +17003,103 @@ cd /srv/joybuy/backend && set -a; . /srv/joybuy/.env; set +a
    `git reset`（mixed）同步一次，否则后续 `git commit -a` 可能把本轮改动撤回。
 5. 本轮 HANDOFF 工作树里已有另一代理未提交的「0eu 规格价对齐」段；为保持路径限定提交，
    HANDOFF 的 docs commit 用「HEAD 版 + 本节」构造 blob 入库，0eu 段仍作为工作树未提交改动保留。
+
+## 0ev. S5 已售/评分重生成 —— **数据执行**（dev + 产线已完成，2026-12-04；纯数据变更，不是部署）
+
+### 我们在做什么
+用户已抽查并批准 S5 的 `plan.csv` 口径（`docs/26-2026-12-04-optimization-batch.md` S5），本轮把
+`backend/catalog/management/commands/reroll_sold_ratings_20261204.py`（commit `7fb0e77`）在
+**dev 与产线分别 DRY_RUN → apply → 复核**。口径不变：只处理 ACTIVE；已售 <500 → 500–10,000
+（冷 500–1,500 / 中 1,500–3,000 / 热 3,000–10,000，seed 20261204 稳定派生）；评分数量 <100 →
+100–1,000 且 ≤ 新已售×20%；已售 ≥500、评分 ≥100 **一律不动**；`rating_average` 保持现值
+（仅空值补 3.9–4.9）；`comment_count_display` 同步为 `<rating_count>+`。
+**本轮只写数据 + 新增回滚脚本，未改任何业务代码**；不构建、不重启、**不跑 smoke**（非部署）。
+
+### 写库前 DB 断言
+- dev：`127.0.0.1:33060 / joybuy`（`.venv/Scripts/python.exe`）。
+- 产线：`dbaas-db-4211065-do-user-49740357-0.i.db.ondigitalocean.com:25060 / joybuy`
+  （`set -a; . /srv/joybuy/.env; set +a; ../venv/bin/python manage.py …`）。
+
+### dev 结果（均已落库）
+- **DRY_RUN 与已批准计划逐项一致**：`rows_scanned` 17,876、受影响 **6,215**
+  （已售 4,364 / 评分 5,230 / 仅均值 68）、违规 5 项全 0；热档 cold 1,463 / mid 1,502 / hot 1,399；
+  未动 已售 ≥500 **13,512**、评分 ≥100 **12,646**；`pre_existing_untouched` 67 / 5,406（存量允许保留）。
+- **`--apply` 写入 6,215 行**（`apply.csv` 6,215 行 = `backup_before.json` 6,215 行）。
+- 复核（`var/sold_rating_reroll_20261204/verify.py` → `verify_dev.json`，**ok=true**）：
+  - 规则边界：已售 ≥500 被改 **0**、评分 ≥100 被改 **0**；本批违规 5 项全 0；
+  - 未动行逐行比对（17,042 行）**0 变更**；全库 ACTIVE 已售 <500 **0**、评分 <100 **0**；
+  - `rating_average`：仅原空值 68 行被补（3.9–4.9），非空均值被改 **0**；
+  - 搜索文档：`product_search_document` **没有 sale_amount 列**（已售是读取时从 `SpuDetail` join），
+    评分字段由命令**就地刷新**；受影响 SPU 的 6,172 条文档 `rating_count/rating_average` 与库
+    全一致（0 不符），**无需整文档重建**；
+  - 原有存量不变：已售 ≥500 **13,512 / 13,512**、评分 ≥100 **12,646 / 12,646**（前后取值全同）。
+- 抽 10 个 SPU（`verify_dev.json.sample`）CSV 与库值全同（sale/rating/avg/comment 四字段）。
+- 产物：`backend/var/sold_rating_reroll_20261204/` 下 `plan.csv`、`stats.json`、
+  `apply.csv`、`stats_apply.json`、`backup_before.json`（1.19 MB）、`pre_state_dev.json`、
+  `verify_dev.json`（按 `.gitignore` 不入库）。
+- 注：`plan.csv` 当时被 Excel 占用导致重跑 DRY_RUN 报 `PermissionError`，改写入
+  `--out-dir var/sold_rating_reroll_20261204/dryrun_check` 复核，数字与原计划完全一致。
+
+### 产线结果（已落库）
+- 产线代码是 detached HEAD `7bdf710`（早于 `7fb0e77`），**仓库里没有该命令**；本轮只把
+  已提交的单个命令文件 + 三个只读脚本 scp 到 `/srv/joybuy/backend`（untracked，内容与
+  `7fb0e77` 一致，sha1 核对过），**没有 git pull、没有构建、没有重启服务**。
+- **产线自有 DRY_RUN（没有复用 dev CSV）**：`rows_scanned` 17,756、ACTIVE 17,877、
+  无 detail 121；受影响 **7,531**（已售 4,895 / 评分 6,637 / 仅均值 **540**）；违规 5 项全 0；
+  热档 cold 1,681 / mid 1,161 / hot 2,053；未动 已售 ≥500 **12,861**、评分 ≥100 **11,119**；
+  `pre_existing_untouched` 62 / 4,255。
+- **`--apply` 写入 7,531 行**（`apply.csv` = `backup_before.json` = 7,531 行，备份 1.38 MB）。
+- 复核（`var/sold_rating_reroll_20261204/verify_prod.json`，**ok=true**）：
+  - 已售 ≥500 被改 0、评分 ≥100 被改 0；本批违规 5 项全 0；
+  - 未动行逐行比对（15,607 行）**0 变更**；全库 ACTIVE 已售 <500 0、评分 <100 0；
+  - `rating_average` 仅原空值 540 行被补，非空被改 0；
+  - 搜索文档 7,503 条评分快照全一致（0 不符）；
+  - 存量前后计数：已售 ≥500 **12,861 / 12,861**、评分 ≥100 **11,119 / 11,119**（取值全同）。
+- 产线只读接口抽查 3 个（`/api/v1/products/<public_id>`，本机 127.0.0.1:8000）：
+  - `55df5599-…`（HOMCOM Kettle and Toaster Set）1k+ / rating 157 / reviews 157 / 均分 4.11；
+  - `d83231f4-…`（Palmers Cocoa Butter Formula Jar 100g）3122+ / 813 / 813 / 4.00；
+  - `ffe7816f-…`（Jean Paul Gaultier Divine Giftset）919+ / 163 / 163 / 5.00；
+  三项均 `api_sale == db_sale`、`rating_count ≤ 已售`、搜索文档评分一致。
+- 购物端（https://www.joyfumi.com）：PDP `d83231f4…` 显示 `★ 4.0`、`3.1k+ sold`、`813 reviews`，
+  布局正常（截图见本轮会话 artifacts）；`/c/premium-beauty` 卡片已售显示 `4k+ sold / 12k+ sold /
+  7.6k+ sold / 900+ sold` 等新值，无报错。
+
+### 回滚（**只验证可读，未执行**）
+- 脚本：`backend/var/sold_rating_reroll_20261204/rollback.py`（默认 DRY_RUN，`--apply` 才写；
+  读 `backup_before.json` 还原 `sale_amount/rating_count/rating_average/comment_count_display`，
+  同目录有 `apply.csv` 时顺带还原搜索文档评分；幂等；当前值 ≠ apply 新值的行记 `drift` 跳过，
+  不覆盖别人的改动；写库前断言 DB host）。
+- dev：`python -I var/sold_rating_reroll_20261204/rollback.py` → 6,215 可还原、drift 0；
+- 产线：`../venv/bin/python -I var/sold_rating_reroll_20261204/rollback.py` → 7,531 可还原、drift 0。
+- 真回滚命令（用户需要时）：
+  `cd backend && ../.venv/Scripts/python.exe -I var/sold_rating_reroll_20261204/rollback.py --apply`（dev）
+  / `cd /srv/joybuy/backend && ../venv/bin/python -I var/sold_rating_reroll_20261204/rollback.py --apply`（产线）。
+
+### 验证纪律 / 未做
+- 按验证纪律只做**针对性验证**：DRY_RUN 数字对账、写后逐行复核、3 个产线只读接口 + PDP/分类页目视；
+  **未跑全量后端测试/全量 e2e**（本任务无业务代码改动）。
+- **未跑 smoke**：这是纯数据变更、不是部署（`npm run smoke` 只在部署后跑）。
+- 产线待部署提交：`7fb0e77`（命令）与本轮 rollback 提交都还没上产线；下次部署照旧
+  `git checkout main && git pull --ff-only`（产线当前 detached `7bdf710`），然后构建/重启/冒烟。
+  若 pull 抱怨 untracked 冲突，先删
+  `/srv/joybuy/backend/catalog/management/commands/reroll_sold_ratings_20261204.py` 与
+  `/srv/joybuy/backend/var/sold_rating_reroll_20261204/{rollback,verify,snapshot,stock_counts}.py`
+  （内容与将拉取的提交一致，删掉无损失）。
+- 本轮 commit（路径限定：`rollback.py` / `.gitignore` / `HANDOFF.md`）：**`292dd78`**。
+
+### 踩过的坑（勿再踩）
+1. **`python -I manage.py` 在产线/本机都会炸**（`ModuleNotFoundError: No module named 'config'`）：
+   `-I` 连脚本目录都不进 `sys.path`。跑 management command 用普通 `python manage.py …`；
+   只有 `var/*.py` 单文件脚本（自己 `sys.path.insert`）才适合 `-I`。
+2. 产线 SSH 必须用 `~/.ssh/config` 里的别名 **`do-joybuy`**；直连 `root@161.35.23.231` 会
+   `Permission denied (publickey)`（没带 `do_joybuy_ed25519`），且偶发 `Connection closed`，
+   重试一次即可。
+3. `plan.csv` 被用户在 Excel 打开时**命令会 PermissionError**；换个 `--out-dir` 或先关 Excel。
+   `--apply` 写的是 `apply.csv`，不受影响。
+4. 回滚比较 `rating_average` 时不能直接比字符串：DB 给 `Decimal('4.70')`、CSV 是 `4.7`，
+   必须按数值比（`rollback.py._same` 已处理）；否则会把 4 行误报成 drift。
+5. 全库「评分 > 已售」在 dev 仍有 **67** 条、产线 **62** 条（评分 ≥100 且已售 ≥500，按用户口径
+   一律不动），「评分 > 已售×20%」dev 5,406 / 产线 4,255 条同理。**不要**为了把这两个数刷成 0
+   去改它们；本批只保证「本次规则覆盖的字段」违规为 0。
+6. `comment_count_display` 只在与 `rating_count` 同批重跑时同步为 `<n>+`；只改已售的老行
+   （如产线 `d83231f4…` 显示 `800+`、实际 813）保持原串，这是预期，不是漏写。

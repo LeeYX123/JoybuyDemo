@@ -1,3 +1,5 @@
 # S5 一次性重生成产物（CSV 计划 / 统计 / 备份按环境现生成，不入库）
 *.csv
 *.json
+*.log
+dryrun_check/
