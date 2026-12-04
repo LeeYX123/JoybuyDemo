@@ -15903,3 +15903,161 @@ UUID 与名称、商家店铺页真分页 + 一级品类、返佣列表补 `tier
 #### 下一步
 - 待用户确认后随下一批部署；部署商家端后按 AGENTS 跑 `npm run smoke`（**本次未部署**）。
 - 有售后数据后补跑 `audit.mjs en` 覆盖售后处理弹层；如需英文全量一致，再补二级品类名（如 `摄影摄像`）词条。
+
+### 追加：英文模式「品类名」仍显示中文（消息中心商品条 + 商家端品类 label）（2026-12-04，✅ 已修/已测，**未部署**，commit `6f91596`）
+
+#### 我们在做什么
+用户实测（原话）：「英文遗漏，当前我检查消息中心，买家和商家的对话框上方的商品信息，
+品类显示的还是中文。」即商家端切英文后，消息中心聊天面板顶部
+「用户通过此商品联系商家」商品条里的 `商品ID：xxx · <品类>` 品类仍是中文；
+同一根因还让上架中心/店铺管理的品类筛选、卡片副标题、看板品类饼图在英文下也是中文。
+**范围严格限定「品类名称类的数据本地化」**，没碰定价/成本（另一个会话正在改
+`catalog/pricing.py` / `listing_services.py` / `services.py` / `views_catalog.py`，本次一行未动）。
+
+#### 根因（三条叠加）
+1. **聊天上下文快照只存中文品类**：`merchant_ops/views_merchant_chat.py::_product_context()`
+   把 `spu.local_category.name_zh or name` 写进 `context_snapshot["category"]`；
+   `_context_product_payload()` 原样返回快照——**标题有按请求语言覆盖，品类没有**。
+   前端 `base-3.js::chatPage()` 渲染 `商品ID：… · context.category`，且
+   `i18n.js` 把 `.chat-product-context p.small` 列为「数据不翻译」，所以只能是后端下发。
+2. **商家 11 个固定品类枚举全是中文**：`catalog/models.py::Spu.MerchantCategory` +
+   `Spu.merchant_category_label()`（含「未分类」）。商家端接口
+   `views_merchant_catalog.py`（列表 / 详情 / listings / 品类按钮）、`views_merchant_app.py`
+   （看板品类饼图）直接返回中文 label → 英文模式也是中文。
+3. **前端固定取 name_zh**：`merchant-web/src/folio/api.js::buildProductRow()`
+   `it.category && it.category.name_zh` —— 即使接口已带 `name_en` 也永远取中文。
+
+#### 改了什么（8 个文件）
+1. `backend/merchant_ops/localization.py`（新增，纯函数 + 批量查询）
+   - `category_map_by_public_id(public_ids, locale)`：按 `Spu.public_id__in` **一次 IN 查询**
+     取 `local_category` 的 `name/name_zh/name_en/name_ja/name_ko/name_de/name_fr/name_nl`
+     （`.values_list`，`local_category__isnull=False`）；取值链
+     请求语言列 → `name_en` → `name_zh` → `name`；非法 UUID 捕获
+     `ValueError/ValidationError` 返回 `{}`（不 500）。
+   - `local_category_name(category, locale)`：单对象版本（客服会话商品卡），同一条取值链。
+   - `MERCHANT_CATEGORY_LABELS_EN` + `merchant_category_label(value, locale)`：
+     zh（默认）**原样返回** `Spu.merchant_category_label(value)`（零行为变化）；
+     en 返回英文；其它语言回退英文；`ACTIVITY`（活动商品筛选标记，不在枚举里）
+     单独给中英文，避免 `ValueError`。
+2. `backend/merchant_ops/views_merchant_chat.py`
+   - `_context_product_payload(thread, name="", category="")`、`_merchant_thread_payload(..., category="")`、
+     `_buyer_thread_payload(thread, category="")` 透传覆盖值（`category or 快照.category`）。
+   - 商家列表：`title_map_by_public_id` + `category_map_by_public_id` **同一次批量**（各 1 条 IN）。
+   - 商家会话详情 GET / 发消息 POST：同 locale 各取一次（POST 的 thread 也带本地化标题+品类，
+     否则前端用响应覆盖 `conv.contextProduct` 会跳回中文）。
+   - 买家侧 threads GET/POST、messages GET/POST 同样按请求语言（购物端店铺聊天面板同字段）。
+   - **快照本身仍写中文**（`_product_context` 未改）：快照是「原文语言」兜底，读时覆盖。
+3. `backend/merchant_ops/views_merchant_catalog.py`：`merchant_category_items(locale)`
+   （`/merchant/catalog/categories` 的 `name` 按语言；`id` 与历史 `name_en` 字段不变）、
+   `_listing_payload`（locale 已有）、`_spu_listing_payload`（group=spu）、商品池列表、
+   商品池详情（`_spu_payload` 是管理端共用、固定中文，商家端在其后覆盖）、上架 POST 的 offers。
+4. `backend/merchant_ops/views_merchant_app.py`：看板 `charts.category_share[].category` 按 locale
+   （顺手删掉因此不再使用的 `Spu` import）。
+5. `backend/merchant_ops/views_merchant_inbox.py`：客服会话商品卡 `product.category`
+   （同属品类名称，原来固定 `name_zh`）改用 `local_category_name`。
+6. `merchant-web/src/folio/api.js`
+   - `buildProductRow`：`categoryFallbackName(it.category)` —— en → `name_en || name_zh || name`，
+     zh → `name_zh || name`（`未分类` 兜底仍交给 i18n 词典，`locale-en.js` 已有 `Uncategorized`）。
+   - **上架中心筛选按钮**：base-3 里 `platformCategories` 是写死中文数组、且用
+     `p[1]===category` 本地比较；后端 label 一改英文，按钮仍是中文且筛选直接失效。
+     新增 `syncPlatformCategories()`（boot 与切语言时各跑一次）把按钮文案换成
+     `/merchant/catalog/categories` 的本地化名字，顺序保持「第 2 项电子产品」。
+   - `pinnedCategoryName()` 取代写死的 `CATEGORY_PINNED_SECOND='电子产品'`（en 下取 `Electronics`）。
+   - `reloadDataForLocale()`：清 `state.categories`、重同步按钮/下拉品类集合，
+     并把 `category` 复位到「全部品类」（旧语言筛选值在新语言卡片里匹配不到）。
+   - **没有**用 i18n 词典翻 `<option>`：品类一律由接口按语言返回（`i18n.js` 只对
+     `<option>` 把中文原文钉进 `value` 再改文本，这是历史兼容，不是本轮的依赖）。
+7. `backend/merchant_ops/tests/test_merchant_chat.py`：新增
+   `ChatProductContextCategoryLocaleTests`（6 条）；`_get/_post_json` 增加 `headers=`
+   便于传 `HTTP_ACCEPT_LANGUAGE`。
+8. `backend/merchant_ops/tests/test_merchant_localization.py`：新增
+   `LocalizedMerchantCategoryLabelTests`（5 条）。
+
+#### 11 个固定品类英文映射（照抄购物端一级品类口径）
+来源：`backend/catalog/management/commands/seed_standard_categories.py::STANDARD_CATEGORIES`
+（购物端 header / 品类面板 / bestseller tab 同源；`messages.js` 里没有这 11 个一级品类的词条，
+只有 `marketing.category.clothing/outdoor` 这类营销分类，故以 seed 的 `name_en` 为准）。
+
+| value | 中文 label | 英文 label |
+| --- | --- | --- |
+| HOME | 家居生活 | Home & Living |
+| ELECTRONICS | 电子产品 | Electronics |
+| BEAUTY | 美妆 | Beauty |
+| SMALL_APPLIANCE | 家用电器 | Home Appliances |
+| HEALTH | 健康保健 | Health & Wellness |
+| COMPUTER | 计算机与配件 | Computers & Accessories |
+| APPAREL | 服装与配饰 | Clothing & Accessories |
+| OUTDOOR | 户外运动 | Outdoor & Sports |
+| PET | 宠物 | Pets |
+| BABY | 母婴童玩 | Toys, Baby and Kids |
+| GAMES | 游戏与配件 | Gaming & Accessories |
+| ACTIVITY（筛选标记） | 活动商品 | Activity |
+| （空） | 未分类 | Uncategorized |
+
+#### 验证（按验证纪律仅做针对性验证；未跑全量套件）
+- 后端单测（sqlite，HANDOFF 既有口径）：`cd backend && DJANGO_DATABASE_ENGINE=sqlite ../.venv/Scripts/python.exe manage.py test merchant_ops.tests.test_merchant_chat merchant_ops.tests.test_merchant_modules`
+  → **Ran 103 tests, failures=13, errors=3**。
+  **这 13F/3E 是 HEAD 上就有的存量失败，与本次改动无关**：用
+  `git worktree add ../Joybuy_head_check HEAD --detach` 在**干净 HEAD** 跑同一命令得到
+  **完全相同的 13F/3E 名单**（`CatalogListingTests.*` 13 条 + `MerchantOrderTests` 2 条结算断言；
+  其中 `test_pool_marks_listed_state` 等是「上架中心不展示未分类商品」等更早口径变化后未同步的旧测试）。
+  本次新增的 6 条 chat 用例全部通过。
+- 新增/相关用例单跑：
+  `manage.py test merchant_ops.tests.test_merchant_chat.ChatProductContextCategoryLocaleTests merchant_ops.tests.test_merchant_localization`
+  → **Ran 17 tests, errors=2**，两条 error 是 `LocalizedProductTitleTests.test_pool_and_listings_follow_accept_language`
+  与 `test_lang_query_param_wins_over_accept_language`（**干净 HEAD 上同样失败**，同一存量原因：
+  商品池已排除「未分类」商品，测试造的商品 `merchant_category=""` 不在池里）。其余 15 条全过。
+- 运行时证据（临时 TestCase 打印同一 thread 的 `context_product`，跑完已删除该临时文件）：
+  `?lang=en` → `category: 'Kitchen & Dining'`；`?lang=zh` / 不带 → `'厨房与餐厅用品'`；
+  买家侧 `?lang=en` → `'Kitchen & Dining'`。标题与价格三档一致。
+- `manage.py check` → **System check identified no issues (0 silenced).**
+- `manage.py makemigrations --check --dry-run` → **No changes detected**。
+- `ruff check`（8 个改动文件）→ **All checks passed!**
+- 前端构建：`cd merchant-web && npm run build` → **exit 0（✓ built in ~100ms）**；
+  产物 `dist/assets/i18n-*.js` 内含 `typeof platformCategories`（说明新逻辑已进包，函数名被压缩属正常）。
+
+#### D 项：英文模式下仍会显示中文的**数据字段**（本轮只报不改，≤10 条）
+1. **商品名**：`SpuTranslation` 缺该语言译文时 `pick_title` 回退原文（中文）——
+   接口 `GET /api/v1/merchant/catalog/products`、`/merchant/listings`、`/merchant/orders*` 的 `name/title`。
+2. **商品描述**：`Spu.description`（爬虫源数据）—— `/merchant/catalog/products/<id>` 的 `description`。
+3. **规格值**：`sku.specification`（键值均为源站数据，如颜色/尺码）——
+   `/merchant/catalog/products/<id>` 的 `skus[].specification`、订单详情的 `items[].specification`。
+4. **通知标题/正文**：`MerchantNotification.title/content`（运营录入）—— `/merchant/notifications`。
+5. **通知商品快照**：`product_snapshot`（建单时落库的 name/category 等）—— 通知详情的 `product`。
+6. **售后原因/凭证/打回原因**：`AfterSale.issue`、`reason` 等（买家/运营录入）—— `/merchant/after-sales*`。
+7. **活动名/说明**：`Activities` 的 `title/description`（后台录入）—— `/merchant/activities`。
+8. **店铺名**：`merchant.display_name`（数据）—— `/merchant/session`、`/merchant/shops`、看板 `merchant.name`。
+9. **买家昵称与聊天正文**：`buyer.display_name`、`MerchantChatMessage.body`（用户内容）—— `/merchant/chats*`。
+10. **购物端店铺页的同一字段**：`merchants/public_views.py::_product_payload` 的
+    `merchant_category_label` 仍是中文（`GET /api/v1/merchants/<id>`）——属**购物端**，本轮范围外，
+    下一轮可复用 `merchant_category_label(value, locale)`（该接口目前不按请求语言取标题，需一并评估）。
+
+#### 坑（不要踩）
+- **不要只改前端**：`i18n.js` 的 `NO_TRANSLATE_TEXT` 明确包含 `.chat-product-context p.small`
+  与 `.chat-product-context h3`（数据容器），前端翻译层永远不会碰这里的品类/标题 → 必须后端下发。
+- **不要用 i18n 词典翻 `<option>` 的品类文本**：`api.js` 的品类下拉 `<option>` 无 `value` 属性，
+  改 text 会连 value 一起变导致筛选失效；品类名一律走接口按语言返回。
+- **改后端品类 label 必须同时同步 base-3 的 `platformCategories`**（上架中心筛选按钮）：
+  那个数组是写死中文的，并且用「卡片品类名 === 按钮文本」做本地过滤，只改后端会导致
+  「英文卡片 + 中文按钮 + 点了没结果」。本轮用 `syncPlatformCategories()` 在 boot/切语言时补上。
+- **切语言时品类筛选值会失效**：`reloadDataForLocale` 必须把 `category` 复位到「全部品类」，
+  否则旧语言（如「家居生活」）在新语言卡片里匹配不到，列表空白。
+- `ACTIVITY` 不是 `Spu.MerchantCategory` 的成员：直接喂给 `Spu.merchant_category_label()`
+  会 `ValueError: 'ACTIVITY' is not a valid Spu.MerchantCategory`（本轮踩过，已在
+  `merchant_category_label` 里单独处理）。
+- **存量测试失败不要误判成本次回归**：`merchant_ops.tests.test_merchant_modules` 的 13F/3E
+  在干净 HEAD 上同样存在；判断回归要用 `git worktree add <tmp> HEAD --detach` 跑基线，
+  不要 `git stash`（会打断同一工作区里另一个会话正在改的定价/成本文件）。
+- `views_catalog.py::_spu_payload` 是管理端与商家端**共用**的构造器，里面 label 固定中文
+  （管理端口径，不能动）：商家端要在调用它之后单独覆盖 `merchant_category_label`。
+- 本次有另一个会话在改 `catalog/pricing.py`、`merchant_ops/listing_services.py`、
+  `merchant_ops/services.py`、`merchant_ops/views_catalog.py`：提交时必须
+  `git commit -- <本任务文件>` 逐路径提交，别 `git commit -a`。
+- `HANDOFF.md` 用 bash heredoc 追加会被截断（本次踩过：写到一半停住并留下半截小节，
+  已用 python 截回原状再分文件追加）：**长文本请先 Write 到临时文件再 `cat >> HANDOFF.md`**。
+
+#### 下一步
+- 待用户确认后随下一批部署；部署商家端/后端后按 AGENTS 跑 `npm run smoke`（**本次未部署**）。
+- 「D 项」10 条按用户决策再排期；若要做，优先「商品名/规格值」这类跨端同源数据（需翻译源或抓取侧补数据）。
+- 购物端店铺页（`/api/v1/merchants/<id>`）的品类 label 可复用本轮函数，但要同时给该接口接
+  `request_locale`，属购物端本地化，单独排期。
