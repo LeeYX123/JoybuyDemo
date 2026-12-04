@@ -1,7 +1,7 @@
 <script setup>
 // 商家主页（WP-42）：顶部商家头像/名称 + 右侧总关注/总曝光度，
 // 下方为该商家当前上架的全部商品，可直接购买。
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { useFetch, useHead, useRoute, useRouter, useRuntimeConfig } from '#imports'
 
 import { useLocale } from '../../composables/useLocale'
@@ -59,7 +59,22 @@ const detailUrl = computed(() => {
 // 按 URL 生成，page/category 变化才会真正拉新数据。
 const { data, status, error } = await useFetch(detailUrl)
 
-const merchant = computed(() => data.value?.merchant || null)
+// 2026-12-04（优化批次 S2）：切品类/翻页时 useFetch 的新 key 会把 data 清空并进入
+// pending，旧模板若直接读 data 就会整块换成「加载中」、页面高度骤降（浏览器顺带把
+// 滚动位置钳到顶部）。这里缓存上一次成功数据：pending 期间继续显示旧商品列表
+// （只轻微降透明度），新数据到达后自动替换。
+const lastData = ref(null)
+watch(
+  data,
+  (value) => {
+    if (value) lastData.value = value
+  },
+  { immediate: true },
+)
+const viewData = computed(() => data.value || lastData.value)
+const isRefreshing = computed(() => status.value === 'pending' && Boolean(lastData.value))
+
+const merchant = computed(() => viewData.value?.merchant || null)
 const rawProducts = computed(() => merchant.value?.products || [])
 
 watch(
@@ -117,6 +132,27 @@ const products = computed(() => {
 })
 
 const pageList = computed(() => buildPageList(page.value, totalPages.value))
+
+// 2026-12-04（优化批次 S4）：翻页/切品类/跳页都只改 query，Nuxt 对同路径的
+// query 变化本来就返回 false（不滚顶），S2 保留旧列表后页面高度也不再塌陷，
+// 因此浏览器会自然保持在原滚动位置。唯一要补的是「新页内容比旧页矮」的情况：
+// 向下钳到页面底部，避免出现大片空白（不做平滑滚动、不回到顶部）。
+async function clampScrollToContent() {
+  await nextTick()
+  const doc = document.documentElement
+  const maxTop = Math.max(
+    0,
+    Math.max(doc.scrollHeight, document.body.scrollHeight) - window.innerHeight,
+  )
+  if (window.scrollY > maxTop) {
+    window.scrollTo({ top: maxTop, behavior: 'auto' })
+  }
+}
+
+watch(products, () => {
+  if (!import.meta.client || !pageReady.value) return
+  clampScrollToContent()
+})
 
 // 2026-12-03 稳健性：页码越界自动纠正（只在拿到服务端 total 后、且仅在客户端执行，
 // 避免 SSR 首屏用未校正的页码误跳）。
@@ -204,7 +240,11 @@ useHead(() => ({
 <template>
   <div class="shop-page">
     <div class="shop-page__inner">
-      <p v-if="status === 'pending'" class="shop-page__hint">{{ t('common.loading') }}</p>
+      <!-- 2026-12-04（S2）：只有首屏（还没有任何数据）才显示「加载中」；
+           切品类/翻页期间继续显示上一次的商品列表。 -->
+      <p v-if="status === 'pending' && !merchant" class="shop-page__hint">
+        {{ t('common.loading') }}
+      </p>
       <p v-else-if="error || !merchant" class="shop-page__hint">{{ t('merchant.notFound') }}</p>
 
       <template v-else>
@@ -280,7 +320,12 @@ useHead(() => ({
         <p v-if="!products.length" class="shop-page__hint">
           {{ category ? t('merchant.noCategoryProducts') : t('merchant.noProducts') }}
         </p>
-        <div v-else class="shop-products">
+        <div
+          v-else
+          class="shop-products"
+          :class="{ 'shop-products--stale': isRefreshing }"
+          :aria-busy="isRefreshing ? 'true' : 'false'"
+        >
           <NuxtLink
             v-for="product in products"
             :key="product.offer_id"
@@ -321,7 +366,20 @@ useHead(() => ({
             :aria-label="t('pagination.previous')"
             @click="goPage(page - 1)"
           >
-            ‹
+            <!-- 2026-12-04（S3）：文字 ‹ 换成 18×18 内联 SVG chevron（不再受字体影响）。 -->
+            <svg
+              width="18"
+              height="18"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M15 5 8 12l7 7" />
+            </svg>
           </button>
           <template v-for="(entry, index) in pageList" :key="`${entry}-${index}`">
             <span v-if="entry === 'gap'" class="shop-pager__ellipsis" aria-hidden="true">…</span>
@@ -349,7 +407,19 @@ useHead(() => ({
             :aria-label="t('pagination.next')"
             @click="goPage(page + 1)"
           >
-            ›
+            <svg
+              width="18"
+              height="18"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="m9 5 7 7-7 7" />
+            </svg>
           </button>
           <form class="shop-pager__jump" @submit.prevent="submitJump">
             <input
@@ -566,9 +636,20 @@ useHead(() => ({
   background: #fff;
   color: #1a1a1a;
   font: inherit;
-  font-size: 13px;
+  /* 2026-12-04（S3）：数字页码 13px → 14px（跳页按钮单独回 13px）。 */
+  font-size: 14px;
   line-height: 1;
   cursor: pointer;
+}
+
+/* 2026-12-04（S3）：上一页/下一页是 18×18 SVG chevron，按钮保持 36×36 方块。 */
+.shop-pager__btn--arrow {
+  width: 36px;
+  padding: 0;
+}
+
+.shop-pager__btn--arrow svg {
+  display: block;
 }
 
 /* 2026-12-03（第二轮需求 F17）：hover 不能影响已选中页码（红底白字必须保持）——
@@ -620,6 +701,13 @@ useHead(() => ({
 .shop-pager__btn--jump {
   height: 36px;
   padding: 0 14px;
+  font-size: 13px;
+}
+
+/* 2026-12-04（S2）：切品类/翻页时旧列表先留着，只轻微降透明度提示「正在换页」。 */
+.shop-products--stale {
+  opacity: 0.6;
+  transition: opacity 0.15s ease;
 }
 
 .shop-products {

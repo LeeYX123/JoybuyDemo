@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 
 import { useLocale } from '../../composables/useLocale'
+import { clampQuantity, resolveQuantityInput } from '../../utils/quantity'
 import PdpImportantInfoTable from '../PdpImportantInfoTable.vue'
 
 // Mobile product detail (docs/20 §2): full-width square gallery with dot
@@ -57,11 +58,14 @@ const emit = defineEmits([
 
 const { t } = useLocale()
 
-function clampQuantity(value) {
-  const parsed = Number.parseInt(String(value ?? '').trim(), 10)
-  // 与桌面端同一口径：0 / 100 / 非数字都属于非法值，回 1（不钳制到 99）。
-  if (!Number.isFinite(parsed) || parsed < 1 || parsed > 99) return 1
-  return parsed
+// 2026-12-04（优化批次 S6）：与桌面端共用 utils/quantity.js 的钳制口径
+// （>99→99、0/负数→1、小数截断、清空失焦→1）。输入过程中空串先放行。
+function onQuantityInput(event) {
+  const target = event?.target
+  const next = resolveQuantityInput(target?.value)
+  if (next === null) return
+  if (target && String(target.value) !== String(next)) target.value = String(next)
+  emit('set-quantity', next)
 }
 
 function commitQuantity(event) {
@@ -305,6 +309,7 @@ const addLabel = computed(() =>
               maxlength="3"
               :value="quantity"
               :aria-label="t('detail.quantity')"
+              @input="onQuantityInput"
               @change="commitQuantity"
               @blur="commitQuantity"
             />

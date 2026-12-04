@@ -27,6 +27,11 @@ import {
 import { resolveProductCategoryCrumbs } from '../../utils/pdpBreadcrumb'
 import { resolveProductRootSlug, warrantyEligible } from '../../utils/pdpGuarantee'
 import { ratingAverageLabel, soldCountLabel } from '../../utils/pdpDisplay'
+import {
+  MAX_QUANTITY,
+  clampQuantity,
+  resolveQuantityInput,
+} from '../../utils/quantity'
 import { sortSpecValueObjects } from '../../utils/specSort'
 import {
   resolveGalleryArchive,
@@ -1090,11 +1095,15 @@ const paymentIcons = [
 ]
 
 // 2026-12-03：数量支持直接输入（桌面/移动共用同一份 quantity），限 1–99。
-// 输入 0 / 100 / 非数字都按「非法值」回 1（不是钳制到边界）；+/- 在 1–99 内步进。
-function clampQuantity(value) {
-  const parsed = Number.parseInt(String(value ?? '').trim(), 10)
-  if (!Number.isFinite(parsed) || parsed < 1 || parsed > 99) return 1
-  return parsed
+// 2026-12-04（优化批次 S6）：改为实时钳制——>99 回 99、0/负数回 1、小数截断，
+// 清空时先放行、失焦回 1；+/- 与输入框共用同一份 quantity。
+function onQuantityInput(event) {
+  const target = event?.target
+  const next = resolveQuantityInput(target?.value)
+  // 空串先放行（允许用户清空后重输），失焦由 commitQuantity 统一回 1。
+  if (next === null) return
+  quantity.value = next
+  if (target && String(target.value) !== String(next)) target.value = String(next)
 }
 
 function commitQuantity(event) {
@@ -1105,7 +1114,7 @@ function commitQuantity(event) {
 }
 
 function changeQuantity(delta) {
-  quantity.value = Math.max(1, Math.min(99, quantity.value + delta))
+  quantity.value = Math.max(1, Math.min(MAX_QUANTITY, quantity.value + delta))
 }
 
 // 移动端输入框回填：父页 quantity 是唯一数据源，再统一钳制一次。
@@ -1481,6 +1490,7 @@ useHead(() => ({ title: displayTitle.value || 'Product' }))
                   maxlength="3"
                   :value="quantity"
                   :aria-label="t('detail.quantity')"
+                  @input="onQuantityInput"
                   @change="commitQuantity"
                   @blur="commitQuantity"
                 />
@@ -1720,7 +1730,7 @@ useHead(() => ({ title: displayTitle.value || 'Product' }))
           <p v-if="price" class="buy-bar__price">{{ price }}</p>
           <div class="buy-bar__actions">
             <button class="buy-bar__buy" type="button" :disabled="!offer" @click="onBuyNow">
-              Buy now
+              {{ t('detail.buyNow') }}
             </button>
             <button
               class="buy-bar__add"
@@ -1730,10 +1740,10 @@ useHead(() => ({ title: displayTitle.value || 'Product' }))
             >
               {{
                 addState === 'added'
-                  ? 'Added to cart'
+                  ? t('detail.addedToCart')
                   : addState === 'error'
-                    ? 'Could not add'
-                    : 'Add to cart'
+                    ? t('detail.couldNotAdd')
+                    : t('detail.addToCart')
               }}
             </button>
           </div>
