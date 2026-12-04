@@ -112,7 +112,12 @@
       '</span></span>' +
       // S-01（DC-01）：商家端彻底不提供【退出登录】——顶栏/账号区/侧栏都不渲染该入口。
       // 换账号请清站点数据或关闭浏览器后重新进入（会话按 STAFF_SESSION_MAX_AGE_SECONDS 过期）。
-      '<button type="button" class="web-storefront-switch">切换回商城</button>'
+      // 窄屏短标签必须是**真实 DOM 文本**（不能用 CSS ::before content），
+      // 否则 i18n.js 的 DOM 本地化层（只翻译文本节点）翻不到，英文界面会露中文。
+      '<button type="button" class="web-storefront-switch">' +
+        '<span class="web-storefront-switch__full">切换回商城</span>' +
+        '<span class="web-storefront-switch__short">回商城</span>' +
+      '</button>'
   }
 
   function closeMenus() {

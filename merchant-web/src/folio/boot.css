@@ -271,13 +271,17 @@ body > aside .brand .logo {
   html:not([data-merchant]) body > header .topright-shop-name { max-width: 170px; }
 }
 
-/* ≤1500：先收敛「切换回商城」——文字收成短标签「回商城」（font-size:0 + ::before，
- * 完整文案仍在 DOM 里给读屏与检索用），店名 96px 省略。 */
+/* 「切换回商城」按钮：完整文案 / 短标签是两段真实 DOM 文本（不是 CSS content），
+ * 这样 i18n.js 的 DOM 本地化层能翻译到短标签；宽屏只显示完整文案。 */
+html:not([data-merchant]) body > header > .topright .web-storefront-switch__short { display: none; }
+
+/* ≤1500：收敛「切换回商城」——改显短标签「回商城」，店名 96px 省略。 */
 @media (max-width: 1500px) {
   html:not([data-merchant]) body > header { column-gap: 14px; }
   html:not([data-merchant]) body > header > .topright { gap: 12px; }
-  html:not([data-merchant]) body > header > .topright .web-storefront-switch { font-size: 0; padding: 7px 9px; }
-  html:not([data-merchant]) body > header > .topright .web-storefront-switch::before { content: '回商城'; font-size: 12px; }
+  html:not([data-merchant]) body > header > .topright .web-storefront-switch { padding: 7px 9px; }
+  html:not([data-merchant]) body > header > .topright .web-storefront-switch__full { display: none; }
+  html:not([data-merchant]) body > header > .topright .web-storefront-switch__short { display: inline; font-size: 12px; }
   html:not([data-merchant]) body > header .topright-shop-name { max-width: 96px; }
   /* 多店账号会多出一个店铺下拉（.folio-shop-switch），它本身就显示当前店名——
      身份区（头像 + 店名）此时是重复信息，隐去后店铺身份仍可见。 */

@@ -831,6 +831,8 @@ export const PHRASES = {
   '寰球优选 · 商家工作空间': 'Joybuy Global · Merchant Workspace',
   账号: 'Account',
   切换回商城: 'Go to Store',
+  // 窄屏（≤1500px）短标签：必须是真实 DOM 文本才能被 localize 翻到，别再用 CSS content。
+  回商城: 'Store',
   平台经营通知: 'Platform operations notice',
   '好商品，值得被世界看见': 'Great products deserve to be seen',
   '精选活动资源 · 持续提升曝光 · 助力全球经营':

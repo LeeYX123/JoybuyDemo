@@ -15444,3 +15444,41 @@ UUID 与名称、商家店铺页真分页 + 一级品类、返佣列表补 `tier
 #### 下一步
 - 待用户确认后再部署；部署购物端/商家端/后端后按 AGENTS 跑 `npm run smoke`。
 - 如需英文全量一致，补 api.js 增强表的 locale 词条（见上「仍未处理」）。
+
+### 追加：商家端窄屏【回商城】英文界面仍中文（2026-12-04，✅ 已修/已构建/已实测，**未部署**）
+
+#### 我们在做什么
+修一个 i18n 缺陷：商家端桌面壳 ≤1500px 时右上角【切换回商城】收成短标签，英文界面仍显示中文「回商城」。
+
+#### 根因
+`merchant-web/src/folio/boot.css:279-280`（旧）：≤1500px 用 `font-size: 0` + `::before { content: '回商城' }` 插入短标签。
+`::before` 的 content **不是 DOM 文本节点**，`merchant-web/src/folio/i18n.js` 的 DOM 本地化层只遍历文本节点/可译属性，翻不到 → 英文界面露中文。
+宽屏正常（按钮本体文案 `切换回商城` 在 `locale-en.js` 有词条 `Go to Store`）。
+
+#### 改了什么（3 个文件，只动 merchant-web）
+- `merchant-web/src/folio/merchant-desktop.js:117-120`：按钮拆成两个真实 span
+  `<span class="web-storefront-switch__full">切换回商城</span><span class="web-storefront-switch__short">回商城</span>`。
+  点击命中判断仍是 `event.target.closest('.web-storefront-switch')`（:149），内部 span 会被 closest 命中，**无需改**；全文件无 `textContent` 判断。
+- `merchant-web/src/folio/boot.css:274-284`：删掉 `::before { content: '回商城' }` 与 `font-size: 0`；
+  默认（宽屏）`.web-storefront-switch__short { display: none }`；≤1500px 切换为 `__full { display: none }`、`__short { display: inline; font-size: 12px }`；保留原按钮 padding（≤1500 时 `padding: 7px 9px`）等样式。
+- `merchant-web/src/folio/locale-en.js`（`切换回商城: 'Go to Store'` 之后）：新增 `回商城: 'Store'`；`切换回商城` 词条保留。
+
+#### 验证（按验证纪律仅做针对性验证；未跑全量）
+- `cd merchant-web && npm run build` → `✓ built in 608ms`，**EXIT=0**（merchant-web 无 lint 脚本）。
+- 真机（Playwright，脚本 `var/merchant_switch_label_20261204/verify.mjs`，真实 staff 会话登录链 `123456789@joybuy.com` → `/account/merchant-console-session`）：
+  **26/26 PASS，console.error/pageerror 0**。要点：
+  - 1600：中文 `切换回商城` / 英文 `Go to Store`（`__short` display:none）；
+  - 1200：中文 `回商城` / 英文 `Store`（`__full` none / `__short` inline 12px），英文无 CJK；
+  - 900（仍 >780 桌面壳）：中文 `回商城` / 英文 `Store`，英文无 CJK；
+  - 中英即时切换（不刷新、URL 不变）：`回商城` → `Store` → 再切回 `回商城`；
+  - 点击**内部 `__short` span** 仍触发 `POST /api/v1/merchant/switch-to-mall` 并跳转商城首页（拦截 mock 验证，未真连后端写数据）。
+  - 截图：`var/merchant_switch_label_20261204/{zh_1600,en_1600,zh_1200,en_1200}.png`（另有 zh_900/en_900、live 切换截图）。
+- 结果 JSON：`var/merchant_switch_label_20261204/verify.json`；调试脚本 `debug_click.mjs` 同目录（未跟踪，`var/*` 已 gitignore）。
+
+#### 坑（不要踩）
+- 任何"窄屏短标签"都**不要再用 CSS `::before/::after` content**，i18n DOM 层翻不到；必须落真实 DOM 文本（span）再配 `display:none` 切换。
+- 本地点击验证时注意 `api.js::storefrontHomeUrl` 会**强制把 redirect_url 的 pathname 改成 `/`**，落地页是 `storefrontUrl()`（本地 127.0.0.1 推导为 `http://127.0.0.1:3000`）；mock 的 redirect_url 主机写错会导致"点击无跳转"的假失败。
+- 按钮两段文案都在 DOM 里，`textContent` 会是 `切换回商城回商城`，断言可见文案要用 `innerText`（受 display 影响）。
+
+#### 下一步
+- 待用户确认后随下一批部署；部署商家端后按 AGENTS 跑 `npm run smoke`。
