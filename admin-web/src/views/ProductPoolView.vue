@@ -23,16 +23,36 @@ import { uniqueSpuOptions } from '@/lib/productOptions'
 
 const { notify } = useToast()
 
-const STATUS_TABS = [
-  { key: '', label: '全部商品' },
-  { key: 'ACTIVE', label: '可售' },
-  { key: 'INACTIVE', label: '已下架' },
-  { key: 'DRAFT', label: '草稿' },
-]
-
 // 2026-12-03 用户口径：「全部商品」= ACTIVE + DRAFT（已下架只在「已下架」tab）。
 // 后端 status 参数支持逗号分隔多值，前端把空 key 映射成这两个状态。
 const ALL_PRODUCT_STATUSES = 'ACTIVE,DRAFT'
+
+// 2026-12-04：tab 同时映射「SPU 状态」与「行级池状态」。
+// 【下架此规格】只把该 SKU 的 ACTIVE Offer 置平台下架，**不改 SPU 状态**
+// （2026-11-29 Q13=A），所以只按 status 过滤时下架后的行仍留在「全部商品/可售」。
+// 各 tab 的 pool_status 口径（与行内「池状态」列同义）：
+//   全部商品 = LISTED + UNLISTED（= 排除平台已下架）
+//   可售     = LISTED
+//   已下架   = SPU INACTIVE（整品下架）**或** PLATFORM_REMOVED（规格下架），
+//              用 status_match=any 让后端把两个条件改成 OR，两类都能找回并恢复
+//   草稿     = LISTED + UNLISTED
+const STATUS_TABS = [
+  {
+    key: '',
+    label: '全部商品',
+    status: ALL_PRODUCT_STATUSES,
+    poolStatus: 'LISTED,UNLISTED',
+  },
+  { key: 'ACTIVE', label: '可售', status: 'ACTIVE', poolStatus: 'LISTED' },
+  {
+    key: 'INACTIVE',
+    label: '已下架',
+    status: 'INACTIVE',
+    poolStatus: 'PLATFORM_REMOVED',
+    statusMatch: 'any',
+  },
+  { key: 'DRAFT', label: '草稿', status: 'DRAFT', poolStatus: 'LISTED,UNLISTED' },
+]
 
 const state = reactive({
   status: '',
@@ -47,6 +67,11 @@ const state = reactive({
   loading: false,
   error: '',
 })
+
+// 当前 tab（state.status 存的是 tab key，不是请求里的 status 值）。
+function currentTab() {
+  return STATUS_TABS.find((tab) => tab.key === state.status) || STATUS_TABS[0]
+}
 
 // 商品池的 ACTIVE 表示「可售」，与店铺的「接单中」不是同一个语义。
 // [文案, 色调]：可售=绿、已下架=灰、草稿=橙（StatusTag 支持数组形态）。
@@ -270,7 +295,11 @@ async function load(resetPage = false) {
   state.error = ''
   try {
     const params = new URLSearchParams({ page: String(state.page) })
-    params.set('status', state.status || ALL_PRODUCT_STATUSES)
+    // tab → 请求条件：SPU 状态 + 行级池状态（口径见 STATUS_TABS 上方注释）。
+    const tab = currentTab()
+    params.set('status', tab.status)
+    params.set('pool_status', tab.poolStatus)
+    if (tab.statusMatch) params.set('status_match', tab.statusMatch)
     const categoryParam = categoryFilterParam(state.categoryParent, state.category)
     if (categoryParam) params.set('category', categoryParam)
     // A-01：原样上送（空串不上送 = 无关键词），归一化交给后端。

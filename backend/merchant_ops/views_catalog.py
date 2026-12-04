@@ -19,6 +19,7 @@ from django.db.models import (
     Min,
     Prefetch,
     Q,
+    Subquery,
     Value,
     When,
 )
@@ -587,11 +588,82 @@ class AdminProductPoolView(OpsAPIView):
     pool_status_listed = "LISTED"
     pool_status_platform_removed = "PLATFORM_REMOVED"
     pool_status_unlisted = "UNLISTED"
+    pool_status_all = (
+        pool_status_listed,
+        pool_status_platform_removed,
+        pool_status_unlisted,
+    )
 
     row_fields = ("row_sku_pk", "row_spu_pk", "row_no_category")
 
+    @staticmethod
+    def _listed_sku_ids_subquery():
+        """有 ACTIVE Offer 的 SKU id 集合（= 池状态 LISTED）。"""
+
+        return Offer.objects.filter(status=Offer.Status.ACTIVE).values("sku_id")
+
+    @classmethod
+    def _platform_removed_sku_ids_subquery(cls):
+        """平台下架且已无在售的 SKU id 集合（= 池状态 PLATFORM_REMOVED）。
+
+        「有 ``removed_by_platform=True`` 的 INACTIVE Offer」且「没有 ACTIVE
+        Offer」——与 ``get()`` 里 ``active_offers`` 为空但 ``platform_removed``
+        非空的判法完全一致。写成可一次性物化的集合（而不是逐行 EXISTS）是
+        实测选择：dev 库 3.6 万 SKU 下，逐行 EXISTS 的 COUNT 约 80ms，集合版
+        约 55ms（MySQL 8 对物化子查询做半连接，避免 3 万次索引下潜）。
+        """
+
+        return (
+            Offer.objects.filter(status=Offer.Status.INACTIVE, removed_by_platform=True)
+            .exclude(sku_id__in=cls._listed_sku_ids_subquery())
+            .values("sku_id")
+        )
+
+    def _pool_status_q(self, statuses, *, sku_level: bool):
+        """把「行级池状态」翻译成可下推 SQL 的条件（2026-12-04）。
+
+        语义与 ``get()`` 里写进每行 payload 的 ``pool_status`` **完全一致**，
+        只是改成在数据库里判（对 Offer 的物化子查询），这样分页、LIMIT 与 COUNT
+        都走同一份条件，不会出现「先取一页再在 Python 里筛掉」导致的行数/总数
+        对不上：
+
+        * ``LISTED``：该 SKU 有 ACTIVE Offer；
+        * ``PLATFORM_REMOVED``：没有 ACTIVE Offer，但有
+          ``removed_by_platform=True`` 的 INACTIVE Offer（可【恢复此规格】）；
+        * ``UNLISTED``：两者都没有（或该 SPU 还没有 SKU 的占位行）。
+
+        没传 / 全是未知值时返回 ``None``（= 不加条件，旧行为不变）。
+        """
+
+        wanted = {value for value in statuses if value in self.pool_status_all}
+        if not wanted:
+            return None
+        if not sku_level:
+            # 无规格占位行没有任何 Offer，池状态恒为 UNLISTED。
+            if self.pool_status_unlisted in wanted:
+                return Q(pk__isnull=False)
+            return Q(pk__in=[])
+        if wanted == {self.pool_status_listed, self.pool_status_unlisted}:
+            # 「在售 + 未上架」= 排除平台已下架。用补集（NOT IN 平台下架集合）
+            # 表达，比三项 OR 快一倍以上（这是「全部商品/草稿」tab 的热路径）。
+            return ~Q(pk__in=Subquery(self._platform_removed_sku_ids_subquery()))
+        clauses = []
+        if self.pool_status_listed in wanted:
+            clauses.append(Q(pk__in=Subquery(self._listed_sku_ids_subquery())))
+        if self.pool_status_platform_removed in wanted:
+            clauses.append(Q(pk__in=Subquery(self._platform_removed_sku_ids_subquery())))
+        if self.pool_status_unlisted in wanted:
+            clauses.append(
+                ~Q(pk__in=Subquery(self._listed_sku_ids_subquery()))
+                & ~Q(pk__in=Subquery(self._platform_removed_sku_ids_subquery()))
+            )
+        combined = clauses[0]
+        for clause in clauses[1:]:
+            combined |= clause
+        return combined
+
     def _apply_pool_filters(self, queryset, request, *, sku_level: bool):
-        """q / category / status / activity 四种筛选，规格行与占位行同口径。
+        """q / category / status / pool_status / activity 筛选，规格行与占位行同口径。
 
         ``sku_level=True`` 时 queryset 是 ``Sku``（字段要经 ``spu__``）；否则是
         ``Spu``。两种查询都只用于 UNION 的身份列，筛选逻辑保持与旧版完全一致：
@@ -605,6 +677,14 @@ class AdminProductPoolView(OpsAPIView):
         UUID 形态的查询（完整 36 位或前缀）**只走 ID 分支**：完整 UUID 走唯一索引
         等值匹配，前缀走左锚定 ``LIKE 'xxx%'``；不再拼
         ``public_id__icontains``（那是 UUID 列全模糊 cast → 全表扫，实测 1.5s）。
+
+        2026-12-04：新增 ``pool_status``（逗号分隔，行级池状态）——
+        【下架此规格】只把该 SKU 的 ACTIVE Offer 置 ``removed_by_platform=True``，
+        **不改 SPU 状态**（2026-11-29 Q13=A），所以只按 ``status`` 过滤时
+        「平台已下架」的规格行仍会留在「全部商品/可售」里。前端因此把
+        ``pool_status`` 作为 tab 条件之一上送；不传时行为与旧版完全一致。
+        默认 ``pool_status`` 与 ``status`` 是 **AND**；``status_match=any`` 时
+        两者改为 **OR**（「已下架」tab 要同时看到整品下架和规格下架两类行）。
         """
 
         prefix = "spu__" if sku_level else ""
@@ -636,10 +716,24 @@ class AdminProductPoolView(OpsAPIView):
         # 已下架只在「已下架」tab）。单值与 ALL 的旧语义保持不变。
         raw_status = (request.query_params.get("status") or "").strip().upper()
         statuses = [item for item in raw_status.split(",") if item and item != "ALL"]
-        if len(statuses) == 1:
-            queryset = queryset.filter(**{f"{prefix}status": statuses[0]})
-        elif statuses:
-            queryset = queryset.filter(**{f"{prefix}status__in": statuses})
+        status_q = None
+        if statuses:
+            status_q = Q(**{f"{prefix}status": statuses[0]})
+            for value in statuses[1:]:
+                status_q |= Q(**{f"{prefix}status": value})
+
+        raw_pool_status = (request.query_params.get("pool_status") or "").strip().upper()
+        pool_statuses = [item for item in raw_pool_status.split(",") if item]
+        pool_q = self._pool_status_q(pool_statuses, sku_level=sku_level)
+
+        match_any = (request.query_params.get("status_match") or "").strip().lower() == "any"
+        if status_q is not None and pool_q is not None and match_any:
+            queryset = queryset.filter(status_q | pool_q)
+        else:
+            if status_q is not None:
+                queryset = queryset.filter(status_q)
+            if pool_q is not None:
+                queryset = queryset.filter(pool_q)
         if request.query_params.get("activity") in {"1", "true"}:
             queryset = queryset.filter(**{f"{prefix}is_activity": True})
         return queryset

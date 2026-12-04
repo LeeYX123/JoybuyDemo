@@ -15482,3 +15482,99 @@ UUID 与名称、商家店铺页真分页 + 一级品类、返佣列表补 `tier
 
 #### 下一步
 - 待用户确认后随下一批部署；部署商家端后按 AGENTS 跑 `npm run smoke`。
+
+### 追加：商品池「下架此规格」后仍留在「全部商品」——行级 pool_status 筛选（2026-12-04，✅ 已修/已实测，**未部署**）
+
+#### 我们在做什么
+修用户报障：商品池管理里对**单规格**商品点【下架此规格】后，该行仍出现在「全部商品」。
+用户期望：下架后（整品下架或规格下架）**默认列表不再显示**；需要时在「已下架」里能找回并恢复。
+
+#### 根因（已核实）
+- 规格级下架 `POST /admin/skus/<id>/actions {unpublish}` 只把该 SKU 的 ACTIVE Offer 置
+  `removed_by_platform=True`，**不改 `Spu.status`**（2026-11-29 Q13=A：规格下架只影响该规格）。
+- 池子列表 `GET /admin/products` 的 tab 过滤此前只认 SPU `status`（前端「全部商品」发
+  `status=ACTIVE,DRAFT`、可售 `ACTIVE`、已下架 `INACTIVE`），行级 `pool_status` 只写进
+  payload、**没作为筛选条件** → 平台已下架的规格行仍落在「全部商品/可售」。
+
+#### 改了什么（4 个文件）
+1. `backend/merchant_ops/views_catalog.py::AdminProductPoolView`
+   - `_apply_pool_filters` 新增查询参数 **`pool_status`**（逗号分隔，`LISTED` / `PLATFORM_REMOVED`
+     / `UNLISTED`），按**行级池状态**过滤；`status` 与 `pool_status` 默认 **AND**。
+   - 新增可选参数 **`status_match=any`**：把 `status` 与 `pool_status` 改成 **OR**
+     （「已下架」tab 要同时看到整品下架 `status=INACTIVE` 与规格下架 `pool_status=PLATFORM_REMOVED`）。
+     不传 `pool_status` 时行为与旧版完全一致（向后兼容，其它调用方无感）。
+   - 语义与 `get()` 里写进每行 payload 的 `pool_status` **逐字一致**，且可下推到 SQL
+     （`Subquery` 集合 + `IN` / `NOT IN`），**分页 LIMIT 与 COUNT 走同一份条件**，不做 Python 侧过滤：
+     * `LISTED` = SKU 有 ACTIVE Offer；
+     * `PLATFORM_REMOVED` = 没有 ACTIVE Offer 但有 `removed_by_platform=True` 的 INACTIVE Offer；
+     * `UNLISTED` = 两者都没有（无规格占位行也恒为 UNLISTED）。
+   - 性能选择：`{LISTED, UNLISTED}`（= 排除平台下架，正是「全部商品/草稿」）走补集
+     `NOT IN (平台下架集合)`，比三项 OR 快约 1.5×；逐行 `EXISTS` 实测 COUNT 约 80ms、
+     集合版约 55ms（3.6 万 SKU，MySQL 8 对物化子查询做半连接）。
+2. `backend/merchant_ops/tests/test_pool_status_filter.py`（**新增，6 条**）：
+   单规格下架→消失→已下架找回→恢复；多规格只下架 1 个（其它规格仍在）；整品下架全部消失；
+   不传 pool_status 的旧行为；total/分页/q 组合/无规格占位行；草稿 tab 映射。
+3. `admin-web/src/views/ProductPoolView.vue`：tab 同时映射 `status` + `pool_status`：
+   - 全部商品：`status=ACTIVE,DRAFT` + `pool_status=LISTED,UNLISTED`
+   - 可售：`status=ACTIVE` + `pool_status=LISTED`
+   - 已下架：`status=INACTIVE` + `pool_status=PLATFORM_REMOVED` + **`status_match=any`**（OR，未拆 tab）
+   - 草稿：`status=DRAFT` + `pool_status=LISTED,UNLISTED`
+   - 行内【恢复此规格】/【整品上架】与「池状态」文案均未改。
+4. `HANDOFF.md`：本节。
+
+#### 验证（按验证纪律仅做针对性验证）
+- 后端单测（sqlite）：`DJANGO_DATABASE_ENGINE=sqlite manage.py test merchant_ops.tests.test_pool_status_filter`
+  → **6 tests OK**；相邻模块 `test_pool_sku_prices` + `test_multi_sku_consistency` → **26 tests OK**。
+  `manage.py check` 0 issue；`ruff check merchant_ops/views_catalog.py`、`test_pool_status_filter.py` 全过。
+- 已知的 sqlite 环境性失败（**与本次无关**，修改前就存在）：`test_a11_product_search` 断言 MySQL 反引号；
+  `test_pool_uncategorized` / `test_admin_commerce` / `test_admin_picker_search` 缺 `JSON_LENGTH`；
+  `test_doc02_round1` 401 STAFF_AUTH_REQUIRED（测试库/会话环境问题）。
+- `admin-web && npm run build` → **EXIT=0**（`ProductPoolView-*.js` 31.05 kB）。
+- 真机验收（真实 dev 库 + 真 UI）：因为 8000 是以 `--noreload` 启动的**旧进程**，另起
+  **8001（新代码）+ admin-web 5175（代理 8001）** 隔离实例，Playwright 脚本
+  `var/pool_status_20261204/verify_ui.mjs` → **28/28 PASS，console/pageerror 0，HTTP>=400 0**。
+  造的两个商品（seed/cleanup 脚本同目录）：单规格 A、多规格 B（3 规格）。
+  - 单规格：`全部商品` total **31096 → 31095**（点【下架此规格】后该行消失，UI 同步）；
+    `可售` 也没有；`已下架` 能查到（`pool_status=PLATFORM_REMOVED`、SPU 仍 `ACTIVE`），
+    行内有【恢复此规格】【整品下架】；点【恢复此规格】后 total **回到 31096**、池状态回「在售」。
+  - 多规格：下架 1 个规格后 3 行 → **2 行**（另 2 个规格仍在，未被整表隐藏）；
+    `已下架` 只出现被下架的那 1 个规格。
+  - 整品下架：该商品 3 行全部从「全部商品」消失；`已下架` 3 行都在（`status=INACTIVE`），
+    行内保留【恢复此规格】【整品上架】。
+  - 分页/总数：`page_size=100`、total=31093 → 311 页，末页 93 行 = `total-(页数-1)*100`；
+    前 3 页各满 100 行。
+  - 前端实际请求参数：四个 tab 分别是
+    `status=ACTIVE%2CDRAFT&pool_status=LISTED%2CUNLISTED` / `status=ACTIVE&pool_status=LISTED` /
+    `status=INACTIVE&pool_status=PLATFORM_REMOVED&status_match=any` / `status=DRAFT&pool_status=LISTED%2CUNLISTED`。
+  - 测完已 **cleanup**：删掉 seed 的 2 SPU / 4 SKU / 4 Offer / 1 搜索文档 / 9 条审计 / 1 个临时 staff 会话；
+    各表计数回到 36410 SKU / 23329 SPU / 56930 Offer（与 seed 前一致）。
+- 性能（dev 库，min-of-5 轮转，`var/pool_status_20261204/measure.py` / `measure.json`；
+  SQL 条数两者一致，均为 14）：
+  | 场景 | 旧口径（不传 pool_status） | 新口径 | 差 |
+  | --- | --- | --- | --- |
+  | 默认页 `?page=1`（选择器/活动页在用，**无 pool_status**） | 160.6ms | 160.6ms（同一条路径） | 0（向后兼容） |
+  | 全部商品 | 155.7ms | 201.1ms | +45ms |
+  | 可售 | 156.9ms | 152.1ms | -5ms（噪声内） |
+  | 已下架（OR） | 75.3ms | 171.1ms | +96ms |
+  | 草稿 | 50.1ms | 50.4ms | 0 |
+  | page_size=100 全部商品 | 187.8ms | 240.3ms | +52ms |
+  结论：默认页/SQL 条数不变；「全部商品」+≈45ms 是每行判一次池状态的固有成本（3.6 万 SKU），
+  「已下架」的 OR 查询是 `spu.status OR 行级集合` 跨两张表，无法走单索引（**若后续要再压**：
+  给 `offer` 加 `(status, removed_by_platform, sku_id)` 索引可省掉约 10~20ms 的物化全表扫，
+  本次未加迁移）。
+
+#### 坑（不要踩）
+- **dev 后端 8000 是 `runserver --noreload`**：改后端代码后它不会自动加载新逻辑。真机验收要么
+  另起 8001，要么先征得同意再重启 8000；否则会看到「前端发了新参数、后端不认」的假失败。
+- 验收用的前端端口若不在 `CSRF_TRUSTED_ORIGINS`（默认只有 3000/5173/5174），**所有写请求 403**；
+  隔离实例要带 `DJANGO_CSRF_TRUSTED_ORIGINS` 环境变量（本次加了 `http://127.0.0.1:5175`）。
+- Playwright `context.request` 读接口要加 cache-buster（`&_t=…`），否则可能读到上一轮状态，
+  误判成「下架后仍在列表里」。
+- 「已下架」tab 必须用 `status_match=any`（OR）；只用 `pool_status=PLATFORM_REMOVED` 会漏掉
+  SPU 已 INACTIVE 但从未有过报价的行（含无规格占位行），那就是可见性回退。
+- 单规格下架后的行 `pool_status=平台已下架` 但 **SPU 仍「可售」**，所以整品按钮是【整品下架】而不是
+  【整品上架】——验收断言别写死。
+
+#### 下一步
+- 待用户确认后与其它批次一起部署；部署管理端/后端后按 AGENTS 跑 `npm run smoke`（本次未部署）。
+- 若「已下架」tab 的 +96ms 仍需优化：加 `offer(status, removed_by_platform, sku_id)` 索引（需迁移）。
