@@ -16232,3 +16232,117 @@ UUID 与名称、商家店铺页真分页 + 一级品类、返佣列表补 `tier
 `cd admin-web && npm run build` → `✓ built in 452ms` exit 0；grep `在此取成本价快照` = 0；dev 5173 实测
 `.page-intro p` innerText = 「维护平台商品的品类、图片、规格、价格与可售性。商品池复用主档 SPU。商家上架时按零售价与商家折扣折算拿货成本。」，
 body 不含「在此取成本价」。commit `99d3705`（路径限定仅该 .vue）→ push `6b48dbf..99d3705`，**未部署**。
+
+## 0ej4. 商家端数据英文本地化（用户 5 条口径，2026-12-04，✅ 已提交 `27d211d` / **未部署**）
+
+### 我们在做什么
+用户 2026-12-04 拍板商家端数据本地化 5 条口径（1-3 商品数据、4-5 通知、6-7 售后/活动、10 店铺接口）。
+用户明确：**1-3 缺英文译文后续补商品详情数据，但商家端展示逻辑要对**；本轮**不补数据、不写库、不触发翻译管线**，
+不碰商城端 storefront 前端、不碰定价/成本文件（`catalog/pricing.py`、`listing_services`/`services` 成本函数、
+`views_catalog.py` 成本口径）、不改管理端。
+
+### 逐条落地
+1. **口径 1-3（商品名 / 描述 / SKU 规格值）**
+   - 新增 `backend/catalog/merchant_category_labels.py`：11 个固定品类 EN 映射 + `merchant_category_label()`
+     下沉到 catalog 层（`merchant_ops.localization` 原样 re-export；`merchants` 公开接口同源引用，消除
+     「低层 app 依赖高层 app」倒挂）。中文/空 locale 行为零变化；非中文（en/de/fr/nl/ja/ko）统一回退英文
+     （修正了原来「非 en 落中文」与注释不一致的行为）。
+   - `merchant_ops/localization.py` 新增批量函数（每个 1 条 IN 查询，无 N+1）：
+     - `description_map_by_public_id`：读 `SpuTranslation.description`，回退链 请求语言 → en → zh；
+       无译文调用方回退 `Spu.description`；
+     - `specification_map_by_sku_id`：**只认同语言**（en-GB/en、zh-CN/zh），缺译文回退 SKU 原文
+       （不跨语言乱回退，与商城端 `localized_specification` 同口径）；单位复用
+       `catalog.localization_services.localize_display_units`（inch→英寸 **只在 zh**）；
+     - `localize_review_notification_title`：默认标题「您收到一个商品好评」↔「You received a product review」，
+       运营自定义标题原样。
+   - 覆盖接口：`GET /merchant/catalog/products`（卡片 description）、`/merchant/catalog/products/<id>`
+     （description + `skus[].specification`）、`GET /merchant/listings?group=spu`（description +
+     `variants[].specification`）、`GET /merchant/listings` 逐 Offer 与上架 POST 响应（description）、
+     `GET /merchant/orders/<id>`（`items[].specification`）。商品名已有 `title_map_by_public_id`，核对后有覆盖。
+2. **口径 4-5（通知）**
+   - 普通通知（NORMAL）：`title` / `content` / `product_snapshot` **原样**（新增测试锁定）。
+   - 好评通知（REVIEW）：`title` 走固定话术映射；`product.name` 走已有标题映射；`product.specification/spec`
+     用**订单明细第一条 SKU** 的规格译文（`_review_spec_map` 整页固定 3 条 SQL，不逐条查）；
+     `content`（评论正文）**原样**。
+   - 前端无需改：好评卡/详情的「规格：/数量：×/金额：」已有 pattern；商品名/正文在 NO_TRANSLATE 容器里，
+     由后端给正确语言。管理端默认标题原本就靠词典翻（`locale-en.js` 有该词条），现在后端也兜住。
+3. **口径 6（售后）**
+   - 实测：`issue/progress/result` 是**自由文本**（买家/商家填写，dev 库只有 demo 数据），**不翻译**；
+     固定 `kind`（COMPLAINT/RETURN）与 `state`（PENDING/PROCESSING/PLATFORM/COMPLETED/REJECTED）以代码下发，
+     `merchant-web` 已有 `AFTER_STATE` + 词典（待处理/处理中/平台介入中/已完成/已驳回、用户投诉/退货订单）。
+   - 补前端词典缺口：售后详情弹窗「当前状态：待处理」「当前进度：…」原来整串匹配不到（前缀固定、值是自定义），
+     `locale-en.js` 新增 2 条 pattern（状态值 `cat` 走词典；进度值原样不翻）。
+4. **口径 7（平台活动）**
+   - `kind`（常驻/限时）以代码下发由前端词典翻译；活动 `title/description` 是运营自定义，原样。
+   - 后端 `scope=participations` 的 `status_label`（进行中/已结束/已退出）改为按请求语言下发
+     （en: In progress / Ended / Left），`activity_name` 原样。
+5. **口径 10（购物端店铺接口 `GET /api/v1/merchants/<slug|id>`）**
+   - `merchants/public_views.py`：`merchant_category_label` 按 `resolve_market_context().locale`
+     （`?locale=` / cookie `joybuy-locale`，默认 zh 不变）；商品卡 `name` 同样按 locale 选译文
+     （原来按 pk 顺序在 zh/en 里取第一个，英文页可能出中文；locale 为空时保持旧行为）；
+     `merchant.name`（`display_name` 店铺名）**原样**。`categories[].label`（LocalCategory）本来已按 locale，未改。
+
+### 改了什么文件
+- 新增 `backend/catalog/merchant_category_labels.py`
+- 新增 `backend/merchant_ops/tests/test_merchant_data_localization.py`（13 例）
+- `backend/merchant_ops/localization.py`
+- `backend/merchant_ops/views_merchant_catalog.py`
+- `backend/merchant_ops/views_merchant_orders.py`
+- `backend/merchant_ops/views_merchant_inbox.py`
+- `backend/merchant_ops/views_merchant_service.py`
+- `backend/merchants/public_views.py`
+- `backend/merchants/tests/test_shop_page_pagination.py`（+1 例 = 口径 10）
+- `merchant-web/src/folio/locale-en.js`（+2 条售后状态/进度前缀 pattern）
+
+### 验证（按验证纪律只做针对性验证）
+- `cd backend && ../.venv/Scripts/python.exe manage.py check` → `System check identified no issues (0 silenced).`
+- `python -m ruff check`（上述全部改动文件 + 两个测试文件）→ `All checks passed!`
+- `manage.py makemigrations --check --dry-run` → `No changes detected`（**无迁移**）
+- 新增测试：
+  - `manage.py test merchant_ops.tests.test_merchant_data_localization` → `Ran 13 tests ... OK`
+  - `manage.py test merchants.tests.test_shop_page_pagination` → `Ran 7 tests ... OK`
+- 受影响的既有模块（与干净 HEAD worktree `C:/Users/lyx/AppData/Local/Temp/joybuy_wt_l10n` @ `7bdf710` 对照，**同集失败 = 历史遗留**）：
+  - `test_merchant_modules + test_multi_sku_consistency + test_merchant_app + test_order_row_items_and_images`
+    → 105 tests，13F/3E；**与 HEAD 完全同集**（`CatalogListingTests` 11F/3E：`make_product` 不带
+    `merchant_category` 被 S09 排除；`MerchantOrderTests` 2F：结算用例）。**本次无回归**。
+  - `test_merchant_chat + test_merchant_localization + merchants.tests.test_follow_api/test_merchant_domain/test_merchant_public_id + catalog.tests.test_localization`
+    → 91 tests，2E/1F：`test_merchant_localization` 2 例 KeyError（HEAD 同样失败，同上 S09 原因）、
+    `test_merchant_totp_policy_is_enforced_during_staff_login` 1F（HEAD 同样 `200 != 403`）。**本次无回归**。
+- 前端：`cd merchant-web && npx eslint src/folio/locale-en.js` → 仅 4 条 `no-irregular-whitespace`，
+  报错行**不在本次 diff 行内**（HEAD 既有）；新增 pattern 本身 lint 通过。
+- dev 库只读实测（真数据，REVIEW notification pk=50，order 205）：
+  - 标题：`您收到一个商品好评` → en `You received a product review`；
+  - 规格 raw `{'Colour': 'Black', 'Series': 'NEOX Curved 3D'}`；zh-CN → `{'系列': 'NEOX曲面3D显示屏', '颜色': '黑色'}`；
+    en-GB → 原样英文；
+  - 商品名 zh/en 分别取到中文/英文标题。
+
+### 仍缺译文的数据规模（按要求：1-3 缺译文后续补，展示逻辑已按回退链就绪）
+dev 库 2026-12-04 只读统计（在售口径）：
+- **英文规格译文全库 0 行**（`sku_specification_translation` 只有 zh-CN 20,094 行 + ja/ko/de/fr/nl/lb）；
+  在售 SKU **36,410** 个，其中**原始规格含中文的 208 个**（英文界面会露中文，需要补 en 规格译文）；
+  其余 36,202 个原始规格本身就是英文，英文界面正常。
+- 在售 SPU **17,878** 个：**英文标题 100% 有**（缺 0）；**描述全库为空**
+  （`Spu.description` 0 条非空、`SpuTranslation.description` 0 条非空）→ 17,878 个在售 SPU 目前没有任何描述可展示
+  （是数据本身为空，不是翻译缺失）。
+- 详情富文本（`spu_detail_translation`）无 en 行；本轮用户口径只点名 description + `sku.specification`，
+  富文本/规格参数表未接入商家端（商城端已有自己的本地化链路）。
+
+### 踩过的坑（勿再踩）
+1. `SpuTranslation.description` 全库为空，`Spu.description` 也全空：只读统计时别把「描述为空」误判成
+   「本地化没生效」。
+2. 规格译文**不能像标题那样跨语言兜底**：en 请求若回退到 zh-CN 译文，会在英文界面显示中文；
+   必须 请求语言 → SKU 原文（爬虫源数据是英文），与商城端 `localized_specification` 一致。
+3. `_spu_payload`（`merchant_ops/views_catalog.py`）是管理端共用，**本轮没改它**；商家端在调用后用
+   `description_map_by_public_id` 覆盖 `payload["description"]`，不影响管理端与成本口径。
+4. 好评通知规格必须从**订单明细第一条 SKU** 取（`product_snapshot` 里没有 sku_id）；
+   `_review_spec_map` 整页 3 条 SQL，禁止在循环里查。
+5. `merchant-web` 的请求语言来自 localStorage `joybuy.merchant.locale`（`merchant-web/src/lib/api.js`
+   自动带 `Accept-Language`）；后端 `request_locale` 的 `?lang=` 优先于 header。
+6. HANDOFF 同文件有另一代理未提交的审计小节（0ei2 商城端只读审计）：本轮 HANDOFF 提交用独立
+   `GIT_INDEX_FILE`，只收「HEAD + 本节」，工作区保留其小节不动。
+
+### 下一步
+1. 部署时按 `AGENTS.md` 跑 `npm run smoke`（本轮**不部署**）。
+2. 补数据：`sku_specification_translation` 目前没有 en 目标（`translation_agent` 的 `TARGET_LOCALES`
+   无 en），优先覆盖 208 个「规格含中文」的在售 SKU；`Spu.description` 需先从源站抓取（现在全空）。
+3. UGC 永远不翻译：评论正文、买家昵称、聊天正文、售后自定义 issue/progress、活动自定义标题/说明（口径 4/6/7/9）。
