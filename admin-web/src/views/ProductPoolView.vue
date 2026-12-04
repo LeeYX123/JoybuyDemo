@@ -162,25 +162,12 @@ function rowKey(row) {
   return `${row.id}:${row.sku_id || 'spu'}`
 }
 
-// 规格级价格：sku_price / sku_cost 由该规格自己的商家报价算出（自营报价优先，
-// 其次该规格最低在售价，最后 SPU 建议价兜底）；price / cost 仍是 SPU 建议价，
+// 规格级价格：sku_price 由该规格自己的商家报价算出（自营报价优先，
+// 其次该规格最低在售价，最后 SPU 建议价兜底）；price 仍是 SPU 建议价，
 // 只在无规格占位行（该商品还没有任何 SKU）时才有意义。
+// 2026-12-04 用户口径：商品池列表一律不显示成本，价格只展示零售价。
 function rowPrice(row) {
   return row.sku_price ?? row.price
-}
-
-function rowCost(row) {
-  return row.sku_cost ?? row.cost
-}
-
-// 成本价不是平台自己的数字时如实标注来源，避免把商家报价成本当成平台成本。
-const COST_SOURCE_HINTS = {
-  OFFER: '商家报价成本',
-  SPU: '商品建议成本',
-}
-
-function costHint(row) {
-  return COST_SOURCE_HINTS[row.sku_cost_source] || ''
 }
 
 // 详情抽屉画廊：爬虫导入的媒体库画廊在前，手工图片兜底（编辑弹窗仍只用手工 images）。
@@ -756,7 +743,7 @@ onMounted(() => {
               <th>商品</th>
               <th>规格</th>
               <th>品类</th>
-              <th>价格（成本 / 零售）</th>
+              <th>价格（零售）</th>
               <th>商家在售数</th>
               <th>池状态</th>
               <th>商品状态</th>
@@ -815,16 +802,6 @@ onMounted(() => {
               </td>
               <td class="num">
                 <span>{{ formatUsd(rowPrice(entry.row)) }}</span>
-                <span class="cell-sub">
-                  {{
-                    formatUsd(rowCost(entry.row)) === '—'
-                      ? '成本 —'
-                      : `成本 ${formatUsd(rowCost(entry.row))}`
-                  }}
-                </span>
-                <span v-if="costHint(entry.row)" class="cell-sub pool-cost-source">
-                  {{ costHint(entry.row) }}
-                </span>
               </td>
               <td class="num">
                 <span>{{ entry.row.stores }}</span>
@@ -944,10 +921,6 @@ onMounted(() => {
           <div v-if="productCategoryText">
             <dt>商品类目（爬取）</dt>
             <dd>{{ productCategoryText }}</dd>
-          </div>
-          <div>
-            <dt>成本价</dt>
-            <dd>{{ formatUsd(detail.cost) }}</dd>
           </div>
           <div>
             <dt>零售价</dt>
@@ -1453,12 +1426,6 @@ onMounted(() => {
 
 .pool-table tbody tr.pool-row--group-start:first-child td {
   border-top: 0;
-}
-
-/* 成本价来源提示（商家报价成本 / 商品建议成本）：弱化到最小字号。 */
-.pool-cost-source {
-  font-size: 11px;
-  color: #98a6ba;
 }
 
 .pool-col-product {
