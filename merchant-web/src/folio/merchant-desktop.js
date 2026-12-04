@@ -105,7 +105,13 @@
       // S2-17：静态身份区（无箭头、无下拉、点击无任何动作），与左上角同一数据源。
       `<span class="topright-identity">${profileAvatar('avatar')}<span class="topright-shop-name" title="${esc(name)}">${esc(name)}</span></span>` +
       shopSelect +
-      `<span class="folio-shell-menu"><button type="button" class="folio-shell-trigger" aria-haspopup="true" aria-expanded="false"><span>${langLabel}</span><span style="color:#9aa0ab">⌄</span></button>` +
+      // 语言触发：当前语言标签 + 内联 SVG chevron（2026-12-04 替换原文字字符「⌄」，
+      // 与购物端 PDP 新风格一致）。箭头纯装饰（aria-hidden），不参与本地化；
+      // 颜色/旋转见 boot.css `.folio-shell-caret`。
+      '<span class="folio-shell-menu"><button type="button" class="folio-shell-trigger" aria-haspopup="true" aria-expanded="false" aria-label="切换语言">' +
+        `<span>${langLabel}</span>` +
+        '<svg class="folio-shell-caret" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" fill="none"><path d="M4 6l4 4 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>' +
+      '</button>' +
       '<span class="folio-shell-panel">' +
       `<button type="button" data-folio-action="language" data-language="简体中文"${selectedLanguage === '简体中文' ? chosen : ''}>简体中文</button>` +
       `<button type="button" data-folio-action="language" data-language="English"${selectedLanguage === 'English' ? chosen : ''}>English</button>` +
@@ -253,6 +259,9 @@
     baseRender()
     paintTopright()
   }
+  // base-3 在注入时已经渲染过一帧「店名 + ⌄」的旧 topright，这里立刻覆盖一次，
+  // 避免首屏到 bootEngine 首次 render 之间闪出旧文字箭头（无 DOM 残留）。
+  paintTopright()
 
   // app/overlay 的常驻引用保留给未来扩展；当前无额外 DOM 手术（桌面即静态稿原生布局）。
   void app

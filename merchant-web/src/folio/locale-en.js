@@ -95,6 +95,8 @@ export const PHRASES = {
   '当前离线，可查看本地记录': 'Offline. Showing locally cached records.',  商家工作台: 'Merchant Workspace',
   商家工作台主导航: 'Merchant workspace navigation',
   选择语言: 'Language',
+  // 桌面顶栏语言切换按钮的 aria-label（箭头是纯装饰 SVG，不参与翻译）。
+  切换语言: 'Language',
   简体中文: 'Simplified Chinese',
   English: 'English',
   // 语言切换按钮上的当前值标签（英文界面显示 EN，而不是残留「中文」）。

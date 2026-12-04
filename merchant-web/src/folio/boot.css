@@ -334,3 +334,34 @@ body > aside .brand { padding: 22px; }
   line-height: 18px;
   padding: 0;
 }
+
+/* ---------------------------------------------------------------------------
+ * 2026-12-04：语言切换按钮的下拉箭头由文字字符「⌄」改为内联 SVG chevron
+ * （与购物端 PDP 新风格一致）。这里只管外观，不动 `.folio-shell-menu.open`
+ * 的开合逻辑，也不碰 `.folio-shell-panel` 的定位 / z-index。
+ * ------------------------------------------------------------------------- */
+
+/* 触发按钮：文字标签 + 箭头同行居中对齐（选择器优先级高于 index.html 里的
+   `.topright .folio-shell-trigger`，不依赖注入顺序）。 */
+html:not([data-merchant]) body > header > .topright .folio-shell-trigger,
+.topright .folio-shell-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* 箭头：12px 内联 SVG，默认灰 (#9aa0ab)；展开时旋转 180°，过渡 160ms。 */
+.folio-shell-caret {
+  flex: none;
+  color: #9aa0ab;
+  transition: transform 160ms ease, color 160ms ease;
+}
+
+.topright .folio-shell-trigger:hover .folio-shell-caret,
+.topright .folio-shell-trigger:focus-visible .folio-shell-caret {
+  color: #535d6b;
+}
+
+.topright .folio-shell-menu.open .folio-shell-caret {
+  transform: rotate(180deg);
+}
