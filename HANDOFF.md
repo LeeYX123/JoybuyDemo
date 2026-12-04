@@ -17569,3 +17569,71 @@ locale 放进 key → PDP 标题/规格/详情、店铺、活动等切换后仍�
 - **未部署**：部署商家端后按 `AGENTS.md` 跑 `npm run smoke`（`SMOKE_MERCHANT_URL` 指向该环境；
   有 `SMOKE_ADMIN_*` / `SMOKE_STAFF_*` 时跑带登录用例，缺凭据要在 HANDOFF 写明跳过）。
 - 本轮 commit：**`2a3abbe`**（仅 `merchant-web/src/folio/api.js`，19 行）；HANDOFF 随后单独补提交。
+
+## 0ek. 三端「收货地址」展示层去掉城市/郡/邮编（2026-12-05，✅ 已提交 `deedb1e` / **未部署**）
+
+### 我们在做什么
+用户拍板：收货地址**展示层**只显示「收件人 + 电话 + 详细地址（`line1` + `line2`）」，
+**去掉 city / county / postcode**；购物端 + 商家端 + 管理端统一。**新增/编辑地址表单与后端字段全部保留**（Q1=C / Q2、Q3=是 / Q4=商家发货/物流区也不保留，全部只显示详细地址）。
+
+### 改了什么（只改前端展示，后端一行未动）
+- **购物端（storefront）**
+  - `utils/addressText.js`：新增公共函数 `streetAddressText(address, separator=', ')` = `line1` + `line2`（空段丢弃）；字符串入参（历史整串）原样返回。
+  - `pages/account/orders/[id].vue`：桌面地址区 `addressLines` 改为 `[line1,line2]`（分隔 ` · `）；手机端 `mobileOrder.address` 改为 `姓名 · line1, line2`。原 city/county/postcode 与 `stripCountrySuffix`/`joinAddressParts` 调用移除。
+  - `pages/account/addresses.vue`：卡片/复制用的 `addressLines()` 改为 `streetAddressText(address, ', ')`。
+  - `components/AddressDrawer.vue`：地址卡删掉第二行（county/postcode），第一行改为 `line1, line2`；`aria-label` 同步。表单未动。
+  - `components/mobile/MobileCheckout.vue`：地址单选项与支付页地址卡改为 `line1, line2`（姓名保留）。
+  - `pages/checkout/index.vue`：`选择已有地址` 下拉项与支付页 `pay-card` 地址改为 `line1 line2`（姓名保留）。
+  - `MobileAddresses.vue` 只渲染页面传入的 `lines`，随地址页自动生效，无需改动。
+- **商家端（merchant-web）**
+  - 新增 `src/folio/address.js`（可单测）：`streetAddressOf(order)` 结构化 `shipping_address`/`address` 优先取 `line1 line2`；无 `line1/line2` 时按 `recipient_address`/`shipping_address_text`/`address_text` 等**历史整串原样兜底**；最后看平铺 `address_line1/2`、`street`。
+  - `src/folio/api.js`：`addressOf()` 改为调用 `streetAddressOf()`，删除原先「省/市/区/邮编全量拼接」逻辑；订单详情「收货人」「收货地址」两行各自展示（收货地址只含 `line1 line2`）。
+  - 发货确认弹窗本来就不展示地址（只有件数/扣款/余额），无需改；`base-2.js`/`base-3.js` 里的旧 `detailPage` 含「收件地区」但**运行时被 `api.js` 的 `installDoc05()` 覆盖（`pages[4]=orderDetailHtml`，桌面/手机同路径）**，是死模板，本次刻意未改（避免动演示数据）。
+- **管理端（admin-web）**
+  - `src/lib/address.js`：新增 `formatShippingAddress(row)` = `收件人，电话，line1 line2`（`，` 连接，末尾两位地区码仍清洗）；无 `line1/line2` 时历史整串原样兜底。
+  - `src/views/MerchantOrdersView.vue`：`shippingAddressText()` 改为调用该函数；删掉 city/county/postcode/country 拼接。
+- **历史串兜底（规则 2）**：旧订单只有整串地址且拿不到 `line1/line2` 时**原样展示**（三端代码注释已写明「无法可靠拆分，宁可多显示不误删」）；能拿到结构化字段时一律优先结构化。购物端订单接口一直下发结构化快照，无整串字段，故无额外兜底分支。
+
+### 验证（按验证纪律仅做针对性验证；dev 8000/3000/5173/5174 均在跑）
+**dev 真实订单**：`JYO202612042U0QQU`（买家 `123456789@joybuy.com`；快照 `line1=丰富的f、city=London、postcode=SW1A 1AA、phone=121651858221`）。
+1. 购物端 `/account/orders` → 列表无地址摘要（原本就没有）；`/account/orders/JYO202612042U0QQU`
+   收货信息 = `嘻哈又有 / 121651858221 / 丰富的f`，**无 London、无 SW1A 1AA**。
+2. 购物端 `/account/addresses`：空 → 通过表单新增地址（收件人「地址回归测试」、电话、line1 `221B Baker Street`、
+   line2 `Flat 2`、city `London`、county `Greater London`、邮编 `NW1 6XE`）→ **保存成功**，卡片显示
+   `地址回归测试 / 07700900123 / 221B Baker Street, Flat 2`，**无城市/郡/邮编**；点【编辑】回读五个字段
+   （line1/line2/city/county/postcode）全部保留 → **表单回归通过**。
+3. 购物端结算页 `/checkout?offer=<该单 offer>&qty=1`（立即购买）：选择已有地址后，下拉项 =
+   `地址回归测试，221B Baker Street Flat 2`，支付页地址卡 = `地址回归测试` + `221B Baker Street, Flat 2`，
+   均无城市/郡/邮编；未点【立即支付】，未产生订单。
+4. 商家端 `/orders` → 点【查看详情】`JYO20261203UUYAGH`：收货人 `嘻哈又有`、收货地址 `丰富的f`，
+   **无 `丰富的f, London, SW1A 1AA` 里的城市/邮编**；发货弹窗只有件数与扣款，无地址。
+5. 管理端 `/orders` → 详情 `JYO202612040R6Z1B`：收货地址 = `嘻哈又有，121651858221，丰富的f`，
+   **无 London / SW1A 1AA**。
+6. 地址抽屉：`AppHeader` 早已移除「Deliver to」入口（组件保留），真实页面无入口；用组件单测覆盖卡片渲染。
+7. 测试数据已还原：删除新增地址后 DB `Address(account=403).count()=0`（与测试前一致）。
+
+**单测（针对性）**
+- storefront：`tests/order-address-phone.test.js` + `components/AddressDrawer.test.js` +
+  `components/mobile/MobileCheckout.test.js` + `components/mobile/MobileOrderDetail.test.js` +
+  `components/mobile/MobileAddresses.test.js` → **26 passed**。
+- merchant-web：`tests/address-display.test.js` → **5 passed**。
+- admin-web：`src/lib/address.test.js` → **6 passed**。
+
+**构建 / lint**
+- `storefront npm run build`、`merchant-web npm run build`、`admin-web npm run build` → 均 **exit 0**（末次 storefront 重建通过）。
+- `npx eslint`（本次改动文件，除 `merchant-web/src/folio/api.js`）→ 0 error；`api.js` 的 3 个 error
+  在 HEAD 已存在（996/1011 行 `platformCategories`/`items`，与本轮无关）。
+- `prettier --check`：新增文件与原本干净的文件全部通过；`checkout/index.vue`、`order-address-phone.test.js`、
+  `MerchantOrdersView.vue`、`merchant-web/src/folio/api.js` 在 HEAD 就有格式差异（非本轮引入）。
+
+### 踩坑（勿再踩）
+1. 商家端 `base-2.js`/`base-3.js` 的 `detailPage` 是**死模板**：`api.js` 的 `installDoc05()` 在注入后
+   覆盖 `pages[4]`，桌面/手机都走 `orderDetailHtml`；不要在旧模板里找线上文案。
+2. 商家端**直接打开** `/orders/<父单号>` 时详情有时先渲染列表兜底、收货人显示「未填写」；
+   从 `/orders` 列表点【查看详情】（路由用子单号）才稳定加载详情。验收走点击路径。
+3. 地址抽屉当前**没有页面入口**（`AppHeader` 2026-11-19 已移除 trigger），只能组件测试，别再找按钮。
+4. 购物端地址/订单接口都是结构化快照；管理端/商家端才有 `recipient_address` 整串兜底路径。
+
+### 下一步 / 待办
+- **未部署**：三端前端都改了展示，部署后按 `AGENTS.md` 跑 `npm run smoke`（三端 URL + 有凭据跑登录用例；缺凭据要写明）。
+- 本轮 commit：**`deedb1e`**（15 文件，+349/−105）；HANDOFF 随后单独补提交。
