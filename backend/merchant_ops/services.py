@@ -163,10 +163,15 @@ def reprice_listed_offers(*, merchant=None, spu=None) -> int:
     基数从 ``Spu.retail_price`` 改为逐 SKU 的 ``spec_base_price``——多规格商品
     各规格成本按自己的基价折算，不再被 SPU 价抹平。SPU 零售价变化只影响
     「没有任何报价兜底到 SPU 价」的规格。
+    2026-12-04 成本铁律：成本走 ``catalog.pricing.resolve_listing_cost``——
+    **自营（平台）报价的成本恒为 NULL**（这里会把历史公式成本一并清掉）；
+    商家报价 = ``ceil(该规格价 × (1−折扣))``。
     DRAFT 不参与；INACTIVE 也重算（商家端/商品池会展示这些行的成本快照）。
     返回实际被更新的 Offer 行数。
     """
 
+    from catalog.pricing import resolve_listing_cost
+    from merchants.services import SELF_OPERATED_MERCHANT_ID
     from offers.models import Offer
 
     # 2026-12-03（用户实测）：原来只重算 ACTIVE 报价，但商家端【商品上架中心】和
@@ -188,9 +193,14 @@ def reprice_listed_offers(*, merchant=None, spu=None) -> int:
     updated = 0
     for offer in offers:
         base = bases.get(offer.sku_id)
-        cost = compute_listing_cost_for_base(
-            offer.merchant, base, is_activity=offer.sku.spu.is_activity
-        )
+        if offer.merchant_id == SELF_OPERATED_MERCHANT_ID:
+            # 平台成本不入系统：自营报价成本必须为 NULL（清掉历史公式成本）。
+            if offer.cost_price is None:
+                continue
+            Offer.objects.filter(pk=offer.pk).update(cost_price=None, updated_at=timezone.now())
+            updated += 1
+            continue
+        cost = resolve_listing_cost(offer.merchant, offer.sku, base, spu=offer.sku.spu)
         # 成本价缺失时保留原快照，避免把已上架商品变成「算不出成本」。
         if cost is None or money(offer.cost_price) == money(cost):
             continue

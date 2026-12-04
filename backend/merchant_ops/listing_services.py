@@ -11,7 +11,9 @@
 
 定价：逐 SKU 走 ``spec_base_prices``（内部最终兜底为 AGENTS.md「定价铁律」的
 ``catalog.pricing.resolve_listing_price``，即 ``variant_price`` 优先、为空才用
-``retail_price``），成交价/划线价 = 该规格基价，成本 = 基价 × (1 − 折扣)。
+``retail_price``），成交价/划线价 = 该规格基价；成本走 ``catalog.pricing.
+resolve_listing_cost``——商家 = ``ceil(基价 × (1 − 折扣))``，**自营恒为 None**
+（2026-12-04 成本铁律：平台成本不入系统）。
 """
 
 from django.db import transaction
@@ -20,7 +22,8 @@ from django.utils import timezone
 from accounts_staff.api_exceptions import StaffApiError
 from audit.services import record_audit
 from catalog.models import Spu
-from merchant_ops.services import compute_listing_cost_for_base, spec_base_prices
+from catalog.pricing import resolve_listing_cost
+from merchant_ops.services import spec_base_prices
 from merchants.models import Merchant
 from merchants.services import discount_missing
 from offers.models import Market, Offer
@@ -116,11 +119,12 @@ def list_spu_for_merchant(merchant, spu, *, request=None, actor=None, market=Non
             message="商品零售价低于成本价，不能上架。",
             status_code=400,
         )
-    # 成本价 = 向上取整(零售价 × (1 − 商家折扣%))；未设置折扣 = 零售价。
+    # 成本价 = 向上取整(该规格零售价 × (1 − 商家折扣%))；未设置折扣 = 零售价。
     # 2026-12-01 规格级口径：基价不再是 SPU 零售价，而是逐 SKU 的
     # ``spec_base_price``（2026-12-04 起：``sku.variant_price`` 源站规格价 →
     # 自营 ACTIVE 价 → 最低 ACTIVE 价 → SPU 兜底），
     # 多规格商品上架后各规格各价（用户报的「所有规格同价」P0 就出在这里）。
+    # 2026-12-04 成本铁律：自营（平台）报价成本恒为 None，不再写公式成本。
     active_skus = list(spu.skus.filter(status="ACTIVE").order_by("pk"))
     if not active_skus:
         raise StaffApiError(
@@ -132,14 +136,14 @@ def list_spu_for_merchant(merchant, spu, *, request=None, actor=None, market=Non
     listing_costs = {}
     for sku in active_skus:
         base = base_prices.get(sku.pk)
-        cost = compute_listing_cost_for_base(merchant, base, is_activity=spu.is_activity)
-        if cost is None:
+        if base is None:
+            # 成本可能合法地为 None（自营），所以「算不算得出价」看基价。
             raise StaffApiError(
                 business_code="PRODUCT_PRICE_MISSING",
                 message="商品缺少零售价，暂不能上架。",
                 status_code=400,
             )
-        listing_costs[sku.pk] = (base, cost)
+        listing_costs[sku.pk] = (base, resolve_listing_cost(merchant, sku, base, spu=spu))
 
     market = market or default_market()
     listed_offers: list[Offer] = []
@@ -185,6 +189,11 @@ def list_spu_for_merchant(merchant, spu, *, request=None, actor=None, market=Non
                 ]
                 if existing.cost_price is None:
                     existing.cost_price = spec_cost
+                    update_fields.append("cost_price")
+                elif spec_cost is None:
+                    # 成本铁律（2026-12-04）：自营报价的成本恒为 None——恢复上架时
+                    # 顺手清掉历史公式成本，不留「有时 NULL 有时有值」的混合态。
+                    existing.cost_price = None
                     update_fields.append("cost_price")
                 existing.save(update_fields=update_fields)
                 offer = existing

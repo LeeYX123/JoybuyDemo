@@ -16061,3 +16061,122 @@ UUID 与名称、商家店铺页真分页 + 一级品类、返佣列表补 `tier
 - 「D 项」10 条按用户决策再排期；若要做，优先「商品名/规格值」这类跨端同源数据（需翻译源或抓取侧补数据）。
 - 购物端店铺页（`/api/v1/merchants/<id>`）的品类 label 可复用本轮函数，但要同时给该接口接
   `request_locale`，属购物端本地化，单独排期。
+
+---
+
+## 追加：成本铁律落地——自营（平台）Offer 成本置 NULL + 商家成本走唯一出口（2026-12-04，✅ 代码已改/单测已跑/dev 数据已修，**未部署**）
+
+### 我们在做什么
+用户 2026-12-04 澄清成本模型（已写进 `AGENTS.md`「成本铁律」）：
+零售价 = 平台统一售价（SKU 变体价）；**商家 Offer 成本（拿货价）= `ceil(该 SKU 零售价 × (1 − 商家折扣率))`**，
+商家利润 = 零售价 − 成本价；**自营（`merchant_id=1`）Offer 的 `cost_price` 必须为 NULL**——平台实际成本
+内部核算、不进系统。本次任务 = 把这条落进代码（唯一出口）+ 修正 dev 存量（自营 30,528 条 ACTIVE 报价
+都挂着公式成本，例如 6.99 → 5.60）+ 实测连带影响（订单利润 / 商家端钱包 / 管理端展示）。
+
+### 改了什么（代码）
+1. **`backend/catalog/pricing.py`（新增唯一出口，与 `resolve_listing_price` 并列）**
+   ```python
+   def resolve_listing_cost(merchant, sku, price, *, spu=None) -> Decimal | None
+   ```
+   - `merchant is None` → `None`；`merchant.pk == SELF_OPERATED_MERCHANT_ID(1)` → `None`（平台成本不入系统）；
+   - 其它 → `merchant_ops.services.compute_listing_cost_for_base(merchant, price, is_activity=spu.is_activity)`
+     （`price` 必须是**该 SKU 的零售价/规格基价**，不是 `spu.retail_price`；`spu` 只用于读 `is_activity`）。
+   - **没有**动 `compute_listing_cost` / `compute_listing_cost_for_base`（WP-42 公式与既有测试不受影响）。
+   - 模块 docstring 补「成本口径」段，声明变更只能由用户主动提出。
+2. **所有写 `cost_price` 的路径改为调用它**（grep 过 `cost_price=` / `compute_listing_cost(` /
+   `_restored_offer_values` / `spec_base_prices` / `seed_merchant_demo`）：
+   - `merchant_ops/listing_services.py::list_spu_for_merchant`（商家端上架 + 管理端代上架共用）：
+     成本改走 `resolve_listing_cost`；`PRODUCT_PRICE_MISSING` 的判定从「成本为 None」改为「**基价为 None**」
+     （自营成本合法为 None，否则自营永远上不了架）；恢复复用旧 Offer 时，自营行顺手把历史成本清成 NULL。
+   - `merchant_ops/views_catalog.py::_restored_offer_values`（整品/规格 publish、恢复、`hide_category_products` 共用）：
+     自营 → 有成本就写 `NULL`；商家 → 只在 `cost_price is None` 时按 `resolve_listing_cost` 补算，已有快照原样保留。
+   - `merchant_ops/services.py::reprice_listed_offers`（管理端改零售价/改折扣触发）：自营行目标成本 = NULL
+     （有值就清掉并计入 `updated`）；商家行改走 `resolve_listing_cost(offer.merchant, offer.sku, base, spu=...)`。
+   - `merchant_ops/management/commands/seed_merchant_demo.py`：demo 上架成本改走 `resolve_listing_cost`
+     （原来直接搬 `spu.cost_price`，那是平台池成本，不是商家拿货价）。
+   - `merchant_ops/management/commands/reprice_offers_per_spec.py`：本来就 `.exclude(merchant_id=1)`，未改。
+   - `backend/var/self_operated_backfill_20261130/backfill_self_offers.py`（历史自营补齐脚本，tracked）：
+     新建/复活自营 Offer 的 `cost_price` 改为 `None`，防止重跑再把公式成本写回去。
+   - **没动** `orders/order_services.py`（下单仍 `offer.cost_price or 0`）、返佣口径、定价铁律（价格）。
+3. **测试** `backend/catalog/tests/test_pricing_cost.py`（新增 9 条）：`resolve_listing_cost` 口径（自营 None /
+   商家 ceil / 无折扣=零售价 / 活动折扣 / 缺价缺商家）、真实上架服务（自营 NULL + 商家 `ceil(99.99×0.8)=80.00`，
+   价格仍 = 该 SKU 零售价）、`reprice_listed_offers` 清自营成本、`_restored_offer_values` 自营清 NULL / 商家保快照。
+
+### dev 存量数据修正（`backend/var/self_cost_null_20261204/`，一次性脚本）
+- `report.py`（只读）：自营 Offer 总数 34,046；`cost_price IS NOT NULL` **33,965**（ACTIVE 30,528 + INACTIVE 3,437）；
+  自营商家 `discount_rate=20%`，抽样 2,000 条里 1,888 条符合 `ceil(price×0.8)`（其余来自历史
+  `variant_price_backfill` 写了 `spu.cost_price`）；非自营有成本 22,774 条（本次不动）。
+- `null_costs.py --apply`：**置空 33,966 行**（33,965 + 实测期间新建的 1 条验收自营 Offer），分批 500 /
+  一事务一批，`backup_before.json` 先落盘（每行 id + public_id + 旧 cost_price，4.4MB，**未入库**），
+  `--rollback` 可按它还原。二次执行 DRY_RUN = 0 行（幂等）。
+- `verify_after.py`：`merchant_id=1 AND cost_price IS NOT NULL` = **0**；非自营基线
+  `count=22,774 / sum=1,420,364.57 / sha256=eb746d08…d98e` apply 前后完全一致 → **VERIFY OK**。
+
+### C 项连带影响（实测数字）
+1. **订单利润口径（新订单）**——`orders/order_services.py` 仍 `unit_cost = offer.cost_price or 0`，
+   没改代码，但自营成本变 NULL 后新订单成本 = 0（**这是用户口径的预期结果**）。用可还原测试商品
+   （自营 Offer 价 100.00）走「下单→发货→完成」，改动前后对比（`measure_order_impact.py`）：
+   - 改动前（Offer 成本 80.00）：`items_total=100.00`、`cost_total=80.00`、`profit=20.00`；
+     钱包两条流水：`ORDER_SHIPPING −80.00` + `ORDER_SETTLEMENT +100.00`。
+   - 改动后（Offer 成本 NULL）：`items_total=100.00`、**`cost_total=0.00`、`profit=100.00`**；
+     钱包只有 `ORDER_SETTLEMENT +100.00`（无发货扣成本流水）、`OrderItem.unit_cost=0.0000`。
+   - 测试数据已清理（2 张 Order、Payment/Shipment、3 条钱包流水删除；钱包余额/接单状态/日统计还原；
+     测试 SPU/SKU/Offer 删除）。**注意**：dev 自营商家（pk=1）原本 `wallet_balance=0 / SUSPENDED`，
+     实测时临时改成 `1000.00 / ACTIVE` 才允许发货，**已还原为 `0.0000 / SUSPENDED`**。
+2. **商家端钱包指标**——历史订单成本是**快照**（`MerchantOrder.cost_total` 下单时锁定），不随 Offer 变。
+   实测 dev 商家端店铺 `JYM2XG3RN5AO0`（pk=1042 电子星星）在 apply 前后三个指标**完全一致**：
+   `今日回款 0 / 今日新增收益 0 / 店铺总收益 1563.19`（balance 9376.59、已完成 4 单）。
+   自营店自身的「今日新增收益」只受**新订单**影响：实测 before 单（成本 80 快照）在 apply 后仍算 20 利润，
+   after 单贡献 100 → 合计 120，证明「清 Offer 成本不会追溯改写历史订单」。
+3. **管理端展示**——前端已能正确处理 NULL（`admin-web/src/lib/money.js::formatUsd` 与
+   `MerchantListingsView.vue::formatMoney/formatRange` 都把 `null/undefined/''` 渲染成 `—`）：
+   - 商家商品管理（A04，`/admin/merchant-listings`）：自营行 `cost_min/cost_max = null`、`variants[].cost = null`
+     → 显示 `—`。
+   - 商品池（A03）`sku_cost` 有兜底链：自营 ACTIVE 成本（现为 NULL）→ `spu.cost_price`（平台建议成本，
+     1,282 个 SPU 有值，标注「商品建议成本」）→ 该 SKU 最低 ACTIVE 商家成本（20,806 个 SKU 命中别家报价，
+     标注「商家报价成本」）→ `—`。**即：商品池的「成本」列不一定为空**，但来源提示会让运营看出不是平台成本；
+     这是既有兜底设计，本次未改（若用户要求自营行严格留空，需另开任务改 `_sku_price_fields` 兜底链）。
+   - 返佣、提现不涉及成本，未改。
+
+### D 项验证
+- **新上架（D9，`verify_new_listing.py`，事务回滚不落库）**：同一测试商品价 99.99
+  - 自营上架 → `current_price=99.9900`、**`cost_price=NULL`**；
+  - 商家 1065（折扣 30%）上架 → `current_price=99.9900`、`cost_price=70.0000`（= `ceil(99.99×0.7)`）；
+  - 走的是真实服务 `list_spu_for_merchant`（商家端/管理端同一实现）。
+- **回归（按验证纪律只做针对性用例）**：
+  - `python manage.py test catalog.tests.test_pricing_cost` → **9 tests OK**；
+  - `test_per_spec_pricing` + `test_wp42_discount_listing` + `test_multi_sku_consistency` + `test_pool_sku_prices`
+    → **60 tests OK**（含 `test_pricing_iron_rule_variant_price_wins_not_reset_to_retail`）；
+  - `catalog.tests.test_hide_category_products` + `merchant_ops.tests.test_merchant_modules` → **13 failures / 3 errors，
+    与 HEAD 基线逐条相同**（在 `git worktree` 的干净 HEAD 上复跑同模块得到同样 13F/3E，属既有测试债：
+    `make_product` 没设 `merchant_category` 撞 S09 `PRODUCT_UNCATEGORIZED`；两条 settlement 用例与
+    `_ensure_shipping_cost` 的不允许负余额口径不一致），**与本次改动无关**。
+- `python manage.py check` → `System check identified no issues (0 silenced).`
+- `ruff check`（改动 6 个文件）→ `All checks passed!`；`ruff format --check`：
+  我新增/改写的 `catalog/pricing.py`、`listing_services.py`、`seed_merchant_demo.py`、新测试文件均已格式化；
+  `merchant_ops/services.py`、`views_catalog.py` 存在**改动范围之外**的既有格式漂移（如 565 行的 `return list(...)`），
+  本次不整体重排（会爆大量无关 diff）。
+- `python manage.py makemigrations --check --dry-run` → `No changes detected`（无迁移）。
+
+### 卡点 / 未做 / 下一步
+- **未部署**（产线数据修正另行执行）。产线执行顺序必须是：`report.py` → `null_costs.py`（DRY_RUN）→
+  `null_costs.py --apply`（会自动备份）→ `verify_after.py` 全绿，再宣布完成；部署后按 AGENTS 跑 `npm run smoke`。
+- 产线 apply 后**每一条新的自营订单利润会 = 零售价全额**（`cost_total=0`），这是用户确认的成本口径；
+  若商家端/管理端报表出现「自营店利润 = 营业额」，属于预期，不要再当 bug 修。
+- 商品池 A03 的 `sku_cost` 兜底链是否对自营行严格留空，需用户确认；当前实现会显示 `spu.cost_price`
+  或别家商家成本（带来源提示）。
+- `Spu.cost_price`（商品池「平台建议成本」，运营手工录入、可空）**本次未动**：它不是 Offer 成本，
+  仍是历史字段（`seed_merchant_demo._ensure_catalog_prices` 还在演示库里按零售价 62% 造这个值）。
+
+### 坑（不要踩）
+- **自营成本为 NULL ⇒ 不能再拿「成本算不出来」当上架失败条件**：`listing_services` 里 `PRODUCT_PRICE_MISSING`
+  必须判**基价**是否为 None，判成本会把自营全部挡在上架之外。
+- `reprice_listed_offers` 里「成本为 None 就保留原快照」对自营是反效果：自营必须**显式写 NULL**，
+  否则管理端一改零售价，历史公式成本又会被保留/重算回来。
+- `merchant_ops/views_merchant_catalog.py::_spu_card_cost` 仍是「按本店折扣折算」的**展示值**（不写库、商家端专用），
+  本次刻意未改；不要把它当成成本写入点。
+- `backend/var/` 默认 gitignored，但 `self_operated_backfill_20261130/` 等目录是历史上 force-add 的（tracked）；
+  新脚本要入库必须 `git add -f`，且大文件（本次 `backup_before.json` 4.4MB 的 33,966 行备份）**不要入库**。
+- 本仓库存在**并发会话**同时改 `backend/merchant_ops/*`：本次跑测试期间 `localization.py` 被改到一半，
+  `manage.py test` 因 URL 导入失败，重试即恢复。提交必须**路径限定**（`GIT_INDEX_FILE` + 显式 pathspec），
+  不要把别人的 `AGENTS.md`/`views_merchant_*.py` 变更顺手带进自己的 commit。

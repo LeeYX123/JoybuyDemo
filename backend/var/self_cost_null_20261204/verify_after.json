@@ -1,0 +1,25 @@
+{
+  "self_with_cost": 0,
+  "non_self_now": {
+    "count": 22774,
+    "sum": "1420364.5700",
+    "sha256": "eb746d08c0376283b052a4f545c9095b3b2c7812a5b0e78c4845554933efd98e"
+  },
+  "checks": [
+    {
+      "name": "self_cost_all_null",
+      "pass": true
+    },
+    {
+      "name": "non_self_cost_unchanged",
+      "pass": true
+    }
+  ],
+  "backup_affected_count": 33966,
+  "non_self_baseline": {
+    "count": 22774,
+    "sum": "1420364.5700",
+    "sha256": "eb746d08c0376283b052a4f545c9095b3b2c7812a5b0e78c4845554933efd98e"
+  },
+  "ok": true
+}

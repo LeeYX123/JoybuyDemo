@@ -1,0 +1,77 @@
+{
+  "db": "DB name=joybuy host=127.0.0.1 port=33060",
+  "self_operated_merchant_id": 1,
+  "self_total_offers": 34046,
+  "self_with_cost": 33965,
+  "self_without_cost": 81,
+  "self_with_cost_active": 30528,
+  "self_with_cost_by_status": {
+    "ACTIVE": 30528,
+    "INACTIVE": 3437
+  },
+  "self_with_cost_by_source_availability": {
+    "UNKNOWN": 12738,
+    "IN_STOCK": 21226,
+    "OUT_OF_STOCK": 1
+  },
+  "self_merchant_discount_rate": "20.00",
+  "formula_match_sampled_2000": 1888,
+  "non_self_with_cost": 22774,
+  "samples": [
+    {
+      "offer_id": 56825,
+      "offer_public_id": "4d4f4432-4435-43b5-9ad1-71858e9f591f",
+      "status": "ACTIVE",
+      "sku_public_id": "eb111818-e2de-4e6b-bb5a-65600bf338e0",
+      "spu_public_id": "fa05f52c-9b08-488b-9938-829dab8c6e5f",
+      "current_price": "56.9900",
+      "cost_price": "45.6000",
+      "sku_variant_price": "56.9900",
+      "spu_retail_price": "37.9900"
+    },
+    {
+      "offer_id": 56824,
+      "offer_public_id": "5400676a-657d-4023-a14e-ff409d4848af",
+      "status": "ACTIVE",
+      "sku_public_id": "f0ae972e-c969-432d-8848-73bf8a7c3151",
+      "spu_public_id": "fa05f52c-9b08-488b-9938-829dab8c6e5f",
+      "current_price": "45.9900",
+      "cost_price": "36.8000",
+      "sku_variant_price": "45.9900",
+      "spu_retail_price": "37.9900"
+    },
+    {
+      "offer_id": 56823,
+      "offer_public_id": "a6f60c3b-57a3-4a2d-a057-408d0e25117f",
+      "status": "ACTIVE",
+      "sku_public_id": "f49acae5-8773-476e-8cd0-8e3b8423eae1",
+      "spu_public_id": "fa05f52c-9b08-488b-9938-829dab8c6e5f",
+      "current_price": "35.9900",
+      "cost_price": "28.8000",
+      "sku_variant_price": "35.9900",
+      "spu_retail_price": "37.9900"
+    },
+    {
+      "offer_id": 56822,
+      "offer_public_id": "3d703fb9-d51c-4285-8fb8-47d4a64ef6f9",
+      "status": "ACTIVE",
+      "sku_public_id": "81b99e26-b234-4739-8f0b-062030001991",
+      "spu_public_id": "fa05f52c-9b08-488b-9938-829dab8c6e5f",
+      "current_price": "34.9900",
+      "cost_price": "28.0000",
+      "sku_variant_price": "34.9900",
+      "spu_retail_price": "37.9900"
+    },
+    {
+      "offer_id": 56821,
+      "offer_public_id": "3e77fa31-5f78-4619-ae3d-ea220057b7ad",
+      "status": "ACTIVE",
+      "sku_public_id": "c1b5b0fd-b1ba-4f9a-845d-494d4e644994",
+      "spu_public_id": "fa05f52c-9b08-488b-9938-829dab8c6e5f",
+      "current_price": "32.9900",
+      "cost_price": "26.4000",
+      "sku_variant_price": "32.9900",
+      "spu_retail_price": "37.9900"
+    }
+  ]
+}

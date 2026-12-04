@@ -259,7 +259,7 @@ def apply_rows(
                         existing_offer.listed_at = timezone.now()
                         existing_offer.current_price = price
                         existing_offer.list_price = price
-                        existing_offer.cost_price = spu.cost_price
+                        existing_offer.cost_price = None  # 2026-12-04 成本铁律：自营成本不入系统
                         existing_offer.save(
                             update_fields=[
                                 "status",
@@ -313,7 +313,7 @@ def apply_rows(
                     currency=currency_cache[row["currency_code"]],
                     current_price=price,
                     list_price=price,
-                    cost_price=spu.cost_price,
+                    cost_price=None,  # 2026-12-04 成本铁律：自营成本不入系统
                     local_inventory=DEFAULT_INVENTORY,
                     source_availability=Offer.SourceAvailability.IN_STOCK,
                     status=Offer.Status.ACTIVE,

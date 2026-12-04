@@ -1222,11 +1222,12 @@ def _restored_offer_values(offer, spu, *, now) -> dict:
     （None / ≤ 0，典型是导入异常或从未定过价的 DRAFT）才初始化，此时也**不写
     SPU 零售价**：2026-12-04 规格价口径下取 ``sku.variant_price or spu.retail_price``
     （该规格自己的源站价优先），两者都没有才报 400。成本快照同理：已有值保留，
-    缺失才按商家当前折扣、用该规格的基价（``compute_listing_cost_for_base``）重算。
+    缺失才按 ``resolve_listing_cost`` 重算（商家 = 该规格价 × (1−折扣)，
+    **自营恒为 None**——2026-12-04 成本铁律：平台成本不入系统）。
     """
 
-    from catalog.pricing import resolve_listing_price
-    from merchant_ops.services import compute_listing_cost_for_base
+    from catalog.pricing import resolve_listing_cost, resolve_listing_price
+    from merchants.services import SELF_OPERATED_MERCHANT_ID
 
     values = {
         "status": Offer.Status.ACTIVE,
@@ -1244,9 +1245,16 @@ def _restored_offer_values(offer, spu, *, now) -> dict:
                 status_code=400,
             )
         values["current_price"] = price
-    if offer.cost_price is None:
-        values["cost_price"] = compute_listing_cost_for_base(
-            offer.merchant, resolve_listing_price(offer.sku, spu=spu), is_activity=spu.is_activity
+    if offer.merchant_id == SELF_OPERATED_MERCHANT_ID:
+        # 成本铁律（2026-12-04）：自营报价成本恒为 None，恢复时顺手清掉历史公式成本。
+        if offer.cost_price is not None:
+            values["cost_price"] = None
+    elif offer.cost_price is None:
+        values["cost_price"] = resolve_listing_cost(
+            offer.merchant,
+            offer.sku,
+            resolve_listing_price(offer.sku, spu=spu),
+            spu=spu,
         )
     return values
 

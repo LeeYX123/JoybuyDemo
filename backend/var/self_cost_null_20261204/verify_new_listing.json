@@ -1,0 +1,31 @@
+{
+  "price": "99.99",
+  "self_operated_merchant_id": 1,
+  "other_merchant": {
+    "pk": 1065,
+    "public_id": "JYMK0D8DFF8A3",
+    "rate": "30.00"
+  },
+  "expected_other_cost": "70.00",
+  "self_listed": 1,
+  "self_skipped": [],
+  "other_listed": 1,
+  "other_skipped": [],
+  "self_offer": {
+    "price": "99.9900",
+    "cost_price": null
+  },
+  "other_offer": {
+    "price": "99.9900",
+    "cost_price": "70.0000"
+  },
+  "pass_self_cost_null": true,
+  "pass_other_cost_formula": true,
+  "pass_price_iron_rule": true,
+  "ok": true,
+  "leftover_test_spu": 0,
+  "restored_self_merchant": {
+    "onboarding_status": "SUSPENDED",
+    "admission_approved": true
+  }
+}

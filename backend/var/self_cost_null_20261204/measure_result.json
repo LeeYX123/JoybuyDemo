@@ -1,0 +1,90 @@
+{
+  "before": {
+    "label": "before_null",
+    "order_public_id": "JYO20261204QGDXWP",
+    "order_total": "100.0000",
+    "merchant_order_public_id": "JYO20261204YUE8IM",
+    "items_total": "100.0000",
+    "cost_total": "80.0000",
+    "profit": "20.0000",
+    "settled": true,
+    "status": "COMPLETED",
+    "order_item_unit_cost": [
+      "80.0000"
+    ],
+    "wallet_entries": [
+      {
+        "kind": "ORDER_SETTLEMENT",
+        "amount": "100.0000",
+        "note": "订单完成，货款到账",
+        "key": "settle:JYO20261204YUE8IM"
+      },
+      {
+        "kind": "ORDER_SHIPPING",
+        "amount": "-80.0000",
+        "note": "订单发货，扣减商品成本",
+        "key": "ship:JYO20261204YUE8IM"
+      }
+    ],
+    "offer_cost_at_order_time": "80.0000"
+  },
+  "metrics_after_before_phase": {
+    "self": {
+      "settlement_today": "100.0000",
+      "profit_today": "20.0000",
+      "profit_total_completed": "20.0000",
+      "balance": "1020.0000",
+      "income_total": "100.0000",
+      "completed_orders": 1
+    },
+    "demo_shop": {
+      "settlement_today": "0",
+      "profit_today": "0",
+      "profit_total_completed": "1563.1900",
+      "balance": "9376.5900",
+      "income_total": "24037.9900",
+      "completed_orders": 4
+    }
+  },
+  "after": {
+    "label": "after_null",
+    "order_public_id": "JYO202612049FQDBR",
+    "order_total": "100.0000",
+    "merchant_order_public_id": "JYO202612041R8VS7",
+    "items_total": "100.0000",
+    "cost_total": "0.0000",
+    "profit": "100.0000",
+    "settled": true,
+    "status": "COMPLETED",
+    "order_item_unit_cost": [
+      "0.0000"
+    ],
+    "wallet_entries": [
+      {
+        "kind": "ORDER_SETTLEMENT",
+        "amount": "100.0000",
+        "note": "订单完成，货款到账",
+        "key": "settle:JYO202612041R8VS7"
+      }
+    ],
+    "offer_cost_at_order_time": null
+  },
+  "metrics_after": {
+    "self": {
+      "settlement_today": "200.0000",
+      "profit_today": "120.0000",
+      "profit_total_completed": "120.0000",
+      "balance": "1120.0000",
+      "income_total": "200.0000",
+      "completed_orders": 2
+    },
+    "demo_shop": {
+      "settlement_today": "0",
+      "profit_today": "0",
+      "profit_total_completed": "1563.1900",
+      "balance": "9376.5900",
+      "income_total": "24037.9900",
+      "completed_orders": 4
+    }
+  }
+}

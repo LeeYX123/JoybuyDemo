@@ -15,7 +15,7 @@ from django.utils import timezone
 
 from accounts_buyers.models import BuyerAccount
 from catalog.models import Spu
-from catalog.pricing import resolve_listing_price
+from catalog.pricing import resolve_listing_cost, resolve_listing_price
 from merchant_ops.models import (
     AfterSale,
     AfterSaleEvent,
@@ -166,7 +166,9 @@ class Command(BaseCommand):
                 currency=market.default_currency,
                 current_price=demo_price,
                 list_price=demo_price,
-                cost_price=spu.cost_price,
+                # 成本铁律（2026-12-04）：成本走公共函数（商家 = ceil(价×(1−折扣))，
+                # 自营恒为 None）；不再直接搬 ``spu.cost_price``（那是平台池成本）。
+                cost_price=resolve_listing_cost(merchant, sku, demo_price, spu=spu),
                 local_inventory=999,
                 source_availability=Offer.SourceAvailability.IN_STOCK,
                 status=Offer.Status.ACTIVE,
