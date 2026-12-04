@@ -775,6 +775,7 @@ const currentVideo = computed(() =>
 const imageEl = ref(null)
 const galleryHeight = ref(0)
 const thumbsEl = ref(null)
+const thumbsToggleEl = ref(null)
 const thumbsExpanded = ref(false)
 const thumbsOverflow = ref(false)
 let imageResizeObserver = null
@@ -789,12 +790,19 @@ function measureThumbs() {
   if (thumbsExpanded.value) return
   const el = thumbsEl.value
   if (!el) return
-  thumbsOverflow.value = el.scrollHeight > el.clientHeight + 1
+  // 桌面是纵向轨道（scrollHeight），≤64rem 改横向滚动（scrollWidth）。
+  thumbsOverflow.value =
+    el.scrollHeight > el.clientHeight + 1 || el.scrollWidth > el.clientWidth + 1
 }
 
-function toggleThumbs() {
+async function toggleThumbs(event) {
+  // 键盘触发时（click.detail === 0）按钮会因 v-if 换位，展开后把焦点交给新按钮，
+  // 避免焦点掉回 body；鼠标点击不主动 focus，免得出现多余的焦点框。
+  const viaKeyboard = !event || event.detail === 0
   thumbsExpanded.value = !thumbsExpanded.value
-  if (!thumbsExpanded.value) nextTick(measureThumbs)
+  await nextTick()
+  if (viaKeyboard) thumbsToggleEl.value?.focus()
+  if (!thumbsExpanded.value) measureThumbs()
 }
 
 function selectMedia(item) {
@@ -1284,19 +1292,62 @@ useHead(() => ({ title: displayTitle.value || 'Product' }))
                   >▶</span
                 >
               </button>
+              <!-- 展开态：细箭头落在浮层底部，透明背景，不遮挡缩略图且可点收起。 -->
+              <button
+                v-if="thumbsExpanded"
+                ref="thumbsToggleEl"
+                class="detail__thumbs-toggle detail__thumbs-toggle--inline"
+                type="button"
+                :aria-expanded="true"
+                :aria-label="t('detail.showFewerImages')"
+                @click="toggleThumbs"
+              >
+                <svg
+                  class="detail__thumbs-toggle-icon is-open"
+                  viewBox="0 0 24 24"
+                  width="18"
+                  height="18"
+                  aria-hidden="true"
+                  focusable="false"
+                >
+                  <path
+                    d="m6 9.5 6 6 6-6"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.5"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+              </button>
             </div>
-            <!-- 缩略图超出主图高度时的半透明下拉按钮（Joybuy 同款交互）。 -->
+            <!-- 缩略图溢出：底部整条白渐变遮罩 + 细箭头（无深色块、无阴影）。 -->
             <button
-              v-if="thumbsOverflow || thumbsExpanded"
+              v-if="thumbsOverflow && !thumbsExpanded"
+              ref="thumbsToggleEl"
               class="detail__thumbs-toggle"
               type="button"
-              :aria-expanded="thumbsExpanded"
-              :aria-label="thumbsExpanded ? '收起商品图片' : '展开更多商品图片'"
+              :aria-expanded="false"
+              :aria-label="t('detail.showMoreImages')"
               @click="toggleThumbs"
             >
-              <span class="detail__thumbs-toggle-caret" :class="{ 'is-open': thumbsExpanded }"
-                >⌄</span
+              <svg
+                class="detail__thumbs-toggle-icon"
+                viewBox="0 0 24 24"
+                width="18"
+                height="18"
+                aria-hidden="true"
+                focusable="false"
               >
+                <path
+                  d="m6 9.5 6 6 6-6"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
             </button>
           </div>
 
@@ -1989,48 +2040,64 @@ useHead(() => ({ title: displayTitle.value || 'Product' }))
   left: 0;
   z-index: 20;
   height: auto;
-  max-height: none;
-  overflow: visible;
+  /* 图片很多时面板内部滚动，保证底部「收起」箭头始终在可视区内。 */
+  max-height: min(70vh, 40rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: var(--space-2);
   border-radius: var(--radius-md);
   background: var(--colour-surface);
   box-shadow: 0 12px 28px rgb(0 0 0 / 18%);
 }
 
-/* 半透明下拉按钮：浮在缩略图轨底部，提示还有更多图片。 */
+/* 底部整条白渐变遮罩 + 细箭头：贴满缩略图轨宽度，不用深色胶囊/阴影/blur。 */
 .detail__thumbs-toggle {
   position: absolute;
-  bottom: var(--space-1);
-  left: 50%;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 5;
   display: flex;
-  width: 40px;
-  height: 28px;
+  width: 100%;
+  height: 36px;
   align-items: center;
   justify-content: center;
   padding: 0;
   border: none;
-  border-radius: var(--radius-pill);
-  background: rgb(26 26 26 / 62%);
-  box-shadow: 0 2px 8px rgb(0 0 0 / 25%);
-  color: var(--colour-white);
+  background: linear-gradient(to bottom, rgb(255 255 255 / 0%), var(--colour-surface) 65%);
+  color: #1a1a1a;
   cursor: pointer;
-  transform: translateX(-50%);
-  backdrop-filter: blur(2px);
-  z-index: 5;
 }
 
 .detail__thumbs-toggle:hover {
-  background: rgb(26 26 26 / 78%);
+  color: #000;
 }
 
-.detail__thumbs-toggle-caret {
-  font-size: 1.125rem;
-  line-height: 1;
+.detail__thumbs-toggle:focus-visible {
+  outline: 2px solid #1a1a1a;
+  outline-offset: 2px;
+}
+
+.detail__thumbs-toggle-icon {
+  display: block;
+  width: 18px;
+  height: 18px;
   transition: transform 160ms ease;
 }
 
-.detail__thumbs-toggle-caret.is-open {
+.detail__thumbs-toggle-icon.is-open {
   transform: rotate(180deg);
+}
+
+/* 展开态：箭头贴着浮层可视底部（面板内滚动时保持可见），透明背景不挡缩略图。 */
+.detail__thumbs-toggle--inline {
+  position: sticky;
+  bottom: 0;
+  flex: none;
+  width: 100%;
+  height: 28px;
+  margin-top: var(--space-1);
+  background: transparent;
 }
 
 .detail__thumb {
@@ -3038,6 +3105,7 @@ useHead(() => ({ title: displayTitle.value || 'Product' }))
 
   /* 窄屏缩略图改横向滚动，不再受主图高度约束。 */
   .detail__thumbs-rail {
+    width: 100%;
     height: auto !important;
   }
 
@@ -3049,8 +3117,32 @@ useHead(() => ({ title: displayTitle.value || 'Product' }))
     overflow-y: hidden;
   }
 
+  /* 横向轨道：遮罩改到右侧，箭头指向右（仍无深色块）。 */
   .detail__thumbs-toggle {
-    display: none;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: auto;
+    width: 44px;
+    height: auto;
+    background: linear-gradient(to right, rgb(255 255 255 / 0%), var(--colour-surface) 65%);
+  }
+
+  .detail__thumbs-toggle:not(.detail__thumbs-toggle--inline) .detail__thumbs-toggle-icon {
+    transform: rotate(-90deg);
+  }
+
+  /* 横向模式下展开浮层换行铺满可视宽度，箭头落在末尾。 */
+  .detail__thumbs--expanded {
+    width: min(calc(100vw - 2rem), 34rem);
+    max-height: 70vh;
+    flex-wrap: wrap;
+    overflow-y: auto;
+  }
+
+  .detail__thumbs-toggle--inline {
+    width: 100%;
+    height: 28px;
   }
 }
 </style>

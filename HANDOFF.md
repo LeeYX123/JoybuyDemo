@@ -17105,6 +17105,75 @@ cd /srv/joybuy/backend && set -a; . /srv/joybuy/.env; set +a
 6. `comment_count_display` 只在与 `rating_count` 同批重跑时同步为 `<n>+`；只改已售的老行
    （如产线 `d83231f4…` 显示 `800+`、实际 813）保持原串，这是预期，不是漏写。
 
+## 0ew. PDP 缩略图展开/收起按钮改版（渐变遮罩 + 细箭头）——购物端（2026-12-04）
+
+### 我们在做什么
+用户选中方案 A：PDP 左侧 56px 缩略图轨底部「还有更多图片」按钮，去掉深色半透明胶囊，
+改成整条底部白渐变遮罩 + 18px 细 chevron；展开态只留透明箭头；窄屏改右侧渐变。
+测试商品 `c6208bfe-7767-4a7e-a357-1ade7fb1bf1b`（12 张画廊图，轨 425px / 内容 760px，必溢出）。
+
+### 改了哪些文件 / 选择器
+- `storefront/pages/p/[id].vue`
+  - 模板：`.detail__thumbs-toggle` 里的 `<span class="detail__thumbs-toggle-caret">⌄</span>`
+    换成内联 `<svg class="detail__thumbs-toggle-icon">`（18×18、`fill:none`、
+    `stroke:currentColor`、`stroke-width:1.5`、round cap/join）；展开态另渲染
+    `.detail__thumbs-toggle--inline`（透明、sticky 在浮层可视底部，点它收起）。
+  - `.detail__thumbs-toggle`：`position:absolute; right/left/bottom:0; width:100%;
+    height:36px`；`background: linear-gradient(to bottom, rgb(255 255 255 / 0%),
+    var(--colour-surface) 65%)`；删除深色背景、box-shadow、backdrop-filter、圆角；
+    hover 只把箭头改 `#000`；`:focus-visible` 为 2px `#1a1a1a` outline（offset 2px）；
+    箭头展开时 `rotate(180deg)`，过渡 160ms。
+  - `.detail__thumbs--expanded` 增加 `max-height: min(70vh, 40rem); overflow-y:auto;
+    overscroll-behavior:contain`，图片很多时「收起」箭头仍在可视区内。
+  - `measureThumbs()` 同时看 `scrollWidth > clientWidth`（≤64rem 横向轨）。
+  - ≤64rem：`.detail__thumbs-rail` 改 `width:100%`（原 56px 横向轨实际不可用）；
+    按钮改右侧 44px `linear-gradient(to right, …)`、箭头 `rotate(-90deg)`；展开浮层
+    `flex-wrap:wrap` + `width:min(calc(100vw - 2rem), 34rem)`。
+  - `toggleThumbs(event)`：键盘触发（`click.detail === 0`）时 `nextTick` 后把焦点交给换位后的
+    按钮；鼠标点击不主动 focus，避免多余焦点框。
+- `storefront/locales/messages.js`：新增 `detail.showMoreImages` / `detail.showFewerImages`，
+  7 语言（en/zh/de/fr/nl/ja/ko）齐全，不再硬编码中文。
+- `storefront/tests/messages-parity.test.js`：新增 7 语言 key 守卫断言。
+
+### 验证（按验证纪律仅做针对性验证）
+- dev（`http://localhost:3000/p/c6208bfe-7767-4a7e-a357-1ade7fb1bf1b`，中/英文都验证）：
+  - 默认态：按钮 rect 56×36；`backgroundImage = linear-gradient(rgba(255,255,255,0),
+    rgb(255,255,255) 65%)`；boxShadow none、backdropFilter none、border 0、无圆角；
+    SVG 18×18、stroke 1.5px、fill none；aria-label `展开更多商品图片` / `Show more images`，
+    aria-expanded=false。
+  - 展开：rail 按钮移除，出现 `.detail__thumbs--expanded` + `.detail__thumbs-toggle--inline`
+    （aria-label `收起商品图片`、aria-expanded=true），箭头 sticky 在浮层可视底部（面板
+    max-height 504px 内部滚动）；点箭头可收起；点选第 5 张缩略图后自动收起且 active 更新。
+  - 键盘：Enter 展开后焦点在 inline 按钮，Enter 收起后焦点回到 rail 按钮；
+    `:focus-visible` 实测 `outline: solid 2px rgb(26,26,26); outline-offset: 2px`。
+  - 截图（stable 文件）：
+    - 默认态特写：`C:\Users\lyx\.zcode\cli\artifacts\pdp-thumbs-collapsed-1280.png`
+    - 展开态箭头特写：`C:\Users\lyx\.zcode\cli\artifacts\pdp-thumbs-expanded-1280-arrow.png`
+    - 其余整页截图在
+      `C:\Users\lyx\.zcode\cli\artifacts\sess_subagent_agent_506ee2af-6b9d-40c0-ae60-d88a64590bc1\`
+  - 窄屏：`≤768` 会自动跳 `m.localhost` 渲染 `MobilePDP`（圆点画廊，无该按钮；实测
+    `toggles=0`、`darkPills=0`，无深色块）。769–1024 的横向轨按钮实测（临时把 rail 宽设
+    360px 触发溢出）：右侧 44×56 渐变、箭头右指；展开浮层 544px 换行、内联箭头可收起。
+    注意本商品 12 图在 800px 时总宽 760px = 轨道宽，不溢出，因此不显示按钮（预期）。
+- 单测：`cd storefront && npx vitest run tests/messages-parity.test.js tests/pdpDisplay.test.js
+  tests/pdp-alias.test.js tests/pdp-guarantee.test.js tests/pdpBreadcrumb.test.js`
+  → **5 files / 41 tests passed**。
+- 构建：`cd storefront && npm run build` → **exit 0**（Build complete）。
+- ESLint：`npx eslint "storefront/pages/p/[id].vue" storefront/locales/messages.js
+  storefront/tests/messages-parity.test.js` → 无输出（通过）。
+  Prettier `--check` 仍报这两个大文件，但 HEAD 版本同样报（仓库既有 CRLF/格式基线），
+  不是本次引入；未做整文件格式化以免制造巨大 diff。
+
+### 未做 / 注意
+- **未部署**（按用户要求），所以**未跑 smoke**；部署后按 AGENTS.md 必须跑。
+- 只改 storefront + i18n/测试；未碰 backend/admin/merchant-web、`backend/var/*`。
+- 展开态浮层改为内部滚动（`max-height: min(70vh, 40rem)`）是本次唯一行为性调整，目的是让
+  「收起」箭头始终可点；缩略图排序/选中/自动收起逻辑未改。
+- 本任务与 0ev 的数据执行无关；0ev 的产线待部署提交仍有效。
+
+### 本轮 commit
+- 代码 + 本节：`<待补>`（紧随一个只改本行 hash 的 docs 补提交）。
+
 ## 0ei4. 购物端「切换语言 = 整体切换（整页刷新）」（2026-12-04，✅ 已提交 `a3cf37c` / **未部署**）
 
 ### 我们在做什么（用户口径）

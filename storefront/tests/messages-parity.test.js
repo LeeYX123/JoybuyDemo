@@ -92,4 +92,14 @@ describe('messages locale parity', () => {
       }
     }
   })
+
+  // PDP 缩略图过多时的展开/收起按钮（渐变遮罩 + 细箭头），不得硬编码中文。
+  it('contains the PDP gallery expand/collapse labels in every locale', () => {
+    const pdpGalleryKeys = ['detail.showMoreImages', 'detail.showFewerImages']
+    for (const locale of LOCALES) {
+      for (const key of pdpGalleryKeys) {
+        expect(messages[locale][key], `${locale}:${key}`).toBeTruthy()
+      }
+    }
+  })
 })
