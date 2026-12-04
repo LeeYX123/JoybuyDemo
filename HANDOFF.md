@@ -17637,3 +17637,67 @@ locale 放进 key → PDP 标题/规格/详情、店铺、活动等切换后仍�
 ### 下一步 / 待办
 - **未部署**：三端前端都改了展示，部署后按 `AGENTS.md` 跑 `npm run smoke`（三端 URL + 有凭据跑登录用例；缺凭据要写明）。
 - 本轮 commit：**`deedb1e`**（15 文件，+349/−105）；HANDOFF 随后单独补提交。
+
+## 0el. 收货地址表单去掉城市/郡：字段与校验对齐 checkout（2026-12-05，✅ 已提交 `599ec35` / **未部署**）
+
+### 我们在做什么
+用户拍板：收货地址表单**去掉城市（city）/郡（county）**，字段与校验**完全对齐 checkout 页**；
+后端 `Address.city` 放宽为非必填（**明确不要 `London` 兜底，要真去掉**）。三处入口统一：
+`/account/addresses`（桌面 + 手机壳）、结算页地址表单 `checkout/index.vue`、地址抽屉 `AddressDrawer.vue`。
+
+### 改了什么
+- **后端**
+  - `backend/checkout/models.py`：`Address.city` → `CharField(max_length=100, blank=True, default="")`（保留列，历史数据不动）；`county` 原本已可空。`as_snapshot()` 不变（空串照常进订单快照）。
+  - **迁移：`checkout.0002_alter_address_city`**（`backend/checkout/migrations/0002_alter_address_city.py`）。
+  - `backend/checkout/checkout_views.py::_clean_address_body`：`required` 去掉 `"city"`；payload `"city": str(body.get("city") or "").strip()[:100]`（缺省空串）。POST/PATCH 共用该函数。其它写地址入口已 grep 确认只有这一处（`Address.objects.create` 仅此视图）。
+- **购物端（storefront）**
+  - `pages/account/addresses.vue`：删城市/郡两个输入与 `.address-form__row`；`EMPTY_FORM`/`openEdit`/`save` 不再带 city/county；`validate()` 改为对齐 checkout——姓名/电话/Line1 必填，**邮编仅非手机壳必填**（手机壳不校验邮编，保存空串）；表单去掉全部 HTML `required`（与 checkout 一致，`novalidate` + JS 校验）。
+  - `components/mobile/MobileAddresses.vue`：删城市/郡字段行与 `.m-addr__field-row`；去掉所有 `required`；邮编标签去掉 `*`（手机端选填）。
+  - `pages/checkout/index.vue::saveAddress()`：删除 `city: 'London'` 兜底（后端已允许空）；**空邮编 `SW1A 1AA` 兜底保留**（Q2 确认沿用）。checkout 其它校验一字未动。
+  - `components/AddressDrawer.vue`：该组件**没有新增/编辑地址表单**（只有「选择已有地址」+ 邮编查询）；本轮只更新了误导性注释（原写「新增/编辑表单仍保留 city/county/postcode 输入」）。展示逻辑未动（沿用 `deedb1e`）。
+  - `locales/messages.js`：`addresses.errorCity` → **`addresses.errorPostcodeRequired`**（7 语言同步：Enter the postcode./请填写邮编。/…）。`addresses.city`/`addresses.county` 文案 key 保留未清（已无引用）。
+- **测试**
+  - `backend/checkout/tests/test_address_api.py`：新增 `test_city_and_county_are_optional`（不带 city POST→201、库 `city=''`、county/postcode 正常；PATCH 不带 city→200、仍 `city=''`）与 `test_city_still_accepted_when_sent`。
+  - `backend/orders/tests/test_wp42_place_order.py`：新增 `test_order_snapshot_keeps_empty_city`（`Address(city='')` 下单成功，`order.shipping_address['city']==''`，line1/postcode 正常）。
+  - `storefront/components/mobile/MobileAddresses.test.js`：表单 fixture 去掉 city/county，并断言表单字段文案无 Town / city / County、postcode 仍存在、text 输入 4 个。
+- **未动**：地址展示层（`deedb1e`）、county/postcode 的后端必填现状（postcode 模型仍无 blank，存空串合法）；时间格式/钱包等无关改动。
+
+### 验证（按验证纪律仅做针对性验证）
+**后端（sqlite + locmem）**
+- `manage.py check` → 0 issue；`makemigrations --check --dry-run` → No changes detected。
+- `manage.py test checkout.tests.test_address_api orders.tests.test_wp42_place_order` → **Ran 24, OK**；`manage.py test checkout.tests` → **Ran 35, OK**。
+- `ruff check`（改动文件）→ 只有 `checkout_views.py:23 is_supported_postcode imported but unused`（**HEAD 既有**，非本轮引入）；`ruff format --check` 对 `test_address_api.py`/`test_wp42_place_order.py` 提示重排，**HEAD 同样提示**（`git stash` 复核过）；新增代码无格式问题。迁移文件 `class Migration` 空行是 Django 模板自带（`0001_initial` 同样）。
+
+**dev 浏览器（新代码端到端；不部署、不重启共享 dev 服务）**
+- 背景：dev `:8000` 是 `--noreload` 旧进程，`:3000` 代理到 8000，直接测保存会用到旧代码。做法：临时后端 `127.0.0.1:8011`（新代码，`DJANGO_CSRF_TRUSTED_ORIGINS` 追加 `:3001/:3002`）＋ `storefront npm run build` 产物 nitro 跑 `:3003`（`NUXT_API_BASE_INTERNAL=http://127.0.0.1:8011/api/v1`）＋ ~20 行同源代理 `:3002`（`/api`、`/media`→8011，其余→3003），浏览器走 `:3002`。
+- **API 直连**（买家 `123456789@joybuy.com`/BuyerAccount 403，mint 会话）：POST 地址**不带 city** → **201**，响应 `city:''`；DB `city=''`、county/postcode 正常；PATCH 不带 city → 200，DB `city=''`；`POST /api/v1/orders`（`offer=2ca3ebd1-…-e04880bc6241` qty1，该地址）→ **201 PAID**，订单 `JYO20261204VTVXSM` 快照 `city=''`、line1/postcode 正常、子单 PENDING。
+- **`/account/addresses` 桌面（`:3002`）**：添加弹窗 5 个输入（收件人*/联系电话*/详细地址一*/详细地址二/邮编）+ 默认开关，**无城市/郡**；空 Line1 → 「请填写详细地址。」；Line1 有、空邮编 → 「请填写邮编。」；补齐后保存成功，卡片 `表单校验测试 / 07700900999 / 10 Test Street, Flat 3`（无城市/郡/邮编）。POST 日志 201、DB `city=''`。
+- **编辑历史含 city**：把旧地址 DB 改为 `city='London', county='Greater London'` → 卡片仍只显示 `222B Baker Street, Flat 2`；【编辑】回读 5 字段（无城市输入）→ 改 line2 保存成功，卡片 `Flat 2B`，DB `city=''`、`county=''`（**整表单 PATCH 会把历史 city/county 清空，符合「真去掉」**）。
+- **结算页** `/checkout?offer=2ca3ebd1-…&qty=1`（`:3002`）：字段 = 姓名*/手机号*/邮政编码/地址行1*/地址行2/默认，与地址页一致；填写保存 → 进入支付步骤，「配送至」卡 = `结算页测试` + `1 Checkout Road, Suite 9`（无 London），未点支付、未产生订单；POST 201、DB `city=''`。
+- **手机壳** `http://m.localhost:3002/account/addresses`（390×844）：列表卡片只显示 `line1, line2`；新增表单 5 字段无城市/郡；只填姓名/电话/Line1（**不填邮编**）保存成功，卡片 `手机表单测试 / 07700900666 / 9 Mobile Lane, Unit 1`，DB `city=''`、`postcode=''`；空 Line1 → 「请填写详细地址。」。
+- **地址抽屉**：组件无新增/编辑表单、AppHeader 也早已无入口；以 `components/AddressDrawer.test.js`（5 passed，卡片不显示 city/county/postcode）覆盖。
+
+**前端构建 / 测试 / lint**
+- `storefront npm run build` → **exit 0**（Build complete）。
+- `npx vitest run --config storefront/vitest.config.js components/mobile/MobileAddresses.test.js components/AddressDrawer.test.js tests/order-address-phone.test.js` → **20 passed**；`tests/messages-parity.test.js + locale-whitelist + locale-default` → **13 passed**。
+- `npx eslint`（改动 6 个前端文件）→ 0 error。
+- `prettier --check` 对 6 个改动文件仍 warn，原因是**工作区这些文件本来就是 CRLF**（`git stash` 到 HEAD 同样 warn）；`prettier` 输出与文件做 CR 归一后 diff：addresses.vue/MobileAddresses.vue/MobileAddresses.test.js/AddressDrawer.vue 为 0 行差异，checkout/index.vue 与 messages.js 的差异均为 HEAD 既有长行/引号问题，本轮新增行不在差异里。
+
+**收尾（dev 数据已还原）**
+- 删测试地址 4 条（地址表单核验/表单校验测试/结算页测试/手机表单测试），`Address.objects.filter(account_id=403).count()` 回到 **0**。
+- 删测试订单 `JYO20261204VTVXSM`（连带 Payment/OrderItem/MerchantOrder），确认订单已不存在。
+- mint 的买家会话（user_agent `addr-form-verify`）已删；m.localhost 浏览器登录已 `POST /auth/buyer/logout`（204）。
+- 临时服务全部关闭（8011/3001/3002/3003），临时文件（`var/addr_form_test_*`、`var/_addr*`、`var/_order_create.json`、`var/_login_try.json`、`var/addr_form_test_nuxt_layer/`、`storefront/.nuxt-addrtest/`）已删；`:3000`、`:8000` 未重启、仍在跑旧代码；浏览器仅保留原有 4 个标签。
+
+### 踩坑（勿再踩）
+1. `--noreload` 的 dev `:8000` 不会加载新代码；本轮用 8011 临时实例 + 构建产物同源代理验证，**不要为了验证去杀共享 dev 服务**（有并行会话在用）。
+2. Nuxt **layer 里的 `nitro.devProxy` 覆盖不了主配置**（主配置优先），所以 3001 的 dev 仍代理到 8000；想换后端要么改主配置（会触发 3000 重启），要么像本轮用「nitro 3003 + 自建同源代理 3002」。
+3. `CSRF_TRUSTED_ORIGINS` 默认只含 3000/5173/5174；新端口（3001/3002）不加入则所有写请求 403。且**页面把 403 HTML 当成功**（`ignoreResponseError` + 响应无 `.error` → 关弹窗+刷新列表），排查时先看后端日志有没有 POST。
+4. 手机壳按 `m.` 主机判定（`useMobileView`）；127.0.0.1 的 cookie 不会带到 `m.localhost`，手机端要么用真实登录（dev 买家 `123456789@joybuy.com` / `123456789` 实测可用）要么别指望共享会话；IAB 里 m. 主机在视口 >768 会自动跳回桌面域名，先 `setViewportSize` 再导航。
+5. 地址 PATCH 是「整表单」语义：不带 city/county 会写空串，历史地址一旦编辑就会清掉 city/county（用户要求真去掉，属预期）。
+6. `AddressDrawer.vue` 从来没有新增/编辑地址表单，别再按「抽屉里也有城市字段」去找。
+
+### 下一步 / 待办
+- **未部署**：部署后端需先 `manage.py migrate`（应用 `checkout.0002_alter_address_city`，只改列默认值/可空，无数据迁移），再部署 storefront；部署后按 `AGENTS.md` 跑 `npm run smoke`（dev/预发用 `SMOKE_WWW_URL` 覆盖；有 `SMOKE_ADMIN_*`/`SMOKE_STAFF_*` 时跑登录深度用例，缺凭据要写明）。
+- 已知口径差异（有意为之）：checkout 手机分支只校验姓名+电话（未改），而 `/account/addresses` 手机壳仍要求 Line1——因为**后端 Line1 必填**，放宽会在保存时 400；如需完全一致，应先决定后端 Line1 是否也放宽（需用户拍板）。
+- 本轮 commit：**`599ec35`**（11 文件，+129/−87）；HANDOFF 随后单独补提交。
