@@ -79,6 +79,8 @@ VERIFY : variant_price_ok=3401/3401、active_offers_ok=6802/6802、pending_skus_
 - **商家端展示口径**：`_sku_price_fields`（管理端商品池/商家端共用）对 Sony 实测
   `43" 649(SKU_VARIANT_PRICE)/50" 799/65" 1199/75" 1499/55" 999(SELF_OPERATED 兜底)`，成本随新价重算（×0.8）；
   商家端 `GET /api/v1/merchant/catalog/products` 200，`sku_price/sku_cost` 正常（用 `123456789@joybuy.com` 走真实 console 登录，已 logout 204）。
+- **回写脚本回滚半程实测**：`--rollback` 还原 3,401 SKU / 6,802 Offer（Sony 五档全部回 999、成本 799.2、
+  搜索文档 min/max 999）→ 再 `--apply` 恢复 → `--verify` 再次全绿（3,401/3,401、6,802/6,802、pending 0、price_min 0）。
 - **后端测试（全部 OK）**：
   `manage.py test crawler_control.tests.test_crawler_import_variants` 5/5；
   `merchant_ops.tests.test_per_spec_pricing` 22/22（含 4 条铁律用例 + 1 条 `..._pricing_iron_rule_variant_price_wins_not_reset_to_retail`）；
