@@ -16435,3 +16435,109 @@ dev 库 2026-12-04 只读统计（在售口径）：
 2. **`Sku.variant_price` 覆盖率缺口（潜在回归）**：产线只有本次回写的 5 个 SKU 有 `variant_price`，其余多规格 SKU 全为 NULL；按定价铁律 `variant_price or retail_price`，**下次上架/publish/`reprice_offers_per_spec` 会把多规格价格重新拉平成 SPU 零售价**。dev 同样有 389 个「已不同价但 variant_price 为空」的 SPU。需补一次「用各 SKU 当前 ACTIVE 报价回填 `variant_price`」的对齐（dev+产线，DRY_RUN 先出清单），**未做，等用户拍板**。
 3. 本次**未部署**：`27d211d` 商家端数据英文本地化（好评通知/规格/店铺页品类）、英文补数据代理（`TARGET_LOCALES` + 291 SPU + AI 总结 + 店名清洗）——按用户要求等验收后再部署。
 4. 冒烟用的管理端账号 `ops-do@joybuy.local`（密码见 §0 历史记录）、商家深测账号 `123456789@joybuy.com`；未新增测试数据。
+
+## 0el. 购物端中文关键词搜索：单文档双语 `search_text`（2026-12-04，dev 已生效，**未部署**）
+
+### 我们在做什么（用户 2026-12-04 拍板「按方案 1 做」）
+购物端搜索支持中文关键词。根因（实测，勿重复调查）：`product_search_document` 全库只有
+en-GB 文档、`title` 是英文；`storefront_search` 找不到 zh-CN 文档就回退 en-GB，用中文关键词
+MATCH 英文标题 → 0 结果。**不按 locale 另建文档**（2026-11-26 试过 55 条本地化文档，把德语
+搜索 32→0，已回滚），改在**同一行**加 `search_text` = 英文 title + 该 SPU 中文标题 + 品牌，
+保持「一 SPU × market × locale 一条文档」。
+
+### 改动（commit `8b5f3a4`；只有这些文件）
+- `backend/catalog/models.py`：`ProductSearchDocument.search_text = TextField(blank=True, default="")`
+  （只用于检索，`title` 展示语义不动）。
+- `backend/catalog/migrations/0033_product_search_document_search_text.py`（**迁移名
+  `catalog.0033_product_search_document_search_text`**）：加列（可空 → 回填 `''` → NOT NULL，
+  MySQL 8 strict 下 TextField 无 DB DEFAULT，必须分步）+ MySQL
+  `FULLTEXT(search_text) WITH PARSER ngram`（索引名 `psd_search_text_ft`，SQLite 跳过）。
+  该索引**当前未被使用**（中文分支用 LIKE，见下），为后续 MATCH 预留。
+- `backend/catalog/search_services.py`：
+  - `build_search_text(title, chinese_title, brand_name)` —— `search_text` 的**唯一**构造口径
+    （空格拼接、strip、保序去重；无中文标题只拼 title+brand）；
+  - `chinese_titles_for_spus(spu_ids)` —— 批量取 zh* 标题（**zh-CN 优先**，取第一条非空，
+    固定 1 条查询）；`rebuild_search_document(..., chinese_titles=...)` 新增可选入参，
+    `rebuild_search_documents` / `refresh_spu_search_documents` 都批量传入（**禁止 N+1**）；
+  - `search_documents`：`query_has_cjk()`（`[\u4e00-\u9fff]`）判定分支。含 CJK → 中文分支
+    （`search_text` 逐词 `icontains` AND + `compact_text` 连写兜底，打分也打 `search_text`）；
+    不含 CJK → 原 `MATCH(title)+brand` 逻辑一行未改（英文零回归）。排序/分页/价格/品类/品牌
+    筛选未动。
+  - `_compact_expression` 补 `output_field=TextField()`：`Replace(longtext, Value(""),…)` 否则抛
+    `FieldError: Expression contains mixed types: TextField, CharField`（title 走 varchar 不触发）。
+- `backend/catalog/tests/test_search_bilingual.py`：16 个用例（构造口径 / zh-CN 优先 /
+  中文命中 / 多词 AND / 无关词 0 / 中英混写 / **英文分支不读 search_text** / API / 批量取无 N+1）。
+- `backend/var/search_bilingual_20261204/backfill_search_text.py` + `.gitignore`
+  （脚本入库；`*.json`/`*.log` 产物忽略）。
+
+### dev 执行与复核（全部实测）
+1. `manage.py migrate catalog` → `Applying catalog.0033... OK`；`SHOW INDEX` 有 `psd_search_text_ft`。
+2. 脚本 DRY_RUN：`docs_total 17,838 / with_zh 17,818 / without_zh 20 / to_update 17,838`。
+3. `--apply`：**更新 17,838 条**（36 批，6.6s）。
+4. `--verify`（退出码 0）：`docs_empty_search_text 0`、`docs_mismatch_vs_build 0`、
+   `docs_with_zh_but_text_missing_zh 0`、`docs_with_cjk 17,790`、`docs_without_zh_title 20`
+   （无中文标题的 20 条按方案只拼 title+brand，允许），全库索引存在。
+   （注：文档数已从任务卡的 17,815 长到 17,838，爬虫持续入库；20 条无 zh 同理。）
+
+### 中英文实测对照（`curl "http://localhost:8000/api/v1/search?q=…"`，before=改动前旧进程 / after=当前）
+| 查询 | before total | after total | after 首条 |
+| --- | --- | --- | --- |
+| 瑜伽锻炼套装 | 0 | **1** | Yoga Workout Set - High Waist Butt Lifter（SPU `16c5a063…`，与英文 Yoga Workout Set 首条同一 SPU） |
+| 便携式陶瓷材质风扇加热器 | 0 | **2** | DAHTEC 2000W Portable Ceramic Fan Heater |
+| 金属制USB闪存盘 | 0 | **1** | Metal USB Flash Drive, USB 2.0 Rotating… 32GB（SPU `01ce65d4…`） |
+| 冰箱 / 咖啡机 / 电视 | 0 / 0 / 0 | **158 / 97 / 136** | Comfee' 冰箱 / HOMCOM 咖啡机 / Toshiba 55" 电视 |
+| 火星基地（无关词） | 0 | **0**（items 空、total_pages 0，未返回全量） | - |
+| DAHTEC 2800W | 1 | **1** | 同前 |
+| Yoga Workout Set | 3 | **3** | 同前 |
+| iPhone | 397 | **397** | 同前 |
+| Galaxy | 31 | **31** | 同前 |
+| iPhone18 | 133 | **133** | 同前 |
+| usb32gb | 2 | **2** | 同前 |
+
+`?locale=zh-CN` 同一批查询 total 完全一致、卡片标题是中文译文（如 冰箱 → `Comfee' … 冰箱，容量11.5加仑`），
+说明「检索用 search_text、展示用请求 locale」两条链路互不干扰。
+
+### 性能（`search_documents` 进程内，3 次取中位，dev 同一台机）
+- 中文：`冰箱 173ms / 咖啡机 171ms / 电视 175ms / 瑜伽锻炼套装 165ms / 火星基地 143ms / 手机(2 字宽泛) 201ms`
+- 英文：`iphone 79ms（走 FULLTEXT）/ iPhone18 164ms / usb32gb 139ms（走 LIKE 兜底）`
+→ 中文 LIKE 分支与英文 LIKE 兜底同量级、远低于 500ms；比纯 MATCH 慢约 2 倍属预期（全表扫
+17.8k 行 longtext）。curl 端到端（刚重启的 dev）0.30–0.41s，中英文同级。
+
+### 验证（按验证纪律只做针对性验证）
+- `manage.py test catalog.tests.test_search_bilingual` → **16 passed**。
+- 回归：`catalog.tests.test_search / test_search_relevance / test_localization /
+  test_variant_family / test_hide_category_products / test_generated_rating_shape`
+  → **79 passed**。
+- `ruff check`（改动文件）通过；`manage.py check` 0 issue；`makemigrations --check` → No changes。
+- 未跑全量后端测试、未跑 e2e/前端、未跑 smoke（本轮不部署）。
+
+### 产线部署时要做的（本次**未部署**，产线等统一部署）
+```bash
+cd /srv/joybuy/backend
+python manage.py migrate catalog                      # 0033（会建 FULLTEXT ngram 索引）
+python var/search_bilingual_20261204/backfill_search_text.py            # DRY_RUN 看计数
+python var/search_bilingual_20261204/backfill_search_text.py --apply    # 回填 search_text
+python var/search_bilingual_20261204/backfill_search_text.py --verify   # 必须 exit 0
+npm run smoke                                         # AGENTS.md 硬门禁
+```
+产线数字会漂移（dev 17,838），以产线 DRY_RUN 输出为准；`--rollback` 用
+`backup_before.json` 还原 `search_text`，迁移反向会先删索引再删列。
+
+### 踩过的坑（勿再踩）
+1. **不要按 locale 另建搜索文档**（2026-11-26 德语搜索 32→0 的教训）；中文能力只加在
+   `search_text` 这一列上。
+2. MySQL 8.4 `STRICT_TRANS_TABLES` 下不能给已有 17k 行的表直接加 `NOT NULL longtext` 且无
+   DB DEFAULT（Django 对 TextField 不发 DEFAULT）→ 迁移必须「可空 → 回填 '' → NOT NULL」三步。
+3. `Replace(longtext, Value(""), Value(""))` 必须带 `output_field=TextField()`，否则
+   `FieldError: mixed types TextField, CharField`。
+4. 中文分支**不要**用 `MATCH ... +term*`：ngram 下前缀通配不可靠，2 字中文词也贴
+   `ngram_token_size` 边界。用 `search_text__icontains`（+ compact 兜底）。
+5. 打分必须与过滤用**同一列**（CJK 分支传 `text_field="search_text"`），否则「LIKE 命中但
+   title 打分 0」会被 `_ranked_pks` 剔除、total 与 items 不一致。
+6. 一次性回填**不要**用全量 `rebuild_search_document`：它会把 `published_at` 重置成 now，
+   改变 `sort=newest` 口径。脚本只 `bulk_update(search_text)`。
+7. 少数 zh 标题带首尾空格（实测 3 条）→ `build_search_text` 会 strip；核对时用 strip 后的值。
+8. **dev :8000 是 `nohup … --noreload` 起的**：改完后端代码必须重启才生效（本轮已重启，
+   重启前的 curl 会看到「中文仍 0」的假象）。
+9. 管理端 `spu_translation.title` 的 FULLTEXT ngram（0031，商品池/商家商品搜索）**没动**；
+   `catalog/search_views.py` 契约字段名未改。
