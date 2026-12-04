@@ -3,7 +3,8 @@ import { describe, expect, it } from 'vitest'
 import { formatShippingAddress, isRegionCode, stripRegionCode } from './address'
 
 // 2026-12-05 用户口径（三端统一）：管理端商家订单「收货地址」只展示
-// 收件人 + 电话 + 详细地址（line1 + line2），不再拼城市/郡/邮编。
+// 收件人 + 电话 + line1（line2 仅保存不展示、不拼接，line1 为空才回退），
+// 不再拼城市/郡/邮编。
 describe('formatShippingAddress', () => {
   const row = {
     shipping_address: {
@@ -19,12 +20,25 @@ describe('formatShippingAddress', () => {
     recipient_address: '221B Baker Street, Flat 2, London, Greater London, NW1 6XE',
   }
 
-  it('keeps name/phone/line1+line2 and drops city/county/postcode', () => {
+  it('keeps name/phone/line1 and hides line2/city/county/postcode', () => {
     const text = formatShippingAddress(row)
-    expect(text).toBe('Alex Wu，07700900123，221B Baker Street Flat 2')
-    for (const hidden of ['London', 'Greater London', 'NW1 6XE']) {
+    expect(text).toBe('Alex Wu，07700900123，221B Baker Street')
+    for (const hidden of ['Flat 2', 'London', 'Greater London', 'NW1 6XE']) {
       expect(text).not.toContain(hidden)
     }
+  })
+
+  it('falls back to line2 only when line1 is blank', () => {
+    expect(
+      formatShippingAddress({
+        shipping_address: {
+          name: 'Alex',
+          phone_e164: '+447700900123',
+          line1: '',
+          line2: 'Flat 2',
+        },
+      }),
+    ).toBe('Alex，+447700900123，Flat 2')
   })
 
   it('supports name/phone aliases and skips blank lines', () => {

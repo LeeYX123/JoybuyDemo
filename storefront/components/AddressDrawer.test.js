@@ -96,10 +96,10 @@ describe('AddressDrawer country listbox', () => {
   })
 })
 
-// 2026-12-05 用户口径（三端统一）：抽屉地址卡只展示详细地址 line1 + line2，
-// 不再拼城市/郡/邮编；姓名与电话仍在卡片上。
+// 2026-12-05 用户口径（三端统一）：抽屉地址卡只展示 line1（line2 仅保存
+// 不展示、不拼接），不再拼城市/郡/邮编；姓名与电话仍在卡片上。
 describe('AddressDrawer saved address display', () => {
-  it('shows name + street lines only, without city/county/postcode', () => {
+  it('shows name + line1 only, without line2/city/county/postcode', () => {
     wrapper = mount(AddressDrawer, {
       props: {
         open: true,
@@ -122,8 +122,8 @@ describe('AddressDrawer saved address display', () => {
 
     expect(wrapper.find('.address-drawer__address-name').text()).toBe('Alex Wu')
     const lines = wrapper.find('.address-drawer__address-line').text()
-    expect(lines).toBe('221B Baker Street, Flat 2')
-    for (const hidden of ['London', 'Greater London', 'NW1 6XE', '07700900123']) {
+    expect(lines).toBe('221B Baker Street')
+    for (const hidden of ['Flat 2', 'London', 'Greater London', 'NW1 6XE', '07700900123']) {
       expect(lines).not.toContain(hidden)
     }
   })

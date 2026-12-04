@@ -219,9 +219,9 @@ async function confirmDelete() {
 }
 
 function addressLines(address) {
-  // 2026-12-05 用户口径（三端统一）：卡片展示只保留详细地址 line1 + line2，
-  // 不再拼城市/郡/邮编；表单与后端字段保持原样。
-  return streetAddressText(address, ', ')
+  // 2026-12-05 用户口径（三端统一）：卡片展示只保留 line1（line2 仅保存不展示，
+  // line1 为空才回退），不再拼城市/郡/邮编；表单与后端字段保持原样。
+  return streetAddressText(address)
 }
 
 // Joybuy cards carry a "复制" link next to the address; keep it, with a toast

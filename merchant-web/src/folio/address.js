@@ -2,9 +2,10 @@
 //
 // 规则：
 //   1. 有结构化地址（`shipping_address` / `address` 对象）时，展示文本 =
-//      **详细地址 line1 + line2**；不再拼接城市（city）/ 郡（county）/
-//      邮编（postcode）。收货人姓名/电话由调用方单独展示（订单详情已有
-//      「收货人」一行）。
+//      **仅 line1**；line2 继续保存但**不展示、也不拼接在 line1 后面**，
+//      只有 line1 为空时才回退到 line2。城市（city）/ 郡（county）/
+//      邮编（postcode）同样不展示。收货人姓名/电话由调用方单独展示（订单
+//      详情已有「收货人」一行）。
 //   2. 历史订单只有整串地址（`recipient_address` / `shipping_address_text` /
 //      `address_text` …，串里含城市/郡/邮编）且拿不到 line1/line2 时，
 //      **无法可靠拆分，原样展示**——宁可多显示，也不能误删用户真实地址。
@@ -15,10 +16,12 @@ function text(value) {
   return String(value == null ? '' : value).trim()
 }
 
-/** 结构化地址对象 → `line1 line2`（空段丢弃，空格连接）。 */
+/** 结构化地址对象 → 仅 `line1`；line1 为空才回退 `line2`（不拼接）。 */
 export function structuredStreetAddress(address) {
   if (!address || typeof address !== 'object') return ''
-  return [address.line1, address.line2].map(text).filter(Boolean).join(' ')
+  const line1 = text(address.line1)
+  if (line1) return line1
+  return text(address.line2)
 }
 
 /**
@@ -47,6 +50,6 @@ export function streetAddressOf(order) {
     if (line) return line
   }
 
-  const flat = [od.address_line1, od.address_line2, od.street].map(text).filter(Boolean).join(' ')
-  return flat
+  // 平铺街道字段：只取 line1；line1 为空才回退 line2，再兜底 street。
+  return text(od.address_line1) || text(od.address_line2) || text(od.street)
 }

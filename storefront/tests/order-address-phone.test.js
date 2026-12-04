@@ -44,9 +44,9 @@ describe('order address country suffix (C-03)', () => {
   })
 })
 
-// 2026-12-05 用户口径（三端统一）：收货地址展示只保留详细地址 line1 + line2，
-// 城市/郡/邮编一律不展示；表单与后端字段保持不变。
-describe('street address display (no city/county/postcode)', () => {
+// 2026-12-05 用户口径（三端统一）：收货地址展示只保留 line1；line2 仅保存
+// 不展示、不拼接，line1 为空才回退；城市/郡/邮编一律不展示。
+describe('street address display (line1 only)', () => {
   const address = {
     full_name: 'Alex Wu',
     phone: '07700900123',
@@ -57,14 +57,18 @@ describe('street address display (no city/county/postcode)', () => {
     postcode: 'NW1 6XE',
   }
 
-  it('joins line1 + line2 with the requested separator', () => {
-    expect(streetAddressText(address)).toBe('221B Baker Street, Flat 2')
-    expect(streetAddressText(address, ' · ')).toBe('221B Baker Street · Flat 2')
+  it('shows only line1 and never appends line2', () => {
+    expect(streetAddressText(address)).toBe('221B Baker Street')
+    expect(streetAddressText(address)).not.toContain('Flat 2')
   })
 
-  it('drops blank lines and never appends city/county/postcode', () => {
-    const text = streetAddressText({ ...address, line2: '' }, ' ')
-    expect(text).toBe('221B Baker Street')
+  it('falls back to line2 only when line1 is blank', () => {
+    expect(streetAddressText({ ...address, line1: '' })).toBe('Flat 2')
+    expect(streetAddressText({ ...address, line1: '   ' })).toBe('Flat 2')
+  })
+
+  it('never appends city/county/postcode', () => {
+    const text = streetAddressText(address)
     for (const hidden of ['London', 'Greater London', 'NW1 6XE']) {
       expect(text).not.toContain(hidden)
     }

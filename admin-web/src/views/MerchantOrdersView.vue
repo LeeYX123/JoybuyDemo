@@ -68,9 +68,10 @@ function threeState(row) {
   return 'TO_SHIP'
 }
 
-// 收货地址展示（2026-12-05 用户口径，三端统一）：收件人 + 电话 + 详细地址
-// （line1 + line2），不再显示城市/郡/邮编。格式化逻辑抽到 lib/address.js
-// （可单测）；历史整串地址无法可靠拆分时原样展示。都没有显示「未填写」。
+// 收货地址展示（2026-12-05 用户口径，三端统一）：收件人 + 电话 + 仅 line1
+// （line2 仅保存不展示、不拼接；line1 为空才回退），不再显示城市/郡/邮编。
+// 格式化逻辑抽到 lib/address.js（可单测）；历史整串地址无法可靠拆分时原样
+// 展示。都没有显示「未填写」。
 function shippingAddressText(row) {
   return formatShippingAddress(row)
 }

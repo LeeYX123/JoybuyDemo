@@ -2,8 +2,8 @@ import { describe, expect, it } from 'vitest'
 
 import { streetAddressOf, structuredStreetAddress } from '../src/folio/address.js'
 
-// 2026-12-05 用户口径（三端统一）：商家端订单详情「收货地址」只展示
-// 详细地址 line1 + line2，不再拼城市/郡/邮编（city / county / postcode）。
+// 2026-12-05 用户口径（三端统一）：商家端订单详情「收货地址」只展示 line1；
+// line2 仅保存不展示、不拼接，line1 为空才回退；城市/郡/邮编不展示。
 describe('merchant order address display', () => {
   const detail = {
     shipping_address: {
@@ -19,16 +19,17 @@ describe('merchant order address display', () => {
     recipient_address: '221B Baker Street, Flat 2, London, Greater London, NW1 6XE',
   }
 
-  it('prefers the structured snapshot and drops city/county/postcode', () => {
+  it('prefers the structured snapshot and shows only line1', () => {
     const text = streetAddressOf(detail)
-    expect(text).toBe('221B Baker Street Flat 2')
-    for (const hidden of ['London', 'Greater London', 'NW1 6XE']) {
+    expect(text).toBe('221B Baker Street')
+    for (const hidden of ['Flat 2', 'London', 'Greater London', 'NW1 6XE']) {
       expect(text).not.toContain(hidden)
     }
   })
 
-  it('joins only line1 when line2 is blank', () => {
-    expect(structuredStreetAddress({ line1: '1 High Street', line2: '  ', city: 'London' })).toBe(
+  it('falls back to line2 only when line1 is blank', () => {
+    expect(structuredStreetAddress({ line1: '', line2: 'Flat 2', city: 'London' })).toBe('Flat 2')
+    expect(structuredStreetAddress({ line1: '1 High Street', line2: 'Flat 2' })).toBe(
       '1 High Street',
     )
   })

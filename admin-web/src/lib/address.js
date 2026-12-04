@@ -18,8 +18,9 @@ export function isRegionCode(value) {
 
 /**
  * 管理端商家订单「收货地址」展示串（2026-12-05 用户口径，三端统一）：
- * 收件人 + 电话 + **详细地址（line1 + line2）**；不再拼接城市（city）/
- * 郡（county）/ 邮编（postcode），也不再拼国家字段。
+ * 收件人 + 电话 + **仅详细地址 line1**（line2 继续保存但不展示、不拼接；
+ * line1 为空时才回退 line2）；不再拼接城市（city）/ 郡（county）/ 邮编
+ * （postcode），也不再拼国家字段。
  *
  * 历史兜底：旧订单只有整串地址（字符串 `shipping_address` 或
  * `recipient_address`，串里含城市/郡/邮编）且拿不到 line1/line2 时，
@@ -28,10 +29,8 @@ export function isRegionCode(value) {
 export function formatShippingAddress(row) {
   const address = row?.shipping_address
   if (address && typeof address === 'object') {
-    const street = [address.line1, address.line2]
-      .map((part) => String(part ?? '').trim())
-      .filter(Boolean)
-      .join(' ')
+    // 只展示 line1；line2 不展示、不拼接，line1 为空时才回退 line2。
+    const street = String(address.line1 ?? '').trim() || String(address.line2 ?? '').trim()
     if (street) {
       const parts = [
         address.full_name || address.name || address.recipient_name,

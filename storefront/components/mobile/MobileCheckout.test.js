@@ -90,11 +90,11 @@ describe('MobileCheckout', () => {
     })
 
     // Address card with the change (›) control back to the address step.
-    // 2026-12-05：只展示详细地址 line1 + line2，不再显示城市/郡/邮编。
+    // 2026-12-05：只展示 line1（line2 仅保存不展示），不再显示城市/郡/邮编。
     expect(wrapper.find('.m-checkout__addr-name').text()).toBe('Funnel Buyer')
     const addrText = wrapper.find('.m-checkout__addr-text').text()
-    expect(addrText).toBe('10 Downing Street, Flat 3')
-    for (const hidden of ['London', 'Greater London', 'SW1A 1AA']) {
+    expect(addrText).toBe('10 Downing Street')
+    for (const hidden of ['Flat 3', 'London', 'Greater London', 'SW1A 1AA']) {
       expect(addrText).not.toContain(hidden)
     }
     await wrapper.find('.m-checkout__change').trigger('click')

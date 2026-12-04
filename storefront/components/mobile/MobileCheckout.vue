@@ -67,7 +67,7 @@ const { t } = useLocale()
               @change="emit('select-address', address.public_id)"
             />
             <span>
-              {{ address.full_name }}, {{ streetAddressText(address, ', ') }}
+              {{ address.full_name }}, {{ streetAddressText(address) }}
               <em v-if="!address.is_serviceable" class="m-checkout__unsupported">
                 {{ t('checkout.notServiceable') }}
               </em>
@@ -126,7 +126,7 @@ const { t } = useLocale()
       <section class="m-checkout__card">
         <h2 class="m-checkout__heading">{{ t('checkout.deliveryTo') }}</h2>
         <p class="m-checkout__addr-name">{{ selectedAddress?.full_name }}</p>
-        <p class="m-checkout__addr-text">{{ streetAddressText(selectedAddress, ', ') }}</p>
+        <p class="m-checkout__addr-text">{{ streetAddressText(selectedAddress) }}</p>
         <button
           class="m-checkout__change"
           type="button"

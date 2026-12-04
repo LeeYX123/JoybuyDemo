@@ -82,14 +82,15 @@ const payMethod = computed(() => paymentMethodLabel(order.value?.payment_method,
 // 状态卡的【确认收货】：已付款且还有未完成子单（与列表口径一致）。
 const showConfirm = computed(() => !allCompleted.value && order.value?.status === 'PAID')
 
-// 2026-12-05 用户口径（三端统一）：收货地址只展示详细地址 line1 + line2，
-// 不再拼城市/郡/邮编（city / county / postcode）。姓名与电话在模板里单独展示。
-// 历史订单的结构化快照同样有 line1/line2，因此走同一路径；只有整串地址、
-// 没有结构化字段时（本接口目前不下发）不在这里拆分，避免误删真实地址。
+// 2026-12-05 用户口径（三端统一）：收货地址只展示 line1（line2 仅保存不展示，
+// line1 为空才回退），不再拼城市/郡/邮编（city / county / postcode）。姓名与
+// 电话在模板里单独展示。历史订单的结构化快照同样有 line1/line2，因此走同一
+// 路径；只有整串地址、没有结构化字段时（本接口目前不下发）不在这里拆分，
+// 避免误删真实地址。
 const addressLines = computed(() => {
   const shipping = order.value?.shipping_address
   if (!shipping) return []
-  const place = streetAddressText(shipping, ' · ')
+  const place = streetAddressText(shipping)
   return place ? [place] : []
 })
 
@@ -187,9 +188,10 @@ const mobileOrder = computed(() => {
     paymentMethod: order.value.payment_method || '',
     total: formatDisplayPrice(order.value.total),
     // C-03：手机端地址同样去掉结尾两位国家码（如 `, GB`）。
-    // 2026-12-05：只展示详细地址 line1 + line2，不再拼城市/郡/邮编。
+    // 2026-12-05：只展示 line1（line2 仅保存不展示，line1 为空才回退），
+    // 不再拼城市/郡/邮编。
     address: shipping
-      ? [shipping.full_name, streetAddressText(shipping, ', ')].filter(Boolean).join(' · ')
+      ? [shipping.full_name, streetAddressText(shipping)].filter(Boolean).join(' · ')
       : '',
     items: (Array.isArray(order.value.items) ? order.value.items : []).map((item) => ({
       title: item.title,
