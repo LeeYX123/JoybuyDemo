@@ -91,6 +91,28 @@ class PlaceOrderWp42Tests(TestCase):
         self.assertEqual(item.merchant_order_id, suborder.pk)
         self.assertEqual(str(item.unit_cost), "21.0000")
 
+    def test_order_snapshot_keeps_empty_city(self):
+        """地址 city 为空（表单已去掉城市）也能下单，快照 city=''。"""
+
+        address = Address.objects.create(
+            account=self.account,
+            full_name="No City Buyer",
+            phone="+447000000009",
+            line1="5 No City Street",
+            postcode="SW1A 1AA",
+        )
+        self.assertEqual(address.city, "")
+        order = place_order(
+            account=self.account,
+            cart_snapshot=self._snapshot(1),
+            address_snapshot={"public_id": str(address.public_id)},
+            payment_method="CARD",
+        )
+        self.assertEqual(order.status, Order.Status.PAID)
+        self.assertEqual(order.shipping_address["city"], "")
+        self.assertEqual(order.shipping_address["line1"], "5 No City Street")
+        self.assertEqual(order.shipping_address["postcode"], "SW1A 1AA")
+
     # --- 2026-11-30：入口上下文决定 MerchantOrder 归属 ---
 
     def _other_merchant_offer(self, price="9.00"):

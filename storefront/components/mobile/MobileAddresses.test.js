@@ -27,8 +27,6 @@ const form = {
   phone: '',
   line1: '',
   line2: '',
-  city: '',
-  county: '',
   postcode: '',
   is_default: false,
 }
@@ -106,6 +104,13 @@ describe('MobileAddresses', () => {
     expect(formEl.exists()).toBe(true)
     expect(wrapper.find('.m-addr__form-title').text()).toBe('Add a new address')
     expect(wrapper.find('.m-addr__form-error').text()).toContain('Enter a valid UK postcode.')
+
+    // 2026-12-05：城市/郡字段已删，与 checkout 地址表单字段一致。
+    const labels = formEl.findAll('.m-addr__field > span').map((node) => node.text())
+    expect(labels.some((label) => label.includes('Town / city'))).toBe(false)
+    expect(labels.some((label) => label.includes('County'))).toBe(false)
+    expect(labels.some((label) => label.includes('Postcode'))).toBe(true)
+    expect(formEl.findAll('input[type="text"]')).toHaveLength(4)
 
     // Field edits are forwarded as field events (page owns the form object).
     const nameInput = formEl.findAll('input[type="text"]')[0]

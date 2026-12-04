@@ -17,9 +17,10 @@ import AccountTabs from '../../components/account/AccountTabs.vue'
 // (Delivery / Pickup), "+ Add new address" in the top-right, and one card per
 // address with the default badge and edit/delete actions. The real site uses
 // an address autocomplete; this repo's backend stores structured UK fields,
-// so the modal asks for recipient, phone, address lines, city/county/postcode
-// and a default switch. Address mutations require the CSRF token from the
-// buyer session endpoint, same as the checkout/cart flows.
+// so the modal asks for recipient, phone, address lines and postcode
+// (city/county removed 2026-12-05: same field set as the checkout form).
+// Address mutations require the CSRF token from the buyer session endpoint,
+// same as the checkout/cart flows.
 const { t } = useLocale()
 const { isAuthenticated } = useBuyerAuth()
 const { show } = useUiToast()
@@ -57,8 +58,6 @@ const EMPTY_FORM = {
   phone: '',
   line1: '',
   line2: '',
-  city: '',
-  county: '',
   postcode: '',
   is_default: false,
 }
@@ -93,8 +92,6 @@ function openEdit(address) {
     phone: address.phone || '',
     line1: address.line1 || '',
     line2: address.line2 || '',
-    city: address.city || '',
-    county: address.county || '',
     postcode: address.postcode || '',
     is_default: Boolean(address.is_default),
   })
@@ -106,13 +103,16 @@ function closeForm() {
   showForm.value = false
 }
 
-// 2026-11-28（用户拍板）：与 checkout 地址口径一致——仅必填非空校验，
-// 无任何格式校验；邮编选填（不填也能保存）。
+// 2026-12-05（用户拍板）：字段/校验与 checkout 地址表单对齐——城市/郡已删；
+// 仅必填非空校验，无任何格式校验。姓名、电话、Line1 必填；
+// 邮编只在桌面端必填（手机端与 checkout 的 mobile 分支一致不校验邮编）。
 function validate() {
   if (!form.full_name.trim()) return t('addresses.errorFullName')
   if (!form.phone.trim()) return t('addresses.errorPhone')
   if (!form.line1.trim()) return t('addresses.errorLine1')
-  if (!form.city.trim()) return t('addresses.errorCity')
+  if (!isMobileHost.value && !form.postcode.trim()) {
+    return t('addresses.errorPostcodeRequired')
+  }
   return ''
 }
 
@@ -147,8 +147,6 @@ async function save() {
         phone: form.phone.trim(),
         line1: form.line1.trim(),
         line2: form.line2.trim(),
-        city: form.city.trim(),
-        county: form.county.trim(),
         postcode: form.postcode.trim().toUpperCase(),
         is_default: form.is_default,
       },
@@ -461,17 +459,17 @@ useHead(() => ({ title: t('addresses.title') }))
 
           <label class="address-form__field">
             <span>{{ t('addresses.fullName') }} *</span>
-            <input v-model="form.full_name" type="text" v-bind="noAutofill" required />
+            <input v-model="form.full_name" type="text" v-bind="noAutofill" />
           </label>
 
           <label class="address-form__field">
             <span>{{ t('addresses.phone') }} *</span>
-            <input v-model="form.phone" type="tel" v-bind="noAutofill" required />
+            <input v-model="form.phone" type="tel" v-bind="noAutofill" />
           </label>
 
           <label class="address-form__field">
             <span>{{ t('addresses.line1') }} *</span>
-            <input v-model="form.line1" type="text" v-bind="noAutofill" required />
+            <input v-model="form.line1" type="text" v-bind="noAutofill" />
           </label>
 
           <label class="address-form__field">
@@ -479,20 +477,9 @@ useHead(() => ({ title: t('addresses.title') }))
             <input v-model="form.line2" type="text" v-bind="noAutofill" />
           </label>
 
-          <div class="address-form__row">
-            <label class="address-form__field">
-              <span>{{ t('addresses.city') }} *</span>
-              <input v-model="form.city" type="text" v-bind="noAutofill" required />
-            </label>
-            <label class="address-form__field">
-              <span>{{ t('addresses.county') }}</span>
-              <input v-model="form.county" type="text" v-bind="noAutofill" />
-            </label>
-          </div>
-
           <label class="address-form__field">
             <span>{{ t('addresses.postcode') }}</span>
-            <input v-model="form.postcode" type="text" v-bind="noAutofill" required />
+            <input v-model="form.postcode" type="text" v-bind="noAutofill" />
           </label>
 
           <label class="address-form__switch">
@@ -821,12 +808,6 @@ useHead(() => ({ title: t('addresses.title') }))
   padding: var(--space-5);
 }
 
-.address-form__row {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--space-3);
-}
-
 .address-form__field {
   display: flex;
   flex-direction: column;
@@ -933,10 +914,6 @@ useHead(() => ({ title: t('addresses.title') }))
 
 @media (max-width: 47.999rem) {
   .addresses-list {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .address-form__row {
     grid-template-columns: minmax(0, 1fr);
   }
 }

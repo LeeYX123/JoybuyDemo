@@ -104,7 +104,6 @@ function onField(name, event) {
                 type="text"
                 v-bind="noAutofill"
                 :value="form.full_name"
-                required
                 @input="onField('full_name', $event)"
               />
             </label>
@@ -115,7 +114,6 @@ function onField(name, event) {
                 type="tel"
                 v-bind="noAutofill"
                 :value="form.phone"
-                required
                 @input="onField('phone', $event)"
               />
             </label>
@@ -126,7 +124,6 @@ function onField(name, event) {
                 type="text"
                 v-bind="noAutofill"
                 :value="form.line1"
-                required
                 @input="onField('line1', $event)"
               />
             </label>
@@ -141,35 +138,12 @@ function onField(name, event) {
               />
             </label>
 
-            <div class="m-addr__field-row">
-              <label class="m-addr__field">
-                <span>{{ t('addresses.city') }} *</span>
-                <input
-                  type="text"
-                  v-bind="noAutofill"
-                  :value="form.city"
-                  required
-                  @input="onField('city', $event)"
-                />
-              </label>
-              <label class="m-addr__field">
-                <span>{{ t('addresses.county') }}</span>
-                <input
-                  type="text"
-                  v-bind="noAutofill"
-                  :value="form.county"
-                  @input="onField('county', $event)"
-                />
-              </label>
-            </div>
-
             <label class="m-addr__field">
-              <span>{{ t('addresses.postcode') }} *</span>
+              <span>{{ t('addresses.postcode') }}</span>
               <input
                 type="text"
                 v-bind="noAutofill"
                 :value="form.postcode"
-                required
                 @input="onField('postcode', $event)"
               />
             </label>
@@ -567,12 +541,6 @@ function onField(name, event) {
   gap: 4px;
   font-size: 13px;
   color: #55565b;
-}
-
-.m-addr__field-row {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
 }
 
 .m-addr__field input {

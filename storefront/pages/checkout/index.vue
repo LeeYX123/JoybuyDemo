@@ -53,7 +53,8 @@ const selectedAddress = computed(
 // 2026-11-28 地址表单改版（用户拍板）：国家/地区改为【选择已有地址】下拉——
 // 选中即回填下方输入框并直接进入支付页；【地址】查找框（真站 Address*）删除，
 // 但 Address Line 1*（必填，门牌号/楼栋/街道）保留——用户澄清纠正；
-// 电话号码去掉 GB(+44) 前缀、纯输入框；仅必填非空，无格式校验。城市兜底 London。
+// 电话号码去掉 GB(+44) 前缀、纯输入框；仅必填非空，无格式校验。
+// 2026-12-05：城市/郡从表单去掉，提交不再带 city（后端已允许空）。
 const newAddress = ref({
   full_name: '',
   phone: '',
@@ -101,8 +102,8 @@ async function saveAddress() {
   }
   const payload = {
     ...newAddress.value,
-    // 后端仍要求 city 非空（配送范围 GB）；城市栏已删，兜底默认值。
-    city: 'London',
+    // 2026-12-05：城市栏已删、后端 city 改为非必填——不再提交 London 兜底；
+    // 空邮编保留原有 SW1A 1AA 兜底（Q2 确认沿用）。
     postcode: postcodeValue || 'SW1A 1AA',
   }
   const response = await createAddress(payload)

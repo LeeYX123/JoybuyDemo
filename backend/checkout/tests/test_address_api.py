@@ -125,6 +125,52 @@ class AddressApiTests(TestCase):
         self.assertEqual(unknown.status_code, 404)
         self.assertEqual(unknown.json()["error"]["code"], "ADDRESS_NOT_FOUND")
 
+    def test_city_and_county_are_optional(self):
+        # 2026-12-05 用户拍板：收货地址表单去掉城市/郡，city 不再必填。
+        # 不传 city 也要 201，库里存空串（前端不再兜底 London）。
+        payload = {
+            "full_name": "No City Buyer",
+            "phone": "+447000000003",
+            "line1": "9 No City Road",
+            "postcode": "SW1A 1AA",
+        }
+        created = self.client.post(
+            self.url, data=json.dumps(payload), content_type="application/json"
+        )
+        self.assertEqual(created.status_code, 201)
+        body = created.json()
+        self.assertEqual(body["city"], "")
+        self.assertEqual(body["county"], "")
+        stored = Address.objects.get(public_id=body["public_id"])
+        self.assertEqual(stored.city, "")
+        self.assertEqual(stored.postcode, "SW1A 1AA")
+
+        # PATCH 同样允许不带 city（整表单提交口径），写回空串。
+        edited = self.client.patch(
+            self.url,
+            data=json.dumps(
+                {
+                    "public_id": body["public_id"],
+                    "full_name": "No City Buyer",
+                    "phone": "+447000000003",
+                    "line1": "10 No City Road",
+                    "postcode": "SW1A 1AA",
+                }
+            ),
+            content_type="application/json",
+        )
+        self.assertEqual(edited.status_code, 200)
+        self.assertEqual(edited.json()["city"], "")
+        stored.refresh_from_db()
+        self.assertEqual(stored.city, "")
+        self.assertEqual(stored.line1, "10 No City Road")
+
+    def test_city_still_accepted_when_sent(self):
+        # 历史地址编辑回读 city 的行为不变（字段只是不再必填）。
+        created = self.create(city="Manchester")
+        self.assertEqual(created.status_code, 201)
+        self.assertEqual(created.json()["city"], "Manchester")
+
     def test_anonymous_is_rejected(self):
         self.client.cookies.clear()
         self.assertEqual(self.client.get(self.url).status_code, 401)

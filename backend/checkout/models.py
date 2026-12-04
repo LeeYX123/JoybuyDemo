@@ -21,7 +21,9 @@ class Address(models.Model):
     phone = models.CharField(max_length=32)
     line1 = models.CharField(max_length=200)
     line2 = models.CharField(max_length=200, blank=True, default="")
-    city = models.CharField(max_length=100)
+    # 2026-12-05 用户拍板：收货地址表单去掉「城市/郡」（与 checkout 页字段一致），
+    # city 放宽为非必填（保留列，历史数据不动）；county 早前已可空。
+    city = models.CharField(max_length=100, blank=True, default="")
     county = models.CharField(max_length=100, blank=True, default="")
     postcode = models.CharField(max_length=10)
     country_code = models.CharField(max_length=2, default="GB")

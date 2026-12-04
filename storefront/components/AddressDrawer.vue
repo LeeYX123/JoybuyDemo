@@ -195,7 +195,8 @@ function normalizePostcode(value) {
 
 function addressLineOne(address) {
   // 2026-12-05 用户口径（三端统一）：地址卡只展示详细地址 line1 + line2，
-  // 不再拼城市/郡/邮编；新增/编辑表单仍保留 city/county/postcode 输入。
+  // 不再拼城市/郡/邮编。本组件没有新增/编辑地址表单（只选已有地址或按邮编
+  // 查询），地址表单的 city/county 已从 /account/addresses 与 checkout 删除。
   return streetAddressText(address, ', ')
 }
 

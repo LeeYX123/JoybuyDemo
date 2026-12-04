@@ -142,10 +142,12 @@ def _clean_address_body(body):
     """
 
     # 2026-11-28 澄清：Address Line 1* 必填保留（删的是真站的 Address 查找框）。
-    # line1 恢复必填；城市由前端兜底 London。
+    # line1 恢复必填。
+    # 2026-12-05（用户拍板）：收货地址表单去掉「城市/郡」——city 不再必填，
+    # 缺省存空串（不再由前端兜底 London）；county 本就选填。
     # 2026-11-28（用户拍板）：邮编选填——账号地址弹框不填邮编也能保存；
     # is_serviceable 已全放开，空邮编不影响下单。
-    required = ("full_name", "phone", "line1", "city")
+    required = ("full_name", "phone", "line1")
     missing = [field for field in required if not str(body.get(field) or "").strip()]
     if missing:
         return None, ("ADDRESS_INCOMPLETE", f"Missing: {', '.join(missing)}.")
@@ -158,7 +160,7 @@ def _clean_address_body(body):
             "phone": str(body["phone"]).strip()[:32],
             "line1": str(body["line1"]).strip()[:200],
             "line2": str(body.get("line2") or "").strip()[:200],
-            "city": str(body["city"]).strip()[:100],
+            "city": str(body.get("city") or "").strip()[:100],
             "county": str(body.get("county") or "").strip()[:100],
             "postcode": postcode,
             "country_code": "GB",
