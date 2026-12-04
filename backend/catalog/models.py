@@ -4,7 +4,7 @@ import uuid
 from django.contrib.contenttypes.fields import GenericForeignKey
 from django.contrib.contenttypes.models import ContentType
 from django.db import models
-from django.db.models import F, Q
+from django.db.models import Q
 
 
 def normalize_brand_name(value: str) -> str:
@@ -1042,6 +1042,12 @@ class ProductSearchDocument(models.Model):
     )
     locale_code = models.CharField(max_length=16, default="en-GB")
     title = models.CharField(max_length=500)
+    #: 单文档双语检索文本（2026-12-04）：英文 ``title`` + 该 SPU 的中文标题
+    #: （``SpuTranslation`` zh*，取第一条非空）+ 品牌名，空格拼接。**只用于检索**
+    #: （中文关键词走 ``search_text__icontains``，见 ``search_services``），
+    #: 不参与展示；卡片标题仍取 ``title`` / 请求 locale 的译文。
+    #: 不允许按 locale 另建文档（2026-11-26 试过，德语搜索 32→0 已回滚）。
+    search_text = models.TextField(blank=True, default="")
     brand_name = models.CharField(max_length=160, blank=True, default="")
     local_category = models.ForeignKey(
         LocalCategory,

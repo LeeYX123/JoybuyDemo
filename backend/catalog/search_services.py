@@ -12,9 +12,10 @@ stable (price/rating tiebreak on spu id) and depth-capped.
 """
 
 import hashlib
+import re
 from decimal import Decimal, InvalidOperation
 
-from django.db.models import Q, Value
+from django.db.models import Q, TextField, Value
 from django.db.models.functions import Coalesce, Lower, Replace
 from django.utils import timezone
 
@@ -68,11 +69,21 @@ def _compact_expression(field: str):
 
     字符集必须与 ``COMPACT_DROP_CHARS`` 完全一致，否则「SQL 过滤命中但打分
     0 分」会被误删（打分在 Python 侧用同一份常量）。
+
+    ``output_field=TextField()``：``search_text`` 是 longtext，若不显式声明，
+    ``Replace(longtext, Value(""), Value(""))`` 会因 TextField/CharField 混合
+    类型抛 ``FieldError``（``title`` 走 varchar 时不会触发，但同一表达式要
+    两列共用）。
     """
 
     expression = Lower(field)
     for char in COMPACT_DROP_CHARS:
-        expression = Replace(expression, Value(char), Value(""))
+        expression = Replace(
+            expression,
+            Value(char),
+            Value(""),
+            output_field=TextField(),
+        )
     return expression
 
 
@@ -94,6 +105,38 @@ def _split_filter(terms: list[str]) -> Q:
 
 class SearchParamsInvalid(Exception):
     pass
+
+
+#: 中文（CJK 统一表意文字）判定：查询串含任一字符即走「单文档双语」中文分支。
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def query_has_cjk(text: str) -> bool:
+    """检索串是否含中文。含中文时不能走英文 ``MATCH(title) +term*`` 分支。"""
+
+    return bool(_CJK_RE.search(text or ""))
+
+
+def _search_text_filter(terms: list[str], normalized_query: str) -> Q:
+    """中文分支的候选过滤：``search_text`` 逐词 ``icontains``（AND）+ 连写兜底。
+
+    ``search_text`` = 英文 title + 中文标题 + 品牌（见 ``build_search_text``），
+    所以「冰箱」「iPhone 手机」这类中英混写都查同一列。刻意**不用** MATCH：
+    ngram 解析器下 ``+term*`` 前缀通配不可靠，2 字中文词也贴着
+    ``ngram_token_size`` 的边界；``LIKE '%词%'`` 在 1.8 万行规模下足够快
+    （实测与英文关键词同量级）。
+
+    调用方须先 ``annotate(compact_search_text=_compact_expression("search_text"))``。
+    """
+
+    combined = Q()
+    for term in terms:
+        combined &= Q(search_text__icontains=term) | Q(brand_name__icontains=term)
+    compact = compact_text(normalized_query)
+    if compact:
+        # 空格/连接符差异兜底，与英文分支的 compact_title 同口径。
+        combined |= Q(compact_search_text__contains=compact)
+    return combined
 
 
 def exclude_hidden_categories(queryset):
@@ -146,8 +189,10 @@ def refresh_spu_search_documents(spu) -> int:
             "market_id", flat=True
         )
     )
+    # 中文标题只批量查 1 次（多个市场复用同一份 map）。
+    chinese_titles = chinese_titles_for_spus([spu.pk])
     for market in markets:
-        rebuild_search_document(spu, market=market)
+        rebuild_search_document(spu, market=market, chinese_titles=chinese_titles)
     return 0
 
 
@@ -168,9 +213,56 @@ def rebuild_search_documents(*, market, locale_code: str | None = None, full: bo
             market=market, status=Offer.Status.ACTIVE, sku__spu__status=Spu.Status.ACTIVE
         ).values_list("sku__spu_id", flat=True)
     )
+    # 中文标题一次批量取（禁止 per-SPU 查库，见 HANDOFF 2026-12-04）。
+    chinese_titles = chinese_titles_for_spus(spu_ids)
     for spu in Spu.objects.filter(pk__in=spu_ids):
-        rebuild_search_document(spu, market=market, locale_code=locale_code)
+        rebuild_search_document(
+            spu, market=market, locale_code=locale_code, chinese_titles=chinese_titles
+        )
     return len(spu_ids)
+
+
+def chinese_titles_for_spus(spu_ids) -> dict[int, str]:
+    """批量取多个 SPU 的中文标题（搜索文档 ``search_text`` 用，固定 1 条查询）。
+
+    口径（2026-12-04）：``SpuTranslation`` 里 locale 以 ``zh`` 开头的行，取第一条
+    非空标题；精确 ``zh-CN`` 优先于其它 ``zh*``（与 ``localized_titles_for_spus``
+    的「精确码优先」一致，但这里**只用于检索索引**，不参与展示、也不跨语言回退）。
+    """
+
+    from catalog.models import SpuTranslation
+
+    ids = {int(pk) for pk in spu_ids}
+    if not ids:
+        return {}
+    rows = (
+        SpuTranslation.objects.filter(spu_id__in=ids, locale__startswith="zh")
+        .exclude(title="")
+        .order_by("spu_id", "locale", "pk")
+        .values_list("spu_id", "locale", "title")
+    )
+    best: dict[int, tuple[int, str]] = {}
+    for spu_id, locale, title in rows:
+        precedence = 0 if (locale or "").lower() == "zh-cn" else 1
+        current = best.get(spu_id)
+        if current is None or precedence < current[0]:
+            best[spu_id] = (precedence, title)
+    return {spu_id: title for spu_id, (_precedence, title) in best.items()}
+
+
+def build_search_text(title: str, chinese_title: str = "", brand_name: str = "") -> str:
+    """单文档双语检索文本：英文 title + 中文标题 + 品牌名（空格拼接、保序去重）。
+
+    ``search_text`` 的**唯一**构造口径——重建流程与一次性回填脚本都调用本函数，
+    避免两处格式漂移。没有中文标题的 SPU（全库 20 条）只拼 title + brand。
+    """
+
+    parts: list[str] = []
+    for value in (title, chinese_title, brand_name):
+        piece = (value or "").strip()
+        if piece and piece not in parts:
+            parts.append(piece)
+    return " ".join(parts)
 
 
 def rebuild_search_document(
@@ -178,8 +270,13 @@ def rebuild_search_document(
     *,
     market,
     locale_code: str | None = None,
+    chinese_titles: dict[int, str] | None = None,
 ) -> ProductSearchDocument:
-    """Refresh the search document of one SPU from its ACTIVE offers."""
+    """Refresh the search document of one SPU from its ACTIVE offers.
+
+    ``chinese_titles`` 是 ``chinese_titles_for_spus`` 的批量结果；不传时按单 SPU
+    查 1 次（单商品导入/刷新的常规路径）。
+    """
 
     from django.db.models import Avg, Count
 
@@ -216,13 +313,21 @@ def rebuild_search_document(
     from catalog.variant_family_services import family_fields_for_spu
 
     family_fields = family_fields_for_spu(spu.pk, market)
+    if chinese_titles is None:
+        chinese_titles = chinese_titles_for_spus([spu.pk])
+    title = content.title[:500]
+    brand_name = spu.brand.name if spu.brand else ""
     document, _ = ProductSearchDocument.objects.update_or_create(
         spu=spu,
         market=market,
         locale_code=locale.code,
         defaults={
-            "title": content.title[:500],
-            "brand_name": spu.brand.name if spu.brand else "",
+            "title": title,
+            # 单文档双语检索文本（2026-12-04）：中文关键词只查这一列。
+            "search_text": build_search_text(
+                title, chinese_titles.get(spu.pk, ""), brand_name
+            ),
+            "brand_name": brand_name,
             "local_category": spu.local_category,
             "min_price": min(prices),
             "max_price": max(prices),
@@ -266,24 +371,30 @@ def _localized_item_titles(
     )
 
 
-def _ranked_pks(queryset, normalized_query: str) -> list[int]:
+def _ranked_pks(
+    queryset, normalized_query: str, *, text_field: str = "title"
+) -> list[int]:
     """给候选行打分并排出「相关度排序」的 pk 列表（0 分直接丢弃）。
 
     打分用 ``search_normalize.relevance_score``（与 S11 / 搜商家同一口径）；
     只取轻量列（不 select_related spu），排序完再按 pk 回表，避免把整页
     关联对象拉进内存。同分兜底：评分高 → 评分条数多 → pk 升序（确定性）。
+
+    ``text_field``：英文分支打 ``title``；中文分支打 ``search_text``（单文档
+    双语文本，含中文标题），保证「命中中文词但只命中英文标题」的商品 0 分
+    剔除、不进 total。
     """
 
     rows = queryset.values_list(
-        "pk", "title", "brand_name", "local_category__name", "rating_average", "rating_count"
+        "pk", text_field, "brand_name", "local_category__name", "rating_average", "rating_count"
     )
     scored = []
-    for pk, title, brand_name, category_name, rating_average, rating_count in rows.iterator(
+    for pk, text, brand_name, category_name, rating_average, rating_count in rows.iterator(
         chunk_size=2000
     ):
         score = relevance_score(
             query=normalized_query,
-            title=title or "",
+            title=text or "",
             brand_name=brand_name or "",
             category_name=category_name or "",
         )
@@ -326,7 +437,11 @@ def search_documents(
 
     ``query`` 非空时：归一化检索词 → 候选过滤（FULLTEXT / LIKE / 去空格 /
     连写拆词）→ ``relevance_score`` 打分（0 分剔除，不进 ``total``）。
-    打分与匹配都基于索引快照标题（en-GB），与卡片展示用的本地化标题无关；
+
+    **单文档双语（2026-12-04）**：检索串含中文（CJK）时走中文分支——只对
+    ``search_text``（英文 title + 中文标题 + 品牌）做逐词 ``icontains`` 并用
+    ``search_text`` 打分；不含中文时保持原 ``MATCH(title)`` + brand 逻辑不变，
+    英文零回归。
     ``sort=relevance`` 按分数排序，其余排序仍在数据库里做。
     """
 
@@ -352,36 +467,48 @@ def search_documents(
     cleaned = " ".join(query.split())[:100]
     normalized = normalize_query(cleaned)
     ranked_pks = None
+    # 打分用的文本列：中文分支打 ``search_text``（含中文标题），英文分支打
+    # ``title``（与改动前完全一致）。
+    ranked_text_field = "title"
     if query:
         terms = query_terms(normalized)
         from django.db import connection
         from django.db.models.expressions import RawSQL
 
         if terms:
-            # 空格差异兜底：compact_text 口径的 SQL 等价（LOWER + REPLACE），
-            # 「iPhone18」「iphonecase」这类连写词靠它命中「iPhone 18」「iPhone Case」。
-            queryset = queryset.annotate(compact_title=_compact_expression("title"))
-            compact_q = Q(compact_title__contains=compact_text(normalized))
-            like_filter = _term_filter(terms) | compact_q | _split_filter(terms)
-            if connection.vendor == "mysql":
-                # 短词（< innodb_ft_min_token_size）不能进 BOOLEAN MODE：带 + 号会让
-                # 整条 MATCH 返回空（「iPhone 17」曾因此搜不到任何商品）。它们改用
-                # LIKE；长词仍走全文索引，索引结果为空时再整体 LIKE/compact 兜底。
-                long_terms = [term for term in terms if len(term) >= MIN_FULLTEXT_TOKEN]
-                if long_terms:
-                    boolean = " ".join(f"+{term}*" for term in long_terms)
-                    relevance = RawSQL(
-                        "(MATCH(title) AGAINST (%s IN BOOLEAN MODE)"
-                        " + MATCH(brand_name) AGAINST (%s IN BOOLEAN MODE))",
-                        (boolean, boolean),
-                    )
-                    matched = queryset.alias(relevance=relevance).filter(relevance__gt=0)
-                    queryset = matched if matched.exists() else queryset.filter(like_filter)
-                else:
-                    queryset = queryset.filter(like_filter)
+            if query_has_cjk(cleaned):
+                # 中文分支（2026-12-04 单文档双语）：中文关键词只查 search_text，
+                # 英文关键词仍走下面的 MATCH(title) 分支（零回归）。
+                queryset = queryset.annotate(
+                    compact_search_text=_compact_expression("search_text")
+                )
+                queryset = queryset.filter(_search_text_filter(terms, normalized))
+                ranked_text_field = "search_text"
             else:
-                # Non-MySQL backends (local SQLite checks) fall back to contains.
-                queryset = queryset.filter(like_filter)
+                # 空格差异兜底：compact_text 口径的 SQL 等价（LOWER + REPLACE），
+                # 「iPhone18」「iphonecase」这类连写词靠它命中「iPhone 18」「iPhone Case」。
+                queryset = queryset.annotate(compact_title=_compact_expression("title"))
+                compact_q = Q(compact_title__contains=compact_text(normalized))
+                like_filter = _term_filter(terms) | compact_q | _split_filter(terms)
+                if connection.vendor == "mysql":
+                    # 短词（< innodb_ft_min_token_size）不能进 BOOLEAN MODE：带 + 号会让
+                    # 整条 MATCH 返回空（「iPhone 17」曾因此搜不到任何商品）。它们改用
+                    # LIKE；长词仍走全文索引，索引结果为空时再整体 LIKE/compact 兜底。
+                    long_terms = [term for term in terms if len(term) >= MIN_FULLTEXT_TOKEN]
+                    if long_terms:
+                        boolean = " ".join(f"+{term}*" for term in long_terms)
+                        relevance = RawSQL(
+                            "(MATCH(title) AGAINST (%s IN BOOLEAN MODE)"
+                            " + MATCH(brand_name) AGAINST (%s IN BOOLEAN MODE))",
+                            (boolean, boolean),
+                        )
+                        matched = queryset.alias(relevance=relevance).filter(relevance__gt=0)
+                        queryset = matched if matched.exists() else queryset.filter(like_filter)
+                    else:
+                        queryset = queryset.filter(like_filter)
+                else:
+                    # Non-MySQL backends (local SQLite checks) fall back to contains.
+                    queryset = queryset.filter(like_filter)
         else:
             # 输入只有运算符（如 "+"）：没有任何有效检索词，返回空结果而不是全部商品。
             queryset = queryset.none()
@@ -405,7 +532,7 @@ def search_documents(
     if normalized:
         # 相关度打分必须在类目 / 品牌 / 价格筛选之后：0 分商品既不进结果，
         # 也不进 total（需求 04 C13「无关商品不得进入首屏」）。
-        ranked_pks = _ranked_pks(queryset, normalized)
+        ranked_pks = _ranked_pks(queryset, normalized, text_field=ranked_text_field)
 
     # 价格排序口径与卡片价一致（Q4）：族内最高价优先，缺失回退 min_price。
     price_order = Coalesce("family_max_price", "min_price")
