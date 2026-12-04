@@ -125,7 +125,8 @@ grep -rn "current_price\s*=.*retail_price\|list_price\s*=.*retail_price" --inclu
 1. 部署（见上）；产线上先 DRY_RUN，再 apply，再 `--verify`。
 2. 235 个无快照 SKU：等源站风控解除后重抓（清单 `pending_recrawl.csv`，列 = spu_public_id/标题/sku_public_id/规格/当前展示价/备注）。
 3. 生产库若有 SKU 的 `spu.cost_price` 实际维护值，回写会把它写进自营成本（dev 115 条），部署前可先抽查这批。
-4. 提交：见本节末尾 commit 编号（路径限定）。
+4. 提交：`93f3192`（路径限定 31 个文件，已 push `origin/main`），另有本条 HANDOFF 编号补记的小提交。
+   **本次未部署**；部署前先看「当前状态 / 卡点」的迁移 + 回写顺序。
 
 ## 0eg. 规格价回写清单（2026-12-04，**只读产出**，未写库、未改代码、未 commit）
 
