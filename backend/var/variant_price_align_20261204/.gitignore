@@ -1,0 +1,19 @@
+# 运行时产物（只读清单，不入库；2026-12-04）
+plan_sku_level.csv
+plan_spu_summary.csv
+plan_stats.json
+samples.md
+prod_plan_sku_level.csv
+prod_plan_spu_summary.csv
+prod_plan_stats.json
+prod_samples.md
+# 旧规则产物（第二版取价修订前，保留对比；2026-12-04）
+*_old.csv
+*_old.json
+samples_old.md
+prod_samples_old.md
+# 执行产物（备份 / 计数 / 复核，体积大且按环境区分，不入库；2026-12-04）
+backup_before_*.json
+apply_summary_*.json
+verify_after_*.json
+__pycache__/
