@@ -18,7 +18,7 @@
     "lint:frontends": "eslint storefront admin-web merchant-web playwright.config.js tests/e2e",
     "format:check": "prettier --check package.json pnpm-workspace.yaml eslint.config.js playwright.config.js storefront admin-web merchant-web tests/e2e .github/workflows",
     "format:write": "prettier --write package.json pnpm-workspace.yaml eslint.config.js playwright.config.js storefront admin-web merchant-web tests/e2e .github/workflows",
-    "test:components": "vitest run --config storefront/vitest.config.js && vitest run --config admin-web/vitest.config.js",
+    "test:components": "vitest run --config storefront/vitest.config.js && vitest run --config admin-web/vitest.config.js && vitest run --config merchant-web/vitest.config.js",
     "test:e2e": "playwright test",
     "smoke": "playwright test --config playwright.smoke.config.js"
   },

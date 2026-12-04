@@ -15,26 +15,36 @@ import {
 describe('formatDateTime (G-01)', () => {
   it('keeps the wall clock of the payload (no timezone conversion)', () => {
     // Z / +00:00 / BST +01:00 三种 offset 取到的都是同样的墙上时间。
-    expect(formatDateTime('2026-12-01T17:06:38Z', 'en')).toBe('01/12/2026 17:06:38')
-    expect(formatDateTime('2026-12-01T17:06:38+00:00', 'en')).toBe('01/12/2026 17:06:38')
-    expect(formatDateTime('2026-12-01T17:06:38+01:00', 'en')).toBe('01/12/2026 17:06:38')
-    expect(formatDateTime('2026-12-01T17:06:38+08:00', 'en')).toBe('01/12/2026 17:06:38')
+    expect(formatDateTime('2026-12-01T17:06:38Z', 'en')).toBe('01/12/2026 17:06')
+    expect(formatDateTime('2026-12-01T17:06:38+00:00', 'en')).toBe('01/12/2026 17:06')
+    expect(formatDateTime('2026-12-01T17:06:38+01:00', 'en')).toBe('01/12/2026 17:06')
+    expect(formatDateTime('2026-12-01T17:06:38+08:00', 'en')).toBe('01/12/2026 17:06')
   })
 
-  it('formats zh/ja/ko as YYYY-MM-DD HH:mm:ss and the rest as DD/MM/YYYY HH:mm:ss', () => {
+  it('formats zh/ja/ko as YYYY-MM-DD HH:mm and the rest as DD/MM/YYYY HH:mm (no seconds)', () => {
     const value = '2026-12-01T17:06:38Z'
-    expect(formatDateTime(value, 'zh')).toBe('2026-12-01 17:06:38')
-    expect(formatDateTime(value, 'zh-CN')).toBe('2026-12-01 17:06:38')
-    expect(formatDateTime(value, 'ja')).toBe('2026-12-01 17:06:38')
-    expect(formatDateTime(value, 'ko-KR')).toBe('2026-12-01 17:06:38')
+    expect(formatDateTime(value, 'zh')).toBe('2026-12-01 17:06')
+    expect(formatDateTime(value, 'zh-CN')).toBe('2026-12-01 17:06')
+    expect(formatDateTime(value, 'ja')).toBe('2026-12-01 17:06')
+    expect(formatDateTime(value, 'ko-KR')).toBe('2026-12-01 17:06')
     for (const locale of ['en', 'en-GB', 'fr', 'de', 'nl', '', undefined]) {
-      expect(formatDateTime(value, locale)).toBe('01/12/2026 17:06:38')
+      expect(formatDateTime(value, locale)).toBe('01/12/2026 17:06')
     }
   })
 
-  it('always prints seconds (even when the payload has none)', () => {
-    expect(formatDateTime('2026-12-01 17:06', 'en')).toBe('01/12/2026 17:06:00')
-    expect(formatDateTime('2026-12-01', 'en')).toBe('01/12/2026 00:00:00')
+  it('always prints minutes and never seconds (even when the payload has none)', () => {
+    expect(formatDateTime('2026-12-01 17:06', 'en')).toBe('01/12/2026 17:06')
+    expect(formatDateTime('2026-12-01 17:06:38', 'en')).toBe('01/12/2026 17:06')
+    expect(formatDateTime('2026-12-01', 'en')).toBe('01/12/2026 00:00')
+  })
+
+  it('is idempotent for the day-first display form (never swaps day/month)', () => {
+    // `01/12/2026` 不能被 new Date() 当美式 MM/DD 读成 1 月 12 日。
+    expect(formatDateTime('01/12/2026 17:06', 'en')).toBe('01/12/2026 17:06')
+    expect(formatDateTime('01/12/2026 17:06', 'zh')).toBe('2026-12-01 17:06')
+    expect(formatDateTime(formatDateTime('2026-12-01T17:06:38Z', 'en'), 'en')).toBe(
+      '01/12/2026 17:06',
+    )
   })
 
   it('passes unparseable values through and renders em dash for empty', () => {

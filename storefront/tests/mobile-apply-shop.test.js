@@ -149,8 +149,8 @@ describe('MobileApplyShop pending state', () => {
     const values = labelTexts(wrapper, '.shop-details__value')
     expect(values[2]).toBe('星光电子')
     expect(values[6]).toBe('8452')
-    // G-01：英文界面 = DD/MM/YYYY HH:mm:ss（不换算时区、含秒）。
-    expect(values[7]).toBe('25/11/2026 14:09:00')
+    // G-01：英文界面 = DD/MM/YYYY HH:mm（不换算时区、不含秒，2026-12-04 口径）。
+    expect(values[7]).toBe('25/11/2026 14:09')
   })
 
   it('renders the logo and document thumbnails', () => {

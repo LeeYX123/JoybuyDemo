@@ -88,12 +88,13 @@ describe('order detail helpers (2026-11-29 设计稿复刻)', () => {
     expect(completed[2].at).toBe('')
   })
 
-  it('formats step times by interface locale (G-01)', () => {
+  it('formats step times by interface locale (G-01, minute precision)', () => {
     // 2026-12-02：订单详情节点时间不再用设计稿的紧凑写法 `11-27 15:42`，
-    // 改为与全站一致的 formatDateTime（zh 带秒 / en 日在前）。
-    expect(formatStepTime('2026-11-27T15:42:29+08:00', 'zh-CN')).toBe('2026-11-27 15:42:29')
-    expect(formatStepTime('2026-11-27T15:42:29+08:00', 'en')).toBe('27/11/2026 15:42:29')
-    expect(formatStepTime('2026-11-27 15:42', 'zh-CN')).toBe('2026-11-27 15:42:00')
+    // 改为与全站一致的 formatDateTime（zh 年在前 / en 日在前）。
+    // 2026-12-04：展示只到分钟，不再显示秒。
+    expect(formatStepTime('2026-11-27T15:42:29+08:00', 'zh-CN')).toBe('2026-11-27 15:42')
+    expect(formatStepTime('2026-11-27T15:42:29+08:00', 'en')).toBe('27/11/2026 15:42')
+    expect(formatStepTime('2026-11-27 15:42', 'zh-CN')).toBe('2026-11-27 15:42')
     // 空值由页面的 v-if 拦住（不渲染 <time>），这里只保证不抛错。
     expect(formatStepTime('', 'en')).toBe('—')
   })

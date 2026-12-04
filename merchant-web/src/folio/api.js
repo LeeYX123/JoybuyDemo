@@ -225,7 +225,8 @@ const num = (v) => {
 
 // G-01（2026-12-02，docs/datetime-format.md §2/§4）：时间只**重排格式**，不做
 // 时区换算——后端 iso() 给的是平台时区（Europe/London）墙上时间。zh/ja/ko →
-// `YYYY-MM-DD HH:mm:ss`，其它语言 → `DD/MM/YYYY HH:mm:ss`；解析不出原样透传。
+// `YYYY-MM-DD HH:mm`，其它语言 → `DD/MM/YYYY HH:mm`；解析不出原样透传。
+// 2026-12-04（用户口径）：展示一律到分钟，**不显示秒**。
 // 界面语言取 localStorage['joybuy.merchant.locale']（商家端语言键），缺失退回 <html lang>。
 function uiLocale() {
   try {
@@ -240,9 +241,12 @@ function fmtDT(iso) {
   const s = String(iso)
   // 幂等：已经是本口径产物的字符串直接透传。否则 fmtDT(fmtDT(x)) 会把
   // `DD/MM/YYYY` 再当 Date 解析一次（JS 按美式 MM/DD 处理），日/月被对调。
-  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(s) || /^\d{2}\/\d{2}\/\d{4} \d{2}:\d{2}:\d{2}$/.test(s)) return s
+  // 2026-12-04：只透传到分钟的产物；带秒的旧串交给 formatDateTime 重新排版（去秒）。
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(s) || /^\d{2}\/\d{2}\/\d{4} \d{2}:\d{2}$/.test(s)) return s
   return formatDateTime(iso, uiLocale())
 }
+// 供 folio 经典脚本（base-*.js）渲染本地时间串时复用同一个入口，禁止再写就地截断。
+if (typeof window !== 'undefined') window.fmtDT = fmtDT
 
 // 2026-12-03（第二轮需求 D）：聊天消息气泡时间只显示 HH:mm。渲染层调用，
 // 不改变各数据源里保存的完整时间（其它页面仍用 fmtDT）。

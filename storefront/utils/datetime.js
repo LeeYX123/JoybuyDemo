@@ -22,6 +22,12 @@ export function parseParts(value) {
   if (m) {
     return { y: +m[1], m: +m[2], d: +m[3], H: +(m[4] || 0), M: +(m[5] || 0), S: +(m[6] || 0) }
   }
+  // 2026-12-04：本端展示串是日/月/年（`DD/MM/YYYY HH:mm`）。必须自己拆，不能交给
+  // `new Date()`——JS 会把 `01/12/2026` 按美式 MM/DD 读成 1 月 12 日。
+  const dm = String(value).match(/^(\d{2})\/(\d{2})\/(\d{4})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?/)
+  if (dm) {
+    return { y: +dm[3], m: +dm[2], d: +dm[1], H: +(dm[4] || 0), M: +(dm[5] || 0), S: +(dm[6] || 0) }
+  }
   const d = new Date(value)
   if (Number.isNaN(d.getTime())) return null
   return { y: d.getFullYear(), m: d.getMonth() + 1, d: d.getDate(), H: d.getHours(), M: d.getMinutes(), S: d.getSeconds() }
@@ -33,7 +39,7 @@ export function formatDateTime(value, locale) {
   const date = /^(zh|ja|ko)/i.test(String(locale || ''))
     ? `${p.y}-${pad(p.m)}-${pad(p.d)}`
     : `${pad(p.d)}/${pad(p.m)}/${p.y}`
-  return `${date} ${pad(p.H)}:${pad(p.M)}:${pad(p.S)}`
+  return `${date} ${pad(p.H)}:${pad(p.M)}`
 }
 export function formatDate(value, locale) {
   if (value === null || value === undefined || value === '') return '—'
