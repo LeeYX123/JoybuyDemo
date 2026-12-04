@@ -16226,3 +16226,9 @@ UUID 与名称、商家店铺页真分页 + 一级品类、返佣列表补 `tier
 
 **commit**：`599ae44 feat(admin): 商品池列表不再显示成本，价格列改为「价格（零售）」`（路径限定，仅
 `admin-web/src/views/ProductPoolView.vue`）→ 已 `git push origin main`（`4087c61..599ae44`）。**未部署**。
+
+**补记（同一任务，2026-12-04）**：按用户要求把页面顶部介绍段过期文案「SPU，商家上架时在此取成本价快照。」
+改为「SPU。商家上架时按零售价与商家折扣折算拿货成本。」（不含"在此取成本价快照"承诺）。验证：
+`cd admin-web && npm run build` → `✓ built in 452ms` exit 0；grep `在此取成本价快照` = 0；dev 5173 实测
+`.page-intro p` innerText = 「维护平台商品的品类、图片、规格、价格与可售性。商品池复用主档 SPU。商家上架时按零售价与商家折扣折算拿货成本。」，
+body 不含「在此取成本价」。commit `99d3705`（路径限定仅该 .vue）→ push `6b48dbf..99d3705`，**未部署**。
