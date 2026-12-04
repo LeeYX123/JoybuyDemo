@@ -16180,3 +16180,9 @@ UUID 与名称、商家店铺页真分页 + 一级品类、返佣列表补 `tier
 - 本仓库存在**并发会话**同时改 `backend/merchant_ops/*`：本次跑测试期间 `localization.py` 被改到一半，
   `manage.py test` 因 URL 导入失败，重试即恢复。提交必须**路径限定**（`GIT_INDEX_FILE` + 显式 pathspec），
   不要把别人的 `AGENTS.md`/`views_merchant_*.py` 变更顺手带进自己的 commit。
+
+> 补记（同一会话，apply 后约 15 分钟）：`verify_after.py` 的非自营 sha256 基线是**时点快照**，只在
+> 「apply 紧接着复核」时有效。dev 库有并发会话在改非自营报价（本次复核后又看到商家 1068 等 43 行
+> 新增/变更成本、2 小时内共 3,445 行被更新，值都是 `ceil(价×(1−折扣))`，符合新口径），此时再跑
+> `verify_after.py` 会把这类**外部正常变更**报成 hash 差异，不是本次置空漏改。产线执行时请一次性走完
+> report → apply → verify，中间不要穿插其它写报价的任务。
