@@ -1175,9 +1175,8 @@ export const PHRASES = {
   '订单级明细（仅已完成订单）': 'Order-level details (completed orders only)',
   '本月还没有已完成订单。': 'No completed orders this month yet.',
   '暂无月度返佣记录': 'No monthly commission records',
-  // 资金明细 / 保证金类型（后端枚举 label）
+  // 资金明细 / 保证金类型（后端枚举 label；「余额调整」已有词条，见上面钱包段）
   '保证金充值': 'Deposit top-up',
-  '余额调整': 'Balance adjustment',
   // 加载失败 / 操作失败（api.js 的 toast / 空态 / error 文案）
   '售后记录加载失败，请稍后重试': 'Failed to load after-sales records. Please try again later.',
   '商家数据加载失败，请刷新重试。': 'Failed to load merchant data. Please refresh and try again.',
