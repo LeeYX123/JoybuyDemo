@@ -577,11 +577,11 @@ class ProductPoolApiTests(CommerceTestBase):
 
 
 class ProductPoolPublishTests(CommerceTestBase):
-    """管理端上架即可售（2026-11-10）：激活商家报价并重建搜索文档。
+    """2026-12-04 最终口径：平台整品上架不再代商家上架。
 
-    购物端搜索只认 `ProductSearchDocument`，文档又要求 SPU 与 Offer 都 ACTIVE。
-    此前管理端「上架」只改 SPU 状态，导入留下的 DRAFT Offer 不激活，
-    商品在购物端永远搜不到。
+    - 自营报价自动恢复（价格=当前规格零售价、成本 NULL）；
+    - 商家报价只清 ``removed_by_platform``、保持 INACTIVE，等商家到上架中心自行上架；
+    - ``DRAFT`` 不再自动开售；SPU 必置 ACTIVE（即使 0 条在售报价）。
     """
 
     def make_draft_product(self, *, price="200.00"):
@@ -607,41 +607,50 @@ class ProductPoolPublishTests(CommerceTestBase):
             status=Offer.Status.DRAFT,
         )
 
+    def make_platform_removed_offer(self, spu, merchant, *, price="20.00", cost="16.00"):
+        sku = spu.skus.create(specification={}, specification_signature="default")
+        return Offer.objects.create(
+            merchant=merchant,
+            sku=sku,
+            market=self.market,
+            currency=self.currency,
+            current_price=Decimal(price),
+            cost_price=Decimal(cost) if cost is not None else None,
+            local_inventory=10,
+            status=Offer.Status.INACTIVE,
+            listed_at=timezone.now(),
+            removed_at=timezone.now(),
+            removed_by_platform=True,
+        )
+
     def publish(self, spu):
         return self.post_json(
             f"/api/v1/admin/products/{spu.public_id}/actions", {"action": "publish"}
         )
 
-    def test_publish_activates_draft_offer_and_indexes_product(self):
+    def test_publish_leaves_draft_offer_untouched_and_marks_spu_active(self):
         from catalog.models import ProductSearchDocument
 
-        Merchant.objects.filter(pk=self.merchant.pk).update(
-            discount_rate=Decimal("20.00"), activity_discount_rate=Decimal("20.00")
-        )
         spu = self.make_draft_product(price="200.00")
         offer = self.make_draft_offer(spu)
 
         response = self.publish(spu)
 
         self.assertEqual(response.status_code, 200, response.content)
-        self.assertEqual(response.json()["product"]["activated_offers"], 1)
+        body = response.json()["product"]
+        self.assertEqual(body["status"], Spu.Status.ACTIVE)
+        self.assertEqual(body["restored_self_offers"], 0)
+        self.assertEqual(body["unblocked_merchant_offers"], 0)
         spu.refresh_from_db()
         offer.refresh_from_db()
         self.assertEqual(spu.status, Spu.Status.ACTIVE)
-        self.assertEqual(offer.status, Offer.Status.ACTIVE)
-        self.assertEqual(offer.cost_price, Decimal("160.00"))
-        self.assertEqual(offer.current_price, Decimal("200.00"))
-        self.assertIsNotNone(offer.listed_at)
-        document = ProductSearchDocument.objects.get(spu=spu)
-        self.assertTrue(document.is_searchable)
+        # DRAFT（从未上架）不再由平台上架代开售，商家要自己去上架中心上架。
+        self.assertEqual(offer.status, Offer.Status.DRAFT)
+        self.assertFalse(ProductSearchDocument.objects.filter(spu=spu).exists())
 
-    def test_republish_after_platform_unpublish_restores_visibility(self):
+    def test_republish_unblocks_merchant_offer_without_listing_it(self):
         from catalog.models import ProductSearchDocument
 
-        # 文档 04 M05：平台重新上架要求商家已补录折扣。
-        Merchant.objects.filter(pk=self.merchant.pk).update(
-            discount_rate=Decimal("20.00"), activity_discount_rate=Decimal("20.00")
-        )
         spu = self.make_product(price="20.00")
         offer = self.make_offer(spu, price="20.00")
 
@@ -656,60 +665,63 @@ class ProductPoolPublishTests(CommerceTestBase):
 
         response = self.publish(spu)
         self.assertEqual(response.status_code, 200, response.content)
+        body = response.json()["product"]
+        self.assertEqual(body["unblocked_merchant_offers"], 1)
+        self.assertEqual(body["unblocked_merchants"], 1)
         offer.refresh_from_db()
-        self.assertEqual(offer.status, Offer.Status.ACTIVE)
+        # 只解除封锁：保持 INACTIVE，等商家手动上架；购物端仍无文档。
+        self.assertEqual(offer.status, Offer.Status.INACTIVE)
         self.assertFalse(offer.removed_by_platform)
-        self.assertTrue(ProductSearchDocument.objects.filter(spu=spu, is_searchable=True).exists())
+        self.assertFalse(ProductSearchDocument.objects.filter(spu=spu).exists())
 
-    def test_publish_without_offers_is_rejected(self):
+    def test_publish_without_offers_marks_spu_active(self):
         spu = self.make_draft_product()
         response = self.publish(spu)
-        self.assertEqual(response.status_code, 400, response.content)
-        self.assertEqual(response.json()["error"]["code"], "PRODUCT_OFFER_MISSING")
+        self.assertEqual(response.status_code, 200, response.content)
         spu.refresh_from_db()
-        self.assertEqual(spu.status, Spu.Status.DRAFT)
+        self.assertEqual(spu.status, Spu.Status.ACTIVE)
 
-    def test_publish_without_retail_price_is_rejected(self):
-        # 文档 04 M05：先满足折扣前置条件，才能走到零售价缺失校验。
-        Merchant.objects.filter(pk=self.merchant.pk).update(
-            discount_rate=Decimal("20.00"), activity_discount_rate=Decimal("20.00")
-        )
+    def test_publish_self_operated_offer_missing_price_rolls_back(self):
+        from merchants.services import SELF_OPERATED_MERCHANT_ID
+
+        self_operated = Merchant.objects.get(pk=SELF_OPERATED_MERCHANT_ID)
         spu = self.make_draft_product(price=None)
-        offer = self.make_draft_offer(spu, price="0.00")
+        offer = self.make_platform_removed_offer(spu, self_operated, price="20.00", cost=None)
+
         response = self.publish(spu)
         self.assertEqual(response.status_code, 400, response.content)
         self.assertEqual(response.json()["error"]["code"], "PRODUCT_PRICE_MISSING")
         spu.refresh_from_db()
         offer.refresh_from_db()
-        self.assertEqual(spu.status, Spu.Status.DRAFT)
-        self.assertEqual(offer.status, Offer.Status.DRAFT)
+        self.assertEqual(spu.status, Spu.Status.DRAFT)  # 整笔回滚
+        self.assertEqual(offer.status, Offer.Status.INACTIVE)
+        self.assertTrue(offer.removed_by_platform)
 
-    def test_publish_activates_crawled_merchant_without_admission_review(self):
-        """爬虫导入的商家常未走完入驻审核，平台主动上架不受这些自查条件限制。"""
-        Merchant.objects.filter(pk=self.merchant.pk).update(
-            admission_approved=False,
-            # 文档 04 M05：平台发布同样要求商家已补录折扣。
-            discount_rate=Decimal("20.00"),
-            activity_discount_rate=Decimal("20.00"),
-        )
-        spu = self.make_draft_product()
-        offer = self.make_draft_offer(spu)
+    def test_publish_unblocks_merchant_even_without_admission_review(self):
+        """爬虫导入商家可能未走完入驻审核：整品上架只解除封锁，不做新增上架校验。"""
+        Merchant.objects.filter(pk=self.merchant.pk).update(admission_approved=False)
+        spu = self.make_product(price="20.00")
+        offer = self.make_platform_removed_offer(spu, self.merchant)
+
         response = self.publish(spu)
         self.assertEqual(response.status_code, 200, response.content)
         offer.refresh_from_db()
-        self.assertEqual(offer.status, Offer.Status.ACTIVE)
+        self.assertEqual(offer.status, Offer.Status.INACTIVE)
+        self.assertFalse(offer.removed_by_platform)
 
-    def test_publish_skips_suspended_merchant(self):
+    def test_publish_unblocks_suspended_merchant_offer_without_listing(self):
         Merchant.objects.filter(pk=self.merchant.pk).update(
             onboarding_status=Merchant.OnboardingStatus.SUSPENDED
         )
-        spu = self.make_draft_product()
-        offer = self.make_draft_offer(spu)
+        spu = self.make_product(price="20.00")
+        offer = self.make_platform_removed_offer(spu, self.merchant)
+
         response = self.publish(spu)
-        self.assertEqual(response.status_code, 400, response.content)
-        self.assertEqual(response.json()["error"]["code"], "PRODUCT_OFFER_MISSING")
+        self.assertEqual(response.status_code, 200, response.content)
         offer.refresh_from_db()
-        self.assertEqual(offer.status, Offer.Status.DRAFT)
+        # 解除封锁不等同上架：封店商家报价仍 INACTIVE，但标记已清。
+        self.assertEqual(offer.status, Offer.Status.INACTIVE)
+        self.assertFalse(offer.removed_by_platform)
 
     def test_merchant_unlisted_offer_is_not_revived(self):
         """商家自己下架（removed_by_platform=False）的报价不随平台上架复活。"""
@@ -719,10 +731,10 @@ class ProductPoolPublishTests(CommerceTestBase):
             status=Offer.Status.INACTIVE, removed_by_platform=False
         )
         response = self.publish(spu)
-        self.assertEqual(response.status_code, 400, response.content)
-        self.assertEqual(response.json()["error"]["code"], "PRODUCT_OFFER_MISSING")
+        self.assertEqual(response.status_code, 200, response.content)
         offer.refresh_from_db()
         self.assertEqual(offer.status, Offer.Status.INACTIVE)
+        self.assertFalse(offer.removed_by_platform)
 
 
 class ProductPoolCrawledDetailTests(CommerceTestBase):

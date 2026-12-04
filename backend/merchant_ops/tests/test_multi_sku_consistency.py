@@ -30,6 +30,7 @@ from accounts_staff.services import create_staff_session
 from audit.models import AuditLog
 from catalog.models import LocalCategory, Sku, Spu, SpuTranslation
 from merchants.models import Merchant, MerchantMembership, MerchantRole
+from merchants.services import SELF_OPERATED_MERCHANT_ID
 from offers.models import Currency, Market, Offer
 
 ALL_ADMIN_PERMISSIONS = (
@@ -256,13 +257,10 @@ class AdminProductPoolSkuTests(AdminSessionMixin, MultiSkuDataMixin, TestCase):
             ).exists()
         )
 
-    def test_sku_publish_restores_platform_removed_offers_keeping_their_prices(self):
-        """恢复不重新定价（2026-12-01 口径修正）。
-
-        旧行为：恢复时把 ``current_price`` / ``list_price`` 重置为
-        ``spu.retail_price``、成本按商家折扣重算——多规格商品「下架 → 恢复」
-        一次，2TB 2599 就被抹成 SPU 价，这正是商品池「所有规格同价」的另一半。
-        新口径：Offer 只是被置 INACTIVE，价格字段还在，恢复必须原样保留。
+    def test_sku_publish_restores_platform_removed_offers_at_current_spec_price(self):
+        """2026-12-04 新口径（废止 C4「恢复不改价」）：多规格「恢复此规格」时，
+        该规格被平台下架的报价自动恢复（自营 + 接单中商家），价格=当前规格零售价、
+        成本按折扣重算；封店商家的报价不动。
         """
         spu, skus = self.make_spu(price="30.00", sku_count=2)
         Merchant.objects.filter(pk=self.other_merchant.pk).update(
@@ -298,26 +296,31 @@ class AdminProductPoolSkuTests(AdminSessionMixin, MultiSkuDataMixin, TestCase):
             )
         self.assertEqual(response.status_code, 200, response.content)
         body = response.json()["sku"]
-        # 封店商家的报价不复活（与整品恢复既有口径一致），只回报跳过数。
+        # 封店商家的报价不复活，只回报跳过数。
         self.assertEqual(body["changed_offers"], 1)
         self.assertEqual(body["skipped_offers"], 1)
+        self.assertFalse(body["whole_publish"])  # 多规格且 SPU 在售 = 规格级恢复
         refresh.assert_called_once_with(spu)
         offer_a.refresh_from_db()
         self.assertEqual(offer_a.status, Offer.Status.ACTIVE)
         self.assertFalse(offer_a.removed_by_platform)
         self.assertIsNone(offer_a.removed_at)
-        # 价格 / 划线价 / 成本快照全保留，不再被 SPU 零售价 + 折扣覆盖。
-        self.assertEqual(offer_a.current_price, Decimal("12.00"))
-        self.assertEqual(offer_a.list_price, Decimal("15.00"))
-        self.assertEqual(offer_a.cost_price, Decimal("9.00"))
+        # 新口径：价格/划线价 = 当前规格零售价（这里无变体价 → SPU 零售价 30），
+        # 成本按商家折扣重算，不再沿用 12 / 15 / 9 的旧快照。
+        self.assertEqual(offer_a.current_price, Decimal("30.00"))
+        self.assertEqual(offer_a.list_price, Decimal("30.00"))
+        self.assertEqual(offer_a.cost_price, Decimal("30.00"))  # 折扣 0.01% → ceil 到 30.00
         offer_b.refresh_from_db()
         self.assertEqual(offer_b.status, Offer.Status.INACTIVE)
         self.assertTrue(offer_b.removed_by_platform)
         skus[0].refresh_from_db()
         self.assertEqual(skus[0].status, Sku.Status.ACTIVE)
 
-    def test_sku_unpublish_then_publish_keeps_each_spec_price(self):
-        """用户场景：逐规格定价的商品「下架此规格 → 恢复此规格」价格必须不变。"""
+    def test_sku_unpublish_then_publish_recomputes_to_current_retail_price(self):
+        """「下架此规格 → 恢复此规格」按当前规格零售价重算价格与成本（2026-12-04）。
+
+        只下架 1 个规格，SPU 仍有一个规格在售，走规格级恢复（不是整品上架）。
+        """
         spu, skus = self.make_spu(price="1499.00", sku_count=2)
         offers = {}
         for sku, price in zip(skus, ("1699.00", "2599.00"), strict=True):
@@ -326,28 +329,28 @@ class AdminProductPoolSkuTests(AdminSessionMixin, MultiSkuDataMixin, TestCase):
             )
 
         with patch("catalog.search_services.refresh_spu_search_documents", return_value=0):
-            for sku in skus:
-                unpublish = self.post_json(
-                    f"/api/v1/admin/skus/{sku.public_id}/actions", {"action": "unpublish"}
-                )
-                self.assertEqual(unpublish.status_code, 200, unpublish.content)
-            for sku in skus:
-                publish = self.post_json(
-                    f"/api/v1/admin/skus/{sku.public_id}/actions", {"action": "publish"}
-                )
-                self.assertEqual(publish.status_code, 200, publish.content)
-                self.assertEqual(publish.json()["sku"]["changed_offers"], 1)
-
-        for sku in skus:
-            offer = offers[sku.pk]
-            offer.refresh_from_db()
-            self.assertEqual(offer.status, Offer.Status.ACTIVE)
-            self.assertFalse(offer.removed_by_platform)
-            self.assertEqual(
-                offer.current_price,
-                Decimal("1699.00") if sku.pk == skus[0].pk else Decimal("2599.00"),
+            unpublish = self.post_json(
+                f"/api/v1/admin/skus/{skus[0].public_id}/actions", {"action": "unpublish"}
             )
-            self.assertEqual(offer.cost_price, Decimal("1199.20"))
+            self.assertEqual(unpublish.status_code, 200, unpublish.content)
+            self.assertEqual(unpublish.json()["sku"]["product_status"], Spu.Status.ACTIVE)
+            publish = self.post_json(
+                f"/api/v1/admin/skus/{skus[0].public_id}/actions", {"action": "publish"}
+            )
+            self.assertEqual(publish.status_code, 200, publish.content)
+            self.assertEqual(publish.json()["sku"]["changed_offers"], 1)
+
+        offer = offers[skus[0].pk]
+        offer.refresh_from_db()
+        self.assertEqual(offer.status, Offer.Status.ACTIVE)
+        self.assertFalse(offer.removed_by_platform)
+        # 当前规格零售价 = 无变体价 → SPU 零售价 1499，两份旧价（1699/2599）均被重算。
+        self.assertEqual(offer.current_price, Decimal("1499.00"))
+        self.assertEqual(offer.list_price, Decimal("1499.00"))
+        self.assertEqual(offer.cost_price, Decimal("1498.86"))  # ceil(1499 × (1−0.01%))
+        other = offers[skus[1].pk]
+        other.refresh_from_db()
+        self.assertEqual(other.current_price, Decimal("2599.00"))  # 未动过的规格保持原值
 
     def test_sku_actions_reject_unknown_sku_and_action(self):
         _spu, skus = self.make_spu(sku_count=1)
@@ -362,6 +365,271 @@ class AdminProductPoolSkuTests(AdminSessionMixin, MultiSkuDataMixin, TestCase):
         )
         self.assertEqual(bad.status_code, 400)
         self.assertEqual(bad.json()["error"]["code"], "ACTION_UNSUPPORTED")
+
+
+class AdminProductPublishFinalRuleTests(AdminSessionMixin, MultiSkuDataMixin, TestCase):
+    """2026-12-04 最终口径：平台整品上架不代商家上架（A–E 全量覆盖）。
+
+    B：整品上架只恢复自营（价格=当前规格零售价、成本 NULL）+ 商家只清
+    ``removed_by_platform``（保持 INACTIVE）；DRAFT 不开售；SPU 必 ACTIVE。
+    C：商家手动上架按当前规格零售价 + 折扣重算（废止 C4）。
+    D：上架中心（catalog/products）必须能看到并显示可上架规格数。
+    E：单规格 = 整品；最后一个规格下架 → SPU 自动 INACTIVE；多规格恢复自动恢复
+    本规格报价。
+    """
+
+    def setUp(self):
+        super().setUp()
+        self._login_admin()
+        self.self_operated = Merchant.objects.get(pk=SELF_OPERATED_MERCHANT_ID)
+
+    def _login_merchant(self, merchant=None):
+        merchant = merchant or self.merchant
+        role = MerchantRole.objects.get(code="merchant_owner")
+        staff = StaffAccount.objects.create(
+            email=f"final-{merchant.pk}@joybuy.test",
+            display_name=f"店铺{merchant.pk}",
+            status="ACTIVE",
+        )
+        MerchantMembership.objects.create(
+            merchant=merchant, staff=staff, role=role, status="ACTIVE"
+        )
+        token, _session = create_staff_session(
+            staff=staff, ip_address="127.0.0.1", user_agent="test", totp_verified=True
+        )
+        self.client.cookies["joybuy_staff_session"] = token
+        return staff
+
+    def _merchant_get(self, path, merchant=None):
+        merchant = merchant or self.merchant
+        return self.client.get(path, HTTP_X_MERCHANT_ID=str(merchant.public_id))
+
+    def _merchant_post(self, path, payload, merchant=None):
+        merchant = merchant or self.merchant
+        return self.client.post(
+            path,
+            data=json.dumps(payload),
+            content_type="application/json",
+            HTTP_X_MERCHANT_ID=str(merchant.public_id),
+        )
+
+    def _unpublish(self, spu):
+        return self.post_json(
+            f"/api/v1/admin/products/{spu.public_id}/actions", {"action": "unpublish"}
+        )
+
+    def _publish(self, spu):
+        return self.post_json(
+            f"/api/v1/admin/products/{spu.public_id}/actions", {"action": "publish"}
+        )
+
+    def _sku_action(self, sku, action):
+        return self.post_json(f"/api/v1/admin/skus/{sku.public_id}/actions", {"action": action})
+
+    def test_whole_publish_restores_self_offer_unblocks_merchants_and_merchant_can_list(self):
+        spu, skus = self.make_spu(price="30.00", sku_count=2)
+        skus[0].variant_price = Decimal("35.00")
+        skus[0].save(update_fields=["variant_price"])
+        self_offers = [
+            self.make_offer(spu, sku=sku, merchant=self.self_operated, price="30.00", cost="25.00")
+            for sku in skus
+        ]
+        merchant_offers = [
+            self.make_offer(spu, sku=sku, merchant=self.merchant, price="30.00", cost="24.00")
+            for sku in skus
+        ]
+        draft = self.make_offer(
+            spu, sku=skus[1], merchant=self.other_merchant, status=Offer.Status.DRAFT, price="30.00"
+        )
+
+        with patch("catalog.search_services.refresh_spu_search_documents", return_value=0):
+            unpublish = self._unpublish(spu)
+            self.assertEqual(unpublish.status_code, 200, unpublish.content)
+            publish = self._publish(spu)
+        self.assertEqual(publish.status_code, 200, publish.content)
+        body = publish.json()["product"]
+        self.assertEqual(body["status"], Spu.Status.ACTIVE)
+        self.assertEqual(body["restored_self_offers"], 2)
+        self.assertEqual(body["unblocked_merchant_offers"], 2)
+        self.assertEqual(body["unblocked_merchants"], 1)
+
+        # 自营：自动恢复在售，价格=当前规格零售价（SKU0 变体价 35 / SKU1 SPU 零售价 30），成本 NULL。
+        for offer, expected in zip(self_offers, (Decimal("35.00"), Decimal("30.00")), strict=True):
+            offer.refresh_from_db()
+            self.assertEqual(offer.status, Offer.Status.ACTIVE)
+            self.assertEqual(offer.current_price, expected)
+            self.assertEqual(offer.list_price, expected)
+            self.assertIsNone(offer.cost_price)
+            self.assertFalse(offer.removed_by_platform)
+        # 商家：只解除封锁，保持 INACTIVE（等商家手动上架）。
+        for offer in merchant_offers:
+            offer.refresh_from_db()
+            self.assertEqual(offer.status, Offer.Status.INACTIVE)
+            self.assertFalse(offer.removed_by_platform)
+        draft.refresh_from_db()
+        self.assertEqual(draft.status, Offer.Status.DRAFT)  # DRAFT 不再自动开售
+        spu.refresh_from_db()
+        self.assertEqual(spu.status, Spu.Status.ACTIVE)
+
+        # D：上架中心能看到该商品，且可上架规格数正确（2）。
+        self._login_merchant()
+        catalog = self._merchant_get(
+            f"/api/v1/merchant/catalog/products?page_size=8&q={spu.public_id}"
+        ).json()
+        self.assertEqual(catalog["total"], 1)
+        self.assertEqual(catalog["items"][0]["listable_sku_count"], 2)
+        self.assertFalse(catalog["items"][0]["listed"])
+        # 商家端本店商品仍看不到（商家还没手动上架）。
+        listings = self._merchant_get("/api/v1/merchant/listings?group=spu").json()
+        self.assertEqual(listings["total"], 0)
+
+        # C：商家手动上架 → 价格=当前规格零售价、成本=ceil(价×(1−折扣))。
+        listed = self._merchant_post(
+            "/api/v1/merchant/listings", {"product_id": str(spu.public_id)}
+        )
+        self.assertEqual(listed.status_code, 201, listed.content)
+        self.assertEqual(listed.json()["listed"], 2)
+        listings = self._merchant_get("/api/v1/merchant/listings?group=spu").json()
+        self.assertEqual(listings["total"], 1)
+        variants = {variant["sku_id"]: variant for variant in listings["items"][0]["variants"]}
+        first = variants[str(skus[0].public_id)]
+        self.assertEqual(first["price"], "35.00")
+        self.assertEqual(first["cost"], "35.00")  # ceil(35 × (1−0.01%))
+        second = variants[str(skus[1].public_id)]
+        self.assertEqual(second["price"], "30.00")
+        self.assertEqual(second["cost"], "30.00")
+        # 购物端店铺页同步可见。
+        shop = self.client.get(f"/api/v1/merchants/{self.merchant.slug}").json()
+        product_ids = {item["product_id"] for item in shop["merchant"]["products"]}
+        self.assertIn(str(spu.public_id), product_ids)
+
+    def test_whole_publish_leaves_merchant_self_unlisted_offer_untouched(self):
+        spu, skus = self.make_spu(sku_count=1)
+        offer = self.make_offer(
+            spu,
+            sku=skus[0],
+            merchant=self.merchant,
+            status=Offer.Status.INACTIVE,
+            removed_by_platform=False,
+        )
+        with patch("catalog.search_services.refresh_spu_search_documents", return_value=0):
+            publish = self._publish(spu)
+        self.assertEqual(publish.status_code, 200, publish.content)
+        body = publish.json()["product"]
+        self.assertEqual(body["restored_self_offers"], 0)
+        self.assertEqual(body["unblocked_merchant_offers"], 0)
+        offer.refresh_from_db()
+        self.assertEqual(offer.status, Offer.Status.INACTIVE)
+        self.assertFalse(offer.removed_by_platform)
+
+    def test_single_spec_sku_actions_are_whole_product_actions(self):
+        spu, skus = self.make_spu(price="20.00", sku_count=1)
+        self_offer = self.make_offer(
+            spu, sku=skus[0], merchant=self.self_operated, price="20.00", cost="16.00"
+        )
+        merchant_offer = self.make_offer(
+            spu, sku=skus[0], merchant=self.merchant, price="20.00", cost="16.00"
+        )
+
+        with patch("catalog.search_services.refresh_spu_search_documents", return_value=0):
+            unpublish = self._sku_action(skus[0], "unpublish")
+            self.assertEqual(unpublish.status_code, 200, unpublish.content)
+            self.assertEqual(unpublish.json()["sku"]["product_status"], Spu.Status.INACTIVE)
+            spu.refresh_from_db()
+            self.assertEqual(spu.status, Spu.Status.INACTIVE)
+            for offer in (self_offer, merchant_offer):
+                offer.refresh_from_db()
+                self.assertEqual(offer.status, Offer.Status.INACTIVE)
+                self.assertTrue(offer.removed_by_platform)
+
+            publish = self._sku_action(skus[0], "publish")
+        self.assertEqual(publish.status_code, 200, publish.content)
+        body = publish.json()["sku"]
+        self.assertTrue(body["whole_publish"])
+        self.assertEqual(body["restored_self_offers"], 1)
+        self.assertEqual(body["unblocked_merchant_offers"], 1)
+        spu.refresh_from_db()
+        self.assertEqual(spu.status, Spu.Status.ACTIVE)
+        self_offer.refresh_from_db()
+        self.assertEqual(self_offer.status, Offer.Status.ACTIVE)
+        self.assertEqual(self_offer.current_price, Decimal("20.00"))
+        self.assertIsNone(self_offer.cost_price)
+        merchant_offer.refresh_from_db()
+        self.assertEqual(merchant_offer.status, Offer.Status.INACTIVE)
+        self.assertFalse(merchant_offer.removed_by_platform)
+
+    def test_last_spec_unpublish_auto_inactivates_spu_and_restore_is_whole(self):
+        spu, skus = self.make_spu(sku_count=2)
+        merchant_offers = [self.make_offer(spu, sku=sku, merchant=self.merchant) for sku in skus]
+
+        with patch("catalog.search_services.refresh_spu_search_documents", return_value=0):
+            first = self._sku_action(skus[0], "unpublish")
+            self.assertEqual(first.status_code, 200, first.content)
+            self.assertFalse(first.json()["sku"]["auto_unpublished"])
+            self.assertEqual(first.json()["sku"]["product_status"], Spu.Status.ACTIVE)
+
+            second = self._sku_action(skus[1], "unpublish")
+            self.assertEqual(second.status_code, 200, second.content)
+            self.assertTrue(second.json()["sku"]["auto_unpublished"])
+            self.assertEqual(second.json()["sku"]["product_status"], Spu.Status.INACTIVE)
+
+            publish = self._sku_action(skus[0], "publish")
+        self.assertEqual(publish.status_code, 200, publish.content)
+        body = publish.json()["sku"]
+        self.assertTrue(body["whole_publish"])
+        self.assertEqual(body["unblocked_merchant_offers"], 2)
+        spu.refresh_from_db()
+        self.assertEqual(spu.status, Spu.Status.ACTIVE)
+        for offer in merchant_offers:
+            offer.refresh_from_db()
+            self.assertEqual(offer.status, Offer.Status.INACTIVE)
+            self.assertFalse(offer.removed_by_platform)
+
+        # 商家手动上架后恢复在售，且仍是一 SPU 一行。
+        self._login_merchant()
+        listed = self._merchant_post(
+            "/api/v1/merchant/listings", {"product_id": str(spu.public_id)}
+        )
+        self.assertEqual(listed.json()["listed"], 2)
+        listings = self._merchant_get("/api/v1/merchant/listings?group=spu").json()
+        self.assertEqual(listings["total"], 1)
+        self.assertEqual(listings["items"][0]["listed_count"], 2)
+
+    def test_multi_spec_unpublish_one_spec_restore_keeps_one_product_row(self):
+        spu, skus = self.make_spu(price="20.00", sku_count=2)
+        self_offer = self.make_offer(
+            spu, sku=skus[0], merchant=self.self_operated, price="20.00", cost="16.00"
+        )
+        merchant_offer = self.make_offer(
+            spu, sku=skus[0], merchant=self.merchant, price="20.00", cost="16.00"
+        )
+        self.make_offer(spu, sku=skus[1], merchant=self.merchant, price="20.00", cost="16.00")
+
+        with patch("catalog.search_services.refresh_spu_search_documents", return_value=0):
+            unpublish = self._sku_action(skus[0], "unpublish")
+            self.assertEqual(unpublish.status_code, 200, unpublish.content)
+            self.assertEqual(unpublish.json()["sku"]["product_status"], Spu.Status.ACTIVE)
+            self._login_merchant()
+            partial = self._merchant_get("/api/v1/merchant/listings?group=spu").json()
+            self.assertEqual(partial["total"], 1)
+            self.assertEqual(partial["items"][0]["listed_count"], 1)  # 2 个规格里 1 个在售
+            self.assertEqual(partial["items"][0]["total_sku_count"], 2)
+
+            publish = self._sku_action(skus[0], "publish")
+        self.assertEqual(publish.status_code, 200, publish.content)
+        body = publish.json()["sku"]
+        self.assertFalse(body["whole_publish"])
+        self.assertEqual(body["changed_offers"], 2)  # 自营 + 商家都自动恢复
+        self_offer.refresh_from_db()
+        self.assertEqual(self_offer.status, Offer.Status.ACTIVE)
+        self.assertIsNone(self_offer.cost_price)
+        merchant_offer.refresh_from_db()
+        self.assertEqual(merchant_offer.status, Offer.Status.ACTIVE)
+        self.assertEqual(merchant_offer.current_price, Decimal("20.00"))
+        listings = self._merchant_get("/api/v1/merchant/listings?group=spu").json()
+        self.assertEqual(listings["total"], 1)  # 一 SPU 一行，无重复商品行
+        self.assertEqual(listings["items"][0]["listed_count"], 2)
+        self.assertEqual(listings["items"][0]["total_sku_count"], 2)
 
 
 class AdminMerchantListingSpuTests(AdminSessionMixin, MultiSkuDataMixin, TestCase):
@@ -508,8 +776,9 @@ class AdminMerchantListingSpuTests(AdminSessionMixin, MultiSkuDataMixin, TestCas
         self.assertTrue(AuditLog.objects.filter(action="LISTING_BATCH_REMOVED").exists())
         self.assertTrue(AuditLog.objects.filter(action="LISTING_BATCH_LISTED").exists())
 
-    def test_batch_unlist_then_list_restores_all_offers_and_keeps_prices(self):
-        """C4：整批下架（商家侧）→ 整批上架必须全部复活，价格/成本不被覆盖。"""
+    def test_batch_unlist_then_list_recomputes_prices_to_current_retail(self):
+        """2026-12-04 新口径（废止 C4「恢复不改价」）：商家侧整批下架 → 整批上架
+        时全部复活，价格/成本按**当前规格零售价 + 折扣**重算，不再沿用旧快照。"""
         spu, skus = self.make_spu(price="20.00", sku_count=3)
         first = self.post_json(
             f"/api/v1/admin/merchant-listings/{spu.public_id}/actions",
@@ -520,18 +789,12 @@ class AdminMerchantListingSpuTests(AdminSessionMixin, MultiSkuDataMixin, TestCas
         offers = list(
             Offer.objects.filter(merchant=self.merchant, sku__spu=spu).order_by("sku__pk")
         )
-        # 模拟历史成交价 / 自定义成本：恢复后必须原样保留。
+        # 模拟历史成交价 / 自定义成本：复活后应被当前规格零售价覆盖。
         Offer.objects.filter(pk=offers[0].pk).update(
             current_price=Decimal("15.00"),
             list_price=Decimal("18.00"),
             cost_price=Decimal("12.00"),
         )
-        before = {
-            offer.pk: (offer.current_price, offer.list_price, offer.cost_price)
-            for offer in Offer.objects.filter(merchant=self.merchant, sku__spu=spu).order_by(
-                "sku__pk"
-            )
-        }
 
         unlisted = self.post_json(
             f"/api/v1/admin/merchant-listings/{spu.public_id}/actions",
@@ -560,7 +823,7 @@ class AdminMerchantListingSpuTests(AdminSessionMixin, MultiSkuDataMixin, TestCas
             {"action": "list", "merchant_id": str(self.merchant.public_id)},
         )
         self.assertEqual(listed.status_code, 200, listed.content)
-        self.assertEqual(listed.json()["listed"], 3)  # C4：全部复活
+        self.assertEqual(listed.json()["listed"], 3)
         self.assertEqual(listed.json()["skipped"], [])
         after = {
             offer.pk: (offer.current_price, offer.list_price, offer.cost_price)
@@ -568,7 +831,11 @@ class AdminMerchantListingSpuTests(AdminSessionMixin, MultiSkuDataMixin, TestCas
                 "sku__pk"
             )
         }
-        self.assertEqual(after, before)  # 价格/成本未被覆盖
+        # 无变体价 → 当前规格零售价 = SPU 零售价 20；折扣 0.01% → ceil 后仍是 20.00。
+        self.assertEqual(
+            after,
+            {offer.pk: (Decimal("20.00"), Decimal("20.00"), Decimal("20.00")) for offer in offers},
+        )
         self.assertEqual(
             Offer.objects.filter(
                 merchant=self.merchant, sku__spu=spu, status=Offer.Status.ACTIVE

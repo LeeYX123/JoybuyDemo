@@ -45,3 +45,51 @@
 ## 商家活动
 
 - dev 里 2 条 `[demo]` 活动**不补英文**；其余 5 条为测试残留，不处理。
+
+## 平台整品上下架与商家手动上架（2026-12-04 最终口径，Q1–Q11 拍板）
+
+> 本节**废止** 2026-11-10「管理端上架即可售（把商家报价一并开售）」与
+> 2026-12-01「恢复不改价（C4）」两条旧口径。实现见
+> `backend/merchant_ops/views_catalog.py`、`backend/merchant_ops/listing_services.py`。
+
+### A. 整品下架（不变）
+SPU→INACTIVE；该 SPU 全部 ACTIVE Offer → INACTIVE + `removed_by_platform=True` + `removed_at`。
+
+### B. 整品上架（核心改动）
+1. **自营（merchant 1）**：被平台下架的报价自动恢复 ACTIVE；
+   `current_price` / `list_price` = 当前规格零售价
+   （`catalog.pricing.resolve_listing_price(sku)`，变体价优先、为空回退 SPU 零售价）；
+   `cost_price` = NULL（成本铁律）。
+2. **商家报价**：**不自动上架**——只把 `removed_by_platform` 清为 False，保持
+   `status=INACTIVE`（解除平台封锁，等商家到【商品上架中心】自行上架）。
+3. **DRAFT 报价不再自动开售**（平台上架不再代商家上架）。
+4. SPU→ACTIVE（即使 0 条在售报价）；刷新搜索文档（无报价会自动移除文档）。
+5. 响应字段：`restored_self_offers` / `unblocked_merchant_offers` /
+   `unblocked_merchants`；管理端文案：「已整品上架：恢复自营报价 N 条；M 家商家
+   需到商品上架中心自行上架」。
+
+### C. 商家手动上架（Q4/Q11=A：全部按当前价重算）
+`list_spu_for_merchant` / `POST /merchant/listings`：
+- 复活既有 INACTIVE 报价（`removed_by_platform=False`）时**不再沿用旧快照价**：
+  `current_price` / `list_price` ← 当前规格零售价；
+  `cost_price` ← `ceil(价 × (1−折扣))`（自营 NULL）。**废止 C4「恢复不改价」。**
+- `REMOVED_BY_PLATFORM` 拦截保留：整品上架已清标记，正常不会命中；
+  规格级平台下架仍拒绝（商家不能绕过规格级封锁）。
+- DRAFT 新建逻辑保持（仍需折扣）。
+- 上架后该 SPU 出现在商家端【店铺管理 → 本店商品】与购物端店铺页。
+
+### D. 上架中心可见性
+`/merchant/catalog/products` 的 `listable_sku_count` / 过滤按「SPU ACTIVE + SKU 可售
+且本店该规格不是平台下架（INACTIVE + `removed_by_platform=True`）」计算。
+整品上架清掉标记后，旧 INACTIVE 报价不再让商品被过滤成 0 可上架规格；商家必须能
+在上架中心看到该商品并点【上架商品】。
+
+### E. 规格级（Q7/Q8/Q9/Q10）
+- 多规格商品【下架此规格】/【恢复此规格】：恢复时**自动恢复该规格被平台下架的
+  报价（自营 + 接单中商家）**，并按当前规格零售价重算价格、成本按折扣重算
+  （自营 NULL）；商家自己下架、封店/关店商家不动。
+- **单规格商品【下架此规格】= 整品下架**（SPU→INACTIVE、级联全部在售报价）；
+  【恢复此规格】= 整品上架口径（自营自动恢复、商家清标记后手动上架）。
+- **多规格最后一个在售规格被下架（0 可售规格）= 自动升格整品下架**（SPU→INACTIVE）；
+  之后【恢复此规格】按整品上架口径把 SPU 回 ACTIVE。
+- 上架中心/店铺管理仍是「一 SPU 一行」，恢复规格不产生重复商品行。

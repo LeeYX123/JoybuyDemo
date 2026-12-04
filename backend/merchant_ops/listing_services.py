@@ -171,32 +171,44 @@ def list_spu_for_merchant(merchant, spu, *, request=None, actor=None, market=Non
                 skipped.append({"sku_id": str(sku.public_id), "reason": "ALREADY_LISTED"})
                 continue
             if existing is not None:
-                # 商家侧下架后再上架（历史自助下架 / 管理端整批下架）：复用原关系，
-                # 保留历史流水，不新建一行。**成交价与成本价沿用原快照**：恢复
-                # 上架不应改写已成交价/自定义价（C4 验收：「价格/成本未被覆盖」）。
-                # 只有成本价为空的历史行才补算一次（按该规格的基价折算），
-                # 避免订单利润算不出成本。
+                # 商家侧下架后再上架（历史自助下架 / 管理端整批下架 / 平台整品上架
+                # 解除封锁）：复用原关系，保留历史流水，不新建一行。
+                # **2026-12-04 用户口径（废止 C4「恢复不改价」）**：复活一律按
+                # 当前规格零售价重算 ``current_price`` / ``list_price``，成本按
+                # ``ceil(价 × (1−折扣))`` 重算（自营恒 NULL），不再沿用旧快照价。
+                # **注意**：``removed_by_platform=True``（规格级平台下架）在上面的
+                # 分支已拒绝，商家不能绕过规格级封锁；整品上架只会清标记，正常
+                # 情况下这里命中不到平台下架的行。
+                from catalog.pricing import resolve_listing_price
+
+                current_price = resolve_listing_price(sku, spu=spu)
+                if current_price is None:
+                    raise StaffApiError(
+                        business_code="PRODUCT_PRICE_MISSING",
+                        message="商品缺少零售价，暂不能上架。",
+                        status_code=400,
+                    )
                 existing.status = Offer.Status.ACTIVE
                 existing.removed_at = None
                 existing.removed_by_platform = False
                 existing.listed_at = timezone.now()
-                update_fields = [
-                    "status",
-                    "removed_at",
-                    "removed_by_platform",
-                    "listed_at",
-                    "updated_at",
-                ]
-                if existing.cost_price is None:
-                    existing.cost_price = spec_cost
-                    update_fields.append("cost_price")
-                elif spec_cost is None:
-                    # 成本铁律（2026-12-04）：自营报价的成本恒为 None——恢复上架时
-                    # 顺手清掉历史公式成本，不留「有时 NULL 有时有值」的混合态。
-                    existing.cost_price = None
-                    update_fields.append("cost_price")
-                existing.save(update_fields=update_fields)
+                existing.current_price = current_price
+                existing.list_price = current_price
+                existing.cost_price = resolve_listing_cost(merchant, sku, current_price, spu=spu)
+                existing.save(
+                    update_fields=[
+                        "status",
+                        "removed_at",
+                        "removed_by_platform",
+                        "listed_at",
+                        "current_price",
+                        "list_price",
+                        "cost_price",
+                        "updated_at",
+                    ]
+                )
                 offer = existing
+                base_price, spec_cost = existing.current_price, existing.cost_price
             else:
                 # 新建报价：成交价/划线价 = 该规格自己的基价（不打折），成本 =
                 # 基价 × (1 − 折扣)。多规格商品各规格各价（2026-12-01 口径）。

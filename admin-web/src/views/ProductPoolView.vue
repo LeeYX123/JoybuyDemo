@@ -562,7 +562,7 @@ async function confirmAction() {
       const payload = await adminWrite(`/products/${pending.row.id}/actions`, {
         action: pending.action,
       })
-      notify(productActionMessage(payload?.product, pending.action))
+      notify(productActionMessage(payload?.product, pending.action), productTone(payload?.product))
     }
     pendingAction.value = null
     // 刷新当前页；详情抽屉开着就一起刷新（规格池状态要跟着变）。
@@ -577,6 +577,7 @@ async function confirmAction() {
 }
 
 function skippedTone(sku) {
+  if (sku?.unblocked_merchants > 0) return 'warn'
   return (sku?.skipped_offers ?? 0) > 0 ? 'warn' : 'ok'
 }
 
@@ -586,8 +587,20 @@ function skuActionMessage(sku, action) {
   const skipped = sku?.skipped_offers ?? 0
   const skipText = skipped ? `，跳过 ${skipped} 条（商家非接单中）` : ''
   if (action === 'unpublish') {
+    if (sku?.auto_unpublished) {
+      return `已下架规格「${label}」：${changed} 条在售报价已平台下架。该商品已无可售规格，已自动整品下架。`
+    }
+    if (sku?.product_status === 'INACTIVE') {
+      return `已整品下架（单规格商品）：级联平台下架 ${changed} 条在售报价。`
+    }
     if (!changed) return `规格「${label}」当前没有在售报价，未产生改动${skipText}。`
     return `已下架规格「${label}」：${changed} 条在售报价已平台下架${skipText}。`
+  }
+  // 2026-12-04：平台不再代商家上架——整品口径只恢复自营，商家需自行上架。
+  if (sku?.whole_publish) {
+    const restored = sku?.restored_self_offers ?? 0
+    const merchants = sku?.unblocked_merchants ?? 0
+    return `已整品上架：恢复自营报价 ${restored} 条；${merchants} 家商家需到商品上架中心自行上架。`
   }
   if (!changed) return `规格「${label}」没有可恢复的平台下架报价${skipText}。`
   return `已恢复规格「${label}」：${changed} 条报价恢复在售${skipText}。`
@@ -598,7 +611,15 @@ function productActionMessage(product, action) {
   if (action === 'unpublish') {
     return `已整品下架「${name}」：级联平台下架 ${product?.cascade_removed_offers ?? 0} 条在售报价（全部规格）。`
   }
-  return `已整品上架「${name}」：恢复 ${product?.activated_offers ?? 0} 条报价（全部规格）。`
+  // 2026-12-04 用户口径：整品上架只自动恢复自营报价；商家报价仅解除平台下架
+  // 标记、保持下架，需商家到【商品上架中心】自行上架。
+  const restored = product?.restored_self_offers ?? 0
+  const merchants = product?.unblocked_merchants ?? 0
+  return `已整品上架「${name}」：恢复自营报价 ${restored} 条；${merchants} 家商家需到商品上架中心自行上架。`
+}
+
+function productTone(product) {
+  return (product?.unblocked_merchants ?? 0) > 0 ? 'warn' : 'ok'
 }
 
 function categoryLabel(category) {

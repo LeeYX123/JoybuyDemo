@@ -1104,6 +1104,15 @@ class AdminProductPoolDetailView(OpsAPIView):
             spu.is_activity = bool(payload.get("activity"))
         if "status" in payload and payload.get("status") in dict(Spu.Status.choices):
             spu.status = payload["status"]
+        # 2026-12-04：管理端编辑商品直接把状态改成 ACTIVE，也按整品上架口径
+        # 处理报价（自营恢复、商家只清平台下架标记），与商品池【整品上架】一致。
+        edit_publish_result = {
+            "restored_self_offers": 0,
+            "unblocked_merchant_offers": 0,
+            "unblocked_merchants": 0,
+        }
+        if spu.status == Spu.Status.ACTIVE and before["status"] != Spu.Status.ACTIVE:
+            edit_publish_result = _publish_spu_offers(spu)
         if "images" in payload or "specs" in payload:
             images, specs = _validated_media_payload(payload)
             spu.image_urls = images
@@ -1199,9 +1208,15 @@ class AdminProductPoolDetailView(OpsAPIView):
                 "price": str(spu.retail_price),
                 "status": spu.status,
                 "activity": spu.is_activity,
+                **edit_publish_result,
             },
         )
         response_payload = _spu_payload(spu, images=list(spu.image_urls or []))
+        if (
+            edit_publish_result["restored_self_offers"]
+            or edit_publish_result["unblocked_merchant_offers"]
+        ):
+            response_payload.update(edit_publish_result)
         if saved_sections is not None:
             # 本次请求改过图文详情：回包带上保存后的区块，前端据此刷新抽屉。
             response_payload["content_sections"] = saved_sections
@@ -1210,113 +1225,143 @@ class AdminProductPoolDetailView(OpsAPIView):
 
 
 def _restored_offer_values(offer, spu, *, now) -> dict:
-    """上架 / 恢复在售时要写回 Offer 的字段（2026-12-01 修正）。
+    """把一条「平台下架」报价恢复在售时写回的字段（2026-12-04 最终口径）。
 
-    历史行为是把 ``current_price`` / ``list_price`` 无条件重置成
-    ``spu.retail_price``：多规格商品「整品下架 → 整品恢复」（或规格级
-    下架 → 恢复）走一次，2TB 的 2599 / 1TB 的 2299 就被抹成 SPU 价 1499，
-    这和「商品池所有规格显示同一个价」是同一个坑的另一半。
+    **废止 2026-12-01 的「恢复不改价」旧口径（C4）**：用户 2026-12-04 拍板，
+    平台重新上架 / 恢复规格时，恢复的报价一律按**当前规格零售价**重算——
+    ``current_price`` / ``list_price`` = ``resolve_listing_price(sku)``
+    （变体价优先、为空回退 SPU 零售价，见 AGENTS.md 定价铁律）；
+    ``cost_price`` = ``ceil(价 × (1−商家折扣))``，**自营（merchant 1）恒为 None**
+    （2026-12-04 成本铁律：平台成本不入系统）。
 
-    新口径（用户 2026-12-01 拍板）：**Offer 上已有的价格一律保留**——下架只改
-    状态，价格字段还在，恢复时不需要也不应该重新定价。只有 Offer 自身价格缺失
-    （None / ≤ 0，典型是导入异常或从未定过价的 DRAFT）才初始化，此时也**不写
-    SPU 零售价**：2026-12-04 规格价口径下取 ``sku.variant_price or spu.retail_price``
-    （该规格自己的源站价优先），两者都没有才报 400。成本快照同理：已有值保留，
-    缺失才按 ``resolve_listing_cost`` 重算（商家 = 该规格价 × (1−折扣)，
-    **自营恒为 None**——2026-12-04 成本铁律：平台成本不入系统）。
+    ``listed_at`` 记为恢复时间，``removed_at`` / ``removed_by_platform`` 清空。
+    价格完全缺失（无变体价且 SPU 无零售价）抛 400，调用方整笔回滚。
     """
 
     from catalog.pricing import resolve_listing_cost, resolve_listing_price
     from merchants.services import SELF_OPERATED_MERCHANT_ID
 
+    price = resolve_listing_price(offer.sku, spu=spu)
+    if price is None:
+        raise StaffApiError(
+            business_code="PRODUCT_PRICE_MISSING",
+            message="商品缺少零售价，不能上架到购物端。",
+            status_code=400,
+        )
     values = {
         "status": Offer.Status.ACTIVE,
+        "current_price": price,
+        "list_price": price,
         "listed_at": now,
         "removed_at": None,
         "removed_by_platform": False,
         "updated_at": now,
     }
-    if offer.current_price is None or offer.current_price <= 0:
-        price = resolve_listing_price(offer.sku, spu=spu)
-        if price is None:
-            raise StaffApiError(
-                business_code="PRODUCT_PRICE_MISSING",
-                message="商品缺少零售价，不能上架到购物端。",
-                status_code=400,
-            )
-        values["current_price"] = price
-    if offer.merchant_id == SELF_OPERATED_MERCHANT_ID:
-        # 成本铁律（2026-12-04）：自营报价成本恒为 None，恢复时顺手清掉历史公式成本。
-        if offer.cost_price is not None:
-            values["cost_price"] = None
-    elif offer.cost_price is None:
-        values["cost_price"] = resolve_listing_cost(
-            offer.merchant,
-            offer.sku,
-            resolve_listing_price(offer.sku, spu=spu),
-            spu=spu,
-        )
+    values["cost_price"] = (
+        None
+        if offer.merchant_id == SELF_OPERATED_MERCHANT_ID
+        else resolve_listing_cost(offer.merchant, offer.sku, price, spu=spu)
+    )
     return values
 
 
-def _activate_offers_on_publish(spu) -> int:
-    """管理端上架即可售：把该商品的商家报价一并开售（2026-11-10 口径）。
+def _apply_offer_updates(updates: list[tuple]) -> None:
+    for offer, values in updates:
+        Offer.objects.filter(pk=offer.pk).update(**values)
 
-    - `DRAFT`：导入/建池后从未上架的报价，平台上架时一并开售；
-    - `INACTIVE` 且 `removed_by_platform=True`：恢复平台下架前的报价；
-    - `INACTIVE` 且 `removed_by_platform=False`（商家自己下架）：不动，尊重商家意愿；
-    - 只处理接单中（`onboarding_status=ACTIVE`）的商家，封店/关店商家的报价不复活；
-      爬虫导入的商家可能还没走完入驻审核（`admission_approved=False`），平台主动
-      上架不受此限制（否则这批商品永远无法出现在购物端）。
 
-    价格口径见 ``_restored_offer_values``：已有成交价/成本快照原样保留，只有
-    缺失时才用零售价初始化（2026-12-01 起不再「恢复即重置价格」）。
-    商品既没有可激活的报价、也没有已上架报价时抛 400（否则「上架」后
-    购物端永远搜不到）。返回激活的 Offer 行数。
+def _restore_self_operated_offers(spu, *, sku=None) -> int:
+    """恢复自营（merchant 1）被平台下架的报价，返回恢复条数。
+
+    2026-12-04 口径：整品上架 / 规格恢复时自营报价自动回到在售，价格取当前规格
+    零售价、成本恒 NULL。自营是平台自己，不受商家「封店/接单中」限制。
+    """
+
+    queryset = Offer.objects.filter(
+        merchant_id=SELF_OPERATED_MERCHANT_ID, removed_by_platform=True
+    ).exclude(status=Offer.Status.ACTIVE)
+    queryset = queryset.filter(sku=sku) if sku is not None else queryset.filter(sku__spu=spu)
+    offers = list(queryset.select_related("merchant", "sku"))
+    now = timezone.now()
+    # 先全部算好（含价格缺失 400），再统一写库。
+    updates = [(offer, _restored_offer_values(offer, spu, now=now)) for offer in offers]
+    _apply_offer_updates(updates)
+    return len(updates)
+
+
+def _unblock_merchant_offers(spu, *, sku=None) -> tuple[int, int]:
+    """整品上架时「解除封锁」商家报价：只清 ``removed_by_platform``。
+
+    2026-12-04 用户口径：平台整品上架**不再代商家上架**——商家报价保持
+    ``INACTIVE``，只把平台下架标记清掉，等商家到【商品上架中心】自行上架。
+    返回 ``(解除封锁的报价数, 涉及商家数)``。
+    """
+
+    queryset = (
+        Offer.objects.filter(removed_by_platform=True)
+        .exclude(merchant_id=SELF_OPERATED_MERCHANT_ID)
+        .exclude(status=Offer.Status.ACTIVE)
+    )
+    queryset = queryset.filter(sku=sku) if sku is not None else queryset.filter(sku__spu=spu)
+    merchant_count = queryset.values("merchant_id").distinct().count()
+    unblocked = queryset.update(removed_by_platform=False, updated_at=timezone.now())
+    return unblocked, merchant_count
+
+
+def _publish_spu_offers(spu) -> dict:
+    """整品上架口径的报价处理（整品上架 / 单规格规格恢复 / SPU 非 ACTIVE 时恢复规格）。
+
+    - 自营（merchant 1）：被平台下架的报价自动恢复 ACTIVE，价格=当前规格零售价，
+      成本 NULL；
+    - 商家：不自动上架，只清 ``removed_by_platform``、保持 ``INACTIVE``；
+    - ``DRAFT``：不再自动开售（平台上架不再代商家上架）；
+    - 商家自己下架（``removed_by_platform=False``）不动。
+    """
+
+    restored_self = _restore_self_operated_offers(spu)
+    unblocked, merchants = _unblock_merchant_offers(spu)
+    return {
+        "restored_self_offers": restored_self,
+        "unblocked_merchant_offers": unblocked,
+        "unblocked_merchants": merchants,
+    }
+
+
+def _restore_sku_offers(sku) -> dict:
+    """多规格商品「恢复此规格」：自动恢复该规格被平台下架的报价。
+
+    2026-12-04 口径：自营 + 接单中的商家一律自动恢复 ACTIVE，并按当前规格零售价
+    重算价格、成本按折扣重算（自营 NULL）；封店/关店商家的报价不动（计入 skipped）。
+    商家自己下架、DRAFT 不处理。
     """
 
     from merchants.models import Merchant
-    from merchants.services import discount_missing
 
-    has_active = Offer.objects.filter(sku__spu=spu, status=Offer.Status.ACTIVE).exists()
-    candidates = [
-        offer
-        for offer in Offer.objects.filter(sku__spu=spu)
+    spu = sku.spu
+    offers = list(
+        Offer.objects.filter(sku=sku, removed_by_platform=True)
         .exclude(status=Offer.Status.ACTIVE)
         .select_related("merchant", "sku")
-        if offer.status == Offer.Status.DRAFT or offer.removed_by_platform
-    ]
-    candidates = [
-        offer
-        for offer in candidates
-        if offer.merchant.onboarding_status == Merchant.OnboardingStatus.ACTIVE
-    ]
-    # 文档 04 M05：未补录折扣（NULL / ≤ 0）的商家不允许新增上架（平台发布同商家
-    # 也拦），在售商品保持不动；命中时跳过该商家的报价，不影响同商品的其它商家。
-    discount_blocked = [offer for offer in candidates if discount_missing(offer.merchant)]
-    if discount_blocked:
-        candidates = [offer for offer in candidates if not discount_missing(offer.merchant)]
-    if not candidates:
-        if has_active:
-            return 0
-        if discount_blocked:
-            raise StaffApiError(
-                business_code="MERCHANT_DISCOUNT_REQUIRED",
-                message="该商家尚未补录折扣，请先在编辑商家页补充折扣后再上架。",
-                status_code=400,
-            )
-        raise StaffApiError(
-            business_code="PRODUCT_OFFER_MISSING",
-            message="该商品没有可上架的商家报价（报价未激活或商家已停止接单），无法在购物端上架。",
-            status_code=400,
-        )
-
+    )
     now = timezone.now()
-    # 先全部算好（含可能的价格缺失 400），再统一写库，避免半途失败留下脏状态。
-    updates = [(offer, _restored_offer_values(offer, spu, now=now)) for offer in candidates]
-    for offer, values in updates:
-        Offer.objects.filter(pk=offer.pk).update(**values)
-    return len(updates)
+    updates = []
+    skipped = 0
+    for offer in offers:
+        if (
+            offer.merchant_id != SELF_OPERATED_MERCHANT_ID
+            and offer.merchant.onboarding_status != Merchant.OnboardingStatus.ACTIVE
+        ):
+            skipped += 1
+            continue
+        updates.append((offer, _restored_offer_values(offer, spu, now=now)))
+    _apply_offer_updates(updates)
+    return {"activated": len(updates), "skipped": skipped}
+
+
+def _activate_offers_on_publish(spu) -> int:
+    """兼容旧调用（同步脚本）：整品上架时自动恢复的自营报价条数。"""
+
+    return _publish_spu_offers(spu)["restored_self_offers"]
 
 
 class AdminProductPoolActionsView(OpsAPIView):
@@ -1332,11 +1377,17 @@ class AdminProductPoolActionsView(OpsAPIView):
             )
         action = ((request.data or {}).get("action") or "").strip().lower()
         before = {"status": spu.status, "activity": spu.is_activity}
-        activated_offers = 0
+        publish_result = {
+            "restored_self_offers": 0,
+            "unblocked_merchant_offers": 0,
+            "unblocked_merchants": 0,
+        }
         with transaction.atomic():
             if action == "publish":
-                # 上架即可售：先激活报价（失败则整笔回滚，状态不变），再改状态。
-                activated_offers = _activate_offers_on_publish(spu)
+                # 2026-12-04 用户口径：整品上架不再代商家上架。自营报价自动恢复
+                # （价格=当前规格零售价、成本 NULL）；商家报价只清平台下架标记、
+                # 保持 INACTIVE，等商家到【商品上架中心】自行上架；DRAFT 不开售。
+                publish_result = _publish_spu_offers(spu)
                 spu.status = Spu.Status.ACTIVE
             elif action == "unpublish":
                 spu.status = Spu.Status.INACTIVE
@@ -1388,71 +1439,33 @@ class AdminProductPoolActionsView(OpsAPIView):
             after_state={
                 "status": spu.status,
                 "activity": spu.is_activity,
-                "activated_offers": activated_offers,
+                **publish_result,
                 "cascade_removed_offers": cascade_offers,
                 "removed_search_documents": removed_docs,
             },
         )
         payload = _spu_payload(spu, images=list(spu.image_urls or []))
         if action == "publish":
-            payload["activated_offers"] = activated_offers
+            # 2026-12-04：自营恢复条数 / 商家解锁条数与商家数（管理端确认文案用）。
+            payload.update(publish_result)
         if action == "unpublish":
             payload["cascade_removed_offers"] = cascade_offers
         return Response({"product": payload})
 
 
-def _activate_sku_offers_on_publish(sku) -> tuple[int, int]:
-    """规格级恢复：把该 SKU 的平台下架 Offer 全部恢复在售（R4.3 / Q17=A）。
-
-    价格口径与整品恢复完全一致，见 ``_restored_offer_values``：**该 Offer 已有的
-    成交价 / 划线价 / 成本快照原样保留**（2026-12-01 起；此前是无条件重置为
-    ``spu.retail_price``，会让 2TB 2599 恢复成 1499），只有价格缺失时才用零售价
-    初始化；``listed_at`` 记为恢复时间。
-
-    只复活 ``removed_by_platform=True`` 的 Offer（商家自己下架、DRAFT 不动）；
-    封店/关店商家（``onboarding_status != ACTIVE``）的报价不复活，与整品恢复
-    的既有口径一致。返回 ``(activated, skipped)``。
-    """
-
-    from merchants.models import Merchant
-    from merchants.services import discount_missing
-
-    spu = sku.spu
-    candidates = [
-        offer
-        for offer in Offer.objects.filter(sku=sku, removed_by_platform=True)
-        .exclude(status=Offer.Status.ACTIVE)
-        .select_related("merchant", "sku")
-    ]
-    eligible = [
-        offer
-        for offer in candidates
-        if offer.merchant.onboarding_status == Merchant.OnboardingStatus.ACTIVE
-    ]
-    # 文档 04 M05：未补录折扣的商家不新增上架（计入跳过数，不误伤其它商家）。
-    blocked = [offer for offer in eligible if discount_missing(offer.merchant)]
-    if blocked:
-        eligible = [offer for offer in eligible if not discount_missing(offer.merchant)]
-    if not eligible:
-        return 0, len(candidates)
-
-    now = timezone.now()
-    updates = [(offer, _restored_offer_values(offer, spu, now=now)) for offer in eligible]
-    for offer, values in updates:
-        Offer.objects.filter(pk=offer.pk).update(**values)
-    return len(updates), len(candidates) - len(eligible)
-
-
 class AdminSkuActionsView(OpsAPIView):
-    """商品池「规格级」下架 / 恢复（2026-11-29 多规格一致化 R4 / Q8/Q16/Q17）。
+    """商品池「规格级」下架 / 恢复（2026-11-29 多规格一致化 R4；2026-12-04 重定口径）。
 
     - ``unpublish``：该 SKU 在**所有商家**的 ACTIVE Offer → INACTIVE +
-      ``removed_by_platform=True`` + ``removed_at=now``，并刷新该 SPU 搜索文档；
-    - ``publish``：该 SKU 的 ``removed_by_platform=True`` Offer 恢复在售并清空
-      下架标记，**价格按 Offer 原值保留**（与整品恢复同一口径
-      ``_restored_offer_values``）；只有价格缺失时才用 SPU 零售价初始化。
+      ``removed_by_platform=True`` + ``removed_at=now``；若该 SPU 还有其它规格在售
+      则只下架本规格；**最后一个在售规格被下架（0 可售规格）时自动升格整品下架**
+      （SPU→INACTIVE）。**单规格商品的规格级下架直接等同整品下架**（SPU→INACTIVE，
+      级联该商品全部在售报价）。
+    - ``publish``：多规格且 SPU 在售时，恢复**本规格**被平台下架的报价（自营 +
+      接单中商家），价格=当前规格零售价、成本按折扣重算（自营 NULL）；若 SPU
+      不是 ACTIVE（含被自动升格整品下架、单规格商品），按**整品上架口径**处理：
+      自营报价自动恢复，商家报价只清平台下架标记、保持 INACTIVE 等商家自行上架。
     ``Sku.status`` 两种动作都**不变**（不可售由 Offer 表达，Q16）。
-    整品下架/恢复（``/admin/products/<spu>/actions``）保持原样。
     """
 
     permission_classes = [StaffRbacPermission]
@@ -1474,29 +1487,74 @@ class AdminSkuActionsView(OpsAPIView):
         spu = sku.spu
         before = {
             "sku_status": sku.status,
+            "spu_status": spu.status,
             "active_offers": Offer.objects.filter(sku=sku, status=Offer.Status.ACTIVE).count(),
             "platform_removed_offers": Offer.objects.filter(
                 sku=sku, removed_by_platform=True
             ).count(),
         }
+        # 单规格商品：规格级动作 = 整品动作（2026-12-04 Q7/Q8）。
+        single_spec = spu.skus.count() == 1
         changed_offers = 0
         skipped_offers = 0
+        unblocked_offers = 0
+        unblocked_merchants = 0
+        auto_unpublished = False
+        whole_publish = False
         with transaction.atomic():
             if action == "unpublish":
-                changed_offers = Offer.objects.filter(sku=sku, status=Offer.Status.ACTIVE).update(
-                    status=Offer.Status.INACTIVE,
-                    removed_by_platform=True,
-                    removed_at=timezone.now(),
-                    updated_at=timezone.now(),
-                )
+                if single_spec:
+                    changed_offers = Offer.objects.filter(
+                        sku__spu=spu, status=Offer.Status.ACTIVE
+                    ).update(
+                        status=Offer.Status.INACTIVE,
+                        removed_by_platform=True,
+                        removed_at=timezone.now(),
+                        updated_at=timezone.now(),
+                    )
+                    spu.status = Spu.Status.INACTIVE
+                    spu.save(update_fields=["status", "updated_at"])
+                else:
+                    changed_offers = Offer.objects.filter(
+                        sku=sku, status=Offer.Status.ACTIVE
+                    ).update(
+                        status=Offer.Status.INACTIVE,
+                        removed_by_platform=True,
+                        removed_at=timezone.now(),
+                        updated_at=timezone.now(),
+                    )
+                    # 最后一个在售规格被下架（0 可售规格）→ 自动升格整品下架。
+                    if (
+                        spu.status == Spu.Status.ACTIVE
+                        and not Offer.objects.filter(
+                            sku__spu=spu, status=Offer.Status.ACTIVE
+                        ).exists()
+                    ):
+                        spu.status = Spu.Status.INACTIVE
+                        spu.save(update_fields=["status", "updated_at"])
+                        auto_unpublished = True
+            elif single_spec or spu.status != Spu.Status.ACTIVE:
+                # 单规格商品 / 整品已下架（含自动升格）→ 整品上架口径：
+                # 自营自动恢复，商家只清平台下架标记后自行上架。
+                whole_publish = True
+                result = _publish_spu_offers(spu)
+                changed_offers = result["restored_self_offers"]
+                unblocked_offers = result["unblocked_merchant_offers"]
+                unblocked_merchants = result["unblocked_merchants"]
+                spu.status = Spu.Status.ACTIVE
+                spu.save(update_fields=["status", "updated_at"])
             else:
-                changed_offers, skipped_offers = _activate_sku_offers_on_publish(sku)
+                # 多规格且 SPU 在售：恢复本规格被平台下架的报价（自营+接单中商家）。
+                result = _restore_sku_offers(sku)
+                changed_offers = result["activated"]
+                skipped_offers = result["skipped"]
         # 规格级下架/恢复会改变该 SPU 的可售规格集合，购物端文档必须即时重建
         # （全部规格不可售时 refresh 会删除该 SPU 文档，PDP 仍可 200 打开）。
         from catalog.search_services import refresh_spu_search_documents
 
         removed_docs = refresh_spu_search_documents(spu)
         sku.refresh_from_db(fields=["status"])
+        spu.refresh_from_db(fields=["status"])
         record_audit(
             request=request,
             actor=request.staff_account,
@@ -1508,8 +1566,12 @@ class AdminSkuActionsView(OpsAPIView):
             after_state={
                 "action": action,
                 "sku_status": sku.status,
+                "spu_status": spu.status,
                 "changed_offers": changed_offers,
                 "skipped_offers": skipped_offers,
+                "unblocked_merchant_offers": unblocked_offers,
+                "auto_unpublished": auto_unpublished,
+                "whole_publish": whole_publish,
                 "removed_search_documents": removed_docs,
             },
             tenant_type="spu",
@@ -1518,9 +1580,15 @@ class AdminSkuActionsView(OpsAPIView):
         payload = _sku_payload(sku)
         payload["status"] = sku.status
         payload["product"] = {"id": str(spu.public_id)}
+        payload["product_status"] = spu.status
         payload["action"] = action
         payload["changed_offers"] = changed_offers
         payload["skipped_offers"] = skipped_offers
+        payload["restored_self_offers"] = changed_offers if whole_publish else 0
+        payload["unblocked_merchant_offers"] = unblocked_offers
+        payload["unblocked_merchants"] = unblocked_merchants
+        payload["whole_publish"] = whole_publish
+        payload["auto_unpublished"] = auto_unpublished
         payload["removed_search_documents"] = removed_docs
         return Response({"sku": payload})
 

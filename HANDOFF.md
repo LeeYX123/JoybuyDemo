@@ -2,6 +2,72 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+## 0ei3. 平台整品上下架 ≠ 代商家上架：最终口径落地（2026-12-04，✅ 后端+管理端文案已改 / **未部署**）
+
+### 我们在做什么（口径已闭环 Q1–Q11）
+用户实测 bug：平台【整品下架】→【整品上架】后商家端看不到商品。最终口径（用户拍板）：
+**平台整品上架不再自动恢复商家报价**——只自动恢复**自营**，商家报价仅解除平台下架
+标记、保持下架，商家到【商品上架中心】自行上架。完整口径落在
+`docs/26-2026-12-04-optimization-batch.md` 末尾「平台整品上下架与商家手动上架」一节。
+
+### 口径摘要（以 docs/26 为准）
+- **A 整品下架**：SPU→INACTIVE；全部 ACTIVE Offer → INACTIVE + `removed_by_platform=True` + `removed_at`。
+- **B 整品上架**：① 自营（merchant 1）平台下架报价自动恢复 ACTIVE，`current_price`/`list_price` = 当前规格零售价（`resolve_listing_price`），`cost_price=NULL`；② 商家报价只清 `removed_by_platform`、保持 INACTIVE；③ DRAFT 不再自动开售；④ SPU 必 ACTIVE（0 在售也 ACTIVE，搜索文档按需移除）；⑤ 响应 `restored_self_offers` / `unblocked_merchant_offers` / `unblocked_merchants`。
+- **C 商家手动上架**：复活 INACTIVE 报价时按当前规格零售价 + 折扣重算价格/成本（**废止 C4「恢复不改价」**）；`REMOVED_BY_PLATFORM`（规格级平台下架）仍拒绝。
+- **D 上架中心**：整品上架清标记后，旧 INACTIVE 报价不再把商品过滤成 0 可上架规格；商家能看到并点【上架商品】。
+- **E 规格级**：多规格恢复自动恢复本规格报价（自营+接单中商家，按当前价重算）；单规格动作=整品；多规格最后一个在售规格下架=自动整品下架（SPU→INACTIVE）；恢复后仍一 SPU 一行。
+
+### 改了什么
+- `backend/merchant_ops/views_catalog.py`
+  - `_restored_offer_values` 改为**总是**按当前规格零售价重算 `current_price`/`list_price`、成本按折扣重算（自营 NULL）——废止「恢复不改价」。
+  - 新增 `_restore_self_operated_offers` / `_unblock_merchant_offers` / `_publish_spu_offers`（整品口径）/ `_restore_sku_offers`（规格级）。
+  - `AdminProductPoolActionsView.publish`：不再激活商家/DRAFT；返回新计数字段；审计同步。
+  - `AdminSkuActionsView`：单规格=整品；最后一个在售规格下架自动 SPU INACTIVE；多规格恢复自动恢复本规格报价；SPU 非 ACTIVE 时恢复规格按整品口径。响应增 `product_status` / `whole_publish` / `auto_unpublished` / `restored_self_offers` / `unblocked_*`。
+  - `AdminProductPoolDetailView.patch`：编辑商品把 status 改 ACTIVE 时也走整品上架口径（不再绕过）。
+  - `_activate_offers_on_publish` 保留为兼容包装（同步脚本 import），返回自营恢复条数。
+- `backend/merchant_ops/listing_services.py`：复活既有无平台标记的 INACTIVE 报价时，`current_price`/`list_price`/`cost_price` 全部按当前价重算（不再沿用旧快照）；`REMOVED_BY_PLATFORM` 拦截保留。
+- `admin-web/src/views/ProductPoolView.vue`：整品上架文案改为「恢复自营报价 N 条；M 家商家需到商品上架中心自行上架」（warn tone）；规格级下架/恢复文案补「自动整品下架」「整品上架触发」两类。
+- 测试：`test_multi_sku_consistency` 更新 3 个旧用例 + 新增 `AdminProductPublishFinalRuleTests`（5 例）；`test_admin_commerce.ProductPoolPublishTests` 按新口径重写（7 例）；`catalog/tests/test_pricing_cost` 恢复值用例改为重算口径。
+
+### 验证（按验证纪律仅做针对性验证）
+**单测**（`DJANGO_DATABASE_ENGINE=sqlite DJANGO_CACHE_BACKEND=locmem manage.py test ...`）：
+- `test_multi_sku_consistency` + `test_admin_commerce` + `test_pricing_cost` + `test_merchant_modules.CatalogListingTests` → **Ran 121, failures=11, errors=8**；其中 11F/3E 是 `CatalogListingTests` **既有基线**（`make_product` 不带 merchant_category 被 S09 排除，HEAD 同样 11F/3E），其余 5E 是 sqlite 缺 `JSON_LENGTH`（`AdminProductPoolSkuTests` 2 + `test_admin_commerce` 3）。新增/改写的 12 例全部通过。
+- `manage.py check` 0 issue；`makemigrations --check --dry-run` = No changes detected；`ruff check` 通过；`ruff format --diff` 仅剩 HEAD 已有历史格式差异。
+
+**dev HTTP 端到端**（临时 8011 实例跑新代码；造 4 个临时 SPU 测完已删，见 `backend/var/relist_repro_20261204/`）：
+1. 整品（S1，多规格 2 SKU，自营+商家 1042，折扣 25%）：unpublish → `cascade_removed_offers=4`；publish → `status=ACTIVE, restored_self_offers=2, unblocked_merchant_offers=2, unblocked_merchants=1`；上架中心 `total=1, listable_sku_count=2, listed=false`；本店商品 `total=0`；店铺页无；商家手动上架 → `201 listed=2`，offers `110.00/82.50`、`120.00/90.00`；本店商品 `listed_count=2`（价格 110/120、成本 82.50/90.00）；店铺页命中、价 110.0000。DB 复核：自营 2 条 ACTIVE、价格 110/120、`cost=NULL`；商家 2 条 ACTIVE。
+2. 单规格（S2）：SKU 下架 → `product_status=INACTIVE, changed_offers=2`，本店/店铺页消失；SKU 恢复 → `whole_publish=true, restored_self_offers=1, unblocked_merchant_offers=1`；商家手动上架 `201 listed=1`（130.00 / 97.50）。
+3. 多规格逐个下架（S3）：下架规格1 → `product_status=ACTIVE`；下架规格2 → `auto_unpublished=true, product_status=INACTIVE`；恢复规格1 → `whole_publish=true, restored_self_offers=2, unblocked_merchant_offers=2`；商家手动上架 2 条（140/105.00、150/112.50）。
+4. 多规格只下架 1 个（S1）：`product_status=ACTIVE`，本店商品 `listed_count=1/2`；恢复该规格 → `whole_publish=false, changed_offers=2`，本店商品 `listed_count=2/2` 且 `total=1`（无重复行）。
+5. 商家自下架（S4）：平台上架 → `restored_self_offers=0, unblocked=0`；商家手动上架 `201 listed=1`（160.00 / 120.00，按当前价重算）。
+
+**收尾**：临时 SPU/SKU/Offer/搜索文档/审计全部删除（4 SPU / 6 SKU / 11 Offer / 4 文档 / 20 审计），dev 总量回到 `SPU 23329 / Offer 57007`；商家 1042 折扣仍 `25.00/40.00`；8011 已 kill；测试会话已 logout（204）。
+
+**管理端**：`npx eslint admin-web/src/views/ProductPoolView.vue` 通过；`npx vite build` 通过（543ms）。
+
+### 历史遗留清单（只列不修，交主代理决定）
+条件：`Spu.status=ACTIVE` 且存在 `Offer.status=INACTIVE, removed_by_platform=True`。
+- **dev：9 SPU / 13 Offer**：`00db90fe…`、`35e0dc67…`、`4ece6e70…`（自营1 + 电子星星1042 ACTIVE 1）、`4f8b7d1d…`、`77955afd…`（自营1 + 香港兆宏52 ACTIVE 1）、`8e0b12c2…`、`927d5bf2…`（自营1 + pingu30 ACTIVE 1）、`a763f0d6…`（自营1 + maohu32 ACTIVE 1）、`ece340fa…`；自营 9 条均 SUSPENDED。
+- **prod：41 SPU / 57 Offer**：Joybuy自营(SUSPENDED) 35 SPU/41 条；Myprotein(ACTIVE) 2 SPU/2 条；Maxcook(ACTIVE) 2 SPU/3 条；Applied Nutrition(ACTIVE) 1 SPU/5 条；Red Bull(ACTIVE) 1 SPU/5 条；HOMCOM(SUSPENDED) 1 SPU/1 条（`c5130796…` 同时有自营与 HOMCOM）。明细 TSV：`backend/var/relist_repro_20261204/leftover_prod.tsv`（**未入库**，只读 SELECT 生成）。
+> 这些是旧口径下「平台下架过又整品上架/或规格级下架」的残留；本次修复不会自动清理（整品上架只在下次动作时处理），是否需要一次性修数据请主代理决定。
+
+### 旧口径废止（勿再按旧文档实现）
+- 2026-11-10「管理端上架即可售，把商家报价一并开售」→ 废止（商家不自动上架、DRAFT 不开售）。
+- 2026-12-01 / C4「恢复不改价」→ 废止（恢复按当前规格零售价 + 折扣重算）。
+- 2026-12-04 早先一版「整品上架自动恢复全部商家报价（不看折扣）」→ 废止（只清标记）。
+
+### 踩坑（勿再踩）
+- dev 8000 是 `--noreload`，代码提交 ≠ 进程更新；本轮用 8011 临时实例验证。
+- buyer 登录字段是 `identifier`；商家 console 走 `POST /api/v1/account/merchant-console-session`；cookie host 级、跨端口通用；商家接口带 `X-Merchant-Id`。
+- `POST /merchant/listings` 成功返回 **201**（不是 200）。
+- 自营在 dev 是 `SUSPENDED`：本口径下自营**不受封店限制**自动恢复（否则整品上架在 dev 无法验证）；商家封店仍不自动恢复，只清标记。
+- `test_multi_sku_consistency` 2 例 / `test_admin_commerce` 3 例 `JSON_LENGTH` ERROR 是 sqlite 限制，不是回归。
+
+### 下一步
+- **未部署**：后端 + admin-web（文案）需部署；部署后按 `AGENTS.md` 跑 `npm run smoke`（带 `SMOKE_ADMIN_*` / `SMOKE_STAFF_*`，缺凭据要写明）。
+- 验收关注：整品上架后商家端上架中心能看到商品、本店商品没有、手动上架价格=当前规格价；单规格/最后规格动作的 SPU 状态联动；管理端提示文案。
+- 可选：把「未激活商家数」在管理端列表行/详情继续暴露（当前只在动作回包 notify）。
+
 ## 0ei2. 英文模式「数据字段仍显示中文」盘点：商城端实测 + 与商家端 D 项合并（2026-12-04，**只读审计，未改代码/未写库/未 commit**）
 
 ### 我们在做什么

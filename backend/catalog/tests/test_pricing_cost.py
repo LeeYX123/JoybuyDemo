@@ -189,10 +189,13 @@ class ListingCostRuleTests(CostRuleMixin, TestCase):
         )
         values = _restored_offer_values(offer, spu, now=timezone.now())
         self.assertIsNone(values["cost_price"])
-        # 价格仍按定价铁律取该 SKU 零售价，且已有成交价不被改写。
-        self.assertNotIn("current_price", values)
+        # 2026-12-04 新口径：恢复按当前规格零售价重算（废止「恢复不改价」C4）。
+        self.assertEqual(values["current_price"], Decimal("30.00"))
+        self.assertEqual(values["list_price"], Decimal("30.00"))
+        self.assertEqual(values["status"], Offer.Status.ACTIVE)
+        self.assertFalse(values["removed_by_platform"])
 
-    def test_restore_values_keep_merchant_cost_snapshot(self):
+    def test_restore_values_recompute_merchant_price_and_cost(self):
         spu, skus = self.make_spu(price="30.00")
         offer = Offer.objects.create(
             merchant=self.merchant,
@@ -207,4 +210,7 @@ class ListingCostRuleTests(CostRuleMixin, TestCase):
             listed_at=timezone.now(),
         )
         values = _restored_offer_values(offer, spu, now=timezone.now())
-        self.assertNotIn("cost_price", values)
+        # 商家折扣 20%（活动折扣 50% 但该商品非活动）→ 成本 = ceil(30 × 80%) = 24.00。
+        self.assertEqual(values["current_price"], Decimal("30.00"))
+        self.assertEqual(values["list_price"], Decimal("30.00"))
+        self.assertEqual(values["cost_price"], Decimal("24.00"))
