@@ -16756,6 +16756,90 @@ PDP 吸底条语言、商家页切品类/翻页保留旧列表、分页箭头 SV
 5. 移动端 `MobilePDP.vue` 也有自己的数量输入，别只改桌面页——它和桌面共用同一个
    `quantity` prop，口径必须一致（本轮已统一到 `utils/quantity.js`）。
 
+## 0eu. 规格价对齐**执行**（dev + 产线数据已写，2026-12-04；✅ 脚本/README 已提交 `f6e8e77`）
+
+### 我们在做什么
+用户对「规格价对齐」逐条拍板后，把 `backend/var/variant_price_align_20261204/build_plan.py`
+产出的清单**真正写进库**（dev 与产线同规则）：目标价 = 快照优先 → 非自营报价（一致才用）→
+自营 → 零售；`Sku.variant_price` ← 目标价；自营 ACTIVE Offer 价格 ← 目标价、`cost_price=NULL`；
+**非自营 ACTIVE Offer 价格也统一到目标价**、成本 `ceil(目标价×(1−折扣))`（活动用活动折扣，
+复用 `merchant_ops.services.compute_listing_cost_for_base`）。口径见
+`docs/26-2026-12-04-optimization-batch.md`「规格价对齐」段 + 本目录 README §11。
+
+### 已完成（全部实测，无谎报）
+- 新增 `backend/var/variant_price_align_20261204/apply_plan.py`（README §11 已写用法）：
+  默认 DRY_RUN；`--apply` 前把**所有将被修改的行**备份到 `backup_before_<env>.json`
+  （sku 旧 variant_price / 每条 offer 的 current+list+cost / 涉及 SPU 的 retail / SPU pk+public_id）；
+  500 SKU/事务；只改真正变化的行（幂等）；写库前打印并**断言 DB**（dev=`127.0.0.1:33060`、
+  prod=`*ondigitalocean.com`）；结束按「改前/改后 ACTIVE Offer 聚合价」挑 min/max 会变的 SPU
+  调 `refresh_spu_search_documents`；`--verify` 复核 5 项；`--rollback` 按备份还原并重刷文档。
+- 产线写库前**重跑了一次 `build_plan.py`**（12-04 12:15 UTC）：14,727 SKU / 2,828 SPU
+  （旧清单 14,731/2,829，爬虫持续入库导致漂移），之后的 apply/verify 全部基于新清单。
+- **dev**（`host=127.0.0.1 port=33060`）：清单 15,912 SKU；写 `variant_price` **12,511**；
+  Offer 更新 **7 条**（自营 `current_price` 5 / `list_price` 1 / `cost_price`→NULL 2）；
+  商家价与商家成本 **0 条**（dev 上一批 `variant_price_backfill` 已对齐）；
+  `fad46a55` retail 不写；刷搜索文档 **3** SPU；第二轮 DRY_RUN 全 0（幂等）。
+- **产线**（`host=dbaas-db-4211065-...ondigitalocean.com port=25060`）：清单 14,727 SKU；
+  写 `variant_price` **14,722**；Offer 更新 **6,889 条** = `current_price` 3,743 / `list_price` 3,732 /
+  `cost_price` 3,802（自营 3,087 改价、3,083 同步划线价，自营 cost 本来就全 NULL；商家 656 改价、
+  649 同步划线价、3,802 重算成本）；刷搜索文档 **6** SPU；24 个 SKU 无 ACTIVE Offer（只写 variant_price）。
+- **verify（dev/prod 均 exit 0）**：dev `variant_price_ok 15,912/15,912`、ACTIVE Offer
+  `28,661/28,661`、自营 cost NULL `15,908/15,908`、商家 cost==公式 `12,753/12,753`、retail ok、
+  文档失配 0；prod `14,727/14,727`、`28,654/28,654`、`14,695/14,695`、`13,959/13,959`、retail ok、
+  文档失配 0（各另有 dev 10 / prod 2 条**历史漂移**，属本次没改价的 SPU，单列
+  `search_document_drift_other_spus`，不计失败）。
+- **接口实测**（只读）：prod `GET /api/v1/products/4cc62c2c-…` → 75 吋 **1299** / 85 吋 **1699**；
+  `00ed6884-…` → Single 51.80 / Double **67.80** / King **79.80**（4 条报价同价）；
+  搜索卡片 min/max：`4cc62c2c` **1299/1699**、`00ed6884` **51.80/79.80**；`fad46a55` PDP
+  10 件装 **443.96/519.96**、2 件装 91.76、Single Grey 44.16。dev 同款两个 SPU 同样 1299/1699、
+  67.80/79.80。
+- 备份：dev `backend/var/variant_price_align_20261204/backup_before_dev.json`；
+  prod `/srv/joybuy/backend/var/variant_price_align_20261204/backup_before_prod.json`
+  （计数/复核 JSON 同名 `apply_summary_<env>.json` / `verify_after_<env>.json`，按 .gitignore 不入库）。
+
+### 回滚命令
+```bash
+# dev
+cd backend && ../.venv/Scripts/python.exe -I var/variant_price_align_20261204/apply_plan.py --rollback
+# 产线
+ssh joybuy-do
+cd /srv/joybuy/backend && set -a; . /srv/joybuy/.env; set +a
+../venv/bin/python -I var/variant_price_align_20261204/apply_plan.py --prod --rollback
+```
+
+### 当前卡点 / 需要用户知道的偏差
+1. **`fad46a55` 的 `retail_price` 没变**（仍 44.16）。拍板第 5 条写的是「= 该 SPU 所有 SKU 目标价
+   最低值（=2 件装价）」，但清单实测最低目标价就是 **44.16**（`Single (135×200) Grey` 快照 44.16、
+   `Super King Light Blue` 两家商家一致 44.16），2 件装是 91.76–123.96。脚本按字面口径写
+   （min=目标价最低值）→ 与现值相同，故 0 行。该 SPU 各规格 PDP 价已正确（443.96/519.96/91.76），
+   卡片最低价 44.16 与最低在售价一致；若用户仍要拉高零售价，需另给口径（例如「只按 Pack of ≥2
+   的最低值」），**不要擅自改**。
+2. 产线 `Samsung` 商家报价的 `list_price` 本来就是 NULL，按「原为空不新造划线价」保持 NULL；
+   自营 `list_price` 已同步目标价（接口里两规格 list=1299/1699）。
+3. 4 个「快照比商家现价旧」与 59 个 >5 倍 SKU 均照写（清单 notes 标「倍率异常」），
+   清单在 `prod_plan_sku_level.csv`（本地与服务端都有，已 gitignore；用 `notes` 过滤
+   `倍率异常` 可复现 59 行）。
+4. 本次**未部署代码、未重启服务**（纯数据）；因此没有跑 `npm run smoke`（AGENTS 门禁针对部署）。
+   若把「价格数据变更」也视为需冒烟，可另跑 `npm run smoke`（只读用例）。
+
+### 下一步（可选）
+- 观察 C 端卡片/PDP 价格是否稳定（爬虫持续入库，`variant_price` 覆盖率已 0→14,722/14,727；
+  余下 5 个是多规格 SPU 里本来就等于目标价的，24 个是无 ACTIVE Offer 的 SKU）。
+- 若之后还有「产线数据漂移导致目标价变化」，按 README §11 的顺序：先 `build_plan.py` 重出清单，
+  再 `apply_plan.py --prod` DRY_RUN → `--apply`（幂等，第二轮 0 行）→ `--verify`。
+
+### 踩过的坑（勿再踩）
+1. `build_plan.py` **没有 `--prod`**，在服务器上跑会把产物写成 `plan_*.csv`（不是 `prod_plan_*`）；
+   本轮已 `mv` 成 `prod_*` 命名，后续在产线重跑后记得改名，否则 `apply_plan.py --prod` 读不到。
+2. `apply_plan.py --prod` 会断言 DB host 含 `ondigitalocean.com`；本地不带 `--prod` 断言
+   `127.0.0.1:33060`。不要把 `--prod` 漏掉去跑产线清单（会读到 dev 的 CSV 路径不存在而报错）。
+3. `Offer` 有 `list_price >= current_price` 约束：同步划线价的写法必须**同一条 update 里同时改**
+   `current_price` 与 `list_price`（脚本已如此），先改一个会撞约束。
+4. 搜索文档 `published_at` 会被 `refresh_spu_search_documents` 重置为 now（影响 `sort=newest`），
+   所以**只刷 min/max 真变的 SPU**（本次 dev 3 / prod 6），不要图省事全量重建。
+5. `verify` 的搜索文档检查要按「本次备份里动过的 SPU」限定，否则会被历史漂移（dev 10 / prod 2）
+   误判成失败。
+
 ## 0ev. 商家端 M1–M7 + 管理端 A1–A2（2026-12-04，✅ 代码已提交 `b089dc7`，**未部署**）
 
 ### 我们在做什么
