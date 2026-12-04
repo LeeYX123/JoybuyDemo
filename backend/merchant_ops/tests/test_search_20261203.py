@@ -33,17 +33,24 @@ class _Program:
 
 
 class TierLabelTests(SimpleTestCase):
-    def _label(self, shipped, rate):
+    def _label(self, shipped, rate, locale="zh"):
         commission = type(
             "Commission", (), {"shipped_amount": Decimal(shipped), "rate": Decimal(rate)}
         )()
-        return _tier_label(commission, _Program())
+        return _tier_label(commission, _Program(), locale=locale)
 
     def test_hit_tier_includes_interval_and_rate(self):
-        # 2026-12-04：档位改为左闭右开区间展示（docs/25 推荐返佣细则）。
-        self.assertEqual(self._label("52000", "3"), "50,000+ · 3%")
+        # 2026-12-04：档位改为左闭右开区间展示（docs/25 推荐返佣细则）；
+        # M6：第一档「低于 10,000」、最高档「50,000 以上」（不再用 0–9,999 / 50,000+）。
+        self.assertEqual(self._label("52000", "3"), "50,000 以上 · 3%")
         self.assertEqual(self._label("10000", "2"), "10,000–49,999 · 2%")
-        self.assertEqual(self._label("0", "1"), "0–9,999 · 1%")
+        self.assertEqual(self._label("0", "1"), "低于 10,000 · 1%")
+
+    def test_tier_labels_support_english_locale(self):
+        # M6：后端按 locale 输出中/英两种；英文为 Below / and above。
+        self.assertEqual(self._label("52000", "3", locale="en"), "50,000 and above · 3%")
+        self.assertEqual(self._label("10000", "2", locale="en-GB"), "10,000–49,999 · 2%")
+        self.assertEqual(self._label("0", "1", locale="en"), "Below 10,000 · 1%")
 
     def test_missing_or_changed_tier_falls_back_to_rate(self):
         # 规则已改成 2%，而快照是 3% → 不展示新档位区间，避免把旧快照说错。

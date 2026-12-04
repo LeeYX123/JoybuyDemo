@@ -122,6 +122,11 @@ html.jy-viewer-open{overflow:hidden}
 /* 弹窗宽度固定：长商品名不得把确认发货弹窗撑宽。 */
 #overlay .modal:has(.order-ship-items){width:min(460px,92vw);max-width:460px}
 #overlay .modal:has(.order-ship-items) .order-ship-items{max-width:100%}
+/* M3（2026-12-04）：历史返佣记录弹窗的右上角关闭按钮（仅该类弹窗自带该按钮，
+   其它弹窗仍只有底部【关闭】，样式互不影响）。 */
+#overlay .modal{position:relative}
+#overlay .modal .modal-close-x{position:absolute;top:8px;right:10px;border:0;background:transparent;color:#8d95a2;font-size:22px;line-height:1;padding:6px 8px;cursor:pointer;border-radius:4px}
+#overlay .modal .modal-close-x:hover{background:#f2f4f7;color:#4a5260}
 
 /* ---------------- 聊天发图（S2-12）---------------- */
 .chat-composer.drag-over{outline:2px dashed var(--red,#df2636);outline-offset:-4px;background:#fff8f9}

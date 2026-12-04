@@ -77,6 +77,16 @@ def request_locale(request) -> str:
     return locale or DEFAULT_LOCALE
 
 
+def request_ui_language(request) -> str:
+    """界面语言（``zh`` / ``en``）：与商家端 i18n 同口径。
+
+    ``zh*`` → ``zh``，其余（含未带语言时的默认 ``zh-CN``）→ ``zh``；
+    只有显式 ``en*`` 才是 ``en``。用于后端生成的中/英双语文案（如返佣档位标签）。
+    """
+
+    return "zh" if request_locale(request).lower().startswith("zh") else "en"
+
+
 def locale_priority(locale: str) -> tuple[str, ...]:
     """标题回退链：请求语言 → 对应原文语言 → 另一语言 → 兜底。"""
 

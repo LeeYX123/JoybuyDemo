@@ -2917,148 +2917,60 @@ function overrideActions() {
   }))
 
   // ---------------------------------------------------------------------
-  // 2026-12-04 推荐返佣细则（docs/25-推荐返佣活动细则.md）：
-  // ① 本月概览三块（current_month）；
-  // ② 订单级明细（order_details，按 月 × 被邀请商家 分组，只含已完成订单）；
-  // ③ 月度记录改用 state_label/tier_label/order_count（状态：累计中/待发放/已发放）。
-  //
-  // 渲染仍复用静态稿的 modal 骨架（推荐码复制、返佣规则、推荐关系、月度表），
-  // 本段只在渲染完成后做两件事：在推荐码下方插入概览、把旧「推荐与返佣明细」
-  // 表替换为「月度返佣记录 + 订单级明细」，既有交互一行不动。
+  // 2026-12-04 推荐返佣页改版（M2/M4/M5，用户口径见
+  // docs/26-2026-12-04-optimization-batch.md）：
+  // ① 本月概览只保留两块——「邀请新商家本月累计发货金额」（文案改，取数仍为
+  //    已完成订单 items_total、按 settled_at 归月）与「预估返佣」；
+  // ② 概览右侧新增【历史返佣记录】按钮 → 弹窗（M3，只含 PAID，按 period 汇总）；
+  // ③ 删除「当前档位」「已完成订单 x 笔」「按当前档位实时预估」；
+  // ④ 整块删除「月度返佣记录」与「订单级明细（仅已完成订单）」（后端数据保留）。
+  // 渲染仍复用静态稿的 modal 骨架（推荐码复制、返佣规则、推荐关系）。
   // ---------------------------------------------------------------------
-  function referralMonthLabel(period) {
-    const text = String(period || '')
-    return /^\d{4}-\d{2}$/.test(text) ? text : text || '—'
-  }
-
-  // 订单明细归一化：兼容 ①分组数组 [{period, referee, orders}] ②对象映射
-  // {period: {...}|[...]} ③扁平订单数组（带 period/referee 字段）。
-  function normalizeReferralOrderGroups() {
-    const raw = state.referral && state.referral.order_details
-    if (!raw) return []
-    const groups = []
-    const pushGroup = (period, referee, orders) => {
-      const list = Array.isArray(orders) ? orders : []
-      if (!list.length && !period) return
-      groups.push({
-        period: period || '',
-        name: referralRefereeName(referee),
-        refereeId: referralRefereeId(referee),
-        orders: list.filter((o) => o && (!o.status || o.status === 'COMPLETED')),
-      })
-    }
-    if (Array.isArray(raw)) {
-      for (const item of raw) {
-        if (item && Array.isArray(item.orders)) {
-          pushGroup(item.period, item.referee || item.merchant, item.orders)
-        } else if (item) {
-          const period = item.period || ''
-          const referee = item.referee || item.merchant || item.merchant_name
-          const existing = groups.find(
-            (g) =>
-              g.period === period &&
-              (g.refereeId || g.name) === (referralRefereeId(referee) || referralRefereeName(referee)),
-          )
-          if (existing) existing.orders.push(item)
-          else pushGroup(period, referee, [item])
-        }
-      }
-    } else if (typeof raw === 'object') {
-      const entries = Array.isArray(raw.items) ? raw.items : Object.values(raw)
-      if (Array.isArray(raw.items)) {
-        for (const item of raw.items) {
-          if (item && Array.isArray(item.orders)) pushGroup(item.period, item.referee || item.merchant, item.orders)
-        }
-      } else {
-        for (const [period, value] of Object.entries(raw)) {
-          if (Array.isArray(value)) pushGroup(period, null, value)
-          else if (value && Array.isArray(value.orders)) pushGroup(period, value.referee || value.merchant, value.orders)
-        }
-      }
-      if (!groups.length && entries.length && entries[0] && Array.isArray(entries[0].orders)) {
-        for (const item of entries) pushGroup(item.period, item.referee || item.merchant, item.orders)
-      }
-    }
-    return groups
-      .filter((g) => g.orders.length)
-      .sort((a, b) =>
-        a.period === b.period ? a.name.localeCompare(b.name) : a.period < b.period ? 1 : -1,
-      )
-  }
-
   function referralOverviewHtml() {
     const month = (state.referral && state.referral.current_month) || null
     if (!month) return ''
     const amount = month.accrued_total == null ? '—' : money(num(month.accrued_total))
-    const tier = month.tier_label || '—'
     const estimate = month.estimated_amount == null ? '—' : money(num(month.estimated_amount))
-    const orderCount = month.order_count == null ? '' : `<span class="small">已完成订单 ${esc(month.order_count)} 笔</span>`
-    return `<h3>本月概览${month.period ? `（${esc(referralMonthLabel(month.period))}）` : ''}</h3>`
-      + '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:12px;margin-bottom:8px">'
-      + `<div class="card stat"><label>本月累计订单金额</label><strong>${amount}</strong>${orderCount || '<div class="hint">&nbsp;</div>'}</div>`
-      + `<div class="card stat"><label>当前档位</label><strong style="font-size:18px">${esc(tier)}</strong><div class="hint">&nbsp;</div></div>`
-      + `<div class="card stat"><label>预估返佣</label><strong>${estimate}</strong><div class="hint">按当前档位实时预估</div></div>`
+    return '<div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin:18px 0 10px">'
+      + '<h3 style="margin:0">本月概览</h3>'
+      + '<button type="button" onclick="openReferralHistory()">历史返佣记录</button>'
+      + '</div>'
+      + '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:8px">'
+      + `<div class="card stat"><label>邀请新商家本月累计发货金额</label><strong>${amount}</strong></div>`
+      + `<div class="card stat"><label>预估返佣</label><strong>${estimate}</strong></div>`
       + '</div>'
   }
 
-  function referralMonthlyHtml(records) {
-    if (!records.length) return '<p class="small">暂无月度返佣记录</p>'
-    // 2026-12-04 i18n 审计：被邀请商家名是后台数据，用 data-i18n-skip 钉住原文，
-    // 否则英文界面会把店名当文案去翻（或漏成中文）。
-    const rows = records.map((r) => [
-      esc(referralMonthLabel(r.month)),
-      `<span data-i18n-skip>${esc(r.name)}</span>` + (r.newMerchant ? '<br><span data-i18n-skip>' + esc(r.newMerchant) + '</span>' : ''),
-      money(r.shipped),
-      esc(r.tierLabel || r.rateText),
-      money(r.amount),
-      r.orderCount == null ? '—' : esc(r.orderCount),
-      tag(r.stateLabel),
-      r.rawState === 'PAID' ? esc(r.paidAt || '—') : '—',
+  // M3：历史返佣记录弹窗。数据 = GET /merchant/referral 的 history（服务端已把
+  // PAID 记录按 period 汇总、月份倒序最多 12 行；ACCRUING/PENDING_PAY 不出现）。
+  // 右上角关闭按钮；不翻页。
+  window.openReferralHistory = function () {
+    const history = (state.referral && Array.isArray(state.referral.history))
+      ? state.referral.history
+      : []
+    const rows = history.map((row) => [
+      esc(row.period || '—'),
+      money(num(row.amount)),
+      money(num(row.commission)),
     ])
-    return table(
-      ['月份', '被邀请商家', '累计订单金额', '档位', '返佣金额', '已完成订单数', '状态', '发放时间'],
-      rows,
-    )
+    const body = '<button type="button" class="modal-close-x" aria-label="关闭" onclick="closeModal()">×</button>'
+      + (rows.length
+        ? table(['月份', '邀请新商家本月累计发货金额', '返佣金额'], rows)
+        : '<p class="small">暂无历史返佣记录</p>')
+    window.__JOYBUY_MODAL_NO_ICON__ = true
+    try {
+      modal('历史返佣记录', body)
+    } finally {
+      window.__JOYBUY_MODAL_NO_ICON__ = false
+    }
   }
 
-  function referralOrderDetailsHtml(groups, records) {
-    if (!groups.length) return '<p class="small">本月还没有已完成订单。</p>'
-    return groups
-      .map((group) => {
-        const record = records.find(
-          (r) =>
-            r.month === group.period &&
-            ((r.refereeId && r.refereeId === group.refereeId) || (!r.refereeId && r.name === group.name)),
-        )
-        const rows = group.orders.map((o) => {
-          const contribution = o.contribution ?? o.commission_amount ?? o.amount
-          return [
-            `<span style="font-family:monospace">${esc(o.order_public_id || o.order_id || o.public_id || '—')}</span>`,
-            esc(o.settled_at ? fmtDT(o.settled_at) : '—'),
-            money(num(o.items_total ?? o.order_amount)),
-            `${esc(o.rate == null || o.rate === '' ? '—' : o.rate)}${o.rate == null || o.rate === '' ? '' : '%'}`,
-            contribution == null ? '—' : money(num(contribution)),
-          ]
-        })
-        const total = group.orders.reduce((sum, o) => {
-          const value = o.contribution ?? o.commission_amount ?? o.amount
-          const n = Number(value)
-          return sum + (Number.isFinite(n) ? n : 0)
-        }, 0)
-        const recordNote = record ? `（记录返佣 ${money(record.amount)}）` : ''
-        return `<h4 style="margin:16px 0 6px">${esc(referralMonthLabel(group.period))} · <span data-i18n-skip>${esc(group.name)}</span></h4>`
-          + table(['订单号', '完成时间', '订单金额', '费率', '贡献金额'], rows)
-          + `<p class="small">合计贡献 ${money(total)}${recordNote}</p>`
-      })
-      .join('')
-  }
 
   function enhanceReferralModal() {
     const overlay = document.getElementById('overlay')
     const modal = overlay && overlay.querySelector('.modal')
     if (!modal) return
-    const records = ownReferralRecords()
-    // ① 概览：插在「我的推荐码」区块之后（不动原区块与其复制按钮）。
+    // 概览：插在「我的推荐码」区块之后（不动原区块与其复制按钮）。
     if (!modal.querySelector('[data-referral-overview]')) {
       const codeLabel = Array.from(modal.querySelectorAll('label')).find(
         (el) => el.textContent.trim() === '我的推荐码',
@@ -3071,26 +2983,15 @@ function overrideActions() {
         modal.insertAdjacentHTML('beforeend', `<div data-referral-overview>${overview}</div>`)
       }
     }
-    // ② 明细：把静态稿的「推荐与返佣明细」表换成月度记录 + 订单级明细。
-    if (!modal.querySelector('[data-referral-details]')) {
-      const heading = Array.from(modal.querySelectorAll('h3')).find(
-        (el) => el.textContent.trim() === '推荐与返佣明细',
-      )
-      const target = heading || null
-      const html = '<div data-referral-details>'
-        + '<h3>月度返佣记录</h3>'
-        + referralMonthlyHtml(records)
-        + '<h3>订单级明细（仅已完成订单）</h3>'
-        + referralOrderDetailsHtml(normalizeReferralOrderGroups(), records)
-        + '</div>'
-      if (target) {
-        const next = target.nextElementSibling
-        target.insertAdjacentHTML('afterend', html)
-        target.remove()
-        if (next && next.classList && next.classList.contains('tablewrap')) next.remove()
-      } else {
-        modal.insertAdjacentHTML('beforeend', html)
-      }
+    // M5：静态稿里若还残留旧「推荐与返佣明细」标题/表格，一并移除（月度记录与
+    // 订单级明细已整块删除，这里只做防御性清理）。
+    const heading = Array.from(modal.querySelectorAll('h3')).find(
+      (el) => el.textContent.trim() === '推荐与返佣明细',
+    )
+    if (heading) {
+      const next = heading.nextElementSibling
+      heading.remove()
+      if (next && next.classList && next.classList.contains('tablewrap')) next.remove()
     }
   }
 
@@ -4090,8 +3991,11 @@ function installDoc05() {
     return `<span class="notice-tab-count" data-count="${count}" style="margin-left:6px;min-width:18px;height:18px;line-height:18px;padding:0 5px;border-radius:9px;display:inline-block;font-size:11px;font-weight:600;text-align:center;${style}">${count}</span>`
   }
 
+  // M1（2026-12-04 用户实测）：切 tab 时右侧不再出现「加载中…」。旧列表继续挂在
+  // 页面上（state.notifications 只在拿回 payload 后才替换），所以这里不渲染任何
+  // 加载文本；noticeLoading 仍保留用于防重入与「首次无数据」判定。
   function noticeTabsHtml() {
-    return `<div class="tabs">${NOTICE_TABS.map((tab) => `<button class="${noticeType === tab ? 'selected' : ''}" onclick="setNoticeTab('${tab}')">${tab}${noticeTabBadgeHtml(tab)}</button>`).join('')}${noticeLoading ? '<span class="small" role="status" style="align-self:center;margin-left:8px">加载中…</span>' : ''}</div>`
+    return `<div class="tabs">${NOTICE_TABS.map((tab) => `<button class="${noticeType === tab ? 'selected' : ''}" onclick="setNoticeTab('${tab}')">${tab}${noticeTabBadgeHtml(tab)}</button>`).join('')}</div>`
   }
 
   // 把接口返回写成通知相关的全局（只重建通知，不动其它模块数据）。
@@ -4206,8 +4110,11 @@ function installDoc05() {
       })
     rows.sort((a, b) => (a.ts === b.ts ? 0 : a.ts < b.ts ? 1 : -1))
     const body = rows.map((row) => row.html).join('')
+    // M1：切换 tab 请求期间不渲染「加载中」，也不闪空态（旧列表为空时先留白，
+    // 新数据回来再一次性替换）；只有「不在加载」且确实没有行时才显示空态。
+    const empty = `<div class="empty-state">暂无${noticeType === '全部通知' ? '' : noticeType}通知</div>`
     return head('平台通知中心', '', action('全部标记已读', 'markAllPushedNoticesRead()'))
-      + `<section class="card">${noticeTabsHtml()}${body || `<div class="empty-state">暂无${noticeType === '全部通知' ? '' : noticeType}通知</div>`}</section>`
+      + `<section class="card">${noticeTabsHtml()}${body || (noticeLoading ? '' : empty)}</section>`
   }
 
   pages[10] = noticePageDoc05

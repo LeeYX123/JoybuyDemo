@@ -1030,13 +1030,26 @@ def rate_text(rate) -> str:
     return f"{normalized:f}"
 
 
-def tier_label_for_amount(program: ReferralProgram, amount: Decimal, *, rate=None) -> str:
-    """档位标签：``0–9,999 · 1%`` / ``10,000–49,999 · 2%`` / ``50,000+ · 3%``。
+def tier_label_locale(locale) -> str:
+    """界面语言只有中/英：``zh*`` → ``zh``，其余 → ``en``（与商家端 i18n 同口径）。"""
+
+    return "zh" if str(locale or "zh").strip().lower().startswith("zh") else "en"
+
+
+def tier_label_for_amount(
+    program: ReferralProgram, amount: Decimal, *, rate=None, locale: str = "zh"
+) -> str:
+    """档位标签（中/英两种）：
+    ``低于 10,000 · 1%`` / ``10,000–49,999 · 2%`` / ``50,000 以上 · 3%``
+    英文 locale：``Below 10,000 · 1%`` / ``10,000–49,999 · 2%`` / ``50,000 and above · 3%``。
 
     档位为左闭右开 ``[min, next_min)``，所以中间档上界展示为 ``next_min - 1``
     （整数档位）或 ``next_min``（带小数档位，避免编造 ``.99`` 之类边界）。
+    第一档（无下界含义）用「低于 next_min」，最高档用「min 以上」——2026-12-04
+    用户口径：规则表去掉「$0 起」，最高档不再用 ``50,000+``。
     """
 
+    ui = tier_label_locale(locale)
     tiers = _sorted_tiers(program)
     if not tiers:
         return "—"
@@ -1049,8 +1062,15 @@ def tier_label_for_amount(program: ReferralProgram, amount: Decimal, *, rate=Non
     matched = tiers[matched_index]
     rate_value = Decimal(str(matched.get("rate") or 0)) if rate is None else Decimal(str(rate))
     minimum = Decimal(str(matched["min"]))
-    if matched_index + 1 >= len(tiers):
-        interval = f"{_tier_amount_text(minimum)}+"
+    if matched_index == 0 and len(tiers) > 1:
+        next_min = _tier_amount_text(Decimal(str(tiers[1]["min"])))
+        interval = f"Below {next_min}" if ui == "en" else f"低于 {next_min}"
+    elif matched_index + 1 >= len(tiers):
+        interval = (
+            f"{_tier_amount_text(minimum)} and above"
+            if ui == "en"
+            else f"{_tier_amount_text(minimum)} 以上"
+        )
     else:
         next_min = Decimal(str(tiers[matched_index + 1]["min"]))
         upper = next_min - Decimal("1") if next_min == next_min.to_integral_value() else next_min
@@ -1361,11 +1381,12 @@ def calculate_commissions(period: str, *, merchant_filter=None) -> list:
 
 
 def commission_tier_label(
-    commission: ReferralCommission, program: ReferralProgram | None = None
+    commission: ReferralCommission, program: ReferralProgram | None = None, *, locale: str = "zh"
 ) -> str:
     """记录展示用档位标签：按发放快照 ``rate`` + 当前规则区间。
 
     规则已改过（命中档位比例与快照不一致）时只展示比例，避免把旧快照说错。
+    ``locale`` 只影响档位区间文案（中文 / 英文），默认中文（管理端口径）。
     """
 
     program = program or ReferralProgram.load()
@@ -1375,7 +1396,7 @@ def commission_tier_label(
         return "—"
     tier = resolve_tier(program, amount)
     if tier is not None and Decimal(str(tier.get("rate") or 0)) == rate:
-        return tier_label_for_amount(program, amount, rate=rate)
+        return tier_label_for_amount(program, amount, rate=rate, locale=locale)
     return f"{rate_text(rate)}%"
 
 

@@ -13,6 +13,7 @@ from merchant_ops.localization import (
     DEFAULT_LOCALE,
     normalize_locale,
     request_locale,
+    request_ui_language,
     title_map_by_public_id,
 )
 from merchant_ops.merchant_context import MerchantAPIView
@@ -599,6 +600,7 @@ class MerchantReferralView(MerchantAPIView):
         merchant = request.merchant
         code = ensure_referral_code(merchant)
         program = ReferralProgram.load()
+        ui_language = request_ui_language(request)
         # 实时累计：先把本人名下被邀请商家的当月 ACCRUING 刷成最新。
         refresh_current_accruals(referrer=merchant)
         commissions = list(
@@ -622,7 +624,9 @@ class MerchantReferralView(MerchantAPIView):
             for item in commissions
             if item.period == period and item.state == ReferralCommission.State.ACCRUING
         ]
-        current_labels = {commission_tier_label(item, program) for item in current_rows}
+        current_labels = {
+            commission_tier_label(item, program, locale=ui_language) for item in current_rows
+        }
         if len(current_labels) == 1:
             current_tier_label = current_labels.pop()
         elif current_labels:
@@ -649,7 +653,9 @@ class MerchantReferralView(MerchantAPIView):
                     },
                     "accrued_total": money_str(item.shipped_amount),
                     "rate": rate_text(item.rate),
-                    "tier_label": commission_tier_label(item, program),
+                    "tier_label": commission_tier_label(
+                        item, program, locale=ui_language
+                    ),
                     "estimated_amount": money_str(item.amount),
                     "order_count": counts.get((item.period, item.referral.referee_id), 0),
                 }
@@ -688,12 +694,37 @@ class MerchantReferralView(MerchantAPIView):
             )
         order_details.sort(key=lambda row: (row["period"], row["referee"]["name"]), reverse=True)
 
+        # M3（2026-12-04）：历史返佣记录弹窗数据——只含 PAID，按 period(YYYY-MM)
+        # 汇总成一行（邀请新商家本月累计发货金额 + 返佣金额），月份倒序最多 12 行。
+        # 聚合复用上面已经取到的 commissions（一次查询），不额外发 SQL。
+        paid_history: dict[str, dict] = {}
+        for commission in commissions:
+            if commission.state != ReferralCommission.State.PAID:
+                continue
+            bucket = paid_history.setdefault(
+                commission.period,
+                {"period": commission.period, "amount": Decimal("0"), "commission": Decimal("0")},
+            )
+            bucket["amount"] += commission.shipped_amount or Decimal("0")
+            bucket["commission"] += commission.amount or Decimal("0")
+        history = [
+            {
+                "period": bucket["period"],
+                "amount": money_str(bucket["amount"]),
+                "commission": money_str(bucket["commission"]),
+            }
+            for bucket in sorted(
+                paid_history.values(), key=lambda row: row["period"], reverse=True
+            )[:12]
+        ]
+
         return Response(
             {
                 "referral_code": code,
                 "valid_months": program.valid_months,
                 "tiers": list(program.tiers or []),
                 "current_month": current_month,
+                "history": history,
                 "stats": {
                     "referred_count": len(referrals),
                     "paid_amount": money_str(
@@ -736,7 +767,9 @@ class MerchantReferralView(MerchantAPIView):
                         # 2026-12-04 口径：当月已完成订单的订单金额合计（items_total）。
                         "shipped_amount": money_str(commission.shipped_amount),
                         "rate": rate_text(commission.rate),
-                        "tier_label": commission_tier_label(commission, program),
+                        "tier_label": commission_tier_label(
+                            commission, program, locale=ui_language
+                        ),
                         "order_count": counts.get(
                             (commission.period, commission.referral.referee_id), 0
                         ),

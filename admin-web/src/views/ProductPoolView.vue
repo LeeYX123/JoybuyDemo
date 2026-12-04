@@ -284,15 +284,15 @@ async function load(resetPage = false) {
     const params = new URLSearchParams({ page: String(state.page) })
     // tab → 请求条件：SPU 状态 + 行级池状态（口径见 STATUS_TABS 上方注释）。
     const tab = currentTab()
-    params.set('status', tab.status)
-    // 2026-12-04 用户口径「下架 ≠ 删除」：浏览态按 tab 的池状态收窄（默认不显示
-    // 平台已下架的规格），但**搜索态必须能查到**——否则在「全部商品」里搜一个
-    // 刚被下架的商品会得到 0 条，用户会以为商品被删了。因此 q 非空时不带
-    // pool_status，只保留 tab 的 status。
-    // 「已下架」tab 例外：它的 pool_status 与 status 是 OR（status_match=any），
-    // 去掉 pool_status 会让「规格级平台下架但 SPU 仍 ACTIVE」的行搜不到，
-    // 所以该 tab 无论是否搜索都保持原条件。
-    if (tab.statusMatch || !state.q) {
+    // A2（2026-12-04 用户实测：整品下架后在「全部商品」搜不到）：
+    // 搜索态**忽略 tab 的全部条件**——不传 status / pool_status / status_match，
+    // 整库搜索（含 DRAFT / INACTIVE / 平台已下架），结果行照常显示状态标签与
+    // 【恢复】/【下架】；清空 q 即回到当前 tab 的浏览口径。后端不传 status 时
+    // 不做任何状态过滤（`_apply_pool_filters`），所以这里不能只去掉 pool_status。
+    if (state.q.trim()) {
+      params.set('q', state.q)
+    } else {
+      params.set('status', tab.status)
       params.set('pool_status', tab.poolStatus)
       if (tab.statusMatch) params.set('status_match', tab.statusMatch)
     }

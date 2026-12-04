@@ -547,8 +547,8 @@ export const PHRASES = {
   已记录活动参与意向: 'Campaign interest recorded',
   暂无该类型的活动: 'No campaigns of this type',
   推荐码已复制到剪贴板: 'Referral code copied',
-  '按每位新人当月已完成订单金额匹配档位，整月金额 × 对应比例。返佣期 12 个月，每月1日核算上月返佣，7个工作日内由客服确认发放至钱包。':
-    'Tiers are based on each new merchant’s monthly completed order amount; the full month’s amount is multiplied by the matching rate. The referral period is 12 months, commissions are calculated on the 1st of each month and credited to your wallet by support within 7 business days.',
+  '按每位新人当月已完成订单金额匹配档位，整月金额 × 对应比例。返佣期 12 个月，每月1日核算上月返佣，7个工作日内发放至钱包。':
+    'Tiers are based on each new merchant’s monthly completed order amount; the full month’s amount is multiplied by the matching rate. The referral period is 12 months, commissions are calculated on the 1st of each month and credited to your wallet within 7 business days.',
   '参与年度购物盛典，获取活动专区与精选资源位曝光。':
     'Join the annual shopping festival for campaign-zone and featured placement exposure.',
   '参与活动，获得平台活动资源位与额外曝光。':
@@ -1175,6 +1175,10 @@ export const PHRASES = {
   '订单级明细（仅已完成订单）': 'Order-level details (completed orders only)',
   '本月还没有已完成订单。': 'No completed orders this month yet.',
   '暂无月度返佣记录': 'No monthly commission records',
+  // M2/M3/M4（2026-12-04）：推荐返佣页改版——概览两块 + 历史返佣记录弹窗。
+  '邀请新商家本月累计发货金额': 'Total shipped amount from invited merchants this month',
+  '历史返佣记录': 'Commission history',
+  '暂无历史返佣记录': 'No commission history yet',
   // 资金明细 / 保证金类型（后端枚举 label；「余额调整」已有词条，见上面钱包段）
   '保证金充值': 'Deposit top-up',
   // 加载失败 / 操作失败（api.js 的 toast / 空态 / error 文案）
@@ -1471,10 +1475,13 @@ export const PATTERNS = [
     (m) => `From $${m[1]}, below $${m[2]}`,
   ],
   [/^\$\s*([\d,]+(?:\.\d+)?) 起$/, (m) => `From $${m[1]}`],
+  // M6（2026-12-04）：第一档「低于 $X」、最高档「$X 以上」。
+  [/^低于 (\$\s*[\d,]+(?:\.\d+)?)$/, (m) => `Below ${m[1]}`],
+  [/^(\$\s*[\d,]+(?:\.\d+)?) 以上$/, (m) => `${m[1]} and above`],
   // 推荐返佣说明（返佣期月数由后端下发，不能只靠固定词条）
   [
-    /^按每位新人当月已完成订单金额匹配档位，整月金额 × 对应比例。返佣期 (\d+) 个月，每月1日核算上月返佣，7个工作日内由客服确认发放至钱包。$/,
-    (m) => `Tiers are based on each new merchant’s monthly completed order amount; the full month’s amount is multiplied by the matching rate. The referral period is ${m[1]} months, commissions are calculated on the 1st of each month and credited to your wallet by support within 7 business days.`,
+    /^按每位新人当月已完成订单金额匹配档位，整月金额 × 对应比例。返佣期 (\d+) 个月，每月1日核算上月返佣，7个工作日内发放至钱包。$/,
+    (m) => `Tiers are based on each new merchant’s monthly completed order amount; the full month’s amount is multiplied by the matching rate. The referral period is ${m[1]} months, commissions are calculated on the 1st of each month and credited to your wallet within 7 business days.`,
   ],
 
   // ---- 2026-12-04 i18n 全量审计：api.js 覆盖渲染的带变量文案 ----

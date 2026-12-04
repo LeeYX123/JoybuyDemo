@@ -2,7 +2,7 @@
 
 from decimal import Decimal
 
-from django.db.models import Q
+from django.db.models import Case, IntegerField, Q, Value, When
 from django.utils import timezone
 from rest_framework.response import Response
 
@@ -609,7 +609,9 @@ class AdminReferralCalculateView(OpsAPIView):
         return Response({"period": period, "count": len(commissions)})
 
 
-def _tier_label(commission: ReferralCommission, program: ReferralProgram) -> str:
+def _tier_label(
+    commission: ReferralCommission, program: ReferralProgram, *, locale: str = "zh"
+) -> str:
     """返佣档位标签：``10,000–49,999 · 2%``；规则改过时退回比例。
 
     比例以记录快照 ``commission.rate`` 为准（2026-12-03 用户拍板：发放实现不变，
@@ -617,10 +619,10 @@ def _tier_label(commission: ReferralCommission, program: ReferralProgram) -> str
     不再展示新规则的区间（会把旧快照说错），只展示比例。
 
     实现收敛到 :func:`merchant_ops.services.commission_tier_label`，管理端与
-    商家端共用同一口径。
+    商家端共用同一口径；``locale`` 默认中文（管理端口径）。
     """
 
-    return commission_tier_label(commission, program)
+    return commission_tier_label(commission, program, locale=locale)
 
 
 def _rate_text(rate: Decimal) -> str:
@@ -670,6 +672,7 @@ class AdminReferralCommissionsView(OpsAPIView):
     def get(self, request):
         state = (request.query_params.get("state") or "").strip().upper()
         period = (request.query_params.get("period") or "").strip()
+        query = (request.query_params.get("q") or "").strip()
         # 实时累计：看「累计中」时先把当月记录刷成最新（写操作只动 ACCRUING）。
         if (not state or state in ("ALL", "ACCRUING")) and (
             not period or period == current_period()
@@ -682,6 +685,25 @@ class AdminReferralCommissionsView(OpsAPIView):
             queryset = queryset.filter(state=state)
         if period:
             queryset = queryset.filter(period=period)
+        if query:
+            # A1（2026-12-04）：同时匹配**被邀请商家**与**推荐人**。商家编号
+            # （JYM…）精确命中排最前，其次店铺名/显示名模糊匹配；空 q 行为不变
+            # （不拼任何条件，也不影响状态/月份筛选）。
+            exact = Q(referral__referee__public_id__iexact=query) | Q(
+                referral__referrer__public_id__iexact=query
+            )
+            queryset = queryset.filter(
+                exact
+                | Q(referral__referee__display_name__icontains=query)
+                | Q(referral__referrer__display_name__icontains=query)
+            ).annotate(
+                _q_exact_rank=Case(
+                    When(exact, then=Value(0)),
+                    default=Value(1),
+                    output_field=IntegerField(),
+                )
+            )
+            queryset = queryset.order_by("_q_exact_rank", "-period", "-pk")
         rows, meta = paginate(queryset, request)
         # 档位标签共用一份规则（避免逐行 ReferralProgram.load()）。
         program = ReferralProgram.load()

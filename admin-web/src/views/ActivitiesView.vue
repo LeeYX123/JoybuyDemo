@@ -61,6 +61,10 @@ const programForm = reactive({ tiers: [], valid_months: 12 })
 // 2026-12-04：返佣三态同 tab 展示（累计中 / 待发放 / 已发放），默认不过滤。
 const commissionState = ref('')
 const commissionPeriod = ref('')
+// A1（2026-12-04）：返佣活动搜索——同时匹配被邀请商家与推荐人（商家编号 / 店铺名）。
+// 沿用全域规则：输入只改草稿，点【查询】或回车才发请求（不即时搜）。
+const commissionQuery = ref('')
+const commissionQueryDraft = ref('')
 const calculating = ref(false)
 
 // 2026-12-04：切换 tab 会立刻发新请求，而首屏「平台活动」的慢响应可能后到，
@@ -88,6 +92,8 @@ async function load(resetPage = false) {
       const params = new URLSearchParams({ page: String(state.page) })
       if (commissionState.value) params.set('state', commissionState.value)
       if (commissionPeriod.value) params.set('period', commissionPeriod.value)
+      // A1：空 q 不上送（行为与旧版一致）。
+      if (commissionQuery.value.trim()) params.set('q', commissionQuery.value.trim())
       const payload = await apiRequest(`/referrals/commissions?${params}`)
       if (seq !== loadSeq) return
       state.items = payload.items
@@ -407,7 +413,15 @@ function goPage(page) {
 
 // X2-03：空态区分「无数据 / 筛选无结果 / 加载失败」。
 const activityHasFilters = computed(() => Boolean(state.kind || state.state))
-const commissionHasFilters = computed(() => Boolean(commissionState.value || commissionPeriod.value))
+const commissionHasFilters = computed(() =>
+  Boolean(commissionState.value || commissionPeriod.value || commissionQuery.value.trim()),
+)
+
+function applyCommissionQuery() {
+  // 点【查询】/回车才生效：草稿写入已提交值（trim 后为空 = 不筛选）。
+  commissionQuery.value = commissionQueryDraft.value
+  load(true)
+}
 
 function clearActivityFilters() {
   state.kind = ''
@@ -418,6 +432,8 @@ function clearActivityFilters() {
 function clearCommissionFilters() {
   commissionState.value = ''
   commissionPeriod.value = ''
+  commissionQuery.value = ''
+  commissionQueryDraft.value = ''
   load(true)
 }
 
@@ -646,7 +662,19 @@ onMounted(load)
             aria-label="核算月份"
             @change="load(true)"
           />
-          <button type="button" class="btn" @click="load(true)">查询</button>
+          <!-- A1：搜索被邀请商家 / 推荐人（商家编号精确优先，店铺名模糊）。 -->
+          <input
+            v-model="commissionQueryDraft"
+            type="search"
+            class="toolbar__search"
+            placeholder="搜索被邀请商家 / 推荐人（编号 / 名称）"
+            aria-label="搜索被邀请商家或推荐人"
+            @keyup.enter="applyCommissionQuery"
+          />
+          <button type="button" class="btn btn--primary" @click="applyCommissionQuery">
+            {{ state.loading ? '查询中…' : '查询' }}
+          </button>
+          <button type="button" class="btn" @click="clearCommissionFilters">重置</button>
         </div>
 
         <div v-if="state.loading" class="data-table__empty">加载中…</div>

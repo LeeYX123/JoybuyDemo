@@ -232,3 +232,24 @@ class PoolStatusFilterTests(AdminSessionMixin, MultiSkuDataMixin, TestCase):
         self.assertEqual(payload["items"][0]["sku_id"], str(draft_skus[0].public_id))
         # 旧口径（不带 pool_status）两行都在
         self.assertEqual(self._list("status=DRAFT")["total"], 2)
+
+    # 7. A2（2026-12-04 用户实测）：搜索态忽略 tab 全部条件，整库能搜到整品下架商品
+    def test_q_only_search_finds_inactive_whole_unpublished_product(self):
+        spu, skus = self.make_spu(title="整品下架可搜锅具E", sku_count=2)
+        for sku in skus:
+            self.make_offer(spu, sku=sku, merchant=self.merchant)
+        response = self._unpublish_product(spu)
+        self.assertEqual(response.status_code, 200, response.content)
+
+        # 旧实现：q + 「全部商品」tab 的 status=ACTIVE,DRAFT → 整品下架后搜不到（报障）。
+        self.assertEqual(self._list(f"q=锅具E&{ALL_TAB}")["total"], 0)
+        # 修复口径：搜索态不上送 status / pool_status / status_match → 整库可搜到。
+        found = self._list("q=锅具E")
+        self.assertEqual(found["total"], 2)
+        self.assertEqual(
+            {row["sku_id"] for row in found["items"]},
+            {str(sku.public_id) for sku in skus},
+        )
+        self.assertEqual({row["status"] for row in found["items"]}, {Spu.Status.INACTIVE})
+        # 「已下架」tab 搜索同规则（也走 q-only，不再叠加 tab 条件）。
+        self.assertEqual(self._list(f"q=锅具E&{REMOVED_TAB}")["total"], 2)

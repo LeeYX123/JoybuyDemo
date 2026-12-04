@@ -380,6 +380,81 @@ class ReferralAdminApiTests(CommerceTestBase):
         self.assertEqual(row["rate"], "2")
 
 
+    def _make_commission(self, referral, period, *, state, shipped="1000.00", amount="10.00"):
+        return ReferralCommission.objects.create(
+            referral=referral,
+            period=period,
+            shipped_amount=Decimal(shipped),
+            rate=Decimal("1"),
+            amount=Decimal(amount),
+            state=state,
+        )
+
+    def test_list_search_matches_referee_and_referrer(self):
+        """A1：q 同时匹配被邀请商家与推荐人；商家编号精确命中排最前。"""
+        own = self._make_commission(
+            self.referral, "2025-11", state=ReferralCommission.State.PAID
+        )
+        other_referrer = Merchant.objects.create(
+            slug="api-other-referrer", display_name="别的推荐人", onboarding_status="ACTIVE"
+        )
+        other_referee = Merchant.objects.create(
+            slug="api-other-referee", display_name="另一被邀请店", onboarding_status="ACTIVE"
+        )
+        other_referral = MerchantReferral.objects.create(
+            referrer=other_referrer,
+            referee=other_referee,
+            code_used=other_referrer.referral_code or "000000",
+        )
+        other = self._make_commission(
+            other_referral, "2025-11", state=ReferralCommission.State.PENDING_PAY
+        )
+
+        # 按被邀请商家编号精确命中
+        payload = self.client.get(
+            f"/api/v1/admin/referrals/commissions?q={self.referee.public_id}"
+        ).json()
+        self.assertEqual([row["id"] for row in payload["items"]], [str(own.public_id)])
+
+        # 按推荐人店铺名模糊命中
+        payload = self.client.get(
+            f"/api/v1/admin/referrals/commissions?q={other_referrer.display_name}"
+        ).json()
+        self.assertEqual([row["id"] for row in payload["items"]], [str(other.public_id)])
+
+        # 同时命中两类（两个被邀请商家名都含「被邀请店」）
+        payload = self.client.get("/api/v1/admin/referrals/commissions?q=被邀请店").json()
+        self.assertEqual(
+            {row["id"] for row in payload["items"]},
+            {str(own.public_id), str(other.public_id)},
+        )
+
+        # 精确优先：再建一个「被邀请商家名里含推荐人编号」的模糊行，
+        # 按推荐人编号搜索时，编号精确命中的记录必须排第一。
+        fuzzy_referee = Merchant.objects.create(
+            slug="api-fuzzy-referee",
+            display_name=f"模糊店{other_referrer.public_id}",
+            onboarding_status="ACTIVE",
+        )
+        fuzzy_referral = MerchantReferral.objects.create(
+            referrer=other_referrer,
+            referee=fuzzy_referee,
+            code_used=other_referrer.referral_code or "000000",
+        )
+        fuzzy = self._make_commission(
+            fuzzy_referral, "2025-10", state=ReferralCommission.State.PENDING_PAY
+        )
+        payload = self.client.get(
+            f"/api/v1/admin/referrals/commissions?q={other_referrer.public_id}"
+        ).json()
+        self.assertEqual(payload["items"][0]["id"], str(other.public_id))
+        self.assertIn(str(fuzzy.public_id), {row["id"] for row in payload["items"]})
+
+        # 空 q 行为不变（不带任何搜索条件）
+        everything = self.client.get("/api/v1/admin/referrals/commissions?q=").json()
+        self.assertEqual(everything["total"], 3)
+
+
 class ReferralMerchantApiTests(MerchantModuleTestBase):
     """商家端：本月概览 + 月度列表状态字段 + 订单级明细。"""
 
@@ -452,3 +527,70 @@ class ReferralMerchantApiTests(MerchantModuleTestBase):
         self.assertEqual(group["order_count"], 1)
         self.assertEqual(group["orders"][0]["contribution"], "240.00")
         self.assertEqual(group["orders"][0]["rate"], "2")
+
+    def test_history_contains_only_paid_aggregated_by_period(self):
+        """M3：history 只含 PAID，按 period 汇总，月份倒序最多 12 行。"""
+        referral = MerchantReferral.objects.get(referee=self.referee)
+        second = Merchant.objects.create(
+            slug="merchant-view-referee-2", display_name="第二被邀请店", onboarding_status="ACTIVE"
+        )
+        second_referral = MerchantReferral.objects.create(
+            referrer=self.shop, referee=second, code_used=self.shop.referral_code
+        )
+        # 13 个已发放月份（2024-01 … 2024-12 + 2023-12），验证最多 12 行。
+        for month in range(1, 13):
+            ReferralCommission.objects.create(
+                referral=referral,
+                period=f"2024-{month:02d}",
+                shipped_amount=Decimal("1000.00"),
+                rate=Decimal("1"),
+                amount=Decimal("10.00"),
+                state=ReferralCommission.State.PAID,
+            )
+        ReferralCommission.objects.create(
+            referral=referral,
+            period="2023-12",
+            shipped_amount=Decimal("1000.00"),
+            rate=Decimal("1"),
+            amount=Decimal("10.00"),
+            state=ReferralCommission.State.PAID,
+        )
+        # 同月第二条 PAID（另一个被邀请商家）→ 汇总成一行。
+        ReferralCommission.objects.create(
+            referral=second_referral,
+            period="2024-12",
+            shipped_amount=Decimal("2000.00"),
+            rate=Decimal("2"),
+            amount=Decimal("40.00"),
+            state=ReferralCommission.State.PAID,
+        )
+        # 未发放（PENDING_PAY / ACCRUING）不得出现在历史记录里。
+        ReferralCommission.objects.create(
+            referral=second_referral,
+            period="2023-11",
+            shipped_amount=Decimal("9000.00"),
+            rate=Decimal("1"),
+            amount=Decimal("90.00"),
+            state=ReferralCommission.State.PENDING_PAY,
+        )
+        ReferralCommission.objects.create(
+            referral=referral,
+            period="2023-10",
+            shipped_amount=Decimal("9000.00"),
+            rate=Decimal("1"),
+            amount=Decimal("90.00"),
+            state=ReferralCommission.State.ACCRUING,
+        )
+
+        payload = self.get("/api/v1/merchant/referral").json()
+        history = payload["history"]
+        self.assertEqual(len(history), 12)
+        self.assertEqual(history[0]["period"], "2024-12")
+        # 同月聚合：1000 + 2000 = 3000；返佣 10 + 40 = 50。
+        self.assertEqual(history[0]["amount"], "3000.00")
+        self.assertEqual(history[0]["commission"], "50.00")
+        periods = [row["period"] for row in history]
+        self.assertEqual(periods, sorted(periods, reverse=True))
+        self.assertNotIn("2023-12", periods)
+        self.assertNotIn("2023-11", periods)
+        self.assertNotIn("2023-10", periods)
