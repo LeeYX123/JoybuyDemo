@@ -562,7 +562,8 @@ window.FolioData = {
       e.related_id || '—',
       (num(e.amount) >= 0 ? '+ ' : '− ') + moneyNumber(Math.abs(num(e.amount))),
       moneyNumber(e.balance_after),
-      e.note || '',
+      // 备注是后台录入的自由文本（如「平台充值保证金」），英文界面保持原样。
+      e.note ? `<span data-i18n-skip>${esc(e.note)}</span>` : '',
     ])
   },
 
@@ -2461,7 +2462,7 @@ function overrideActions() {
   requestWalletReset = function () {
     modal(
       '找回钱包密码',
-      `<div class="info"><div><label>店铺名称</label>${esc(shopProfile.name)}</div><div><label>店铺 ID</label>${esc(immutableShopId)}</div></div>` +
+      `<div class="info"><div><label>店铺名称</label><span data-i18n-skip>${esc(shopProfile.name)}</span></div><div><label>店铺 ID</label>${esc(immutableShopId)}</div></div>` +
       '<div class="rule">钱包密码找回需联系平台客服，核实店铺资料后由客服重置。</div>',
       action('联系客服', 'support()', true),
     )
@@ -2593,7 +2594,9 @@ function overrideActions() {
     }
     render()
     // 2026-12-03（第二轮需求 C）：通知详情不展示时间。
-    modal(n[0], `<h3>${n[1]}</h3><p>${n[2]}</p>`)
+    // 2026-12-04 i18n 审计：通知标题 / 正文都是后台录入的数据，加 data-i18n-skip
+    // 让本地化层保持原文（弹窗标题是通知类型，仍需翻译）。
+    modal(n[0], `<h3 data-i18n-skip>${n[1]}</h3><p data-i18n-skip>${n[2]}</p>`)
   }
   markAllPushedNoticesRead = async function () {
     await safe(merchantWrite('/merchant/notifications/mark-all-read', {}), null)
@@ -2774,7 +2777,11 @@ function overrideActions() {
   window.activityDetail = function (...args) {
     window.__JOYBUY_MODAL_NO_ICON__ = true
     try {
-      return typeof prevActivityDetail === 'function' ? prevActivityDetail(...args) : undefined
+      const ret = typeof prevActivityDetail === 'function' ? prevActivityDetail(...args) : undefined
+      // 2026-12-04 i18n 审计：活动名是后台录入的数据，弹窗标题保持原文。
+      const title = document.querySelector('#overlay .modal > h2')
+      if (title) title.setAttribute('data-i18n-skip', '')
+      return ret
     } finally {
       window.__JOYBUY_MODAL_NO_ICON__ = false
     }
@@ -2952,9 +2959,11 @@ function overrideActions() {
 
   function referralMonthlyHtml(records) {
     if (!records.length) return '<p class="small">暂无月度返佣记录</p>'
+    // 2026-12-04 i18n 审计：被邀请商家名是后台数据，用 data-i18n-skip 钉住原文，
+    // 否则英文界面会把店名当文案去翻（或漏成中文）。
     const rows = records.map((r) => [
       esc(referralMonthLabel(r.month)),
-      esc(r.name) + (r.newMerchant ? '<br>' + esc(r.newMerchant) : ''),
+      `<span data-i18n-skip>${esc(r.name)}</span>` + (r.newMerchant ? '<br><span data-i18n-skip>' + esc(r.newMerchant) + '</span>' : ''),
       money(r.shipped),
       esc(r.tierLabel || r.rateText),
       money(r.amount),
@@ -2993,7 +3002,7 @@ function overrideActions() {
           return sum + (Number.isFinite(n) ? n : 0)
         }, 0)
         const recordNote = record ? `（记录返佣 ${money(record.amount)}）` : ''
-        return `<h4 style="margin:16px 0 6px">${esc(referralMonthLabel(group.period))} · ${esc(group.name)}</h4>`
+        return `<h4 style="margin:16px 0 6px">${esc(referralMonthLabel(group.period))} · <span data-i18n-skip>${esc(group.name)}</span></h4>`
           + table(['订单号', '完成时间', '订单金额', '费率', '贡献金额'], rows)
           + `<p class="small">合计贡献 ${money(total)}${recordNote}</p>`
       })
@@ -3835,7 +3844,7 @@ function installDoc05() {
         ? `<button type="button" class="wallet-entry-toggle" aria-expanded="${open ? 'true' : 'false'}" onclick="event.stopPropagation();toggleWalletEntry('${esc(row.id)}')">${open ? '收起明细 ▲' : '展开明细 ▼'}</button>`
         : ''
       const reason = row.reason
-        ? `<div class="small red" style="margin-top:6px;white-space:normal;overflow-wrap:anywhere">${esc(row.reason)}</div>`
+        ? `<div class="small red" data-i18n-skip style="margin-top:6px;white-space:normal;overflow-wrap:anywhere">${esc(row.reason)}</div>`
         : ''
       const main = `<tr class="wallet-entry-row${open ? ' is-open' : ''}"${row.merged ? ` onclick="toggleWalletEntry('${esc(row.id)}')"` : ''}>
         <td>${esc(row.time)}</td>
@@ -3857,7 +3866,7 @@ function installDoc05() {
           ? (String(d.reason || d.review_reason || '').trim() || row.refundReason || '—')
           : ''
         const reasonHtml = refund
-          ? `<span class="wallet-detail-reason" style="white-space:normal;overflow-wrap:anywhere">原因：${esc(reasonText)}</span>`
+          ? `<span class="wallet-detail-reason" style="white-space:normal;overflow-wrap:anywhere">原因：<span data-i18n-skip>${esc(reasonText)}</span></span>`
           : ''
         return `<li><b>${label}</b><span class="${tone}">${amount > 0 ? '+' : amount < 0 ? '−' : ''}${money2(Math.abs(amount))}</span><span class="wallet-detail-time">${esc(fmtDT(d.occurred_at || d.time))}</span>${reasonHtml}</li>`
       }).join('')
@@ -3882,9 +3891,9 @@ function installDoc05() {
         payouts.map((w) => [
           `${esc(w.serial || w.id)}<br><span class="small">${esc(w.date)}</span>`,
           esc(w.method),
-          esc(maskAccount(w)),
+          `<span data-i18n-skip>${esc(maskAccount(w))}</span>`,
           money(w.amount),
-          opsTag(w.state) + (w.reason ? `<div class="small red" style="margin-top:6px;white-space:normal;overflow-wrap:anywhere">${esc(w.reason)}</div>` : ''),
+          opsTag(w.state) + (w.reason ? `<div class="small red" data-i18n-skip style="margin-top:6px;white-space:normal;overflow-wrap:anywhere">${esc(w.reason)}</div>` : ''),
           action('处理明细', `payoutDetail('${esc(w.id)}')`),
         ]),
       )
@@ -3987,12 +3996,15 @@ function installDoc05() {
   // 缺商品图 / 金额 / 规格。整页改由这里渲染（普通通知保持原样），好评卡片给出
   // 缩略图（可点开大图）+ 规格 + 数量 + 金额；规格为空时整行不渲染。
   function noticeReviewMetaHtml(p) {
+    // 2026-12-04 i18n 审计：前缀（规格/数量/金额）是界面文案，值才是数据。
+    // 每个部分单独成 span，本地化层才能逐条按 PATTERN 翻前缀（整段一个文本
+    // 节点时「规格：…　·　数量：× 1」会被正则整段当成值，前缀漏中文）。
     const parts = [
-      p.spec ? `规格：${esc(p.spec)}` : '',
-      p.quantity ? `数量：× ${num(p.quantity)}` : '',
-      p.price ? `金额：${money2(p.price)}` : '',
+      p.spec ? `<span>规格：${esc(p.spec)}</span>` : '',
+      p.quantity ? `<span>数量：× ${num(p.quantity)}</span>` : '',
+      p.price ? `<span>金额：${money2(p.price)}</span>` : '',
     ].filter(Boolean)
-    return parts.length ? `<p class="small">${parts.join('　·　')}</p>` : ''
+    return parts.length ? `<p class="small notice-review-meta">${parts.join('　·　')}</p>` : ''
   }
 
   function noticeReviewThumbHtml(p) {

@@ -851,6 +851,8 @@ export const PHRASES = {
   首次缴纳: 'Initial payment',
   保证金退还: 'Deposit refund',
   回复记录: 'Reply history',
+  买家回复: 'Buyer reply',
+  商家回复: 'Seller reply',
   平台回复: 'Platform reply',
   继续回复: 'Reply again',
   '✓ 已记录参与意向，可在下方记录中查看': '✓ Interest recorded. See the records below.',
@@ -918,7 +920,6 @@ export const PHRASES = {
   '店铺名称不能超过 30 个字': 'Shop name cannot exceed 30 characters',
   '图片不能超过 10MB，请重新选择': 'Images must not exceed 10MB. Please choose another file.',
   查看商品图: 'View product image',
-  商家回复: 'Merchant reply',
   商品信息未提供: 'Product information not available',
   '规格：': 'Spec:',
   '数量：×': 'Qty: ×',
@@ -1150,6 +1151,89 @@ export const PHRASES = {
   '已记录参与意向，可在下方记录中查看': 'Interest recorded — see the records below',
   '活动': 'Campaign',
   '订单商品明细': 'Order items',
+
+  // ---- 2026-12-04 i18n 全量审计（var/i18n_audit_20261204）----
+  // 这一批都是 **api.js 覆盖渲染**出来的文案，静态稿词条管不到（以前只覆盖了
+  // base-*.js 的静态稿），英文界面会直接漏中文。
+  // 推荐返佣弹窗（enhanceReferralModal 生成的概览/月度/订单级三块）
+  '本月概览': 'Monthly overview',
+  '本月累计订单金额': 'Total order amount this month',
+  '当前档位': 'Current tier',
+  '预估返佣': 'Estimated commission',
+  '按当前档位实时预估': 'Live estimate based on your current tier',
+  '月度返佣记录': 'Monthly commission records',
+  '被邀请商家': 'Referred merchant',
+  '累计订单金额': 'Cumulative order amount',
+  '档位': 'Tier',
+  '已完成订单数': 'Completed orders',
+  '发放时间': 'Paid at',
+  '累计中': 'Accruing',
+  '已发放': 'Paid out',
+  '完成时间': 'Completed at',
+  '费率': 'Rate',
+  '贡献金额': 'Contribution',
+  '订单级明细（仅已完成订单）': 'Order-level details (completed orders only)',
+  '本月还没有已完成订单。': 'No completed orders this month yet.',
+  '暂无月度返佣记录': 'No monthly commission records',
+  // 资金明细 / 保证金类型（后端枚举 label）
+  '保证金充值': 'Deposit top-up',
+  '余额调整': 'Balance adjustment',
+  // 加载失败 / 操作失败（api.js 的 toast / 空态 / error 文案）
+  '售后记录加载失败，请稍后重试': 'Failed to load after-sales records. Please try again later.',
+  '商家数据加载失败，请刷新重试。': 'Failed to load merchant data. Please refresh and try again.',
+  '商品查询失败，请稍后重试': 'Product search failed. Please try again later.',
+  '店铺商品加载失败，请稍后重试': 'Failed to load shop products. Please try again later.',
+  '订单加载失败，请稍后重试': 'Failed to load orders. Please try again later.',
+  '资金明细加载失败，请稍后重试': 'Failed to load wallet transactions. Please try again later.',
+  '订单详情加载失败，请稍后重试': 'Failed to load order details. Please try again later.',
+  '发货失败，请稍后重试': 'Shipping failed. Please try again later.',
+  '商品数据缺失，无法上架': 'Product data is missing, so it cannot be listed.',
+  '密码保存失败，请重试': 'Failed to save the PIN. Please try again.',
+  '钱包密码找回需联系平台客服，核实店铺资料后由客服重置。':
+    'To reset your wallet PIN, contact support. They will verify your shop details and reset it.',
+  '钱包密码验证通过。申请状态：待审核。您可以在提现申请记录中查看处理进度。':
+    'PIN verified. Status: pending review. Track progress in your withdrawal requests.',
+  '请输入回复内容或添加图片': 'Enter a reply or add an image',
+  '回复失败': 'Failed to send the reply',
+  '售后已完成': 'After-sales case completed',
+  '更新失败': 'Update failed',
+  '已申请平台介入': 'Platform intervention requested',
+  '申请失败': 'Request failed',
+  '凭证已上传': 'Evidence uploaded',
+  '凭证上传失败': 'Failed to upload evidence',
+  '参与失败': 'Failed to join',
+  '保存失败': 'Save failed',
+  '订单详情加载中…': 'Loading order details…',
+  '商品明细加载中…': 'Loading order items…',
+  '请填写店铺名称': 'Please enter a shop name',
+  '头像上传失败，请重试': 'Failed to upload the avatar. Please try again.',
+  '保存失败，请稍后重试': 'Save failed. Please try again later.',
+  '登录状态已失效，请重新登录': 'Your session has expired. Please sign in again.',
+  '正在切换语言…': 'Switching language…',
+  '语言切换失败，请稍后重试': 'Failed to switch language. Please try again later.',
+  '该店铺无需缴纳保证金，无法访问保证金管理':
+    'This shop has no deposit requirement, so deposit management is unavailable.',
+  '余额不足，请联系客服补缴': 'Insufficient balance. Contact support to top up.',
+  '有新消息': 'New message',
+  '有新消息，点击查看最新': 'New messages — click to view the latest',
+  '已取消': 'Cancelled',
+  '买家': 'Buyer',
+  '商家店铺': 'Merchant shop',
+  // 钱包合并行展开后的标签（值与标签已拆成两个文本节点）
+  '原因：': 'Reason:',
+  '确认将该商品的全部在售规格上架至您的店铺？平台已下架的规格不会被上架。':
+    'List every on-sale spec of this product in your shop? Specs removed by the platform will not be listed.',
+  'ⓘ　收货成功后不可发起退货类售后，商家可继续跟进投诉和咨询。':
+    'ⓘ Returns cannot be opened once delivery is confirmed. You can still follow up on complaints and inquiries.',
+  // 提现 / 钱包密码校验
+  '请输入大于0的提现金额，最多两位小数': 'Enter an amount greater than 0 with at most two decimal places',
+  '银行卡号只能包含数字，请去掉空格和字母': 'Card number may contain digits only. Remove spaces and letters.',
+  // 空态（以前被「暂无(.*)」兜底成 "No 中文"）
+  '暂无图片': 'No images',
+  '暂无举报记录': 'No reports',
+  '暂无符合条件的商品': 'No matching products',
+  // 后端生成的好评通知标题（系统话术，不是运营录入内容）
+  '您收到一个商品好评': 'You received a product review',
 }
 
 // 由字典自动生成「英文 → 中文」反向表（只用于少数需要在 JS 侧把英文还原为
@@ -1276,6 +1360,15 @@ export const PATTERNS = [
   [/^消息中心，(.+)$/, (m) => `Messages, ${m[1]}`],
   [/^平台通知，(.+)$/, (m) => `Notifications, ${m[1]}`],
   [/^暂无(?:已读|未读)?通知$/, () => 'No notifications'],
+  // 「暂无X」兜底：X 必须是已知词条，否则宁可不翻也不要输出「No 中文」混合串。
+  [
+    /^暂无(.*)$/,
+    (m) => {
+      if (!m[1]) return 'No records'
+      const word = PHRASES[m[1]] || CATEGORIES[m[1]]
+      return word ? `No ${word.charAt(0).toLowerCase()}${word.slice(1)}` : null
+    },
+  ],
   // 售后中心 / 资金明细 / 会话角标（文档05 缺陷修复）
   [/^原因[:：]\s*(.+)$/, (m) => `Reason: ${m[1]}`],
   [/^［图片(?: ×(\d+))?］$/, (m) => (m[1] ? `[Image ×${m[1]}]` : '[Image]')],
@@ -1379,6 +1472,69 @@ export const PATTERNS = [
   [
     /^按每位新人当月已完成订单金额匹配档位，整月金额 × 对应比例。返佣期 (\d+) 个月，每月1日核算上月返佣，7个工作日内由客服确认发放至钱包。$/,
     (m) => `Tiers are based on each new merchant’s monthly completed order amount; the full month’s amount is multiplied by the matching rate. The referral period is ${m[1]} months, commissions are calculated on the 1st of each month and credited to your wallet by support within 7 business days.`,
+  ],
+
+  // ---- 2026-12-04 i18n 全量审计：api.js 覆盖渲染的带变量文案 ----
+  // 推荐返佣弹窗（enhanceReferralModal）
+  [/^本月概览（(.+)）$/, (m) => `Monthly overview (${m[1]})`],
+  [/^已完成订单 (\d+) 笔$/, (m) => plural(m[1], 'completed order', 'completed orders')],
+  [
+    /^合计贡献 (.+?)（记录返佣 (.+?)）$/,
+    (m) => `Total contribution ${m[1]} (recorded commission ${m[2]})`,
+  ],
+  [/^（记录返佣 (.+)）$/, (m) => `(recorded commission ${m[1]})`],
+  [/^合计贡献 (.+)$/, (m) => `Total contribution ${m[1]}`],
+  // 评论 / 回复图片的 aria-label 与 alt（reviewImageThumbs 生成）
+  [/^查看图片(\d+)$/, (m) => `View image ${m[1]}`],
+  [/^回复图片(\d+)$/, (m) => `Reply image ${m[1]}`],
+  [/^放大查看图片(\d+)$/, (m) => `Enlarge image ${m[1]}`],
+  // 全屏图片查看器的 alt：图片 1 / 3
+  [/^图片 (\d+) \/ (\d+)$/, (m) => `Image ${m[1]} / ${m[2]}`],
+  // 售后凭证附件名（上传列表里显示）
+  [/^凭证(\d+)$/, (m) => `Receipt ${m[1]}`],
+  // 处理过程时间轴：后端时间格式 02/12/2026 08:37:00 + 动作
+  [
+    /^(\d{2}\/\d{2}\/\d{4}(?: \d{2}:\d{2}(?::\d{2})?)?)\s+(.+)$/,
+    (m) => `${m[1]} ${cat(m[2])}`,
+  ],
+  // 上架确认弹窗标题：确认上架 · <商品名>
+  [/^确认上架 · (.+)$/, (m) => `Confirm listing · ${m[1]}`],
+  // 提现校验：银行卡号为 1–30 位数字，当前 31 位
+  [
+    /^银行卡号为 (\d+)–(\d+) 位数字，当前 (\d+) 位$/,
+    (m) => `Card number must be ${m[1]}–${m[2]} digits (currently ${m[3]})`,
+  ],
+  // 提现校验：提现金额超出钱包余额，当前可提现余额为 $x
+  [
+    /^提现金额超出钱包余额，当前可提现余额为 (.+)$/,
+    (m) => `Amount exceeds your wallet balance. Available to withdraw: ${m[1]}`,
+  ],
+  // 两段式标签必须先于下面的单字段匹配（首条命中即返回）。
+  // 收款方式：银行卡　金额（中间是全角空格）
+  [/^收款方式[:：]\s*(.+?)[　\s]+(.+)$/, (m) => `Receiving method: ${cat(m[1])} ${m[2]}`],
+  // 币种：Crypto　链类型：TRC20
+  [/^币种[:：]\s*(.+?)[　\s]+链类型[:：]\s*(.+)$/, (m) => `Currency: ${m[1]} · Chain: ${m[2]}`],
+  // 手机端保证金流水：`单号 · 余额 $1,000.00 · <后台备注>`（备注是数据，原样保留）
+  [
+    /^(.+?) · 余额 (.+?)(?: · (.+))?$/,
+    (m) => `${m[1]} · Balance ${m[2]}${m[3] ? ` · ${m[3]}` : ''}`,
+  ],
+  // 提现详情「银行收款信息」：字段名 + 值（银行卡号会被脱敏）
+  [
+    /^(银行名称|银行卡号|姓名|银行支行名称|支行编号|收款方式|币种|链类型)[:：]\s*(.*)$/,
+    (m) => {
+      const label = {
+        银行名称: 'Bank name',
+        银行卡号: 'Card number',
+        姓名: 'Account holder',
+        银行支行名称: 'Branch name',
+        支行编号: 'Branch code',
+        收款方式: 'Receiving method',
+        币种: 'Currency',
+        链类型: 'Chain',
+      }[m[1]]
+      return `${label}: ${m[2]}`.trim()
+    },
   ],
 ]
 

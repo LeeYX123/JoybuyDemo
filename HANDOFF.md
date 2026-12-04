@@ -15754,3 +15754,103 @@ UUID 与名称、商家店铺页真分页 + 一级品类、返佣列表补 `tier
 #### 下一步
 - 待用户确认后与其它批次一起部署；部署管理端/后端后按 AGENTS 跑 `npm run smoke`（本次未部署）。
 - 若「已下架」tab 的 +96ms 仍需优化：加 `offer(status, removed_by_platform, sku_id)` 索引（需迁移）。
+
+### 追加：商家端英文模式残留中文（Review details 的「买家回复」）+ 全量 i18n 审计（2026-12-04，✅ 已修/已构建/已实测，**未部署**）
+
+#### 我们在做什么
+用户实测：商家端 → 平台通知中心 → 好评通知「查看详情」（Review details），英文模式下
+买家/商家回复的**署名标签**仍是中文。要求不只修这一处，而是系统性排查「还有哪些地方因为语言遗漏」。
+
+#### 根因
+`merchant-web/src/folio/api.js::reviewReplyLabel()`（约 4167 行，本次未改动逻辑）按后端 role 返回
+中文署名：`商家回复 / 买家回复 / 平台回复`。本地化层靠字典把中文原文翻成英文，
+而 `locale-en.js` 里**只有「商家回复」「平台回复」，没有「买家回复」** → 兜底分支（未知 role、
+作者名≠店名）全部漏成中文。同类问题不止这一处：api.js 的**覆盖渲染**（推荐返佣弹窗、钱包合并行、
+通知卡 meta、图片 aria、错误 toast 等）大量文案从来没进过字典——以前的词条只覆盖 base-*.js 静态稿。
+
+#### 改了什么（5 个文件，全部在 merchant-web/src/folio/）
+1. `locale-en.js`（主体）
+   - 新增 `买家回复: 'Buyer reply'`；`商家回复` 由 `'Merchant reply'` 改为 `'Seller reply'`（电商惯用
+     Buyer/Seller reply，`平台回复` 保持 Platform reply）。
+   - 新增约 80 条 PHRASES（推荐返佣弹窗表头/概览、加载失败与操作失败 toast、售后/上架/钱包校验、
+     空态、`原因：`、`买家`、`商家店铺`、`保证金充值`/`余额调整`、`您收到一个商品好评` 等）。
+   - 新增约 17 条 PATTERNS（带变量）：`本月概览（…）`、`已完成订单 N 笔`、`合计贡献 $x（记录返佣 $y）`、
+     `查看/回复/放大查看图片 N`、`图片 N / M`、`凭证N`、`02/12/2026 08:37:00 提交申请`、
+     `确认上架 · <商品名>`、银行卡号位数校验、提现超额校验、`银行名称/银行卡号/姓名/支行…`、
+     `收款方式：X　Y`、`币种：X　链类型：Y`、手机端 `单号 · 余额 $x · 备注`。
+   - 把 `暂无(.*)` 兜底改成「只有剩余部分是已知词条才翻」，避免输出 `No 中文` 混合串。
+   - **注意**：含全角标点（，。（）…？）的对象键必须加引号，否则 `node`/浏览器直接 SyntaxError。
+2. `i18n.js`：`NO_TRANSLATE_TEXT` 增加数据容器 `.topright-shop-name`、`.shop-profile-bar h2`、
+   `.notice > span:not(.notice-icon)`、`.review-reply p`、`.review-product h3`、
+   `.product-detail-art + h3`、`.card.activity:not(.referral-activity-card) .content h2`、
+   `.chat-product-context p.small`；`NO_TRANSLATE_EXCEPTIONS` 增加
+   `.system-notice .notice-review-meta`、`.system-notice .notification-title b`
+   （通知卡整卡是数据，但「规格/数量/金额」前缀和系统固定标题要能翻）。
+3. `api.js`：给后台数据加 `data-i18n-skip`（不翻译数据）：通知详情弹窗 h3/p、活动弹窗标题、
+   推荐商家名（月度表 / 分组 h4）、保证金备注、提现打款原因、收款账号、钱包密码弹窗店名；
+   `noticeReviewMetaHtml` 把「规格/数量/金额」拆成独立 span（否则一个文本节点被整段正则当值，前缀漏中文）。
+4. `base-2.js`：活动参与记录表的**活动名**单元格加 `data-i18n-skip`。
+5. `base-3.js`：`merchantBoundReferralsHtml` 的推荐商家名、`payoutDetail` 的收款账号/银行字段加 `data-i18n-skip`。
+
+#### 验证（按验证纪律仅做针对性验证；未跑全量套件）
+脚本都在 `var/i18n_audit_20261204/`（`var/*` 已 gitignore，产物不进仓库）。
+- **静态扫描** `node var/i18n_audit_20261204/scan_static.mjs`（自写 tokenizer，把模板串按 HTML 标签/变量
+  切成「可能成为文本节点的片段」再跑 `translateZh`）：修复前 269 条缺口 → 修复后 187 条，且
+  全部可归类：`draft-only 151`（静态稿演示文案/演示数据，API 模式下不渲染，已用动态扫描确认）、
+  `scanner-false-positive 13`（变量切开导致的误报，整串已被 PATTERN 覆盖）、`console/log 19`、`data 4`。
+  产物：`gap_table.json` / `gap_table.tsv`。
+- **动态扫描（桌面壳，最可信）** `node var/i18n_audit_20261204/audit.mjs en`：
+  英文模式遍历 `/dashboard /store /catalog /orders /orders/:id /wallet /deposit /after-sales /activities
+  /messages /notifications` + 20 个弹层/内联视图（商品详情×2、上架确认、发货确认、提现、钱包 PIN、
+  找回 PIN、提现明细、店铺资料、推荐返佣、活动详情、买家会话、客服会话、全屏图、账户下拉、
+  5 个通知详情（含 Review details）、钱包合并行展开）。
+  **修复前 101 条中文记录 / 81 条去重（11 个路由 + 12 个弹层有中文）→ 修复后 1 条**，且该条是
+  活动说明（后台录入数据）；`console.error/pageerror = 0`。产物 `dynamic_en.json`、`dynamic_missing.json`、`shots_en/*.png`。
+- **动态扫描（手机壳）** `node var/i18n_audit_20261204/audit_mobile.mjs`（390×844，`/mobile.html?p=…`）：
+  10 个路由 → 2 条，均为数据（活动说明、保证金备注）；`consoleErrors=0`。产物 `dynamic_en_mobile.json`、`shots_en_mobile/*.png`。
+- **目标页** `node var/i18n_audit_20261204/verify_target.mjs` → **10/10 PASS**：
+  英文 `Review details` + 回复标签只有 `Seller reply / Buyer reply`（无「买家回复」），弹层界面文案中文 0；
+  中文 `商品好评详情` + `商家回复 / 买家回复`；不刷新即时中英切换双向正确；console 0。
+  截图 `target_review_details_{en,zh}.png`。
+- **中文回归** `node var/i18n_audit_20261204/verify_zh_regression.mjs` → **25/25 PASS**：
+  10 个路由 h1 仍为中文、`html[lang]=zh-CN`、无本轮英文词条泄漏、返佣弹窗中文、好评详情标签中文、console 0。
+- **构建** `cd merchant-web && npm run build` → **exit 0**（`✓ built in 133ms`）。
+
+#### 属数据、明确不翻译（英文界面保留中文，逐条可解释）
+1. 店铺名（右上角/店铺资料栏/PIN 弹窗）= `merchant.name`；
+2. 商品名（列表、商品详情弹窗标题、好评详情商品卡）= SPU 名称；
+3. 通知标题/正文（看板通知行、通知详情弹窗）= 运营录入；例外：系统固定话术「您收到一个商品好评」已加词条；
+4. 好评正文与每条回复正文、会话消息正文、会话列表预览 = 买家/平台内容；
+5. 活动名与活动说明 = 后端 `title/description`；
+6. 被邀请商家名 / 我的推荐参与记录里的活动名 = 后台数据；
+7. 提现收款账号、打回原因、保证金备注（如「平台充值保证金」）、商品规格值 = 后台/用户录入；
+8. 聊天商品卡的品类名 = 后端 category label（`摄影摄像` 这类二级品类名没有英文词条，按数据保留）；
+9. 头像兜底首字「店」= 店名首字兜底（无店名时的占位）。
+
+#### 卡点 / 已知未做
+- 售后处理弹层**没扫到**：当前 dev 店铺（JYM2XG3RN5AO0）`/merchant/after-sales` 返回 `items: []`，
+  没有可打开的售后记录；售后相关文案（`售后已完成 / 更新失败 / 已申请平台介入 / 凭证上传失败 / 凭证N`）
+  已按代码补词条，但**没有实机验证**。有售后数据后需补跑一次。
+- 评价回复框的「提交回复」路径（base-2 的 `reviewNotice` 静态好评弹窗）在真实数据下被 api.js 覆盖，
+  未单独构造用例。
+- 管理端/购物端未在本次范围（只改商家端 folio）。
+
+#### 坑（不要踩）
+- **不要只翻 base-*.js 的静态稿**：真实页面大量文案由 `api.js` 覆盖渲染（推荐返佣弹窗、钱包合并行、
+  通知卡、错误 toast），静态稿词条管不到；新增 UI 文案必须同时看 api.js。
+- `data-i18n-skip` 只影响**文本节点**；`localizeAttributes` 不看这个标记，aria-label 仍会尝试翻译。
+- `.system-notice` 整卡是跳过容器：想让它内部的界面文案（按钮/规格前缀/系统标题）能翻，必须加进
+  `NO_TRANSLATE_EXCEPTIONS`，只改模板加 class 不够。
+- 一个文本节点里「标签 + 值」混在一起时，正则会把整段当值（如 `规格：…　·　数量：× 1`）→ 必须拆成多个 span。
+- 活动卡**说明文字不要跳过**：真实数据不在字典里本身就保持原文，跳过反而会把平台固定话术
+  （「限时活动，结束时间…」）漏成中文。
+- `locale-en.js` 对象键含全角标点必须加引号（本次踩过：`订单级明细（仅已完成订单）` 直接 SyntaxError）。
+- 不要对 folio 文件跑 prettier（会爆大量 diff）；base-2/base-3 是超长单行文件，改动请用精确字符串替换。
+- 动态审计脚本依赖真实登录（`123456789@joybuy.com`）与 `joybuy-locale` cookie；ESM 不认 `NODE_PATH`，
+  脚本必须放在仓库内（`var/`）才能解析 `@playwright/test`。
+- dev 库数据会被其它会话改动（本次扫描中途出现「验收20261204池状态-*」测试商品），审计结论要按
+  「数据类可解释」判断，不要把数据当缺口。
+
+#### 下一步
+- 待用户确认后随下一批部署；部署商家端后按 AGENTS 跑 `npm run smoke`（**本次未部署**）。
+- 有售后数据后补跑 `audit.mjs en` 覆盖售后处理弹层；如需英文全量一致，再补二级品类名（如 `摄影摄像`）词条。

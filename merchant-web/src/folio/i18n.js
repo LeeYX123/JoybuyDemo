@@ -99,6 +99,26 @@ const NO_TRANSLATE_TEXT = [
   '.brand .logo',
   // 手机端订单卡：只跳过第一个 span（订单号），后面的状态 tag 必须翻译。
   '.merchant-order .order-top > span:first-child',
+  // 2026-12-04 i18n 审计（var/i18n_audit_20261204）：以下都是**后台录入的数据**，
+  // 不是界面文案，英文界面必须保持原样（否则店名/活动名会被字典误伤或半翻）。
+  //   - 右上角店铺名 / 店铺资料栏店名（merchant.name，后台录入）；
+  //   - 看板「平台经营通知」行的标题（通知标题，后台录入；图标 span 不在此列）；
+  //   - 好评详情里每条回复的正文（买家/平台发的内容）；
+  //   - 活动卡片的活动名与活动说明（后端活动 title/description；推荐活动的固定
+  //     营销卡有 .referral-activity-card 类，标题仍需翻译，故排除它）。
+  //     说明文字**不跳过**：真实数据不在字典里自然保持原文，只有平台固定话术
+  //     （如「限时活动，结束时间…」）才有词条需要翻译。
+  //   - 聊天左侧商品卡里的品类名（后端 category label，可能是中文品类）。
+  '.topright-shop-name',
+  '.shop-profile-bar h2',
+  '.notice > span:not(.notice-icon)',
+  '.review-reply p',
+  // 好评详情/通知卡里的商品名（.review-product h3）同样是数据。
+  '.review-product h3',
+  // 商品详情弹层里紧跟商品图的标题就是商品名（后台录入）。
+  '.product-detail-art + h3',
+  '.card.activity:not(.referral-activity-card) .content h2',
+  '.chat-product-context p.small',
 ].join(',')
 
 // 在 NO_TRANSLATE 容器内部仍需翻译的 UI 控件（容器是为了跳过用户数据，
@@ -108,6 +128,11 @@ const NO_TRANSLATE_TEXT = [
 const NO_TRANSLATE_EXCEPTIONS = [
   '.system-notice button',
   '.system-notice .link',
+  // 好评通知卡的「规格 / 数量 / 金额」前缀是界面文案（值是数据，已在模板里拆成独立 span）。
+  '.system-notice .notice-review-meta',
+  // 通知标题里的系统固定话术（如「您收到一个商品好评」）走字典精确匹配；
+  // 运营自己写的标题不在字典里，自然保持原文，不会被误翻。
+  '.system-notice .notification-title b',
   '.conversation.pinned .conversation-text small',
 ].join(',')
 
