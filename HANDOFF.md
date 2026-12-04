@@ -17256,3 +17256,93 @@ locale 放进 key → PDP 标题/规格/详情、店铺、活动等切换后仍�
 - **未部署**：storefront 需部署；部署后按 `AGENTS.md` 跑 `npm run smoke`（缺 `SMOKE_ADMIN_*` / `SMOKE_STAFF_*`
   凭据时要写明）。
 - 商品数据 en 缺口（规格/详情 `en` 译文全库 0 行等）仍按 0ei2 方案处理，本次未动。
+
+## 0ej1. 商家端语言切换按钮：文字箭头「⌄」→ 内联 SVG chevron（2026-12-04，✅ 已提交 `f5c9dee` / **未部署**）
+
+### 我们在做什么（用户口径）
+商家端右上角语言切换按钮后面的箭头原来是文字字符 `⌄`（`merchant-desktop.js` :108 的
+`<span style="color:#9aa0ab">⌄</span>`），观感差；改成与购物端 PDP 新风格一致的 12px 内联 SVG chevron。
+**只改外观**：不动 `switchLanguage` / localStorage / cookie 持久化链路，不动 `.folio-shell-menu.open`
+开合逻辑与 `.folio-shell-panel` 定位 / z-index。
+
+### 改了什么（只 merchant-web，3 个文件）
+- `merchant-web/src/folio/merchant-desktop.js`
+  - 语言触发按钮：`<span style="color:#9aa0ab">⌄</span>` → `<svg class="folio-shell-caret"
+    viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" fill="none"><path d="M4 6l4 4 4-4"
+    stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`；
+    触发按钮补 `aria-label="切换语言"`（`aria-haspopup` / `aria-expanded` 保持原样）。
+  - 渲染包装处补一次 **`paintTopright()`**（紧跟 `render = function(){ baseRender(); paintTopright() }`
+    之后）：base-3 注入时先渲染过一帧「店名 + ⌄」旧 topright，不补这行会在首屏到 bootEngine
+    首次 render 之间闪出旧文字箭头。
+- `merchant-web/src/folio/boot.css`（文件末尾新增一段，注释写明日期与边界）
+  - `html:not([data-merchant]) body > header > .topright .folio-shell-trigger, .topright .folio-shell-trigger
+    { display:inline-flex; align-items:center; gap:6px }`（用高优先级选择器压过 index.html 里
+    `.topright .folio-shell-trigger{display:flex;gap:7px}`，不依赖 CSS 注入顺序）。
+  - `.folio-shell-caret { flex:none; color:#9aa0ab; transition: transform 160ms ease, color 160ms ease }`。
+  - `.topright .folio-shell-trigger:hover / :focus-visible .folio-shell-caret { color:#535d6b }`。
+  - `.topright .folio-shell-menu.open .folio-shell-caret { transform: rotate(180deg) }`。
+- `merchant-web/src/folio/locale-en.js`：`切换语言: 'Language'`（新增，紧跟「选择语言: 'Language'」）。
+
+### 选择器 / 链路
+`.topright .folio-shell-menu` → `.folio-shell-trigger`（文字 `<span>中文/EN</span>` + `svg.folio-shell-caret`）
+→ `.folio-shell-menu.open` 控制 `.folio-shell-panel` 显示 + 箭头旋转。state 仍是
+`joybuy.merchant.language` + `joybuy-locale` cookie，`setLanguage → switchLanguage` 原有链路一字未改。
+
+### 实测（dev 127.0.0.1:5174，真实浏览器 1440×900 / 1024×768 / 390 手机壳）
+登录方式（**商家端没有登录页**，别再找 `.folio-auth` 表单）：在 **127.0.0.1:3000**（购物端 dev，同 host 同 cookie 域）
+`GET /api/v1/auth/buyer/session` 拿 `csrf_token`（已有买家会话可直接复用）→ `POST
+/api/v1/account/merchant-console-session`（带 `X-CSRFToken`）→ 后端按 `Set-Cookie joybuy_staff_session`
+落 host-only cookie → 再开 `127.0.0.1:5174`。注意 **CSRF cookie 拿不到**（`document.cookie` 里只有
+`joybuy-market` / `joybuy-locale`），令牌要用 session 响应体的 `csrf_token` 字段。
+- 中文态（1440）：`svg.folio-shell-caret` 尺寸 **12×12**、`color: rgb(154,160,171)`=`#9aa0ab`、
+  `trigger gap: 6px`、与「中文」垂直居中（caret 中心 ≈ trigger 中心，delta 0）；`body` 内**文字 ⌄ 数量 0**。
+- hover：caret 变 `rgb(83,93,107)`=`#535d6b`（按钮文字仍是原有 hover 红 `rgb(223,38,54)`，未改）。
+- 点开菜单：`menu.open=true`、`aria-expanded=true`、caret `matrix(-1,0,0,-1,0,0)`（旋转 180°）、
+  panel `display:block`；panel `top=55.5`（= trigger bottom 45.5 + 10）、`right=1325`（右对齐 trigger）、
+  `position:absolute`、`z-index:40` —— **定位与层级与改前一致**。`/orders` 页复测同一组数字。
+- 点外部关闭：`menu.open=false`、`aria-expanded` 仍是 `"true"`、panel `display:none`、caret `transform:none`。
+  （`aria-expanded` 不随外部点击复位是 **`closeMenus()` 原有行为**，本轮按「不改 .open 逻辑」未动。）
+- 切 English：按钮文本 `EN`、`aria-label` 被本地化层翻成 `Language`、caret 仍 12px / `#9aa0ab`、
+  `localStorage joybuy.merchant.language=English`、cookie `joybuy-locale=en-GB`；菜单项变
+  `Simplified Chinese / English`。切回「简体中文」后：文本 `中文`、`aria-label=切换语言`、cookie 回 `zh-CN`。
+- 1024×768：顶栏不换行（`header.scrollWidth 789 < 1024`），caret 仍居中、12px。
+- 手机壳（390×844，`/mobile.html`）：`.topright` 被 `display:none`（`body.innerText` 里没有它），
+  可见语言入口是 `button.language-entry` 的**地球 SVG**（无箭头，`aria-label="Language: English"`），
+  身份区是头像 + 店名（S2-17 无箭头）→ **手机版无需改，也没有同款文字箭头**。
+- 首屏无残留：`document.getElementById('folioBootError')` 为 null，页面加载后全文档文字 ⌄ 计数 0。
+
+### 截图（均在 `var/merchant_lang_caret_20261204/`，`var/*` 已被 gitignore）
+- `08_before_text_caret_zh.png` 改造前（真·`git checkout HEAD` 三文件 + reload 拍的）vs
+  `07_after_svg_zh.png` / `09_after_restore_zh.png` 改造后，同一裁剪区（x1150 y8 290×52）可直接对比：
+  旧字形小、偏上、像下划线点；新 SVG 与「中文」视觉居中。
+- 其余：`02_lang_button_zh_closed.png`（中文）、`03_lang_menu_open_zh.png`（展开旋转 + 面板）、
+  `04_lang_button_zh_hover.png`（hover 深灰箭头 + 红字）、`05_lang_button_en.png`（EN + Store）、
+  `10_orders_menu_open.png`（/orders 展开）、`12_orders_1024_full.png`（1024 整页）。
+- **坑**：IAB 截图在「宽 ≥ 视口宽 的 clip」和 `fullPage` 下会出现**整页平铺重复**的渲染伪影
+  （`01_header_zh_closed.png`、`06_mobile_390_header.png`、`11_header_1024.png` 即此类；页脚文字
+  接缝处能看到「⌄」形状的分隔符，那是图片伪影不是 DOM）。判读请以**小区域 clip**（如
+  `02/07/08/09`）或**整视口截图**（`12`）为准；需要整页时用 `tab.screenshot()` 不带 `fullPage`。
+
+### 构建 / Lint（按验证纪律仅做针对性验证）
+- `cd merchant-web && npm run build` → **BUILD_EXIT=0**（26 modules，`dist/index.html` 36.70 kB）。
+- `npx eslint merchant-web/src/folio/merchant-desktop.js merchant-web/src/folio/locale-en.js`（项目根）：
+  **0 个新增 error**；`locale-en.js` 剩 4 个 `no-irregular-whitespace`（1525–1528 行）是**改前就有**
+  （`git stash` 后行号 1523–1526，同样 4 个），本次新增的 2 行不涉及。
+- `node_modules/.bin/prettier --check` 这三个文件**改前后都 warn**（静态稿文件从来没按 prettier 格式化过），
+  不要跑 `--write`（会把 8 万行的 `locale-en.js` / 整份 `boot.css` 全量重排，产生巨量噪音 diff）。
+- 未跑全量前端测试 / 全量 e2e（merchant-web 的 folio 壳是经典脚本，无对应单测）；**未部署**，故未跑 `npm run smoke`。
+
+### 已检查但**刻意没改**的地方（勿再当成漏改）
+- `index.html` 静态头 `林先生　⌄`、`mobile.html` 静态头同款：**boot 门（`html[data-folio-boot='pending']`
+  隐藏 `body > header`）挡住，且引擎首帧就被重绘成「头像 + 店名」无箭头身份区**（S2-17 明确要求无箭头）。
+  给它们加 SVG 反而会在极早期露出一个「不该存在的箭头」，所以保持原样；实测加载完成后全文档文字 ⌄ = 0。
+- `base-3.js` 的 `action(esc(shopProfile.name)+'　⌄', 'editShopProfile()')`：桌面被 `paintTopright()` 覆盖
+  （本轮还提前到注入时立刻覆盖）；手机被 `api.js syncMobileHeaderIdentity()` 换成纯静态名。两端口径都不带箭头。
+- `merchant-mobile.css` / `joyplay-mobile.css` 的 `.wallet-filter::after{content:"⌄"}` 是钱包页筛选器伪元素，
+  不是账号/语言下拉，且 `content` 不能放真 SVG；本轮不涉及。
+- `closeMenus()` 不复位 `aria-expanded`（外部点击后仍为 `"true"`）：原有可访问性小瑕疵，按任务边界未动。
+
+### 下一步 / 待办
+- **未部署**：改了 merchant-web，部署商家端后按 `AGENTS.md` 跑 `npm run smoke`
+  （`SMOKE_MERCHANT_URL` 指向该环境；缺 `SMOKE_ADMIN_*` / `SMOKE_STAFF_*` 凭据时在 HANDOFF 写明跳过）。
+- 本轮 commit：**`f5c9dee`**（仅 3 个文件：`merchant-desktop.js` / `boot.css` / `locale-en.js`），已 push 到 `origin/main`。
