@@ -17457,3 +17457,115 @@ locale 放进 key → PDP 标题/规格/详情、店铺、活动等切换后仍�
 - 可选待办：`admin-web/src/lib/datetime.js` 同步去秒（管理端不在本次用户口径内，未改）。
 - 本轮 commit：**`e0a55e7`**（12 文件：docs/datetime-format.md、merchant-web 的 api/base-2/base-3/datetime
   + 新 vitest 配置与测试、storefront utils/datetime + 3 个测试、根 package.json），已 push 到 `origin/main`。
+
+## 0ej3. 商家端左侧模块切页刷新审计 + 钱包「提现记录不刷新」修复（2026-12-04，✅ 已提交 `2a3abbe` / **未部署**）
+
+### 我们在做什么（用户口径）
+用户实测「商家端点左侧【钱包管理】时没有重新拉取数据」，并补充：从别的模块切到【钱包管理】时
+**余额 / 资金明细 / 提现记录的数字没变**。要求：审计左侧每个模块切页是否都重拉，修掉不拉的（含钱包），
+并证明请求回来后 UI 真的更新。
+
+### 审计方法
+- dev 商家端 `http://127.0.0.1:5174`（桌面 `index.html` 1440×900）；手机壳 `mobile.html` 390×844。
+- 登录：商家 **1042 电子星星**（`123456789@joybuy.com` / `123456789`，购物端登录后
+  `POST /api/v1/account/merchant-console-session` 换 staff 会话）。
+- 在页面内 hook `fetch` + `XMLHttpRequest`，记录每次点击左侧模块后 1.3–1.8s 内发出的
+  `/api/v1/merchant/*`；同时比较统计卡 / 表格首行 DOM。
+- 「可控变化」验证用 `manage.py shell` 直接改 dev MySQL，测完逐项还原并核对（见下）。
+
+### 审计矩阵（修复前）
+| 模块（route） | 点击后请求 | 首屏更新 |
+|---|---|---|
+| 经营看板 (0) | `overview?range=week` + `wallet` | 是（统计卡） |
+| 店铺管理 (1) | `listings?page=1&page_size=8…&group=spu` + `listings?group=spu&status=ACTIVE&page_size=200` | 是 |
+| 商品上架中心 (2) | `catalog/products?page=1&page_size=8` | 是 |
+| 订单管理 (3) | `orders?page=1&page_size=8` | 是 |
+| 订单详情 (4，列表点【查看详情】) | `orders/<子单号>`（+通知计数 `notifications?page_size=1`） | 是 |
+| 钱包管理 (5) | `wallet` + `wallet/entries`（**缺 `wallet/withdrawals`**） | 余额/资金明细更新；**提现申请记录不更新** |
+| 保证金管理 (6) | `deposit?page=1&page_size=50` | 是 |
+| 售后中心 (7) | `after-sales?page=1&page_size=50` | 是 |
+| 平台活动中心 (8) | `activities?page=1&page_size=50`（+`chats`/计数） | 是 |
+| 消息中心 (9) | `chats` + `conversations?page=1&page_size=30`（+打开会话详情） | 是（骨架→内容） |
+| 平台通知中心 (10) | `notifications?state=ALL&page=1&page_size=50` | 是 |
+
+手机壳（底部 tab / 抽屉 `#nav button[onclick="go(N)"]`）逐项结果与桌面一致：
+1 店铺管理（2 条 listings）、2 catalog、3 orders、4 `orders/<id>`、5 wallet+entries+**withdrawals**、
+6 deposit、7 after-sales、8 activities、9 chats+conversations、10 notifications、0 wallet+overview；
+全部 200、全部有请求。手机壳从订单详情 `go(5)` 切钱包同样 3 个请求齐全。
+
+**同 tab 重复点击**：桌面钱包/消息、手机壳钱包均 **0 请求**（`go` 里 `if (!switching) return`
+是现行规则，不是 bug）。
+
+### 根因（有请求 / 无请求分开说）
+1. **有请求的那部分（真 bug）**：所有模块都会重拉，钱包的余额与资金明细也确实更新（见可控变化 1）。
+   真正不更新的是**提现申请记录**、以及**资金明细里提现行的状态**：
+   - `state.withdrawalsDraft` 只在首屏 `fetchAll()`（或切店）里由 `/merchant/wallet/withdrawals` 生成一次；
+   - `refreshRouteData(5)` 只调 `refreshWallet()` + `loadEntriesPage()`，**从不重拉 withdrawals、也不重建
+     withdrawalsDraft**；
+   - `allFundRows()` 对 `kind=WITHDRAWAL` 的行，状态/原因优先取 `state.withdrawalsDraft` 里的提现单
+     （`api.js` 2162–2188 行），所以提现行状态也跟着旧快照不动。
+   - 证据：DB 把 `WD20261202000038` 改成 `APPROVED`，接口 `GET /merchant/wallet/withdrawals` 已返回
+     `APPROVED`，切回钱包 UI 仍「待审核」（提现表 + 资金明细都是）；修复后同一操作显示「审核通过」。
+2. **无请求的情况**：点击当前已激活的 tab（`current === target`）按规则直接 return，整页 0 请求。
+   若用户是在钱包页原地重复点【钱包管理】期待刷新，这就是「没有重新拉取数据」的来源；
+   本轮按任务要求**保持现规则**，建议与代价见文末。
+
+### 修复（只改 `merchant-web/src/folio/api.js`，19 行）
+- 新增 `refreshWithdrawals()`：
+  `GET /merchant/wallet/withdrawals?page=1&page_size=100` → 更新 `state.withdrawalsApi` →
+  用 `draftWithdrawal` 重建 → **原地 `splice` 进 `state.withdrawalsDraft`**（不能整体赋新数组：
+  base-2/base-3 的全局 `withdrawals` 与它同一引用）→ `withdrawals = state.withdrawalsDraft`。
+- `refreshRouteData(5)` 的 `Promise.all` 加入 `refreshWithdrawals()`；仍保留「旧列表原地 + loading 细条」。
+- 桌面与手机壳共用同一 `go` / `refreshRouteData`（手机壳底部 tab 与抽屉都调 `go`），无第二套改动；
+  两端实测都发出 withdrawals 请求且 UI 更新。
+
+### 可控变化验证（全部已还原；数据均为 dev）
+1. **钱包余额**：`adjust_wallet` 把 1042 余额 9,176.59 → 9,177.82（ADJUSTMENT `c53c67b7…` +1.23）。
+   切「保证金→钱包」：`wallet/entries`、`wallet` 重发；UI 余额 `$9,177.82`，资金明细首行
+   `2026-12-04 15:02 余额调整 — +$1.23 已完成`。还原后接口/UI 回到 `$9,176.59`。
+2. **提现记录 / 资金明细状态**：`WD20261202000038` PENDING→APPROVED。
+   修复前：切回仍「待审核」（接口已是 APPROVED）；修复后：提现表与资金明细都显示「审核通过」，
+   且请求里出现 `/merchant/wallet/withdrawals?page=1&page_size=100`。还原 PENDING 后切回显示「待审核」。
+3. **订单管理**：`JYO20261201PP39ME.created_at` +1 天。切「售后→订单」：`orders?page=1` 重发；
+   该行显示 `2026-12-02 08:00`（原 12-01 08:00）。已还原到 `2026-12-01T08:00:38.101768+00:00`。
+4. **售后中心**：临时新建 AfterSale `JYA20261204XWAZE3`（用户投诉/待处理）。切「订单→售后」：
+   `after-sales` 重发、行出现；已删除，现 count=0。
+5. **平台通知中心**：临时改通知标题两次。切「活动→通知」：`notifications?state=ALL` 重发、标题更新；
+   已还原为 `'推送测试。'`。
+
+### 回归（桌面实测，按验证纪律只做针对性验证）
+- 钱包筛选：设「提现申请」→ 切走切回 → 选择框回「全部类型」、回第 1 页；点击瞬间
+  `documentElement.dataset.pageLoading = "1"` 且旧 5 条提现记录仍在，1.6s 后回 `"0"`（细进度条 + 不闪空）。
+- 订单分页：第 2 页（`‹ 2 / 2 ›`）→ 切走切回 → `‹ 1 / 2 ›`，`orders?page=1` 重发。
+- 订单详情深链：直接打开 `/orders/JYO20261203I001YK` → 详情；点【返回订单列表】→ URL 变 `/orders`。
+- 消息中心骨架：进入瞬间 `.chat-skeleton-body` 存在（`aria-busy="true"`），1.8s 后骨架撤掉、内容渲染。
+- 同 tab 重复点击：桌面钱包/消息、手机壳钱包均 0 请求（规则未变）。
+
+### 构建 / Lint
+- `cd merchant-web && npm run build` → **BUILD_EXIT=0**（`built in 104ms`）。
+- `npx eslint merchant-web/src/folio/api.js` → **3 errors**（996/1011 行，HEAD 已有历史基线，
+  与 `e0a55e7` 记录的完全相同）；本次新增代码 **0 error**。
+- 未跑全量前端测试 / 全量 e2e（按验证纪律）；**未部署**，故未跑 `npm run smoke`。
+
+### 数据还原核对（测后）
+- 1042 余额 `9176.5900`；ADJUSTMENT 流水 0 条；AfterSale 0 条；通知标题 `'推送测试。'`；
+  订单 `JYO20261201PP39ME.created_at = 2026-12-01T08:00:38.101768+00:00`；
+  `WD20261202000038 = PENDING`。未写任何其它业务数据。
+
+### 坑（勿再踩）
+1. `state.withdrawalsDraft` 是**首屏快照**：只刷 `wallet` + `wallet/entries` 不足以刷新提现记录。
+2. 重建 `withdrawalsDraft` 必须**原地 splice**；整体赋新数组会让 base-2/base-3 的全局 `withdrawals`
+   仍指向旧数组（提现弹窗、处理明细又读旧数据）。
+3. 资金明细的提现行状态不是流水自己的 `state`，而是 `withdrawalsDraft` 里对应提现单的状态
+   （`allFundRows` 2162–2188 行），所以修提现记录顺带修了资金明细状态。
+4. 商家端没有单独的「提现记录」接口缓存层；刷新就是重新 GET `/merchant/wallet/withdrawals`。
+5. 手机壳 `店铺管理`（route 1）会隐藏底部 tab、清空 `[data-merchant-route]`；审计手机壳请用
+   `#nav button[onclick="go(N)"]`（抽屉项），不要等底部 tab 消失后继续用 `[data-merchant-route]`。
+
+### 下一步 / 待办
+- **同 tab 重复点击是否刷新**：现保持「不刷」。若用户期望点当前 tab 也刷新，改动很小——
+  `api.js` 的 `go` 里把 `if (!switching) return` 改成同 tab 也 `refreshRouteData(target)`（约 3 行），
+  代价：误点即发一轮请求（钱包 3 个），并会重置筛选/分页；**需用户确认后再改**。
+- **未部署**：部署商家端后按 `AGENTS.md` 跑 `npm run smoke`（`SMOKE_MERCHANT_URL` 指向该环境；
+  有 `SMOKE_ADMIN_*` / `SMOKE_STAFF_*` 时跑带登录用例，缺凭据要在 HANDOFF 写明跳过）。
+- 本轮 commit：**`2a3abbe`**（仅 `merchant-web/src/folio/api.js`，19 行）；HANDOFF 随后单独补提交。
