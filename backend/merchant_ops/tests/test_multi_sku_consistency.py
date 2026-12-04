@@ -722,6 +722,36 @@ class MerchantSkuConsistencyTests(MultiSkuDataMixin, TestCase):
         self.assertEqual(fill["sku_total"], 2)
         self.assertEqual(fill["listable_sku_count"], 2)
 
+    def test_catalog_products_exclude_spu_without_listable_specs(self):
+        """「下架 ≠ 删除」续（2026-12-04）：全部规格被平台下架的 SPU 不在上架中心出卡。
+
+        判定必须与卡片徽标 listable_sku_count 同口径；列表在 SQL 里过滤，
+        total 与实际行数一致（不是前端按页裁剪）。
+        """
+        hidden, hidden_skus = self.make_spu(title="全部下架商品", sku_count=2)
+        for sku in hidden_skus:
+            self.make_offer(
+                hidden,
+                sku=sku,
+                merchant=self.merchant,
+                status=Offer.Status.INACTIVE,
+                removed_by_platform=True,
+            )
+        kept, kept_skus = self.make_spu(title="部分下架商品", sku_count=2)
+        self.make_offer(
+            kept,
+            sku=kept_skus[0],
+            merchant=self.merchant,
+            status=Offer.Status.INACTIVE,
+            removed_by_platform=True,
+        )
+
+        payload = self._get("/api/v1/merchant/catalog/products?page_size=8").json()
+        ids = [row["id"] for row in payload["items"]]
+        self.assertNotIn(str(hidden.public_id), ids)
+        self.assertIn(str(kept.public_id), ids)
+        self.assertEqual(payload["total"], len(ids))
+
     def test_catalog_products_query_count_is_page_size_independent(self):
         for index in range(6):
             spu, _skus = self.make_spu(title=f"分页商品{index}", sku_count=2)

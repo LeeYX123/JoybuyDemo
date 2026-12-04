@@ -298,8 +298,17 @@ async function load(resetPage = false) {
     // tab → 请求条件：SPU 状态 + 行级池状态（口径见 STATUS_TABS 上方注释）。
     const tab = currentTab()
     params.set('status', tab.status)
-    params.set('pool_status', tab.poolStatus)
-    if (tab.statusMatch) params.set('status_match', tab.statusMatch)
+    // 2026-12-04 用户口径「下架 ≠ 删除」：浏览态按 tab 的池状态收窄（默认不显示
+    // 平台已下架的规格），但**搜索态必须能查到**——否则在「全部商品」里搜一个
+    // 刚被下架的商品会得到 0 条，用户会以为商品被删了。因此 q 非空时不带
+    // pool_status，只保留 tab 的 status。
+    // 「已下架」tab 例外：它的 pool_status 与 status 是 OR（status_match=any），
+    // 去掉 pool_status 会让「规格级平台下架但 SPU 仍 ACTIVE」的行搜不到，
+    // 所以该 tab 无论是否搜索都保持原条件。
+    if (tab.statusMatch || !state.q) {
+      params.set('pool_status', tab.poolStatus)
+      if (tab.statusMatch) params.set('status_match', tab.statusMatch)
+    }
     const categoryParam = categoryFilterParam(state.categoryParent, state.category)
     if (categoryParam) params.set('category', categoryParam)
     // A-01：原样上送（空串不上送 = 无关键词），归一化交给后端。
@@ -720,6 +729,11 @@ onMounted(() => {
         </button>
         <button type="button" class="btn" @click="resetFilters">重置</button>
       </div>
+
+      <!-- 2026-12-04「下架 ≠ 删除」：浏览态隐藏、搜索态可查，必须让运营知道去哪找。 -->
+      <p v-if="state.status !== 'INACTIVE'" class="pool-hint">
+        浏览时隐藏平台已下架的商品；直接搜索（名称 / 商品编号）仍能查到，也可切换到【已下架】查看。
+      </p>
 
       <p v-if="state.error" class="notice notice--error" style="margin: 16px 20px">
         {{ state.error }}
@@ -1382,6 +1396,13 @@ onMounted(() => {
 </template>
 
 <style scoped>
+/* 列表上方的口径提示：小字、与说明区同色，不抢主信息。 */
+.pool-hint {
+  margin: 0 20px 8px;
+  font-size: 11px;
+  color: #8493a9;
+}
+
 /* 规格级 / 整品级操作之间的竖向分隔：两类按钮语义不同，必须看得出分组。 */
 .row-actions__divider {
   width: 1px;

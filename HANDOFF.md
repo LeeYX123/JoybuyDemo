@@ -2,6 +2,53 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+## 0eh. 「下架 ≠ 删除」可见性两修：商品池搜索可查 + 上架中心不出 0 规格卡（2026-12-04，✅ 已提交 / **未部署**）
+
+### 我们在做什么
+用户报两个「下架 ≠ 删除」语义问题：
+1. 管理端商品池：「全部商品」tab 搜索一个平台已下架的商品 **0 条**（按 UUID 直查接口是 1 条），用户原话「这个只是下架掉，又不是删除了」。
+2. 商家端商品上架中心：商品 `4ece6e70-5863-4f70-8f0f-207fc60a4fc3`（单规格，SPU ACTIVE、唯一 SKU 的两条 Offer 均 `INACTIVE + removed_by_platform`）仍出卡且显示「0 个规格」，点【上架】必然整批跳过。
+
+### 改了什么（2 处业务改动 + 1 处测试）
+1. `admin-web/src/views/ProductPoolView.vue`
+   - `load()`：**`q` 非空时不带 `pool_status`**（只按 tab 的 `status` 过滤）→ 浏览态隐藏、搜索态可查；「已下架」tab 例外（它的 `pool_status=PLATFORM_REMOVED` 配 `status_match=any` 是 OR 合并，去掉会漏「规格级平台下架但 SPU 仍 ACTIVE」的行，故该 tab 无论搜索与否都保持原条件）。
+   - 列表上方加一行小字提示（`state.status !== 'INACTIVE'` 时显示）：「浏览时隐藏平台已下架的商品；直接搜索（名称 / 商品编号）仍能查到，也可切换到【已下架】查看。」（`.pool-hint` 11px，#8493a9）。
+   - 搜索命中行仍显示「池状态 = 平台已下架」+【恢复此规格】，无额外弹窗；【查询】/回车仍只发 1 条列表请求。
+2. `backend/merchant_ops/views_merchant_catalog.py`（`MerchantCatalogProductsView.get`）
+   - **采用后端过滤**（不是前端按页过滤）：在 SQL 里只保留「存在 ACTIVE 且本店没有平台下架报价的规格」的 SPU，即 `listable_sku_count > 0`，口径与卡片徽标逐行计算完全一致（本店无报价 = 未平台下架 = 可上架，字段缺失不误伤）。这样 `total` / 页码 / 行数天然一致。
+   - 实现：`Exists(Sku.objects.filter(spu=OuterRef('pk'), status=ACTIVE).annotate(blocked_by_platform=Exists(<本店 INACTIVE+removed_by_platform Offer>)).filter(blocked_by_platform=False))`；实测 count 0.11s（等价 Coalesce+Count 双 Subquery 写法 0.15s，选前者）。
+   - **注意：这处改动被并发会话的提交 `93f3192`（规格价批次）一起带进了 HEAD**，不在本任务的 commit 里；内容已核对无误。
+3. `backend/merchant_ops/tests/test_multi_sku_consistency.py`
+   - 新增 `test_catalog_products_exclude_spu_without_listable_specs`：全规格平台下架的 SPU 不出现在列表，部分下架的仍出现，且 `total == 实际行数`。
+
+### 验证（dev 真 UI；按验证纪律仅做针对性验证）
+- **后端**：dev 8000 是 `--noreload` 且当时有其他会话在用，未重启；另起**单实例 8011**（新代码）对照实测：
+  - `GET /merchant/catalog/products?page=1&page_size=8`（商家 `JYM2XG3RN5AO0`）：旧 8000 `total=17364`、样本 SPU 在首屏且 `listable_sku_count=0`；新 8011 `total=17363`、样本 **不在**、页内 0 条 listable=0。
+- **管理端池子**（`localhost:5173`，真实 admin 会话，fetch 钩子记录请求）：
+  - 全部商品默认浏览：`…?page=1&status=ACTIVE%2CDRAFT&pool_status=LISTED%2CUNLISTED` → `total=31091`，首屏 20 行 **0 行**含样本 UUID；
+  - 同一 tab 输入 UUID + 【查询】：`…?page=1&status=ACTIVE%2CDRAFT&q=<uuid>`（**无 pool_status**）→ `total=1`，行内「池状态=平台已下架 / 平台下架 2 条」+【恢复此规格】1 个；
+  - 「已下架」tab：`…?status=INACTIVE&pool_status=PLATFORM_REMOVED&status_match=any` → `total=6030`，样本在首屏；tab 内搜 UUID（回车）→ `total=1`（并附一条 AppPicker 候选请求 `?page=1`，属既定的候选边输边搜，不是重复列表请求）；
+  - 清空（点【重置】）：请求恢复带 `pool_status`，样本再次 0 行。
+  - **坑**：把输入框清空再点【查询】**不会**清掉搜索条件——`submitSearch` 有「选中候选后 getQuery 为空不得覆盖 state.q」的保护，空串被忽略。清搜索要按【重置】（或 picker 的 × 清空）。这是既有设计，不是 bug。
+- **商家端上架中心**（真 UI）：用临时 vite 配置把 `127.0.0.1:5175` 的 `/api` 代理到 8011（**未改仓库文件**），真实买家登录→console-session：
+  - 按商品名搜索：新后端 `total=0`、显示「没有符合条件的数据」；旧后端 `127.0.0.1:5174`（→8000）同搜索仍出卡且徽标为「0 个规格」（修前复现）；
+  - 正常首页：`total=17363`、8 卡、0 张「0 个规格」徽标；点末页 `2171` → 3 张卡（2170×8+3=17363，total 与行数一致）；
+  - 回归：店铺管理 `/store` 正常（本店 12 件商品，样本商品本来就不在本店店铺列表）；window error / unhandledrejection 收集器为空。
+- **构建/静态检查**：`npx vite build --base=/admin18vm6u4b83sf/`（admin-web）✓ 441ms exit 0；`npx vite build`（merchant-web）✓ 106ms exit 0；`npx eslint admin-web/src/views/ProductPoolView.vue` exit 0；`prettier --check` 仍报该文件（**HEAD 版本同样报**，历史遗留长行，非本次引入）。
+- **测试**：新用例单跑 `OK`；`test_multi_sku_consistency` 整模块 21 例中 2 例 ERROR 是 sqlite 缺 `JSON_LENGTH`（`AdminProductPoolSkuTests`，与本次无关）；`test_merchant_modules.CatalogListingTests` 11F/3E，与「移除本改动后的 HEAD worktree 副本」完全同集（历史遗留，`make_product` 不带 `merchant_category` 被 S09 排除），本次改动**无回归**。
+
+### 踩过的坑（勿再踩）
+1. **`total` 必须靠后端过滤维持**：前端按页过滤会让 `total` 与行数不一致、末页变空；本任务的过滤在 SQL。
+2. **「已下架」tab 的 `pool_status` 不能跟着 q 一起去掉**：它是 OR 合并（`status_match=any`），去掉会漏规格级下架行。
+3. 池子「搜索态不带 pool_status」只影响浏览筛选，不改变 `openDetail` 的规格请求（它本来就不带 status/pool_status）。
+4. 判断「修前是否存在 0 规格卡」要用旧进程/旧端口复现；dev 8000 长期 `--noreload`，**代码提交 ≠ 运行进程已更新**。
+5. 并发会话会在这棵树里提交（本任务期间 HEAD 从 `94acb4d` 走到 `67660e1`），路径限定 commit 前务必重新 `git log` / `git status` 核对。
+
+### 下一步
+1. 部署时按 `AGENTS.md` 跑 `npm run smoke`（本任务**不部署**）。
+2. 可选：上架中心详情页对「旧链接打开 0 规格商品」加「该商品暂无可上架规格」提示（本任务未做，避免动 `merchant-web/src/folio/api.js`）。
+3. 平台下架只拦「本店已有 Offer」；本店从无该规格报价的商家仍可新建 ACTIVE Offer（`listing_services` 现状），如产品口径要求「平台下架即全平台禁止上架」需另立任务。
+
 ## 0eg2. SKU 级规格价落地：数据模型 + 定价铁律 + 回写（2026-12-04，✅ dev 已改库，**未部署**；待 commit）
 
 ### 我们在做什么
