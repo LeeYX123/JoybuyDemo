@@ -2,6 +2,60 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+## 0ei2. 英文模式「数据字段仍显示中文」盘点：商城端实测 + 与商家端 D 项合并（2026-12-04，**只读审计，未改代码/未写库/未 commit**）
+
+### 我们在做什么
+用户要一张「一次对齐」的清单：商城端（storefront，Nuxt 3）在**英文模式**下哪些**数据字段**仍显示中文，并与另一代理产出的商家端 10 条 D 项合并成一张表给用户拍板。**只读**：不修代码、不改数据、不提交。
+
+### 已完成
+- 产出目录 `backend/var/en_data_audit_20261204/`：
+  - `report.md`（**主交付**：合并总表 20 行 + 商城端实测明细 + 商家端 10 条引用 + 不翻译清单 + 一次性对齐方案 + 踩坑）；
+  - `scan_cjk.py`（HTML 可见文本/属性 CJK 扫描，剔除注释与 script）、`fetch_pages.sh`（35 个页面快照）、`scan_api.py`（19 个公开接口 CJK 扫描）；
+  - `gaps.sql` / `gaps.txt`（纯 SELECT 缺口统计）、`titles_cjk.tsv`(87) / `specs_cjk.tsv`(224) / `details_cjk.tsv`(228)；
+  - `html/`、`page_summary.txt`、`api_cjk.txt`（证据快照）。
+- 语言生效已证明：同一页面 en vs zh 的 CJK 可见节点 = 首页 1 vs 127、频道页 1 vs 142、PDP 13 vs 58。英文只认 `joybuy-locale` cookie（`Accept-Language` 只影响接口层，storefront `useApi` 把 cookie 值放进去）。唯一合法残留是语言下拉「中文（简体）」。
+
+### 核心结论（一句话）
+**静态文案没有漏翻；英文页出现的中文全部是数据字段，根因是翻译管线的目标语言里没有 `en`**（`translation_agent/agent/settings.py::TARGET_LOCALES` = de/fr/nl/zh/ja/ko，en-GB 被当源语言），于是中文源商品永远拿不到英文：规格/详情 **缺行（全库 0 行）**，标题是 **87 行中文副本**。
+
+### 关键数字（dev 库，只读，分母=在售）
+| 项 | 缺口 |
+| --- | --- |
+| 商品标题 `SpuTranslation(en-GB).title` 含中文 | 87 / 17957 在售 SPU（整条中文 12、混排 75）；搜索文档 89 / 17838 |
+| 规格值 `Sku.specification` 含中文且无 en 译文 | 224 SKU / 89 SPU（**en-GB 规格译文全库 0 行**；缺译文 30596/30596） |
+| 图文详情 `SpuDetail.content_sections` 含中文 | 228 / 17920 有区块的在售 SPU（正文 219、区块标题 66；`spu_detail_translation` **无 en 行**） |
+| 规格参数表 | 行中文 21 / 11916，组标题中文 64（`columns=[属性,值]` 全库中文但前端不渲染） |
+| AI 评价总结 `ai_summary` | 14 / 2336 |
+| 三类并集 | **291 / 17957（1.62%）**，含 iPhone 17 Pro £1099、Galaxy Z Flip 8 £1149 等旗舰 |
+| 店铺名 `Merchant.display_name` | 16 / 959（有货 11；**5 条带抓取残留「 查看店铺」后缀**）；自营「Joybuy自营」30528/51456 条 ACTIVE Offer（59.3%）但只在 payload、不渲染 |
+| 品牌名 `Brand.name` | 6 / 1542（8 个在售 SPU） |
+| `merchant_category_label` | 100% 中文（商家端已修；商城只在服务端未分页的 fallback 渲染，`categories[].label` 已是英文） |
+| 类目名 | **dev 0 缺口**（LocalCategory 200 行 name_en 全有且无中文；ProductCategory 307 行全英文；「摄影摄像」只在 name_zh） |
+| 重要信息表 | 34 非空、0 中文（但同样无 en 译文行，属潜在） |
+| 活动/CMS | 启用活动页 title 0/48 中文、activity_section 0/119（`*_zh` 是备用列，en 页不读） |
+| 订单条目快照 | 0 / 91；收货地址 16/81（UGC）；聊天正文 37/41（UGC）；售后 issue 2/2（demo、UGC）；商家通知 10/10 中文；商家活动 7/7 demo |
+
+### 验证（按验证纪律仅做针对性验证）
+- 只读 GET 35 个页面 + 19 个接口 + `gaps.sql`（SELECT）。**足迹自检**：`cart` 最新 `created_at`=2026-12-04 08:43（早于本次 16:30，未新增匿名车）、`django_session` 仅 1 行且 12-02 建立（未新增会话）。
+- 未实测 `/cart`、`/checkout`、`/account/orders*`（`GET /api/v1/cart` 会 `get_or_create` 插匿名车；登录会写 `last_login_at`+session），改用接口契约 + DB 只读取证；报告里已写明替代依据。
+
+### 三个最高优先级（建议一次对齐）
+1. **规格轴名/值** 224 SKU（购买决策处，且是唯一「全库 0 行 en 译文」的结构性缺口）；
+2. **商品标题** 87 SPU（卡片/PDP/alt/购物车/订单全链路，含旗舰）；
+3. **图文详情** 228 SPU（页面主体，含 iPhone 17 整篇中文 + AI 摘要）。
+> 三者同一个根因，改 `TARGET_LOCALES` 加 `en` 后一次补数据即可；只改显示层能做的仅 3 项（`merchant_category_label` 接 locale、店名去「 查看店铺」、订单标题按当前语言重取）。
+
+### 踩过的坑（勿再踩）
+- **不要用 `Accept-Language` 抓页面**：页面语言只认 `joybuy-locale` cookie / `?lang=`；`Accept-Language` 只影响接口（`useApi` 转发 cookie 值）。
+- **「译文行存在」≠「已翻译」**：`SpuTranslation(en-GB)` 23327/23329 有行，但 87 行内容是中文；只统计缺行会得到 0。
+- **规格/详情不是「漏跑某一批」**：`sku_specification_translation` 与 `spu_detail_translation` 根本没有 `en` 行（en 当源语言），必须改管线目标语言。
+- `specification_tables.columns=["属性","值"]` 全库 11916 条中文，但 PDP 模板只渲染 `rows[].name/value`，**不要算成缺口**。
+- 商城 `/account/returns` **没有后端接口**（仅空态），售后 issue 只在商家端/管理端展示。
+- 商家端 D2（`Spu.description`）全库 0 非空、D7（活动 7/7）全是 demo，不是真实缺口。
+
+### 下一步
+- 等用户拍板「一次对齐」范围；拍板后按报告第 6 节执行：A 数据翻译（管线加 en + 补 4 类数据）、B 显示层 3 项、C 不翻译。**本次未 commit**，`report.md` 留在 `var/`。
+
 ## 0eh. 「下架 ≠ 删除」可见性两修：商品池搜索可查 + 上架中心不出 0 规格卡（2026-12-04，✅ 已提交 / **未部署**）
 
 ### 我们在做什么
@@ -16346,3 +16400,38 @@ dev 库 2026-12-04 只读统计（在售口径）：
 2. 补数据：`sku_specification_translation` 目前没有 en 目标（`translation_agent` 的 `TARGET_LOCALES`
    无 en），优先覆盖 208 个「规格含中文」的在售 SKU；`Spu.description` 需先从源站抓取（现在全空）。
 3. UGC 永远不翻译：评论正文、买家昵称、聊天正文、售后自定义 issue/progress、活动自定义标题/说明（口径 4/6/7/9）。
+
+## 0ej. 产线部署 2026-12-04 17:2x（✅ 已上线 `7bdf710`，smoke 21/21 全绿）
+
+用户：「部署上线吧，剩下正在跑的两项，等完成后我检查一下没问题再部署，先部署当前我验完了的。」
+→ **只部署到验收完成的 `7bdf710`**；商家端数据本地化（`27d211d`/`768d609`）与英文补数据代理**未部署**。
+
+### 1. 部署前备份（硬前置）
+- `/srv/backups/db/joybuy_predeploy_20261204.sql.gz`（**368,334,361 B**，`gzip -t` OK；`--single-transaction --quick --routines --triggers`，`.env` 注入 + `--ssl-ca`，`set -o pipefail`）。
+
+### 2. 代码
+- 服务器 `/srv/joybuy`：`git fetch origin main` → `git checkout -f 7bdf710`（detached，见待办 1）。
+- 依赖未变（`9952c81..7bdf710` 无 requirements/lockfile 改动），未跑 pip/pnpm install。
+
+### 3. 迁移（`migrate --plan` 实测只 2 条）
+- `catalog.0032_sku_variant_price`（Add field variant_price to sku）OK
+- `merchant_ops.0020_alter_referralcommission_state` OK
+- `catalog.0031`（FULLTEXT ngram）**产线早已 applied**，本次无需。
+
+### 4. 三端构建 + 重启
+- storefront `npm run build` ✓（Build complete）；merchant-web `npm run build` ✓ 1.94s；admin-web `node node_modules/vite/bin/vite.js build --base=/admin18vm6u4b83sf/` ✓ 348ms。
+- `systemctl restart joybuy-api joybuy-storefront` → api/storefront/nginx 均 active；`www=200 api=200 merchant=200 admin=200`（health 200）。
+
+### 5. 产线数据（按脚本 DRY_RUN→apply→verify）
+- **规格价回写**：产线重新 `build_plan.py`（不能用 dev 的 CSV）：bucket A **1,110 SPU，其中 1,108 已逐规格不同价**（产线报价未被拉平过），只有 **2 SPU / 5 SKU / 10 条 Offer** 需回写；`--apply` 写 5 SKU/10 Offer，`--verify` = `variant_price_ok 5 / mismatch 0 / active_offers_ok 10 / mismatch 0 / price_min_mismatch 0`；待重抓 2 SKU 未动。
+- **自营成本置空**：`report.py` 自营有成本 **31,389**（ACTIVE 29,768 / INACTIVE 1,621）→ `null_costs.py --apply` 置空 **31,389** 行、剩余 0；`verify_after.py` 非自营基线 `count=23,375 / sum=1,581,297.73 / sha256=2ab7326c…928b28` **apply 前后完全一致** → VERIFY OK。
+- 备份：`/srv/joybuy/backend/var/self_cost_null_20261204/backup_before.json`、`.../variant_price_backfill_20261204/backup_before_apply_run.json`（可 rollback）。
+
+### 6. 冒烟（`AGENTS.md` 硬门禁）
+- `SMOKE_ADMIN_EMAIL=ops-do@joybuy.local` + `SMOKE_STAFF_EMAIL=123456789@joybuy.com`：**21 passed / 0 failed / 0 skipped（4.8m）**，含 A05 管理端登录、M04 商家深度用例。**部署完成。**
+
+### 待办 / 坑（重要）
+1. **产线是 detached HEAD（`7bdf710`）**：下次部署先 `git checkout main && git pull --ff-only`，不要直接 `pull` 后 `checkout` 混用。
+2. **`Sku.variant_price` 覆盖率缺口（潜在回归）**：产线只有本次回写的 5 个 SKU 有 `variant_price`，其余多规格 SKU 全为 NULL；按定价铁律 `variant_price or retail_price`，**下次上架/publish/`reprice_offers_per_spec` 会把多规格价格重新拉平成 SPU 零售价**。dev 同样有 389 个「已不同价但 variant_price 为空」的 SPU。需补一次「用各 SKU 当前 ACTIVE 报价回填 `variant_price`」的对齐（dev+产线，DRY_RUN 先出清单），**未做，等用户拍板**。
+3. 本次**未部署**：`27d211d` 商家端数据英文本地化（好评通知/规格/店铺页品类）、英文补数据代理（`TARGET_LOCALES` + 291 SPU + AI 总结 + 店名清洗）——按用户要求等验收后再部署。
+4. 冒烟用的管理端账号 `ops-do@joybuy.local`（密码见 §0 历史记录）、商家深测账号 `123456789@joybuy.com`；未新增测试数据。
