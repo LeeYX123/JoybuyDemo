@@ -100,8 +100,17 @@ export function useMarketLocale() {
     }
   }
 
-  function setMarketLocale(value) {
-    if (availableLocales.value.some((item) => item.code === value)) setLocale(value)
+  /**
+   * 语言下拉（顶栏 `#locale-select`、活动页头部 `header-locale`、手机语言页）统一入口。
+   *
+   * 购物端口径：**切换语言 = 整体切换（整页刷新）**——全站商品/店铺/活动数据由
+   * `useFetch` 取，只有少数把 locale 放进 key，靠响应式切不干净（PDP 标题/规格/
+   * 详情仍是旧语言）。因此默认 `{ reload: true }`；登录页下拉传
+   * `{ reload: false }`（那里没有商品数据，刷新只会丢掉用户已填的账号密码）。
+   */
+  function setMarketLocale(value, options = {}) {
+    if (!availableLocales.value.some((item) => item.code === value)) return
+    setLocale(value, { reload: true, ...options })
   }
 
   // 选择器显示值：cookie 里残留隐藏语言（如 ja-JP）时，回落到可见项（英文优先），

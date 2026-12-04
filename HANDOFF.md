@@ -17104,3 +17104,86 @@ cd /srv/joybuy/backend && set -a; . /srv/joybuy/.env; set +a
    去改它们；本批只保证「本次规则覆盖的字段」违规为 0。
 6. `comment_count_display` 只在与 `rating_count` 同批重跑时同步为 `<n>+`；只改已售的老行
    （如产线 `d83231f4…` 显示 `800+`、实际 813）保持原串，这是预期，不是漏写。
+
+## 0ei4. 购物端「切换语言 = 整体切换（整页刷新）」（2026-12-04，✅ 已提交 `待补` / **未部署**）
+
+### 我们在做什么（用户口径）
+Q1=A 切换后整页刷新；Q2=A 商品数据 zh/en 为主、ja/ko/de/fr/nl 回退英文可接受；Q3=A 保持当前页面/URL，不跳首页。
+背景：`useLocale.setLocale` 原来只写 cookie/localStorage/账号，不重拉数据；全站 14 个 `useFetch` 只有 4 处把
+locale 放进 key → PDP 标题/规格/详情、店铺、活动等切换后仍是旧语言。
+
+### 改了什么（只 storefront + 测试）
+- `storefront/composables/useLocale.js`
+  - `setLocale(value, { persist, reload })`：`reload` 默认 **false**；新增纯函数 `shouldReloadLocale()`
+    （三条同时成立：显式 `reload === true` + 语言真变化 + 浏览器端）。
+  - `reloadAfterAccountRequest(pending)`：已登录时**先等账号 `POST /api/v1/account/locale` 回来**
+    （1500ms 兜底）→ `nextTick()`（等 useCookie 写入落到 `document.cookie`）→ `reloadPage()`。
+  - `reloadPage()`：先 `withoutLocaleQuery()` 去掉 URL 上的 `?lang=`（保留 path / 其余 query / hash），
+    再 `window.location.reload()`；不 `navigateTo`、不清页面状态。
+  - `isClientRuntime()`：`import.meta.client` 是布尔时以它为准，否则退回 `window` 探测（便于单测断言，
+    SSR 仍绝不刷新）。
+  - **同语言不再重写 cookie**：原来无条件 `clearHostOnlyLocaleCookie()` + 赋同值，而 useCookie 是 watch
+    驱动（同值不写）→ 会把 cookie 直接删掉（页面看不出变化，下次刷新掉回账号/默认语言）。
+  - `toggleLocale()` 改为带 `{ reload: true }`（用户主动切换同口径）。
+- `storefront/composables/useMarketLocale.js`：`setMarketLocale(value, options = {})` 默认
+  `{ reload: true }`（顶栏 `#locale-select`、活动页 `.header-locale select`、手机语言页共用）。
+- `storefront/components/AuthForm.vue`：登录页语言下拉传 `{ reload: false }`（那里没有商品数据，
+  刷新只会丢掉用户已输入的账号/密码；也避免干扰登录后对齐）。
+- 测试：新增 `storefront/tests/locale-reload.test.js`（12 例）；`tests/auth-form.test.js` 增 1 例
+  （登录页下拉必须传 `reload:false`）。
+
+### 选择器 / 函数链路
+`AppHeader` `#locale-select`（top-strip）或活动页 `.header-locale select` → `setMarketLocale(value)`
+→ `setLocale(value, { reload: true })` → cookie / localStorage / 账号 POST → `nextTick` →
+`history.replaceState(去掉 ?lang)` → `location.reload()` → SSR 读 `joybuy-locale` 渲染新语言。
+
+### 实测（dev http://localhost:3000，真实浏览器；`window.__localeReloadProbe` 消失=整页刷新）
+初始 cookie `joybuy-locale=zh-CN`；每项都断言 URL 不变 + `html lang` 跟随 + 无旧语言残留。
+- **PDP** `/p/4cc62c2c-fc64-4168-aac2-e745fd0840df`：zh→en → URL 不变、整页刷新、`html lang=en-GB`、
+  h1 / 规格表（UK Manufacturer's Warranty…）/ 商品详情全英文（main 内 CJK **0** 行，仅下拉「中文（简体）」）；
+  en→zh → 48/70 行中文、详情标题「商品详情」、规格全中文。
+- **首页** `/`：zh→en 只剩 1 行 CJK（语言下拉项「中文（简体）」）。
+- **类目** `/c/electronics`：en→zh 139 行中文；**带 `?lang=zh` 时切 en**：URL 变为 `/c/electronics`（lang 被清）、
+  cookie `en-GB`、页面英文（修复前实测「切了没反应」，见踩坑 1）。
+- **店铺** `/merchants/merchant-3`：en 页只剩下拉 + 店名「电子星星」（数据缺口，见 0ei2）；切 zh 64 行中文。
+- **购物车** `/cart`、**结算** `/checkout`：双向切换均整页刷新、无旧语言残留（en 版 CJK=1 仅下拉）。
+- **活动页** `/active/2yLN8wYZuzWR9PRBHsL771G9Ac5W`：顶栏下拉不渲染，`.header-locale select` 生效；
+  en→zh 整页刷新、URL 不变、头部值变 `zh-CN`。
+- **已登录**（dev 现成会话 `chiq@joybuy.test`，初始 cookie `zh-CN` / 账号 `last_locale=zh`）：在 `/account` 切 en →
+  整页刷新、URL 不变、cookie `en-GB`、**账号 `last_locale` 已变 `en`（POST 先于刷新）**、页面英文；
+  3s 后 `performance.now` 继续增长 → 无二次刷新/循环；再切回 zh。
+- **手机语言页** `/account/language`：点 English → `router.back()` 到 `/account` + 整页刷新，`en-GB`。
+- **同语言重复选择**（程序化 `dispatchEvent('change')`，zh→zh）：文档未换（probe 保留）、cookie 仍 `zh-CN`、无刷新。
+- **html lang** 所有用例都正确（`app.vue` 已有 `useHead({ htmlAttrs: { lang: localeCode } })`）；
+  `<html dir>` 为空——当前支持语种无 RTL，本次不涉及。
+- **ja / ko / de / fr / nl**（下拉只暴露 en/zh，用写 cookie + 刷新验证）：`html lang` 正确、界面文案均为对应语言；
+  **商品数据实测：ja/ko 有译文（标题/规格/详情是日文/韩文），de/fr/nl 回退英文**（Q2=A「回退英文可接受」；
+  ja/ko 比预期更好，记录即可）。
+
+### 单测 / 构建（按验证纪律仅做针对性验证）
+- `npx vitest run` 8 个 locale/auth 文件（locale-reload / auth-form / locale-default / locale-account-sync /
+  locale-priority / locale-whitelist / use-locale / use-market-locale）→ **49 passed**。
+- `npm run build` → **BUILD_EXIT=0**；`npx prettier --check` 对 5 个改动文件通过。
+- 未跑全量后端套件 / 全量 e2e（按纪律）。
+
+### 踩坑（勿再踩）
+1. **`?lang=xx` 每次路由加载都会被 `middleware/locale.global.js` 写回 cookie**：用户手动切语言后刷新，
+   中间件又把旧语言写回去 → 表现为「切了没反应」。`reloadPage()` 已先清 `lang` 参数；深链 `?lang=fr`
+   首次访问仍照常生效。
+2. **`useCookie` 是 watch 驱动**：同值赋值不写 `document.cookie`。原来的「先 clearHostOnly 再赋同值」会
+   **删掉 cookie**（页面看起来没变，下次刷新掉语言）。`setLocale` 已改为「cookie 值不同才重写」。
+3. **reload 必须等 `nextTick()`**：cookie 还没落进 `document.cookie` 就 reload，新请求不带新语言，
+   刷新后还是旧语言。
+4. **登录页下拉不能 reload**（丢已填账号密码）；登录后对齐走 `useBuyerAuth.syncLocaleCookie`（直接写
+   cookie + `persistAccountLocale`）与 `AuthForm.syncLocaleWithAccount`，不经 `setLocale`，天然不刷新 →
+   登录 / OAuth 回跳不会触发刷新循环（Google 真回跳未实测：本地未接三方渠道，按代码路径判断）。
+5. 语言下拉只暴露 `en-GB` / `zh-CN`（`VISIBLE_LOCALE_CODES`），ja/ko/de/fr/nl 只能用 cookie 或 `?lang=` 测。
+
+### 数据足迹
+- 访问 `/cart` 生成 1 条匿名购物车 `#7289`（空车），已删；`cart` 回到 **4518 / items 135**。
+- `chiq@joybuy.test` 的 `last_locale` 切到 `en` 后已切回 `zh`（cookie 也恢复 `zh-CN`），与任务前一致。
+
+### 下一步
+- **未部署**：storefront 需部署；部署后按 `AGENTS.md` 跑 `npm run smoke`（缺 `SMOKE_ADMIN_*` / `SMOKE_STAFF_*`
+  凭据时要写明）。
+- 商品数据 en 缺口（规格/详情 `en` 译文全库 0 行等）仍按 0ei2 方案处理，本次未动。

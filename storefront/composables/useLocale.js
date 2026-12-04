@@ -1,4 +1,4 @@
-import { computed } from 'vue'
+import { computed, nextTick } from 'vue'
 import { useCookie, useState } from '#imports'
 
 import { messages, pickName } from '../locales/messages'
@@ -177,16 +177,114 @@ export function planLocaleSync({ cookie, account } = {}) {
  *           writeCookie?: (code: string) => void,
  *           writeAccount?: (code: string) => Promise<unknown>|unknown }} options
  */
-export async function syncLocaleOnLogin({
-  cookie,
-  account,
-  writeCookie,
-  writeAccount,
-} = {}) {
+export async function syncLocaleOnLogin({ cookie, account, writeCookie, writeAccount } = {}) {
   const plan = planLocaleSync({ cookie, account })
   if (plan.writeCookie) writeCookie?.(plan.code)
   if (plan.writeAccount) await writeAccount?.(plan.code)
   return plan
+}
+
+/**
+ * 当前是否浏览器运行时。
+ *
+ * Nuxt 构建期会把 `import.meta.client` 静态替换成 true/false（SSR 为 false），
+ * 此时以它为准；纯 Vite/vitest 环境里它是 undefined，退回 window 探测——这样
+ * 单测能用 happy-dom 直接断言「会不会刷新」，而 SSR 仍然绝不会刷新。
+ */
+export function isClientRuntime() {
+  if (typeof import.meta.client === 'boolean') return import.meta.client
+  return typeof window !== 'undefined' && typeof window.location?.reload === 'function'
+}
+
+/**
+ * 这次 setLocale 是否需要整页刷新（纯函数，便于单测）。
+ *
+ * 三条**同时**成立才刷新：
+ *   1. 调用方显式要求（`reload` 严格等于 true）——登录后对齐账号语言、
+ *      `?lang=` 中间件、服务端回写等一律不传，避免刷新循环；
+ *   2. 语言确实变化（同语言再选一次不刷新）；
+ *   3. 浏览器端（SSR 不刷新）。
+ */
+export function shouldReloadLocale({ reload = false, previous, next, client = false } = {}) {
+  if (reload !== true) return false
+  if (!client) return false
+  if (!next) return false
+  return next !== previous
+}
+
+// 账号 locale POST 最长等这么久再刷新：等它的目的是让 last_locale 真正落库，
+// 但网络抖动时不能把用户卡在新旧语言混排的页面上（cookie 已同步写好，
+// 刷新后以 cookie 为准，账号值下次登录也会被 cookie 覆盖回来）。
+const RELOAD_WAIT_MS = 1500
+
+/**
+ * 去掉 URL 上的 `?lang=`（保留 path / 其余 query / hash）。
+ *
+ * 为什么必须去：`middleware/locale.global.js` 每次路由加载都会把 `?lang=` 落到
+ * cookie。用户在带 `?lang=zh` 的页面上手动切到 en 后，若不清掉这个参数，刷新时
+ * 中间件又会把中文写回 cookie → 表现为「切了没反应」（2026-12-04 实测踩到）。
+ * 只有用户主动切换（reload:true）才会清，深链 `?lang=fr` 首次访问仍然照常生效。
+ *
+ * @returns {string} 去掉 lang 后的相对 URL；不需要改（没有 lang / 解析失败）时返回 ''
+ */
+export function withoutLocaleQuery(href) {
+  try {
+    const url = new URL(href)
+    if (!url.searchParams.has('lang')) return ''
+    url.searchParams.delete('lang')
+    return `${url.pathname}${url.search}${url.hash}`
+  } catch {
+    return ''
+  }
+}
+
+function reloadPage() {
+  if (typeof window === 'undefined' || !window.location) return false
+  try {
+    const cleaned = withoutLocaleQuery(window.location.href)
+    if (cleaned) window.history?.replaceState(window.history.state, '', cleaned)
+  } catch {
+    /* 清不掉参数也要刷新：cookie 已写好，最坏情况是 ?lang 再次覆盖 */
+  }
+  try {
+    window.location.reload()
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 等账号 locale 请求（可能为 null）结束后整页刷新；超时则先刷新。
+ * 刷新前先 `nextTick()`：cookie 是 useCookie（watch 驱动）写入的，必须等它落进
+ * `document.cookie` 再 reload，否则新请求不带新语言、刷新后仍是旧语言。
+ * `window.location.reload()` 保留当前 URL / query / hash，不做 navigateTo。
+ */
+function reloadAfterAccountRequest(pending) {
+  const run = () => {
+    nextTick(() => reloadPage())
+  }
+  if (!pending || typeof pending.then !== 'function') {
+    run()
+    return
+  }
+  let done = false
+  const once = () => {
+    if (done) return
+    done = true
+    run()
+  }
+  const timer = setTimeout(once, RELOAD_WAIT_MS)
+  Promise.resolve(pending).then(
+    () => {
+      clearTimeout(timer)
+      once()
+    },
+    () => {
+      clearTimeout(timer)
+      once()
+    },
+  )
 }
 
 export function useLocale() {
@@ -223,38 +321,58 @@ export function useLocale() {
   /**
    * 切换语言。已登录时同时写回账号字段（乐观更新本地会话 + POST）。
    * @param {string} value 语言代码（短码或 BCP-47 均可）
-   * @param {{ persist?: boolean }} options persist=false 只改本地（用于服务端
-   *   回写账号后的对齐，避免再发一次 POST）
+   * @param {{ persist?: boolean, reload?: boolean }} options
+   *   - persist=false 只改本地（用于服务端回写账号后的对齐，避免再发一次 POST）
+   *   - reload=true 写完 cookie/账号后**整页刷新**（购物端「切换语言 = 整体
+   *     切换」口径：全站 14 个 useFetch 只有 4 处把 locale 放进 key/请求，不刷新
+   *     的话 PDP 标题/规格/详情、店铺、活动等仍是旧语言）。只给**用户主动从
+   *     下拉切换**的入口传（AppHeader 顶栏 + 活动页头部 / 手机语言页）；
+   *     登录后对齐账号语言、`?lang=` 中间件等一律不传，否则刷新循环。
    */
   function setLocale(value, options = {}) {
+    const { persist = true, reload = false } = options
     const code = normalizeLocaleCode(value)
     if (!code) return localeCode.value
-    // 先清掉可能存在的 host-only 旧 cookie，再写父域 cookie（顺序不能反）。
-    clearHostOnlyLocaleCookie()
-    cookie.value = code
-    if (import.meta.client) {
-      try {
-        window.localStorage?.setItem(LOCALE_STORAGE_KEY, code)
-      } catch {
-        // 隐私模式/存储被禁用：忽略，cookie 仍然是唯一权威来源。
+    const previous = localeCode.value
+    const client = isClientRuntime()
+    // 只在**真的变化**时重写 cookie。useCookie 是 watch 驱动（同值不会触发写入），
+    // 所以「先 clear 再赋同值」会把 cookie 直接删掉、页面却看不出变化——下一次
+    // 刷新就会掉回账号/默认语言（2026-12-04 浏览器实测踩到）。
+    if (normalizeLocaleCode(cookie.value) !== code) {
+      // 先清掉可能存在的 host-only 旧 cookie，再写父域 cookie（顺序不能反）。
+      clearHostOnlyLocaleCookie()
+      cookie.value = code
+      if (client) {
+        try {
+          window.localStorage?.setItem(LOCALE_STORAGE_KEY, code)
+        } catch {
+          // 隐私模式/存储被禁用：忽略，cookie 仍然是唯一权威来源。
+        }
       }
     }
     const current = session.value
+    let accountRequest = null
     if (current?.authenticated) {
       // 乐观更新共享会话，UI 立刻按新语言渲染（不必等 /session 回来）。
       session.value = {
         ...current,
         account: current.account ? { ...current.account, last_locale: code } : current.account,
       }
-      if (import.meta.client && options.persist !== false) {
-        void persistAccountLocale(code, current.csrf_token)
+      if (client && persist !== false) {
+        // 保存 promise：刷新要等它发出去，否则 unload 会中断请求、账号落不了库。
+        accountRequest = persistAccountLocale(code, current.csrf_token)
       }
+    }
+    // 刷新前不清页面状态：cookie 已写好，刷新后 SSR 按 cookie 渲染新语言。
+    if (shouldReloadLocale({ reload, previous, next: code, client })) {
+      reloadAfterAccountRequest(accountRequest)
     }
     return code
   }
 
   function toggleLocale() {
-    return setLocale(locale.value === 'zh' ? 'en-GB' : 'zh-CN')
+    // 用户主动切换：与下拉同口径（整页刷新），否则商品数据仍是旧语言。
+    return setLocale(locale.value === 'zh' ? 'en-GB' : 'zh-CN', { reload: true })
   }
 
   // Category rows come from the API with name_en/name_zh.

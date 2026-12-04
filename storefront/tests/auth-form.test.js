@@ -115,6 +115,20 @@ describe('AuthForm email-first', () => {
     expect(wrapper.text()).not.toContain('Forgot')
   })
 
+  // 2026-12-04：购物端「切换语言 = 整页刷新」，但登录页下拉必须传 reload:false——
+  // 这里没有商品数据，刷新只会丢掉用户已输入的账号/密码；也因为不刷新，登录后
+  // 对齐账号语言才不会被刷新循环干扰。
+  it('passes reload:false from the login page language dropdown', async () => {
+    setMarketLocale.mockClear()
+    const wrapper = mountForm('login', [
+      { provider: 'google', enabled: true, start_url: '/api/v1/auth/buyer/oauth/google/start' },
+    ])
+
+    await wrapper.find('#auth-region-select').trigger('change')
+
+    expect(setMarketLocale).toHaveBeenCalledWith('en-GB', { reload: false })
+  })
+
   it('goes to the password step when the identifier exists', async () => {
     auth.lookupIdentifier.mockResolvedValue({ kind: 'EMAIL', exists: true })
     const wrapper = mountForm()
@@ -276,7 +290,6 @@ describe('AuthForm email-first', () => {
     expect(wrapper.find('[role="alert"]').text()).toContain('disabled')
   })
 })
-
 
 // 2026-12-03（用户铁律：登录/注册不要让浏览器缓存或记住账号密码）。
 // 验收口径全部落在 DOM 上：能断言的属性 + 表单级 off + 无 type="password"。

@@ -521,7 +521,7 @@ useHead({ title: () => title.value })
             id="auth-region-select"
             class="auth-region__select"
             :value="localeCode"
-            @change="setMarketLocale($event.target.value)"
+            @change="setMarketLocale($event.target.value, { reload: false })"
           >
             <option v-for="option in availableLocales" :key="option.code" :value="option.code">
               {{ option.name }}
