@@ -19,6 +19,7 @@ import {
 // G-01：时间显示统一口径（docs/datetime-format.md §2）。本模块同时把
 // window.formatDateTime / window.formatDate 挂好，供 folio 经典脚本取用。
 import { formatDate, formatDateTime, formatTimeHM } from './datetime.js'
+import { streetAddressOf } from './address.js'
 
 // 商城（storefront）地址：单一来源。
 // 优先级：构建期 VITE_STOREFRONT_URL > 按 host 推导 > 兜底产线 www。
@@ -1798,44 +1799,11 @@ function recipientNameOf(od) {
   return ''
 }
 
-// 收货地址：优先整串地址；只有省市区字段时按层级拼出完整地址。
+// 收货地址（2026-12-05 用户口径，三端统一）：只展示详细地址 line1 + line2，
+// 不再拼城市/郡/邮编。结构化快照优先；只有历史整串地址时原样展示（无法可靠
+// 拆分城市/邮编，不能误删真实地址）。姓名/电话由「收货人」一行单独展示。
 function addressOf(od) {
-  const direct = [
-    od.recipient_address,
-    od.shipping_address_text,
-    od.address_text,
-    od.delivery_address,
-    od.recipient_address_text,
-    typeof od.address === 'string' ? od.address : '',
-    od.shipping_address && typeof od.shipping_address === 'string' ? od.shipping_address : '',
-  ]
-  for (const value of direct) {
-    const text = String(value == null ? '' : value).trim()
-    if (text) return text
-  }
-  const parts = [
-    od.recipient_region,
-    od.country,
-    od.province,
-    od.state,
-    od.city,
-    od.district,
-    od.street,
-    od.address_line1,
-    od.address_line2,
-    od.address_line,
-    od.postal_code,
-    od.zip_code,
-  ]
-  const nested = (od.address && typeof od.address === 'object')
-    ? [od.address.country, od.address.province, od.address.city, od.address.district, od.address.line1, od.address.line2]
-    : []
-  const merged = [...parts, ...nested]
-    .map((value) => String(value == null ? '' : value).trim())
-    .filter(Boolean)
-  // 去重后拼接，避免「中国 · 中国」这种重复层级。
-  const unique = merged.filter((item, index) => merged.indexOf(item) === index)
-  return unique.join(' ')
+  return streetAddressOf(od)
 }
 
 // 商品明细：契约 items[] 含图/标题/规格/数量/单价/小计；字段名做兼容。

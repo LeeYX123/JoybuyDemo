@@ -95,3 +95,36 @@ describe('AddressDrawer country listbox', () => {
     expect(wrapper.find('[role="listbox"]').exists()).toBe(false)
   })
 })
+
+// 2026-12-05 用户口径（三端统一）：抽屉地址卡只展示详细地址 line1 + line2，
+// 不再拼城市/郡/邮编；姓名与电话仍在卡片上。
+describe('AddressDrawer saved address display', () => {
+  it('shows name + street lines only, without city/county/postcode', () => {
+    wrapper = mount(AddressDrawer, {
+      props: {
+        open: true,
+        authenticated: true,
+        addresses: [
+          {
+            public_id: 'addr-1',
+            full_name: 'Alex Wu',
+            phone: '07700900123',
+            line1: '221B Baker Street',
+            line2: 'Flat 2',
+            city: 'London',
+            county: 'Greater London',
+            postcode: 'NW1 6XE',
+            is_serviceable: true,
+          },
+        ],
+      },
+    })
+
+    expect(wrapper.find('.address-drawer__address-name').text()).toBe('Alex Wu')
+    const lines = wrapper.find('.address-drawer__address-line').text()
+    expect(lines).toBe('221B Baker Street, Flat 2')
+    for (const hidden of ['London', 'Greater London', 'NW1 6XE', '07700900123']) {
+      expect(lines).not.toContain(hidden)
+    }
+  })
+})

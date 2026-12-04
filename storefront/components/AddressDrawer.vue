@@ -3,6 +3,7 @@ import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import { useLocale } from '../composables/useLocale'
 import { MARKET_OPTIONS } from '../composables/useMarketLocale'
+import { streetAddressText } from '../utils/addressText'
 import { noAutofill } from '../utils/noAutofill'
 
 // Deliver-to drawer, rebuilt 1:1 against joybuy.co.uk (probe 2026-11-16).
@@ -193,17 +194,13 @@ function normalizePostcode(value) {
 }
 
 function addressLineOne(address) {
-  return [address.line1, address.line2, address.city].filter(Boolean).join(', ')
-}
-
-function addressLineTwo(address) {
-  return [address.county, address.postcode].filter(Boolean).join(' ')
+  // 2026-12-05 用户口径（三端统一）：地址卡只展示详细地址 line1 + line2，
+  // 不再拼城市/郡/邮编；新增/编辑表单仍保留 city/county/postcode 输入。
+  return streetAddressText(address, ', ')
 }
 
 function addressLabel(address) {
-  return [address.full_name, addressLineOne(address), addressLineTwo(address)]
-    .filter(Boolean)
-    .join(', ')
+  return [address.full_name, addressLineOne(address)].filter(Boolean).join(', ')
 }
 
 function resetDraft() {
@@ -668,9 +665,6 @@ function applySelection() {
                       <span class="address-drawer__address-name">{{ address.full_name }}</span>
                       <span class="address-drawer__address-line">{{
                         addressLineOne(address)
-                      }}</span>
-                      <span class="address-drawer__address-line">{{
-                        addressLineTwo(address)
                       }}</span>
                     </span>
                   </button>

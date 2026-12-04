@@ -11,7 +11,9 @@ const address = {
   public_id: 'addr-1',
   full_name: 'Funnel Buyer',
   line1: '10 Downing Street',
+  line2: 'Flat 3',
   city: 'London',
+  county: 'Greater London',
   postcode: 'SW1A 1AA',
   is_serviceable: true,
 }
@@ -88,8 +90,13 @@ describe('MobileCheckout', () => {
     })
 
     // Address card with the change (›) control back to the address step.
+    // 2026-12-05：只展示详细地址 line1 + line2，不再显示城市/郡/邮编。
     expect(wrapper.find('.m-checkout__addr-name').text()).toBe('Funnel Buyer')
-    expect(wrapper.find('.m-checkout__addr-text').text()).toContain('10 Downing Street')
+    const addrText = wrapper.find('.m-checkout__addr-text').text()
+    expect(addrText).toBe('10 Downing Street, Flat 3')
+    for (const hidden of ['London', 'Greater London', 'SW1A 1AA']) {
+      expect(addrText).not.toContain(hidden)
+    }
     await wrapper.find('.m-checkout__change').trigger('click')
     expect(wrapper.emitted()['change-step']).toEqual([['address']])
 

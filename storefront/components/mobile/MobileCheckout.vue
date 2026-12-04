@@ -1,5 +1,6 @@
 <script setup>
 import { useLocale } from '../../composables/useLocale'
+import { streetAddressText } from '../../utils/addressText'
 import { noAutofill } from '../../utils/noAutofill'
 
 // Mobile checkout (docs/20 §4): address card (the 3-field form mirrors the
@@ -66,8 +67,7 @@ const { t } = useLocale()
               @change="emit('select-address', address.public_id)"
             />
             <span>
-              {{ address.full_name }}, {{ address.line1 }}, {{ address.city }}
-              {{ address.postcode }}
+              {{ address.full_name }}, {{ streetAddressText(address, ', ') }}
               <em v-if="!address.is_serviceable" class="m-checkout__unsupported">
                 {{ t('checkout.notServiceable') }}
               </em>
@@ -126,13 +126,7 @@ const { t } = useLocale()
       <section class="m-checkout__card">
         <h2 class="m-checkout__heading">{{ t('checkout.deliveryTo') }}</h2>
         <p class="m-checkout__addr-name">{{ selectedAddress?.full_name }}</p>
-        <p class="m-checkout__addr-text">
-          {{
-            [selectedAddress?.line1, selectedAddress?.city, selectedAddress?.postcode]
-              .filter(Boolean)
-              .join(', ')
-          }}
-        </p>
+        <p class="m-checkout__addr-text">{{ streetAddressText(selectedAddress, ', ') }}</p>
         <button
           class="m-checkout__change"
           type="button"

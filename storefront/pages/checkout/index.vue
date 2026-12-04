@@ -7,6 +7,7 @@ import { parseCheckoutItemIds } from '../../composables/useCart'
 import { useCheckout, excludedItemsNote, unselectedQuoteItems } from '../../composables/useCheckout'
 import { useLocale } from '../../composables/useLocale'
 import { formatDisplayPrice } from '../../utils/display'
+import { streetAddressText } from '../../utils/addressText'
 import { noAutofill } from '../../utils/noAutofill'
 
 // Checkout aligned to docs/12 §7/§8: step 1 = 3-field address form
@@ -393,7 +394,7 @@ useHead({ title: 'Checkout' })
                   :key="address.public_id"
                   :value="address.public_id"
                 >
-                  {{ address.full_name }}，{{ address.line1 }} {{ address.postcode }}
+                  {{ address.full_name }}，{{ streetAddressText(address, ' ') }}
                 </option>
               </select>
             </label>
@@ -467,13 +468,7 @@ useHead({ title: 'Checkout' })
             <div class="pay-card pay-card--address">
               <h3>{{ t('checkout.deliveryTo') }}</h3>
               <p class="pay-card__name">{{ selectedAddress?.full_name }}</p>
-              <p class="pay-card__text">
-                {{
-                  [selectedAddress?.line1, selectedAddress?.city, selectedAddress?.postcode]
-                    .filter(Boolean)
-                    .join(', ')
-                }}
-              </p>
+              <p class="pay-card__text">{{ streetAddressText(selectedAddress, ', ') }}</p>
               <button class="pay-card__change" type="button" @click="step = 'address'">›</button>
             </div>
 

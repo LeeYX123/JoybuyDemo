@@ -15,3 +15,36 @@ export function stripRegionCode(value) {
 export function isRegionCode(value) {
   return /^[A-Z]{2}$/.test(String(value ?? '').trim())
 }
+
+/**
+ * 管理端商家订单「收货地址」展示串（2026-12-05 用户口径，三端统一）：
+ * 收件人 + 电话 + **详细地址（line1 + line2）**；不再拼接城市（city）/
+ * 郡（county）/ 邮编（postcode），也不再拼国家字段。
+ *
+ * 历史兜底：旧订单只有整串地址（字符串 `shipping_address` 或
+ * `recipient_address`，串里含城市/郡/邮编）且拿不到 line1/line2 时，
+ * 无法可靠拆分，**原样展示**——宁可多显示，也不能误删用户真实地址。
+ */
+export function formatShippingAddress(row) {
+  const address = row?.shipping_address
+  if (address && typeof address === 'object') {
+    const street = [address.line1, address.line2]
+      .map((part) => String(part ?? '').trim())
+      .filter(Boolean)
+      .join(' ')
+    if (street) {
+      const parts = [
+        address.full_name || address.name || address.recipient_name,
+        address.phone || address.phone_e164,
+        street,
+      ].filter((part) => typeof part === 'string' && part.trim())
+      return stripRegionCode(parts.join('，'))
+    }
+  } else if (typeof address === 'string' && address.trim()) {
+    // 历史整串地址：无法可靠拆分城市/郡/邮编，原样展示。
+    return stripRegionCode(address)
+  }
+  const legacy = row?.recipient_address
+  if (typeof legacy === 'string' && legacy.trim()) return stripRegionCode(legacy)
+  return ''
+}

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { joinAddressParts, stripCountrySuffix } from '../utils/addressText'
+import { joinAddressParts, streetAddressText, stripCountrySuffix } from '../utils/addressText'
 import {
   SHOP_PHONE_ERROR,
   SHOP_PHONE_MAX_LENGTH,
@@ -41,6 +41,43 @@ describe('order address country suffix (C-03)', () => {
     )
     expect(joinAddressParts(['London, GB'])).toBe('London')
     expect(joinAddressParts(null)).toBe('')
+  })
+})
+
+// 2026-12-05 用户口径（三端统一）：收货地址展示只保留详细地址 line1 + line2，
+// 城市/郡/邮编一律不展示；表单与后端字段保持不变。
+describe('street address display (no city/county/postcode)', () => {
+  const address = {
+    full_name: 'Alex Wu',
+    phone: '07700900123',
+    line1: '221B Baker Street',
+    line2: 'Flat 2',
+    city: 'London',
+    county: 'Greater London',
+    postcode: 'NW1 6XE',
+  }
+
+  it('joins line1 + line2 with the requested separator', () => {
+    expect(streetAddressText(address)).toBe('221B Baker Street, Flat 2')
+    expect(streetAddressText(address, ' · ')).toBe('221B Baker Street · Flat 2')
+  })
+
+  it('drops blank lines and never appends city/county/postcode', () => {
+    const text = streetAddressText({ ...address, line2: '' }, ' ')
+    expect(text).toBe('221B Baker Street')
+    for (const hidden of ['London', 'Greater London', 'NW1 6XE']) {
+      expect(text).not.toContain(hidden)
+    }
+  })
+
+  it('returns an empty string for missing input and keeps a historical full string', () => {
+    expect(streetAddressText(null)).toBe('')
+    expect(streetAddressText(undefined)).toBe('')
+    expect(streetAddressText({ city: 'London' })).toBe('')
+    // 只有整串历史地址时原样展示（无法可靠拆分城市/邮编，不能误删）。
+    expect(streetAddressText('221B Baker Street, London, NW1 6XE')).toBe(
+      '221B Baker Street, London, NW1 6XE',
+    )
   })
 })
 

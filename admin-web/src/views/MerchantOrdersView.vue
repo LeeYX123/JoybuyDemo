@@ -18,7 +18,7 @@ import SearchInput from '@/components/SearchInput.vue'
 import StatusTag from '@/components/StatusTag.vue'
 import { adminWrite } from '@/composables/useAdminApi'
 import { useToast } from '@/composables/useToast'
-import { isRegionCode, stripRegionCode } from '@/lib/address'
+import { formatShippingAddress } from '@/lib/address'
 import { apiRequest } from '@/lib/api'
 import { formatUsd } from '@/lib/money'
 import { formatDisplayTime } from '@/lib/timeDisplay'
@@ -68,31 +68,11 @@ function threeState(row) {
   return 'TO_SHIP'
 }
 
-// 收货地址整串（详情）：优先后端 shipping_address 结构化字段，其次历史
-// recipient_address 字符串；都没有显示「未填写」——不再用 recipient_region 冒充。
-// G-03：系统拼接在国家/地区后面的两位码（`, GB` / `UK`）一律不展示，
-// 用户自己写的国家名（`London, United Kingdom`）原样保留。
+// 收货地址展示（2026-12-05 用户口径，三端统一）：收件人 + 电话 + 详细地址
+// （line1 + line2），不再显示城市/郡/邮编。格式化逻辑抽到 lib/address.js
+// （可单测）；历史整串地址无法可靠拆分时原样展示。都没有显示「未填写」。
 function shippingAddressText(row) {
-  const address = row?.shipping_address
-  if (address && typeof address === 'object') {
-    const country = address.country_code || address.country
-    const parts = [
-      address.full_name || address.name || address.recipient_name,
-      address.phone || address.phone_e164,
-      [address.line1, address.line2].filter(Boolean).join(' '),
-      [address.city, address.county || address.district, address.postcode]
-        .filter(Boolean)
-        .join(' '),
-      // 两位码是系统拼接值，直接不参与拼接；国名保留。
-      isRegionCode(country) ? '' : country,
-    ].filter((part) => typeof part === 'string' && part.trim())
-    if (parts.length) return stripRegionCode(parts.join('，'))
-  } else if (typeof address === 'string' && address.trim()) {
-    return stripRegionCode(address)
-  }
-  const legacy = row?.recipient_address
-  if (typeof legacy === 'string' && legacy.trim()) return stripRegionCode(legacy)
-  return ''
+  return formatShippingAddress(row)
 }
 
 // 订单商品 ID：后端优先给 spu_public_id（OrderItem.spu_public_id），
