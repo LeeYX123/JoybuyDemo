@@ -17701,3 +17701,52 @@ locale 放进 key → PDP 标题/规格/详情、店铺、活动等切换后仍�
 - **未部署**：部署后端需先 `manage.py migrate`（应用 `checkout.0002_alter_address_city`，只改列默认值/可空，无数据迁移），再部署 storefront；部署后按 `AGENTS.md` 跑 `npm run smoke`（dev/预发用 `SMOKE_WWW_URL` 覆盖；有 `SMOKE_ADMIN_*`/`SMOKE_STAFF_*` 时跑登录深度用例，缺凭据要写明）。
 - 已知口径差异（有意为之）：checkout 手机分支只校验姓名+电话（未改），而 `/account/addresses` 手机壳仍要求 Line1——因为**后端 Line1 必填**，放宽会在保存时 400；如需完全一致，应先决定后端 Line1 是否也放宽（需用户拍板）。
 - 本轮 commit：**`599ec35`**（11 文件，+129/−87）；HANDOFF 随后单独补提交。
+
+## 0el2. 收货地址展示只保留 Address Line 1（2026-12-05，✅ 已提交/推送 `fb0a97d`，**未部署**）
+
+### 我们在做什么
+用户拍板（在 `deedb1e`「只展示详细地址 line1+line2」之后再次收口）：**收货地址展示只保留 Address Line 1**；Line 2 只保存、不展示、**不拼接在 Line 1 后面**。三端（购物端 / 商家端 / 管理端）统一，**只改展示层**，表单/数据/接口字段一律不动（line2 继续保存）。
+唯一例外：**line1 为空时回退 line2**（避免整条地址空白，代码已注明）。
+
+### 改了什么（统一改公共函数，调用点自然生效）
+- `storefront/utils/addressText.js::streetAddressText(address)`：去掉 `separator` 参数；有 line1 就只返回 line1，line1 为空才返回 line2；历史整串字符串仍原样返回。
+- `storefront` 调用点同步去掉第二参数并更新注释：`components/AddressDrawer.vue`、`pages/account/addresses.vue`（卡片 + 复制）、`pages/account/orders/[id].vue`（桌面地址区 + 手机 view model）、`components/mobile/MobileCheckout.vue`（地址列表 + 支付页地址卡）、`pages/checkout/index.vue`（地址下拉 + 支付页地址卡）。
+- `merchant-web/src/folio/address.js`：`structuredStreetAddress` 只返回 line1（空则 line2）；`streetAddressOf` 平铺兜底改为 `address_line1 || address_line2 || street`；历史整串兜底不变。`api.js::addressOf` 仅注释更新（仍直接复用 `streetAddressOf`）。
+- `admin-web/src/lib/address.js::formatShippingAddress`：结构化地址的 street 改为 `line1 || line2`（不再 join）；`收件人，电话，line1` 口径与历史整串兜底不变。`views/MerchantOrdersView.vue` 仅注释更新。
+- 逐一 grep 确认：`storefront` 所有展示都走 `streetAddressText`；商家端地址展示只有 `api.js:3510 addressOf(detail)`；管理端商家订单只有 `MerchantOrdersView` → `formatShippingAddress`。`admin-web/src/views/AutoOrdersView.vue` 的「收件人地址」是**一键下单任务里管理员手填的整串**（无 line1/line2 字段），不属本口径，未改。
+
+### 验证（按验证纪律仅做针对性验证）
+**单测（三个地址格式化测试全部更新）**
+- `npx vitest run --config storefront/vitest.config.js tests/order-address-phone.test.js components/AddressDrawer.test.js components/mobile/MobileCheckout.test.js components/mobile/MobileAddresses.test.js` → **4 files / 24 passed**。
+- `npx vitest run --config merchant-web/vitest.config.js tests/address-display.test.js` → **5 passed**。
+- `npx vitest run --config admin-web/vitest.config.js src/lib/address.test.js` → **7 passed**。
+- 新增断言覆盖：line1+line2 时**只出现 line1、断言文本不含 line2**；line1 为空（含纯空格）回退 line2。
+
+**构建**：`storefront npm run build`、`merchant-web npm run build`、`admin-web npm run build` → **均 exit 0**。
+
+**lint**：`npx eslint` 对 15 个改动文件 → 0 error（`merchant-web/src/folio/api.js:997/1012` 的 `no-useless-assignment` / `platformCategories no-undef` 是 **HEAD 既有**，与本次改动行无关）。`prettier --check` 仍有 warn 的文件经逐文件 diff 复核：AddressDrawer.vue / addresses.vue / checkout/index.vue 是工作区 CRLF 导致整文件差异（HEAD 同样），order-address-phone.test.js / MerchantOrdersView.vue 的差异在**未改动行**（HEAD 既有）；本次新增行已按 prettier 排版。
+
+**dev 浏览器端到端**（用带 line1+line2 的真实数据；共享 dev 服务未重启，前端为 dev/HMR 新代码）
+- 数据：买家 `123456789@joybuy.com`（BuyerAccount 403）默认地址 `line1='英国伦敦市伦敦区凉凉街道30958-1号' / line2='…30958-2号'`；订单 `JYO20261203VSK39O`（商家子单 `JYO20261203GX16GS`，商家 1042 电子星星）。订单快照原本 `line2=''`，为验证**临时把 line2 改成 `LINE2-TEMP-MARKER-20261205`**，测完已按备份还原（`backend/var/addr_line1_only_20261205/order259_backup.json`，还原后 `line2=''`）。
+- 购物端 `/account/addresses`（桌面 + `m.localhost` 手机壳）：卡片 = `咕哩哩哩 / 15554156984 / 英国伦敦市伦敦区凉凉街道30958-1号`，**不出现 `-2号`**。
+- 购物端订单详情（桌面）= 收货信息 `嘻哈又有 / 121651858221 / 丰富的f`；手机站（`m.localhost:3000/account/orders/JYO20261203VSK39O`）= `嘻哈又有 · 丰富的f`；**均不含 `LINE2-TEMP-MARKER-20261205`**。
+- 结算页（桌面 `/checkout`）：地址下拉 option = `咕哩哩哩，英国伦敦市伦敦区凉凉街道30958-1号`；选中后支付页「配送至」卡 = `咕哩哩哩 / 英国伦敦市伦敦区凉凉街道30958-1号`。手机站结算：列表 `咕哩哩哩, …30958-1号`，保存后支付页同样只有 line1。
+- 商家端（5174，买家走 `POST /api/v1/account/merchant-console-session` 进 1042）：订单详情 = `收货人 嘻哈又有 / 收货地址 丰富的f`，**不含 marker**。
+- 管理端（5173，admin@joybuy.test 已登录）：订单详情弹窗 = `收货地址 嘻哈又有，121651858221，丰富的f`，**不含 marker**。姓名/电话三端均在。
+
+**收尾（dev 数据已还原）**
+- 订单 259 快照已还原（`line2=''`）；临时购物车商品（Vispera TV，`08000330-8856-48e4-8679-1de43debe90f`）已 DELETE，`GET /cart` items=0。
+- 临时商家 staff 会话已 `POST /merchant/logout`（204）；未新增地址、未下单、未改其它数据。
+- 未部署（无后端改动，无需迁移）。
+
+### 踩坑（勿再踩）
+1. 订单/地址的 line2 在 dev 存量里基本为空：要验证「不显示 line2」必须**临时改一条订单快照或地址**，改前先存备份、测完还原；地址簿里的真实 line1+line2 地址（BuyerAccount 403 默认地址）可直接用。
+2. 结算页要有购物车行才会渲染地址下拉；可用买家会话 `GET /api/v1/auth/buyer/session` 取 `csrf_token`，再 `POST /api/v1/cart/items {spu_public_id, quantity:1}` 临时加购，测完 `DELETE /api/v1/cart/items/<public_id>`。
+3. 手机壳是 `m.localhost:3000`（`useMobileView` 按 host 判定，视口宽度不是唯一开关）；`m.` 与 `127.0.0.1` **cookie 不共享**，需在 m. 主机重新登录（dev 买家 `123456789@joybuy.com` / `123456789` 实测可用）。IAB 里先把视口调到 ≤768 再导航到 m. 主机，避免自动跳回桌面域名。
+4. 商家端会话 cookie path 为 `/api/v1/`、host 级：从 3000 调 `POST /account/merchant-console-session` 后可直接开 5174；用完 `POST /api/v1/merchant/logout` 撤销。
+5. 管理端 `MyOrders` 详情弹窗展示的是 `formatShippingAddress(row)`，不是 `recipient_address` 整串；改口径只改 `lib/address.js` 即可。
+6. `AutoOrdersView` 的收件人地址是一键下单管理员手填整串，**不要**套用 line1-only（会误伤）。
+
+### 下一步 / 待办
+- **未部署**：本次纯前端，需部署 storefront / merchant-web / admin-web；部署后按 `AGENTS.md` 跑 `npm run smoke`（有 `SMOKE_ADMIN_*`/`SMOKE_STAFF_*` 时跑登录深度用例，缺凭据要写明）。
+- 本次 commit：**`fb0a97d`**（15 文件，+102/−75），已 push `origin/main`；HANDOFF 随后单独提交。
