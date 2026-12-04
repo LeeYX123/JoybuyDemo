@@ -900,6 +900,17 @@ function syncPageNumbers() {
 // 2026-12-02（用户加急、明确要求）：**不得展示任何"折扣待补 / 口径解释"类提示**。
 // 原来这里的 DISCOUNT_PENDING_TEXT（「待补折扣」）与 discountFlagOf /
 // merchantDiscountMissing / itemDiscountMissing 全部删除；成本价缺失就显示「—」。
+
+// 2026-12-04（用户实测「英文遗漏」）：`it.category` 是后端 `_category_payload`
+// （name / name_zh / name_en / path）。原来这里固定取 name_zh，英文模式即使接口
+// 带了 name_en 也永远显示中文 —— 按当前界面语言取，zh 时口径不变。
+function categoryFallbackName(cat) {
+  if (!cat) return ''
+  const en = /^en/i.test(String(uiLocale() || 'zh'))
+  const value = en ? cat.name_en || cat.name_zh || cat.name : cat.name_zh || cat.name
+  return String(value || '').trim()
+}
+
 function buildProductRow(it, mode) {
   // 商品管理按 SPU 聚合后没有单一 price/cost，用价区间端值兜底（订单/其他模板只读单值）。
   // 2026-12-01：规格级 sku_price/sku_cost 优先（管理端改价后商家端即时可见），缺失回落旧字段。
@@ -915,7 +926,7 @@ function buildProductRow(it, mode) {
   return {
     id: it.product_id || it.id || '',
     name: it.name,
-    category: it.merchant_category_label || (it.category && it.category.name_zh) || '未分类',
+    category: it.merchant_category_label || categoryFallbackName(it.category) || '未分类',
     price,
     cost,
     image: it.image_url || it.image || '',
@@ -969,6 +980,31 @@ async function resolveCategoryId(category) {
   const categories = await ensureCategories()
   const hit = categories.find((c) => c.name === category || c.id === category)
   return hit ? hit.id : ''
+}
+
+// 2026-12-04（用户实测「英文遗漏」）：上架中心的品类筛选按钮来自 base-3 里写死
+// 的中文 `platformCategories`。商家端接口已按请求语言下发品类名
+// （/merchant/catalog/categories），这里把按钮文案同步成同一套名字——否则英文
+// 模式下卡片是英文、按钮是中文，点筛选还会失效（base-3 用 `p[1]===category`
+// 比较，英文卡片名对不上中文按钮名）。
+// 顺序沿用 base-3 的固定口径：第 2 项固定「电子产品」（英文即 Electronics）。
+async function syncPlatformCategories() {
+  let items = []
+  try {
+    items = await ensureCategories()
+  } catch {
+    return
+  }
+  const names = items
+    .map((item) => String((item && item.name) || '').trim())
+    .filter(Boolean)
+  if (!names.length) return
+  const pinned = pinnedCategoryName()
+  const ordered = pinned && names.includes(pinned)
+    ? [pinned, ...names.filter((name) => name !== pinned)]
+    : names
+  if (typeof platformCategories === 'undefined') return
+  platformCategories.splice(0, platformCategories.length, ...ordered)
 }
 
 function revertCatalogGlobals() {
@@ -2010,16 +2046,24 @@ function activityTagHtml(item) {
 
 // S-37（2026-12-02）：「全部品类」下拉的固定顺序 —— 第 1 项「全部品类」、
 // 第 2 项「电子产品」，其余保持既有顺序。排序固定在前端，不依赖接口返回顺序。
+// 2026-12-04：品类名由接口按请求语言下发，英文模式下第 2 项是 `Electronics`
+// （从 /merchant/catalog/categories 取），不能再用写死的中文名。
 const CATEGORY_PINNED_SECOND = '电子产品'
 
+function pinnedCategoryName() {
+  const hit = (state.categories || []).find((item) => item && item.id === 'ELECTRONICS')
+  return (hit && String(hit.name || '').trim()) || CATEGORY_PINNED_SECOND
+}
+
 function orderedCategoryOptions(names) {
+  const pinned = pinnedCategoryName()
   const rest = []
   for (const name of names || []) {
     const label = String(name == null ? '' : name).trim()
-    if (!label || label === '全部品类' || label === CATEGORY_PINNED_SECOND) continue
+    if (!label || label === '全部品类' || label === pinned) continue
     if (!rest.includes(label)) rest.push(label)
   }
-  return ['全部品类', CATEGORY_PINNED_SECOND, ...rest]
+  return ['全部品类', pinned, ...rest]
 }
 
 
@@ -5713,6 +5757,13 @@ async function reloadDataForLocale() {
   state.convLoaded = {}
   state.threadLoadedFor = ''
   state.reviewDetailLoaded = {}
+  // 品类名（筛选按钮 / 下拉选项）也是服务端按 locale 返回的，同样要重拉：
+  // 类别缓存清空 + 上架中心按钮同步 + 本店在售品类集合重算。
+  state.categories = []
+  await syncPlatformCategories()
+  await refreshListedCategories()
+  // 旧语言的筛选值在新语言的卡片里匹配不到（base-3 用卡片品类名比较）→ 回到【全部品类】。
+  category = '全部品类'
   populateGlobals()
   rebuildProducts()
   warmCatalogSpecCounts(state.catalogPage.items)
@@ -6093,6 +6144,8 @@ export async function bootEngine(entryRoute) {
 
   // 拉取当前店铺的全部模块数据，再映射进静态稿全局状态对象。
   await fetchAll()
+  // 品类筛选按钮文案与卡片同源（接口按语言下发），必须在首屏 render 前同步。
+  await syncPlatformCategories()
   populateGlobals()
   overrideActions()
   // 侧栏徽标轮询（45s / 恢复可见立即一次）：只更新徽标文本，不整页重渲染。

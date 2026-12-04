@@ -15,7 +15,11 @@ from accounts_staff.api_exceptions import StaffApiError
 from merchant_ops.api_utils import iso, money_str, paginate
 from merchant_ops.crisp_inbound import pull_conversation
 from merchant_ops.crisp_mirror import queue_support_message_mirror
-from merchant_ops.localization import request_locale, title_map_by_public_id
+from merchant_ops.localization import (
+    local_category_name,
+    request_locale,
+    title_map_by_public_id,
+)
 from merchant_ops.merchant_context import MerchantAPIView
 from merchant_ops.models import SupportConversation, SupportMessage
 from merchant_ops.reply_images import validated_reply_images
@@ -101,9 +105,8 @@ def _product_payload(conversation: SupportConversation, locale=None) -> dict | N
     return {
         "id": str(spu.public_id),
         "name": _spu_title(spu, locale),
-        "category": (
-            spu.local_category.name_zh or spu.local_category.name if spu.local_category_id else ""
-        ),
+        # 2026-12-04：品类名按请求语言下发（原来固定 name_zh，英文模式是中文）。
+        "category": local_category_name(spu.local_category, locale or ""),
         "price": money_str(spu.retail_price) if spu.retail_price is not None else None,
         "image": image or "",
     }

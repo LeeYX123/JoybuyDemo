@@ -8,7 +8,10 @@
    ``Accept-Language``），并收敛别名（en→en-GB、zh→zh-CN …）；
 2. ``pick_title`` / ``title_map_by_spu_id`` / ``title_map_by_public_id``：
    按 locale 取 ``SpuTranslation.title``，缺失回退原文语言（中文优先仍与
-   历史口径一致）。
+   历史口径一致）；
+3. ``category_map_by_public_id`` / ``merchant_category_label``：**品类名称**
+   的本地化（聊天商品上下文条的 ``LocalCategory`` 名 + 商家端 11 个固定品类
+   label）。2026-12-04 用户实测：英文模式消息中心商品条的品类仍是中文。
 
 性能纪律：所有列表都必须**批量**取译文（一次 IN 查询），不允许在循环里
 逐行查 ``spu.translations``——商家端列表刚做过去 DISTINCT / 轻列 / 服务端
@@ -17,7 +20,7 @@
 
 from django.core.exceptions import ValidationError
 
-from catalog.models import SpuTranslation
+from catalog.models import Spu, SpuTranslation
 
 # 商家端默认仍按中文标题展示（历史口径），只有请求显式带 locale 时才切换。
 DEFAULT_LOCALE = "zh-CN"
@@ -167,3 +170,123 @@ def title_map_by_public_id(public_ids, locale: str) -> dict[str, str]:
         ):
             best.setdefault(str(public_id), (len(priority), title))
     return {key: value[1] for key, value in best.items()}
+
+
+# --------------------------------------------------------------------------
+# 品类名称本地化（2026-12-04：英文模式消息中心商品条的品类仍是中文）
+# --------------------------------------------------------------------------
+
+# locale 语言前缀 → ``LocalCategory`` 的列名（列名不随 locale 走，映射必须写死）。
+LOCAL_CATEGORY_FIELD_BY_LANG = {
+    "zh": "name_zh",
+    "en": "name_en",
+    "ja": "name_ja",
+    "ko": "name_ko",
+    "de": "name_de",
+    "fr": "name_fr",
+    "nl": "name_nl",
+}
+
+
+def category_map_by_public_id(public_ids, locale: str) -> dict[str, str]:
+    """spu public_id（字符串）→ 本地化品类名。一次 IN 查询，无 N+1。
+
+    取值链：请求语言对应列 → ``name_en`` → ``name_zh`` → ``name``。
+    没有 ``local_category`` 的 SPU 不进结果（调用方回退快照原文）。
+    """
+
+    ids = sorted({str(value).strip() for value in public_ids if value})
+    if not ids:
+        return {}
+    primary = normalize_locale(locale) or DEFAULT_LOCALE
+    field = LOCAL_CATEGORY_FIELD_BY_LANG.get(primary.split("-")[0].lower(), "name_en")
+    fields = [
+        "public_id",
+        f"local_category__{field}",
+        "local_category__name_en",
+        "local_category__name_zh",
+        "local_category__name",
+    ]
+    try:
+        rows = list(
+            Spu.objects.filter(public_id__in=ids, local_category__isnull=False).values_list(
+                *fields
+            )
+        )
+    except (ValueError, ValidationError):
+        # 历史脏数据（public_id 不是合法 UUID）时宁可回退快照，不 500。
+        return {}
+    result: dict[str, str] = {}
+    for public_id, *names in rows:
+        for name in names:
+            if name:
+                result[str(public_id)] = str(name)
+                break
+    return result
+
+
+def local_category_name(category, locale: str) -> str:
+    """单个 ``LocalCategory`` 的本地化显示名（单对象场景，如会话商品卡）。
+
+    取值链与 ``category_map_by_public_id`` 一致：请求语言列 → ``name_en``
+    → ``name_zh`` → ``name``。
+    """
+
+    if category is None:
+        return ""
+    primary = normalize_locale(locale) or DEFAULT_LOCALE
+    field = LOCAL_CATEGORY_FIELD_BY_LANG.get(primary.split("-")[0].lower(), "name_en")
+    for value in (
+        getattr(category, field, ""),
+        category.name_en,
+        category.name_zh,
+        category.name,
+    ):
+        if value:
+            return str(value)
+    return ""
+
+
+# 商家端 11 个固定品类的英文名 —— **必须与购物端一级品类口径一致**，
+# 英文名照抄 ``catalog/management/commands/seed_standard_categories.py``
+# 的 ``STANDARD_CATEGORIES``（购物端 header/品类面板同源）。
+MERCHANT_CATEGORY_LABELS_EN = {
+    "HOME": "Home & Living",
+    "ELECTRONICS": "Electronics",
+    "BEAUTY": "Beauty",
+    "SMALL_APPLIANCE": "Home Appliances",
+    "HEALTH": "Health & Wellness",
+    "COMPUTER": "Computers & Accessories",
+    "APPAREL": "Clothing & Accessories",
+    "OUTDOOR": "Outdoor & Sports",
+    "PET": "Pets",
+    "BABY": "Toys, Baby and Kids",
+    "GAMES": "Gaming & Accessories",
+    # 「活动商品」是筛选标记，不是品类（base-3 的 platformCategories 里同样作为一项）。
+    "ACTIVITY": "Activity",
+    "未分类": "Uncategorized",
+}
+
+
+def merchant_category_label(value: str, locale: str) -> str:
+    """商家端固定品类 label 的本地化（只影响商家端；管理端仍用中文）。
+
+    - 默认/中文：**原样返回** ``Spu.merchant_category_label(value)``（零行为变化）；
+    - 英文：返回与购物端一级品类一致的英文名；
+    - 其它语言（de/fr/nl/ja/ko）：暂回退英文。
+
+    ``ACTIVITY``（「活动商品」筛选标记）不在 ``Spu.MerchantCategory`` 枚举里，
+    单独给中英文名，不能落到 ``Spu.merchant_category_label``（会 ValueError）。
+    """
+
+    label_locale = normalize_locale(locale) or DEFAULT_LOCALE
+    is_en = label_locale.lower().startswith("en")
+    key = str(value or "").strip()
+    if key == "ACTIVITY":
+        return MERCHANT_CATEGORY_LABELS_EN["ACTIVITY"] if is_en else "活动商品"
+    if not is_en:
+        return Spu.merchant_category_label(value)
+    if not key:
+        return MERCHANT_CATEGORY_LABELS_EN["未分类"]
+    return MERCHANT_CATEGORY_LABELS_EN.get(key) or Spu.merchant_category_label(value)
+

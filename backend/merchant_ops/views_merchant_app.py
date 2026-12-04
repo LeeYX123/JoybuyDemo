@@ -8,8 +8,8 @@ from django.utils import timezone
 from rest_framework.response import Response
 
 from accounts_staff.api_exceptions import StaffApiError
-from catalog.models import Spu
 from merchant_ops.api_utils import iso, money_str
+from merchant_ops.localization import merchant_category_label, request_locale
 from merchant_ops.merchant_context import (
     MerchantAPIView,
     memberships_for,
@@ -193,6 +193,8 @@ class MerchantOverviewView(MerchantAPIView):
         profit_today = revenue_today - settled_cost_today
 
         # 订单品类占比饼图：按已付款订单量统计，不按金额（文档 M01 §8 拍板 9）。
+        # 2026-12-04：品类名按请求语言下发（英文模式饼图图例原来是中文）。
+        locale = request_locale(request)
         category_share = list(
             MerchantOrder.objects.filter(merchant=merchant, order__status=Order.Status.PAID)
             .values("items__offer__sku__spu__merchant_category")
@@ -233,8 +235,9 @@ class MerchantOverviewView(MerchantAPIView):
                     "growth_slices": _growth_slice_series(merchant, start_dt),
                     "category_share": [
                         {
-                            "category": Spu.merchant_category_label(
-                                row["items__offer__sku__spu__merchant_category"] or ""
+                            "category": merchant_category_label(
+                                row["items__offer__sku__spu__merchant_category"] or "",
+                                locale,
                             ),
                             "count": row["count"],
                         }

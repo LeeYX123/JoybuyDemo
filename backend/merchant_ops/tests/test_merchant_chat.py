@@ -16,14 +16,16 @@ import json
 from datetime import timedelta
 from unittest import mock
 
+from django.db import connection
 from django.test import TestCase
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
 from accounts_buyers.models import BuyerAccount
 from accounts_buyers.services import create_buyer_session
 from accounts_staff.models import StaffAccount
 from accounts_staff.services import create_staff_session
-from catalog.models import Spu
+from catalog.models import LocalCategory, Spu
 from merchant_ops import crisp_mirror
 from merchant_ops.models import MerchantChatMessage, MerchantChatThread
 from merchants.models import Merchant, MerchantMembership, MerchantRole
@@ -116,16 +118,16 @@ class MerchantChatTestBase(TestCase):
         )
         self.client.cookies["joybuy_staff_session"] = token
 
-    def _post_json(self, path, payload, *, merchant=None):
-        kwargs = {}
+    def _post_json(self, path, payload, *, merchant=None, headers=None):
+        kwargs = dict(headers or {})
         if merchant is not None:
             kwargs["HTTP_X_MERCHANT_ID"] = str(merchant.public_id)
         return self.client.post(
             path, data=json.dumps(payload), content_type="application/json", **kwargs
         )
 
-    def _get(self, path, *, merchant=None):
-        kwargs = {}
+    def _get(self, path, *, merchant=None, headers=None):
+        kwargs = dict(headers or {})
         if merchant is not None:
             kwargs["HTTP_X_MERCHANT_ID"] = str(merchant.public_id)
         return self.client.get(path, **kwargs)
@@ -559,6 +561,144 @@ class ChatProductContextTests(MerchantChatTestBase):
         self.assertEqual(response.status_code, 201, response.content)
         thread.refresh_from_db()
         self.assertEqual(thread.context_spu_public_id, str(spu.public_id))
+
+
+class ChatProductContextCategoryLocaleTests(MerchantChatTestBase):
+    """2026-12-04 用户实测：英文模式消息中心商品条的品类仍是中文。
+
+    聊天上下文快照里只存原文（中文）品类，读的时候必须按请求语言覆盖；
+    标题/品类都用一次 IN 查询批量取，不允许逐线程查。
+    """
+
+    ZH_CATEGORY = "厨房与餐厅用品"
+    EN_CATEGORY = "Kitchen & Dining"
+
+    def setUp(self):
+        super().setUp()
+        self.category = LocalCategory.objects.create(
+            name="Kitchen",
+            name_zh=self.ZH_CATEGORY,
+            name_en=self.EN_CATEGORY,
+            slug="chat-kitchen",
+            path="chat-kitchen",
+        )
+        self.spu = Spu.objects.create(
+            retail_price="19.99", local_category=self.category
+        )
+
+    def _thread_with_product(self, *, buyer=None):
+        """买家带商品建会话并发出第一条消息（商家端列表只显示有消息的线程）。"""
+
+        thread = self._create_thread(buyer=buyer)
+        self._post_json(
+            messages_url(thread),
+            {"body": "这个多少钱", "product": str(self.spu.public_id)},
+        )
+        thread.refresh_from_db()
+        self.assertEqual(thread.context_snapshot.get("category"), self.ZH_CATEGORY)
+        return thread
+
+    def _merchant_category(self, thread, *, lang=None, accept_language=None):
+        headers = {}
+        if accept_language:
+            headers["HTTP_ACCEPT_LANGUAGE"] = accept_language
+        path = MERCHANT_CHATS_URL + (f"?lang={lang}" if lang else "")
+        payload = self._get(path, merchant=self.shop, headers=headers).json()
+        row = next(item for item in payload["items"] if item["id"] == str(thread.public_id))
+        return row["context_product"]["category"]
+
+    def test_merchant_list_category_follows_lang_query(self):
+        thread = self._thread_with_product()
+        self._login_staff()
+        self.assertEqual(self._merchant_category(thread, lang="en"), self.EN_CATEGORY)
+        self.assertEqual(self._merchant_category(thread, lang="zh"), self.ZH_CATEGORY)
+        # 不带语言：沿用历史口径（中文）。
+        self.assertEqual(self._merchant_category(thread), self.ZH_CATEGORY)
+
+    def test_merchant_list_category_follows_accept_language(self):
+        thread = self._thread_with_product()
+        self._login_staff()
+        self.assertEqual(
+            self._merchant_category(thread, accept_language="en-GB"), self.EN_CATEGORY
+        )
+
+    def test_merchant_messages_category_follows_locale(self):
+        thread = self._thread_with_product()
+        self._login_staff()
+        en = self._get(
+            merchant_messages_url(thread) + "?lang=en",
+            merchant=self.shop,
+        ).json()
+        self.assertEqual(en["thread"]["context_product"]["category"], self.EN_CATEGORY)
+        zh = self._get(merchant_messages_url(thread), merchant=self.shop).json()
+        self.assertEqual(zh["thread"]["context_product"]["category"], self.ZH_CATEGORY)
+
+    def test_merchant_reply_response_category_is_localized(self):
+        """发完消息前端会用响应覆盖 contextProduct，不能跳回中文。"""
+
+        thread = self._thread_with_product()
+        self._login_staff()
+        reply = self._post_json(
+            merchant_messages_url(thread),
+            {"body": "19.99"},
+            merchant=self.shop,
+            headers={"HTTP_ACCEPT_LANGUAGE": "en-GB"},
+        )
+        self.assertEqual(reply.status_code, 201, reply.content)
+        self.assertEqual(
+            reply.json()["thread"]["context_product"]["category"], self.EN_CATEGORY
+        )
+
+    def test_buyer_side_category_follows_locale(self):
+        self._login_buyer()
+        created = self._post_json(
+            THREADS_URL,
+            {"merchant": self.shop.slug, "product": str(self.spu.public_id)},
+            headers={"HTTP_ACCEPT_LANGUAGE": "en-GB"},
+        )
+        self.assertEqual(created.status_code, 201, created.content)
+        self.assertEqual(
+            created.json()["thread"]["context_product"]["category"], self.EN_CATEGORY
+        )
+
+        thread = MerchantChatThread.objects.get()
+        self._login_buyer()
+        listing = self._get(THREADS_URL + "?lang=en").json()["items"][0]
+        self.assertEqual(listing["context_product"]["category"], self.EN_CATEGORY)
+        zh_listing = self._get(THREADS_URL).json()["items"][0]
+        self.assertEqual(zh_listing["context_product"]["category"], self.ZH_CATEGORY)
+
+        en_messages = self._get(messages_url(thread) + "?lang=en").json()
+        self.assertEqual(
+            en_messages["thread"]["context_product"]["category"], self.EN_CATEGORY
+        )
+
+    def test_category_lookup_is_batched(self):
+        """品类是一次 IN 查询：查询数不随线程数增长（标题同口径）。"""
+
+        def category_queries(thread_count):
+            while MerchantChatThread.objects.count() > 0:
+                MerchantChatThread.objects.all().delete()
+            for index in range(thread_count):
+                buyer = self._make_buyer(
+                    f"chat-bulk-{thread_count}-{index}@joybuy.test"
+                )
+                self._thread_with_product(buyer=buyer)
+            self._login_staff()
+            with CaptureQueriesContext(connection) as captured:
+                response = self._get(MERCHANT_CHATS_URL + "?lang=en", merchant=self.shop)
+            self.assertEqual(response.status_code, 200, response.content)
+            self.assertEqual(response.json()["total"], thread_count)
+            sql = [row["sql"] for row in captured.captured_queries]
+            # 只有一条 JOIN local_category 的批量查询（另外的 spu_translation 是标题）。
+            return [
+                statement
+                for statement in sql
+                if "local_category" in statement and "spu_translation" not in statement
+            ]
+
+        self.assertEqual(len(category_queries(2)), 1)
+        self.assertEqual(len(category_queries(5)), 1)
 
 
 class BuyerSessionWhitelistTests(MerchantChatTestBase):

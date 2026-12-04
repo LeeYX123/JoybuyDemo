@@ -27,7 +27,12 @@ from merchant_ops.api_utils import iso, money_str
 from merchant_ops.chat_events import publish_message
 from merchant_ops.crisp_inbound import pull_merchant_chat
 from merchant_ops.crisp_mirror import merchant_chat_buyer_name, queue_merchant_chat_mirror
-from merchant_ops.localization import pick_title, request_locale, title_map_by_public_id
+from merchant_ops.localization import (
+    category_map_by_public_id,
+    pick_title,
+    request_locale,
+    title_map_by_public_id,
+)
 from merchant_ops.merchant_context import MerchantAPIView
 from merchant_ops.models import MerchantChatMessage, MerchantChatThread
 from merchants.models import Merchant
@@ -214,8 +219,14 @@ def _apply_product_context(thread: MerchantChatThread, spu_public_id, locale: st
     thread.context_snapshot = snapshot
 
 
-def _context_product_payload(thread: MerchantChatThread, name: str = "") -> dict | None:
-    """商家端商品上下文条的数据（快照优先，标题可按请求语言覆盖）。"""
+def _context_product_payload(
+    thread: MerchantChatThread, name: str = "", category: str = ""
+) -> dict | None:
+    """商家端商品上下文条的数据（快照优先，标题/品类可按请求语言覆盖）。
+
+    快照里存的是建会话当时的品名与品类（原文语言），请求语言下的标题与品类
+    由调用方批量取好后**覆盖**（``name`` / ``category`` 参数）。
+    """
 
     snapshot = thread.context_snapshot or {}
     if not thread.context_spu_public_id and not snapshot:
@@ -225,9 +236,8 @@ def _context_product_payload(thread: MerchantChatThread, name: str = "") -> dict
         "name": name or str(snapshot.get("name") or ""),
         "image": str(snapshot.get("image") or ""),
         "price": str(snapshot.get("price") or ""),
-        "category": str(snapshot.get("category") or ""),
+        "category": category or str(snapshot.get("category") or ""),
     }
-
 
 
 def _parse_after(raw, error_cls) -> datetime | None:
@@ -271,7 +281,7 @@ def _message_payload(message: MerchantChatMessage) -> dict:
     }
 
 
-def _buyer_thread_payload(thread: MerchantChatThread) -> dict:
+def _buyer_thread_payload(thread: MerchantChatThread, category: str = "") -> dict:
     merchant = thread.merchant
     return {
         "id": str(thread.public_id),
@@ -283,13 +293,16 @@ def _buyer_thread_payload(thread: MerchantChatThread) -> dict:
         "status": thread.status,
         "last_message_at": iso(thread.last_message_at),
         "unread": thread.buyer_unread,
-        # 需求 3：买家侧回显当前咨询的商品（快照标题，购物端不参与商家端本地化）。
-        "context_product": _context_product_payload(thread),
+        # 需求 3：买家侧回显当前咨询的商品（快照标题；品类按请求语言覆盖，
+        # 购物端店铺聊天面板与商家端读同一字段）。
+        "context_product": _context_product_payload(thread, category=category),
         "created_at": iso(thread.created_at),
     }
 
 
-def _merchant_thread_payload(thread: MerchantChatThread, *, name: str = "") -> dict:
+def _merchant_thread_payload(
+    thread: MerchantChatThread, *, name: str = "", category: str = ""
+) -> dict:
     last = thread.messages.last()
     buyer = thread.buyer
     return {
@@ -313,8 +326,9 @@ def _merchant_thread_payload(thread: MerchantChatThread, *, name: str = "") -> d
         # X2-06 6.4：列表预览要能显示「［图片 ×3］」，这里给完整数组。
         "last_message_images": list(last.image_urls or []) if last else [],
         "last_message_at": iso(thread.last_message_at or thread.created_at),
-        # 需求 3：商品上下文随买家最近一次发消息的商品切换（覆盖式）。
-        "context_product": _context_product_payload(thread, name),
+        # 需求 3：商品上下文随买家最近一次发消息的商品切换（覆盖式）；
+        # 标题/品类按请求语言覆盖（快照里是原文语言）。
+        "context_product": _context_product_payload(thread, name, category),
         "created_at": iso(thread.created_at),
     }
 
@@ -394,8 +408,20 @@ class BuyerMerchantChatThreadsView(BuyerCsrfAPIView):
 
     def get(self, request):
         buyer = _require_chat_buyer(request)
-        threads = MerchantChatThread.objects.select_related("merchant").filter(buyer=buyer)
-        items = [_buyer_thread_payload(thread) for thread in threads]
+        threads = list(
+            MerchantChatThread.objects.select_related("merchant").filter(buyer=buyer)
+        )
+        # 品类按请求语言本地化：一次 IN 查询批量取，不逐线程查类目。
+        locale = request_locale(request)
+        categories = category_map_by_public_id(
+            [thread.context_spu_public_id for thread in threads], locale
+        )
+        items = [
+            _buyer_thread_payload(
+                thread, categories.get(thread.context_spu_public_id, "")
+            )
+            for thread in threads
+        ]
         return Response({"items": items, "total": len(items)})
 
     def post(self, request):
@@ -416,9 +442,15 @@ class BuyerMerchantChatThreadsView(BuyerCsrfAPIView):
             )
         thread, created = MerchantChatThread.objects.get_or_create(buyer=buyer, merchant=merchant)
         # 需求 3：打开面板即带当前商品；同一买家同一商家只有一个 thread，覆盖式更新。
-        _apply_product_context(thread, (request.data or {}).get("product"), request_locale(request))
+        locale = request_locale(request)
+        _apply_product_context(thread, (request.data or {}).get("product"), locale)
+        categories = category_map_by_public_id([thread.context_spu_public_id], locale)
         return Response(
-            {"thread": _buyer_thread_payload(thread)},
+            {
+                "thread": _buyer_thread_payload(
+                    thread, categories.get(thread.context_spu_public_id, "")
+                )
+            },
             status=201 if created else 200,
         )
 
@@ -438,9 +470,14 @@ class BuyerMerchantChatMessagesView(BuyerCsrfAPIView):
             queryset = queryset.filter(created_at__gt=after)
         messages = list(queryset)
         _mark_read(thread, side="buyer")
+        categories = category_map_by_public_id(
+            [thread.context_spu_public_id], request_locale(request)
+        )
         return Response(
             {
-                "thread": _buyer_thread_payload(thread),
+                "thread": _buyer_thread_payload(
+                    thread, categories.get(thread.context_spu_public_id, "")
+                ),
                 "messages": [_message_payload(message) for message in messages],
             }
         )
@@ -450,7 +487,8 @@ class BuyerMerchantChatMessagesView(BuyerCsrfAPIView):
         thread = _buyer_thread(request, public_id)
         body, image_urls = _validated_message(request.data, BuyerApiError)
         # 需求 3：发消息时也带最新商品，买家换商品后这里覆盖上下文。
-        _apply_product_context(thread, (request.data or {}).get("product"), request_locale(request))
+        locale = request_locale(request)
+        _apply_product_context(thread, (request.data or {}).get("product"), locale)
         message = MerchantChatMessage.objects.create(
             thread=thread,
             sender_kind=MerchantChatMessage.SenderKind.BUYER,
@@ -470,10 +508,13 @@ class BuyerMerchantChatMessagesView(BuyerCsrfAPIView):
             thread_public_id=str(thread.public_id),
             payload=_message_payload(message),
         )
+        categories = category_map_by_public_id([thread.context_spu_public_id], locale)
         return Response(
             {
                 "message": _message_payload(message),
-                "thread": _buyer_thread_payload(thread),
+                "thread": _buyer_thread_payload(
+                    thread, categories.get(thread.context_spu_public_id, "")
+                ),
             },
             status=201,
         )
@@ -501,12 +542,14 @@ class MerchantChatThreadsView(MerchantAPIView):
         )
         # 商品上下文标题按请求语言本地化：一次 IN 查询批量取，不逐线程查译文。
         locale = request_locale(request)
-        names = title_map_by_public_id(
-            [thread.context_spu_public_id for thread in threads], locale
-        )
+        public_ids = [thread.context_spu_public_id for thread in threads]
+        names = title_map_by_public_id(public_ids, locale)
+        categories = category_map_by_public_id(public_ids, locale)
         items = [
             _merchant_thread_payload(
-                thread, name=names.get(thread.context_spu_public_id, "")
+                thread,
+                name=names.get(thread.context_spu_public_id, ""),
+                category=categories.get(thread.context_spu_public_id, ""),
             )
             for thread in threads
         ]
@@ -524,10 +567,13 @@ class MerchantChatMessagesView(MerchantAPIView):
         _mark_read(thread, side="merchant")
         locale = request_locale(request)
         names = title_map_by_public_id([thread.context_spu_public_id], locale)
+        categories = category_map_by_public_id([thread.context_spu_public_id], locale)
         return Response(
             {
                 "thread": _merchant_thread_payload(
-                    thread, name=names.get(thread.context_spu_public_id, "")
+                    thread,
+                    name=names.get(thread.context_spu_public_id, ""),
+                    category=categories.get(thread.context_spu_public_id, ""),
                 ),
                 "messages": [_message_payload(message) for message in messages],
             }
@@ -545,10 +591,20 @@ class MerchantChatMessagesView(MerchantAPIView):
         )
         _touch_after_send(thread, message, side="merchant")
         queue_merchant_chat_mirror(message)
+        # 2026-12-04：POST 返回的 thread 同样带本地化标题/品类，否则发完消息
+        # 前端用响应覆盖 contextProduct 时会跳回快照原文（中文）。
+        locale = request_locale(request)
+        public_id = thread.context_spu_public_id
+        names = title_map_by_public_id([public_id], locale)
+        categories = category_map_by_public_id([public_id], locale)
         return Response(
             {
                 "message": _message_payload(message),
-                "thread": _merchant_thread_payload(thread),
+                "thread": _merchant_thread_payload(
+                    thread,
+                    name=names.get(public_id, ""),
+                    category=categories.get(public_id, ""),
+                ),
             },
             status=201,
         )

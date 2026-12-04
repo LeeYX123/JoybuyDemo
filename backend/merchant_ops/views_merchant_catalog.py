@@ -32,7 +32,11 @@ from catalog.pricing import resolve_listing_price
 from common.platform_time import iso_platform
 from merchant_ops.api_utils import money_str, paginate, require
 from merchant_ops.listing_services import list_spu_for_merchant
-from merchant_ops.localization import pick_title, request_locale
+from merchant_ops.localization import (
+    merchant_category_label,
+    pick_title,
+    request_locale,
+)
 from merchant_ops.merchant_context import MerchantAPIView
 from merchant_ops.search_utils import (
     normalise_search_text,
@@ -60,13 +64,25 @@ __all__ = ["compute_listing_cost"]
 ACTIVITY_CATEGORY = "ACTIVITY"
 
 
-def merchant_category_items() -> list:
-    """12 个固定品类 +「活动商品」筛选（活动商品是标记，不改原品类）。"""
+def merchant_category_items(locale: str = "") -> list:
+    """12 个固定品类 +「活动商品」筛选（活动商品是标记，不改原品类）。
+
+    ``name`` 按请求语言下发（2026-12-04：英文模式筛选按钮/卡片副标题仍是中文）。
+    默认 zh 时与原口径完全一致；``name_en`` 字段保持历史值（存的是品类 code），
+    不改口径，避免影响旧消费方。
+    """
+
     items = [
-        {"id": value, "name": label, "name_en": value}
-        for value, label in Spu.MerchantCategory.choices
+        {"id": value, "name": merchant_category_label(value, locale), "name_en": value}
+        for value, _label in Spu.MerchantCategory.choices
     ]
-    items.append({"id": ACTIVITY_CATEGORY, "name": "活动商品", "name_en": "Activity"})
+    items.append(
+        {
+            "id": ACTIVITY_CATEGORY,
+            "name": merchant_category_label(ACTIVITY_CATEGORY, locale),
+            "name_en": "Activity",
+        }
+    )
     return items
 
 
@@ -108,7 +124,7 @@ def _listing_payload(offer: Offer, *, image: str = "", locale: str | None = None
         "name": _spu_title(spu, locale),
         "category": _category_payload(spu.local_category),
         "merchant_category": spu.merchant_category,
-        "merchant_category_label": Spu.merchant_category_label(spu.merchant_category),
+        "merchant_category_label": merchant_category_label(spu.merchant_category, locale or ""),
         "description": spu.description,
         "image": image_url,
         # 商品卡片真实图（优先 card 派生图，无图空串）；旧 `image` 字段保留兼容。
@@ -342,7 +358,9 @@ def _spu_listing_payload(request) -> dict:
                 "title": title,
                 "category": _category_payload(spu.local_category),
                 "merchant_category": spu.merchant_category,
-                "merchant_category_label": Spu.merchant_category_label(spu.merchant_category),
+                "merchant_category_label": merchant_category_label(
+                    spu.merchant_category, locale
+                ),
                 "description": spu.description,
                 "image": image,
                 "image_url": image,
@@ -375,7 +393,7 @@ class MerchantCatalogCategoriesView(MerchantAPIView):
     permission_any = ("merchant.listings.manage",)
 
     def get(self, request):
-        return Response({"items": merchant_category_items()})
+        return Response({"items": merchant_category_items(request_locale(request))})
 
 
 class MerchantCatalogProductsView(MerchantAPIView):
@@ -553,7 +571,11 @@ class MerchantCatalogProductsView(MerchantAPIView):
             )
             payload["cost"] = money_str(discount_cost) if discount_cost is not None else None
             payload["merchant_category"] = spu.merchant_category
-            payload["merchant_category_label"] = Spu.merchant_category_label(spu.merchant_category)
+            # ``_spu_payload``（views_catalog，管理端共用）里的 label 固定中文，
+            # 商家端按请求语言覆盖。
+            payload["merchant_category_label"] = merchant_category_label(
+                spu.merchant_category, locale
+            )
             # 卡片真实图：优先 card 派生图，无则原图，再无则空串（前端回退 SVG）。
             payload["image_url"] = primary_image or ""
             payload["listed"] = bool(getattr(spu, "listed", False))
@@ -601,11 +623,16 @@ class MerchantCatalogProductDetailView(MerchantAPIView):
             )
         detail = getattr(spu, "detail", None)
         images = _primary_images([spu.pk], prefer_variant=True)
+        locale = request_locale(request)
         payload = _spu_payload(
             spu,
             images=[images[spu.pk]] if spu.pk in images else [],
             detail_summary=_detail_summary(detail),
-            locale=request_locale(request),
+            locale=locale,
+        )
+        # 管理端共用的 ``_spu_payload`` 固定给中文 label，商家端按请求语言覆盖。
+        payload["merchant_category_label"] = merchant_category_label(
+            spu.merchant_category, locale
         )
         payload["image_url"] = images.get(spu.pk, "")
         # 成本价与列表口径一致：按本店当前折扣折算（上架时快照同一公式）。
@@ -789,7 +816,10 @@ class MerchantListingsView(MerchantAPIView):
         refresh_spu_search_documents(spu)
         images = _primary_images([spu.pk], prefer_variant=True)
         image = images.get(spu.pk, "")
-        payloads = [_listing_payload(offer, image=image) for offer in listed_offers]
+        locale = request_locale(request)
+        payloads = [
+            _listing_payload(offer, image=image, locale=locale) for offer in listed_offers
+        ]
         # 兼容旧前端：``listing`` / ``offer`` 仍指向第一个 SKU（原先的返回结构），
         # 新增 ``listed``（本次真正新建/复活的数量）、``skipped``、``offers`` 全量。
         first = payloads[0] if payloads else None
