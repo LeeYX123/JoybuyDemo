@@ -224,3 +224,30 @@ class MerchantShopPageTests(TestCase):
         self.assertEqual(payload["total"], 1)
         self.assertEqual(len(payload["products"]), 1)
         self.assertEqual(payload["products"][0]["product_id"], str(spu.public_id))
+
+
+class MerchantShopPageLocalizationTests(TestCase):
+    """2026-12-04 用户口径 10：店铺页除店铺名外，商家数据按请求语言展示。
+
+    品类名与商品名必须有英文；店铺名 ``display_name`` 保持原样。
+    复用分页测试的 fixture 构造，但**不继承**它的用例（避免重复执行）。
+    """
+
+    setUp = MerchantShopPageTests.setUp
+    _product = MerchantShopPageTests._product
+    _get = MerchantShopPageTests._get
+
+    def test_category_label_and_product_name_follow_locale(self):
+        spu = self._product("中文商品名", category=self.child)
+        Spu.objects.filter(pk=spu.pk).update(merchant_category="HOME")
+        SpuTranslation.objects.create(spu=spu, locale="en-GB", title="English product name")
+
+        en = self._get("?locale=en-GB")
+        self.assertEqual(en["name"], "分页测试店铺")  # 店铺名原样
+        product = en["products"][0]
+        self.assertEqual(product["name"], "English product name")
+        self.assertEqual(product["merchant_category_label"], "Home & Living")
+
+        zh = self._get("?locale=zh-CN")
+        self.assertEqual(zh["products"][0]["name"], "中文商品名")
+        self.assertEqual(zh["products"][0]["merchant_category_label"], "家居生活")

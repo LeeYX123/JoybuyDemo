@@ -12,12 +12,15 @@ from django.utils import timezone
 from rest_framework.response import Response
 
 from accounts_staff.api_exceptions import StaffApiError
+from catalog.models import Sku
 from merchant_ops.api_utils import iso, money_str, paginate
 from merchant_ops.crisp_inbound import pull_conversation
 from merchant_ops.crisp_mirror import queue_support_message_mirror
 from merchant_ops.localization import (
     local_category_name,
+    localize_review_notification_title,
     request_locale,
+    specification_map_by_sku_id,
     title_map_by_public_id,
 )
 from merchant_ops.merchant_context import MerchantAPIView
@@ -285,25 +288,74 @@ def _notification_image_map(records) -> dict:
         return {}
 
 
+def _review_spec_map(records, locale: str) -> dict:
+    """好评通知 → 本地化规格（按通知 pk 索引）。整页固定 3 条 SQL，不逐条查。
+
+    规格来源与 ``_review_product_payload`` 一致：优先关联订单明细里第一条商品
+    的 SKU；历史快照没有 SKU 时不出现在结果里（调用方回退快照原文）。
+    """
+
+    order_ids = [
+        record.order_id
+        for record in records
+        if record.kind == MerchantNotification.Kind.REVIEW and record.order_id
+    ]
+    if not order_ids:
+        return {}
+    from orders.models import OrderItem
+
+    first_sku_by_order: dict[int, int] = {}
+    for order_id, sku_id in (
+        OrderItem.objects.filter(merchant_order_id__in=order_ids)
+        .order_by("merchant_order_id", "pk")
+        .values_list("merchant_order_id", "offer__sku_id")
+    ):
+        if sku_id and order_id not in first_sku_by_order:
+            first_sku_by_order[order_id] = sku_id
+    if not first_sku_by_order:
+        return {}
+    raw_specs = dict(
+        Sku.objects.filter(pk__in=set(first_sku_by_order.values())).values_list(
+            "pk", "specification"
+        )
+    )
+    localized = specification_map_by_sku_id(raw_specs, locale)
+    result = {}
+    for record in records:
+        if record.kind != MerchantNotification.Kind.REVIEW:
+            continue
+        sku_id = first_sku_by_order.get(record.order_id)
+        if sku_id is not None and sku_id in localized:
+            result[record.pk] = localized[sku_id]
+    return result
+
+
 def _review_product_payload(
-    record: MerchantNotification, product_names=None, image_url=""
+    record: MerchantNotification,
+    product_names=None,
+    image_url="",
+    localized_spec=None,
 ) -> dict:
     """好评通知的商品信息：订单明细（图片 / 规格 / 金额）优先，历史快照兜底。
 
     与平台运营侧 ``merchant_ops.views_notifications._product_payload`` 同一口径，
     这里补上商家端卡片需要的 ``name`` / ``spec`` / ``amount`` / ``image`` 字段。
+    ``localized_spec`` 是该通知在请求语言下的规格 dict（列表整页批量取）。
     """
 
     from merchant_ops.views_notifications import _product_payload as ops_product_payload
 
     snapshot = record.product_snapshot or {}
     detail = ops_product_payload(record) or {}
-    specification = (
-        detail.get("specification")
-        or snapshot.get("specification")
-        or snapshot.get("spec")
-        or {}
-    )
+    if localized_spec is not None:
+        specification = localized_spec
+    else:
+        specification = (
+            detail.get("specification")
+            or snapshot.get("specification")
+            or snapshot.get("spec")
+            or {}
+        )
     if not isinstance(specification, dict):
         specification = {}
     # 兼容三代快照字段名：title / name（演示数据）/ 订单明细实付。
@@ -340,16 +392,32 @@ def _review_product_payload(
 
 
 def _notification_payload(
-    record: MerchantNotification, *, detail=False, product_names=None, image_url=""
+    record: MerchantNotification,
+    *,
+    detail=False,
+    product_names=None,
+    image_url="",
+    locale="",
+    spec_map=None,
 ) -> dict:
+    # 用户口径（2026-12-04）：普通通知原文照发（中文就中文、英文就英文）；
+    # **只有好评通知**除评论正文（``content``）外都要按当前语言展示——标题走
+    # 固定话术映射，商品名/规格走上文 batch 映射，正文保持原样。
     if record.kind == MerchantNotification.Kind.REVIEW:
-        product = _review_product_payload(record, product_names, image_url)
+        product = _review_product_payload(
+            record,
+            product_names,
+            image_url,
+            (spec_map or {}).get(record.pk),
+        )
+        title = localize_review_notification_title(record.title, locale)
     else:
         product = record.product_snapshot or None
+        title = record.title
     payload = {
         "id": str(record.public_id),
         "kind": record.kind,
-        "title": record.title,
+        "title": title,
         "content": record.content,
         "rating": record.rating,
         "images": list(record.images or []),
@@ -413,6 +481,7 @@ class MerchantNotificationsView(MerchantAPIView):
             "READ": base.filter(read_at__isnull=False).count(),
         }
         # 好评通知的商品快照名按请求语言本地化：一次批量查询，逐行只读映射。
+        locale = request_locale(request)
         product_names = title_map_by_public_id(
             [
                 snapshot_id
@@ -421,8 +490,10 @@ class MerchantNotificationsView(MerchantAPIView):
                 )
                 if snapshot_id
             ],
-            request_locale(request),
+            locale,
         )
+        # 好评通知的规格值：整页一次批量取（订单明细第一条 SKU → 规格译文）。
+        spec_map = _review_spec_map(rows, locale)
         # 商品展示图：整页批量取一次（MediaUsage 主图 + card/thumb 派生图）。
         images = _notification_image_map(rows)
         return Response(
@@ -432,6 +503,8 @@ class MerchantNotificationsView(MerchantAPIView):
                         record,
                         product_names=product_names,
                         image_url=images.get(record.spu_id, ""),
+                        locale=locale,
+                        spec_map=spec_map,
                     )
                     for record in rows
                 ],
@@ -451,10 +524,12 @@ class MerchantNotificationDetailView(MerchantAPIView):
             record.save(update_fields=["read_at", "updated_at"])
         snapshot = record.product_snapshot or {}
         snapshot_id = _snapshot_spu_id(snapshot)
+        locale = request_locale(request)
         product_names = title_map_by_public_id(
             [snapshot_id] if snapshot_id else [],
-            request_locale(request),
+            locale,
         )
+        spec_map = _review_spec_map([record], locale)
         images = _notification_image_map([record])
         return Response(
             {
@@ -463,6 +538,8 @@ class MerchantNotificationDetailView(MerchantAPIView):
                     detail=True,
                     product_names=product_names,
                     image_url=images.get(record.spu_id, ""),
+                    locale=locale,
+                    spec_map=spec_map,
                 )
             }
         )

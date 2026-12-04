@@ -9,7 +9,12 @@ from rest_framework.response import Response
 from accounts_staff.api_exceptions import StaffApiError
 from audit.services import record_audit
 from merchant_ops.api_utils import date_str, iso, money_str, paginate
-from merchant_ops.localization import request_locale, title_map_by_public_id
+from merchant_ops.localization import (
+    DEFAULT_LOCALE,
+    normalize_locale,
+    request_locale,
+    title_map_by_public_id,
+)
 from merchant_ops.merchant_context import MerchantAPIView
 from merchant_ops.models import (
     AfterSale,
@@ -343,6 +348,18 @@ PARTICIPATION_STATUS_LABELS = {
     "ENDED": "已结束",
     "LEFT": "已退出",
 }
+# 2026-12-04：固定枚举按请求语言下发（自定义的活动标题/说明仍原样）。
+PARTICIPATION_STATUS_LABELS_EN = {
+    "ONGOING": "In progress",
+    "ENDED": "Ended",
+    "LEFT": "Left",
+}
+
+
+def _participation_status_label(status: str, locale: str = "") -> str:
+    if (normalize_locale(locale) or DEFAULT_LOCALE).lower().startswith("en"):
+        return PARTICIPATION_STATUS_LABELS_EN.get(status) or PARTICIPATION_STATUS_LABELS[status]
+    return PARTICIPATION_STATUS_LABELS[status]
 
 
 def _participation_status(participation: MerchantActivityParticipation) -> str:
@@ -378,19 +395,20 @@ def _merchant_product_count(merchant) -> int:
 
 
 def _participation_payload(
-    participation: MerchantActivityParticipation, *, product_count: int
+    participation: MerchantActivityParticipation, *, product_count: int, locale: str = ""
 ) -> dict:
     activity = participation.activity
     status = _participation_status(participation)
     return {
         "id": participation.pk,
         "activity_id": str(activity.public_id),
+        # 活动名是运营自定义内容，原样展示（不翻译）。
         "activity_name": activity.title,
         "activity_state": activity.state,
         "joined_at": iso(participation.joined_at),
         "left_at": iso(participation.left_at),
         "status": status,
-        "status_label": PARTICIPATION_STATUS_LABELS[status],
+        "status_label": _participation_status_label(status, locale),
         "product_count": product_count,
         "exposure_added": participation.exposure_added,
     }
@@ -407,9 +425,13 @@ def _participation_records(request):
     )
     rows, meta = paginate(queryset, request)
     product_count = _merchant_product_count(request.merchant)
+    locale = request_locale(request)
     return Response(
         {
-            "items": [_participation_payload(row, product_count=product_count) for row in rows],
+            "items": [
+                _participation_payload(row, product_count=product_count, locale=locale)
+                for row in rows
+            ],
             "summary": {"product_count": product_count},
             **meta,
         }

@@ -18,7 +18,11 @@ from rest_framework.response import Response
 from accounts_staff.api_exceptions import StaffApiError
 from audit.services import record_audit
 from merchant_ops.api_utils import csv_response, iso, money_str, paginate
-from merchant_ops.localization import request_locale, title_map_by_public_id
+from merchant_ops.localization import (
+    request_locale,
+    specification_map_by_sku_id,
+    title_map_by_public_id,
+)
 from merchant_ops.merchant_context import MerchantAPIView
 from merchant_ops.search_utils import (
     NORMALISED_ALIAS,
@@ -188,6 +192,29 @@ def _order_payload(
         )
         if title_map is None and locale:
             title_map = _item_title_lookup(items, locale)
+        # 2026-12-04：订单行规格值按请求语言下发（一次 IN 查询覆盖整单明细）。
+        spec_map = (
+            specification_map_by_sku_id(
+                {
+                    item.offer.sku_id: item.offer.sku.specification
+                    for item in items
+                    if item.offer_id and item.offer.sku_id
+                },
+                locale,
+            )
+            if locale
+            else {}
+        )
+
+        def item_specification(item) -> str:
+            if item is None or not item.offer_id:
+                return ""
+            sku = getattr(item.offer, "sku", None)
+            sku_id = getattr(item.offer, "sku_id", None)
+            if sku_id in spec_map:
+                return _sku_spec_label(spec_map[sku_id])
+            return _sku_spec_label(getattr(sku, "specification", None))
+
         # 主图按 SPU 批量取（一次查询），不逐行查（列表/详情性能纪律）。
         images = _primary_images(
             [item.offer.sku.spu_id for item in items if item.offer_id and item.offer.sku_id],
@@ -197,9 +224,7 @@ def _order_payload(
             {
                 "title": item_title(item),
                 "spu_public_id": item.spu_public_id,
-                "specification": _sku_spec_label(
-                    getattr(getattr(item.offer, "sku", None), "specification", None)
-                ),
+                "specification": item_specification(item),
                 "image_url": images.get(item.offer.sku.spu_id, "") if item.offer_id else "",
                 "quantity": item.quantity,
                 "unit_price": money_str(item.unit_price),

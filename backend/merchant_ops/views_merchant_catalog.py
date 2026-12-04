@@ -33,9 +33,11 @@ from common.platform_time import iso_platform
 from merchant_ops.api_utils import money_str, paginate, require
 from merchant_ops.listing_services import list_spu_for_merchant
 from merchant_ops.localization import (
+    description_map_by_public_id,
     merchant_category_label,
     pick_title,
     request_locale,
+    specification_map_by_sku_id,
 )
 from merchant_ops.merchant_context import MerchantAPIView
 from merchant_ops.search_utils import (
@@ -115,7 +117,9 @@ def _spu_card_cost(merchant, spu, rep_sku=None, *, base=None):
     return compute_listing_cost(merchant, spu)
 
 
-def _listing_payload(offer: Offer, *, image: str = "", locale: str | None = None) -> dict:
+def _listing_payload(
+    offer: Offer, *, image: str = "", locale: str | None = None, description: str | None = None
+) -> dict:
     spu = offer.sku.spu
     image_url = image or (spu.image_urls[0] if spu.image_urls else "")
     return {
@@ -125,7 +129,8 @@ def _listing_payload(offer: Offer, *, image: str = "", locale: str | None = None
         "category": _category_payload(spu.local_category),
         "merchant_category": spu.merchant_category,
         "merchant_category_label": merchant_category_label(spu.merchant_category, locale or ""),
-        "description": spu.description,
+        # 2026-12-04：请求语言有 SpuTranslation.description 时用译文，否则原文。
+        "description": description if description is not None else spu.description,
         "image": image_url,
         # 商品卡片真实图（优先 card 派生图，无图空串）；旧 `image` 字段保留兼容。
         "image_url": image_url,
@@ -262,7 +267,7 @@ def _spu_offer_variants(merchant, spu_ids: list) -> dict:
     return grouped
 
 
-def _variant_payload(offer: Offer) -> dict:
+def _variant_payload(offer: Offer, spec_map: dict | None = None) -> dict:
     """规格（SKU）在本店的状态：在售 / 商家已下架 / 平台已下架（不可复活）。"""
 
     if offer.status == Offer.Status.ACTIVE:
@@ -271,10 +276,14 @@ def _variant_payload(offer: Offer) -> dict:
         variant_status = VARIANT_STATUS_PLATFORM_REMOVED
     else:
         variant_status = VARIANT_STATUS_UNLISTED
+    # 2026-12-04：规格值按请求语言下发（spec_map 由调用方整页批量取，不逐规格查）。
+    specification = (spec_map or {}).get(offer.sku_id)
+    if specification is None:
+        specification = offer.sku.specification or {}
     return {
         "offer_id": str(offer.public_id),
         "sku_id": str(offer.sku.public_id),
-        "specification": offer.sku.specification or {},
+        "specification": specification,
         "price": money_str(offer.current_price),
         "cost": money_str(offer.cost_price) if offer.cost_price is not None else None,
         "status": variant_status,
@@ -328,6 +337,18 @@ def _spu_listing_payload(request) -> dict:
     )
     variants_by_spu = _spu_offer_variants(request.merchant, spu_ids)
     locale = request_locale(request)
+    # 2026-12-04：整页一次批量取描述与规格译文（固定 +2 条 SQL，不随页大小增长）。
+    descriptions = description_map_by_public_id(
+        [spu.public_id for spu in spus.values()], locale
+    )
+    spec_map = specification_map_by_sku_id(
+        {
+            offer.sku_id: offer.sku.specification
+            for offers in variants_by_spu.values()
+            for offer in offers
+        },
+        locale,
+    )
 
     items = []
     for row in rows:
@@ -361,7 +382,7 @@ def _spu_listing_payload(request) -> dict:
                 "merchant_category_label": merchant_category_label(
                     spu.merchant_category, locale
                 ),
-                "description": spu.description,
+                "description": descriptions.get(str(spu.public_id)) or spu.description,
                 "image": image,
                 "image_url": image,
                 "sku_count": sku_count,
@@ -379,7 +400,7 @@ def _spu_listing_payload(request) -> dict:
                 "representative_offer_id": str(representative.public_id)
                 if representative is not None
                 else None,
-                "variants": [_variant_payload(offer) for offer in active_offers],
+                "variants": [_variant_payload(offer, spec_map) for offer in active_offers],
                 "activity": spu.is_activity,
                 "listed": listing_status != SPU_LISTING_STATUS_UNLISTED,
             }
@@ -529,6 +550,8 @@ class MerchantCatalogProductsView(MerchantAPIView):
             .values_list("sku__spu_id", "blocked")
         )
         locale = request_locale(request)
+        # 2026-12-04：商品描述按请求语言下发（整页一次批量查询，缺译文回退原文）。
+        descriptions = description_map_by_public_id([spu.public_id for spu in rows], locale)
         # 规格级价格（2026-12-01）：每张商品卡片带「代表规格」的 sku_price /
         # sku_cost（自营价 → 最低 ACTIVE 报价 → SPU 兜底），一条 IN 聚合批量取，
         # 不逐商品查。旧 price / cost 字段（SPU 建议价）原样保留。
@@ -576,6 +599,8 @@ class MerchantCatalogProductsView(MerchantAPIView):
             payload["merchant_category_label"] = merchant_category_label(
                 spu.merchant_category, locale
             )
+            # 2026-12-04：描述按请求语言覆盖（``_spu_payload`` 给的是原文）。
+            payload["description"] = descriptions.get(str(spu.public_id)) or spu.description
             # 卡片真实图：优先 card 派生图，无则原图，再无则空串（前端回退 SVG）。
             payload["image_url"] = primary_image or ""
             payload["listed"] = bool(getattr(spu, "listed", False))
@@ -634,6 +659,11 @@ class MerchantCatalogProductDetailView(MerchantAPIView):
         payload["merchant_category_label"] = merchant_category_label(
             spu.merchant_category, locale
         )
+        # 2026-12-04：商品描述按请求语言下发（单商品一次查询，缺译文回退原文）。
+        payload["description"] = (
+            description_map_by_public_id([spu.public_id], locale).get(str(spu.public_id))
+            or spu.description
+        )
         payload["image_url"] = images.get(spu.pk, "")
         # 成本价与列表口径一致：按本店当前折扣折算（上架时快照同一公式）。
         # 代表规格要先算出来（多规格商品按规格基价折算，见 _spu_card_cost）。
@@ -680,6 +710,10 @@ class MerchantCatalogProductDetailView(MerchantAPIView):
                 )
             )
         sku_payloads = []
+        # 2026-12-04：规格值按请求语言下发（一次 IN 查询覆盖本页最多 50 个规格）。
+        spec_map = specification_map_by_sku_id(
+            {sku.pk: sku.specification for sku in skus[:50]}, locale
+        )
         for sku in skus[:50]:
             offer = offers_by_sku.get(sku.pk)
             removed_by_platform = bool(offer.removed_by_platform) if offer else False
@@ -692,7 +726,7 @@ class MerchantCatalogProductDetailView(MerchantAPIView):
             cost = offer.cost_price if offer is not None else discount_cost
             sku_entry = {
                 "id": str(sku.public_id),
-                "specification": sku.specification or {},
+                "specification": spec_map.get(sku.pk, sku.specification or {}),
                 "status": sku.status,
                 "price": money_str(price) if price is not None else None,
                 "cost": money_str(cost) if cost is not None else None,
@@ -773,10 +807,19 @@ class MerchantListingsView(MerchantAPIView):
         # 批量取主图，避免逐行查 MediaUsage；prefer_variant 再批量取 card 派生图。
         images = _primary_images([offer.sku.spu_id for offer in rows], prefer_variant=True)
         locale = request_locale(request)
+        # 2026-12-04：描述按请求语言下发（整页一次批量查询，缺译文回退原文）。
+        descriptions = description_map_by_public_id(
+            [offer.sku.spu.public_id for offer in rows], locale
+        )
         return Response(
             {
                 "items": [
-                    _listing_payload(offer, image=images.get(offer.sku.spu_id, ""), locale=locale)
+                    _listing_payload(
+                        offer,
+                        image=images.get(offer.sku.spu_id, ""),
+                        locale=locale,
+                        description=descriptions.get(str(offer.sku.spu.public_id)),
+                    )
                     for offer in rows
                 ],
                 **meta,
@@ -817,8 +860,13 @@ class MerchantListingsView(MerchantAPIView):
         images = _primary_images([spu.pk], prefer_variant=True)
         image = images.get(spu.pk, "")
         locale = request_locale(request)
+        description = (
+            description_map_by_public_id([spu.public_id], locale).get(str(spu.public_id))
+            or spu.description
+        )
         payloads = [
-            _listing_payload(offer, image=image, locale=locale) for offer in listed_offers
+            _listing_payload(offer, image=image, locale=locale, description=description)
+            for offer in listed_offers
         ]
         # 兼容旧前端：``listing`` / ``offer`` 仍指向第一个 SKU（原先的返回结构），
         # 新增 ``listed``（本次真正新建/复活的数量）、``skipped``、``offers`` 全量。

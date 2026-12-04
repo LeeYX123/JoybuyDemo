@@ -32,6 +32,7 @@ from django.db.models import (
 from django.db.models.functions import Cast, Concat
 from django.http import JsonResponse
 
+from catalog.merchant_category_labels import merchant_category_label
 from catalog.models import LocalCategory, Sku, Spu
 from catalog.search_normalize import merchant_relevance_score, normalize_query
 from merchants.services import follow_merchant, is_following, unfollow_merchant
@@ -132,27 +133,55 @@ def _product_image(spu, gallery_paths: dict[int, str]) -> str:
     return gallery_paths.get(spu.pk) or PRODUCT_PLACEHOLDER_IMAGE
 
 
+def _localized_spu_title(translations, locale) -> str:
+    """店铺页商品卡标题：请求语言 → 历史口径（zh-CN/zh/en-GB/en 首个）。
+
+    2026-12-04 用户口径 10：店铺名保持原样，其它商家数据按请求语言展示。
+    译文列表由调用方 prefetch（``spu.translations.all()``），这里只做内存挑选，
+    不额外查库；``locale`` 为空时保持改动前的历史行为（零行为变化）。
+    """
+
+    codes = []
+    for code in (getattr(locale, "code", ""), getattr(locale, "language_code", "")):
+        if code and code not in codes:
+            codes.append(code)
+    for code in codes:
+        for item in translations:
+            if item.locale == code and item.title:
+                return item.title
+    translation = next(
+        (item for item in translations if item.locale in {"zh-CN", "zh", "en-GB", "en"}),
+        translations[0] if translations else None,
+    )
+    return translation.title if translation else ""
+
+
 def _product_payload(
-    offer: Offer, *, image: str, family=None, stats=None, local_category=None, is_activity=None
+    offer: Offer,
+    *,
+    image: str,
+    family=None,
+    stats=None,
+    local_category=None,
+    is_activity=None,
+    locale=None,
 ) -> dict:
     spu = offer.sku.spu
     # 用已 prefetch 的译文列表挑语言，避免 ``spu.translations.filter(...)`` 每张卡
     # 重跑一次 SQL（商家页 50 张卡曾因此多 100 条查询）。
     translations = sorted(spu.translations.all(), key=lambda item: item.pk)
-    translation = next(
-        (item for item in translations if item.locale in {"zh-CN", "zh", "en-GB", "en"}),
-        translations[0] if translations else None,
-    )
     stats = stats or {}
     return {
         "product_id": str(spu.public_id),
         "offer_id": str(offer.public_id),
-        "name": translation.title if translation else "",
+        "name": _localized_spu_title(translations, locale),
         "image": image,
         "price": str(offer.current_price),
         "currency": offer.currency.code,
         "merchant_category": spu.merchant_category,
-        "merchant_category_label": Spu.merchant_category_label(spu.merchant_category),
+        "merchant_category_label": merchant_category_label(
+            spu.merchant_category, getattr(locale, "code", "") or ""
+        ),
         # 2026-12-03（商店页分页/品类）：一级品类根（与购物端类目树同 key=slug），
         # 以及活动商品标记；前端按 categories 的 key 过滤后直接高亮卡片。
         "local_category": local_category,
@@ -443,6 +472,7 @@ def merchant_detail(request, identifier):
                 stats=detail_stats.get(offer.sku.spu_id) or {},
                 local_category=local_categories.get(key),
                 is_activity=key_activity.get(key),
+                locale=locale,
             )
         )
     payload["products"] = products

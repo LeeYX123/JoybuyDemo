@@ -12,15 +12,24 @@
 3. ``category_map_by_public_id`` / ``merchant_category_label``：**品类名称**
    的本地化（聊天商品上下文条的 ``LocalCategory`` 名 + 商家端 11 个固定品类
    label）。2026-12-04 用户实测：英文模式消息中心商品条的品类仍是中文。
+4. ``description_map_by_public_id`` / ``specification_map_by_sku_id``：商品
+   描述与 SKU 规格值的本地化（2026-12-04 用户口径 1-3：商品名 / 描述 / 规格值
+   都按请求语言取译文，缺失回退原文；不补数据、不触发翻译管线）。
 
 性能纪律：所有列表都必须**批量**取译文（一次 IN 查询），不允许在循环里
 逐行查 ``spu.translations``——商家端列表刚做过去 DISTINCT / 轻列 / 服务端
 分页优化，不能再把 N+1 加回来。
 """
 
+from dataclasses import dataclass
+
 from django.core.exceptions import ValidationError
 
-from catalog.models import Spu, SpuTranslation
+from catalog.merchant_category_labels import (  # noqa: F401 —— 对外保留原导出名
+    MERCHANT_CATEGORY_LABELS_EN,
+    merchant_category_label,
+)
+from catalog.models import SkuSpecificationTranslation, Spu, SpuTranslation
 
 # 商家端默认仍按中文标题展示（历史口径），只有请求显式带 locale 时才切换。
 DEFAULT_LOCALE = "zh-CN"
@@ -247,46 +256,163 @@ def local_category_name(category, locale: str) -> str:
     return ""
 
 
-# 商家端 11 个固定品类的英文名 —— **必须与购物端一级品类口径一致**，
-# 英文名照抄 ``catalog/management/commands/seed_standard_categories.py``
-# 的 ``STANDARD_CATEGORIES``（购物端 header/品类面板同源）。
-MERCHANT_CATEGORY_LABELS_EN = {
-    "HOME": "Home & Living",
-    "ELECTRONICS": "Electronics",
-    "BEAUTY": "Beauty",
-    "SMALL_APPLIANCE": "Home Appliances",
-    "HEALTH": "Health & Wellness",
-    "COMPUTER": "Computers & Accessories",
-    "APPAREL": "Clothing & Accessories",
-    "OUTDOOR": "Outdoor & Sports",
-    "PET": "Pets",
-    "BABY": "Toys, Baby and Kids",
-    "GAMES": "Gaming & Accessories",
-    # 「活动商品」是筛选标记，不是品类（base-3 的 platformCategories 里同样作为一项）。
-    "ACTIVITY": "Activity",
-    "未分类": "Uncategorized",
+# 品类 label 的英文映射与 ``merchant_category_label`` 已下沉到
+# ``catalog.merchant_category_labels``（购物端店铺页接口也要用同一份），
+# 这里继续从模块顶部导入并对外保留原来的名字，调用方无需改动。
+
+
+# --------------------------------------------------------------------------
+# 商品描述 / SKU 规格值本地化（2026-12-04 用户口径 1-3）
+# --------------------------------------------------------------------------
+#
+# 口径：按请求语言取译文，缺失时回退链为 请求语言 → en-GB/en → 原文（zh）。
+# **不写库、不触发翻译管线**，只做读取时的展示本地化。
+#
+# 现状（2026-12-04 只读统计）：``SpuTranslation.description`` 全库为空、
+# ``SkuSpecificationTranslation`` 只有 zh-CN/ja/ko/de/fr/nl/lb（没有 en-GB），
+# 所以英文请求目前会回退到原始英文规格值（爬虫源数据本身是英文）——这是
+# 「缺译文后续补数据」的部分，展示逻辑先按回退链实现。
+
+
+def description_map_by_public_id(public_ids, locale: str) -> dict[str, str]:
+    """spu public_id → 本地化描述（``SpuTranslation.description``）。一次 IN 查询。
+
+    取值链与标题同优先级（``locale_priority``：请求语言 → en-GB/en → zh-CN/zh），
+    只返回**有非空描述**的行；调用方用 ``spu.description`` 兜底。
+    """
+
+    ids = sorted({str(value).strip() for value in public_ids if value})
+    if not ids:
+        return {}
+    priority = locale_priority(locale)
+    rank = {code: index for index, code in enumerate(priority)}
+    try:
+        rows = (
+            SpuTranslation.objects.filter(spu__public_id__in=ids, locale__in=priority)
+            .exclude(description="")
+            .values_list("spu__public_id", "locale", "description")
+        )
+    except (ValueError, ValidationError):
+        # 历史脏数据（spu_public_id 不是合法 UUID）时宁可回退原文，不 500。
+        return {}
+    best: dict[str, tuple[int, str]] = {}
+    for public_id, code, description in rows:
+        index = rank.get(code)
+        text = str(description or "").strip()
+        if index is None or not text:
+            continue
+        key = str(public_id)
+        current = best.get(key)
+        if current is None or index < current[0]:
+            best[key] = (index, text)
+    return {key: value[1] for key, value in best.items()}
+
+
+@dataclass(frozen=True)
+class _UnitLocale:
+    """``localize_display_units`` 只读 ``language_code``，给个轻量适配对象。"""
+
+    language_code: str
+
+
+def _unit_locale(locale: str) -> _UnitLocale:
+    primary = normalize_locale(locale) or DEFAULT_LOCALE
+    return _UnitLocale(language_code=primary.split("-")[0].lower())
+
+
+def localize_specification_units(specification, locale: str):
+    """规格展示单位口径（复用商城端 ``localize_display_units``）。
+
+    只有中文把 ``inch`` / ``inches`` 换成「英寸」，其它语言原样；非 dict 原样。
+    """
+
+    if not isinstance(specification, dict) or not specification:
+        return specification
+    from catalog.localization_services import localize_display_units
+
+    return localize_display_units(specification, _unit_locale(locale))
+
+
+def _spec_locale_codes(locale: str) -> tuple[str, ...]:
+    """规格译文只认同语言：``en-GB`` → (``en-GB``, ``en``)，不跨语言乱回退。
+
+    与商城端 ``localized_specification`` 同口径：缺译文就用原文，不能拿德语
+    规格去填英文界面。
+    """
+
+    primary = normalize_locale(locale) or DEFAULT_LOCALE
+    codes = [primary]
+    language = primary.split("-")[0].lower()
+    if language and language != primary.lower():
+        codes.append(language)
+    return tuple(codes)
+
+
+def specification_map_by_sku_id(specs_by_sku_id: dict, locale: str) -> dict[int, dict]:
+    """``{sku_id: 原始规格 dict}`` → ``{sku_id: 展示用规格 dict}``。一次 IN 查询。
+
+    - 有请求语言的 ``SkuSpecificationTranslation`` 就用译文；
+    - 没有就用原文（爬虫源规格通常是英文，本地商品可能是中文）；
+    - 两种情况都套用 ``localize_specification_units``（中文 inch → 英寸）。
+
+    返回的 key 覆盖所有传入的 sku_id（值为空 dict 也返回），调用方无需判空。
+    """
+
+    raw_specs: dict[int, dict] = {}
+    for sku_id, specification in (specs_by_sku_id or {}).items():
+        try:
+            key = int(sku_id)
+        except (TypeError, ValueError):
+            continue
+        raw_specs[key] = specification if isinstance(specification, dict) else {}
+    if not raw_specs:
+        return {}
+
+    codes = _spec_locale_codes(locale)
+    rank = {code: index for index, code in enumerate(codes)}
+    translated: dict[int, tuple[int, dict]] = {}
+    rows = SkuSpecificationTranslation.objects.filter(
+        sku_id__in=list(raw_specs), locale__code__in=codes
+    ).values_list("sku_id", "locale__code", "specification")
+    for sku_id, code, specification in rows:
+        index = rank.get(code)
+        if index is None or not isinstance(specification, dict) or not specification:
+            continue
+        current = translated.get(sku_id)
+        if current is None or index < current[0]:
+            translated[sku_id] = (index, specification)
+
+    result: dict[int, dict] = {}
+    for sku_id, raw in raw_specs.items():
+        entry = translated.get(sku_id)
+        value = entry[1] if entry is not None else raw
+        result[sku_id] = localize_specification_units(value, locale)
+    return result
+
+
+# --------------------------------------------------------------------------
+# 好评通知标题（用户口径 4-5：只有 REVIEW 通知要翻译，评论正文保持原样）
+# --------------------------------------------------------------------------
+
+# 管理端默认标题（``admin-web/src/views/NotificationsView.vue`` 的 compose.title）
+# 与商家端英文文案一一对应；运营自定义的标题一律原样展示（不做机器翻译）。
+REVIEW_NOTIFICATION_TITLE_ZH = "您收到一个商品好评"
+REVIEW_NOTIFICATION_TITLE_EN = "You received a product review"
+_REVIEW_NOTIFICATION_TITLES = {
+    REVIEW_NOTIFICATION_TITLE_ZH,
+    REVIEW_NOTIFICATION_TITLE_EN,
 }
 
 
-def merchant_category_label(value: str, locale: str) -> str:
-    """商家端固定品类 label 的本地化（只影响商家端；管理端仍用中文）。
+def localize_review_notification_title(title, locale: str) -> str:
+    """好评通知标题按语言映射；非默认（运营自定义）标题原样返回。"""
 
-    - 默认/中文：**原样返回** ``Spu.merchant_category_label(value)``（零行为变化）；
-    - 英文：返回与购物端一级品类一致的英文名；
-    - 其它语言（de/fr/nl/ja/ko）：暂回退英文。
-
-    ``ACTIVITY``（「活动商品」筛选标记）不在 ``Spu.MerchantCategory`` 枚举里，
-    单独给中英文名，不能落到 ``Spu.merchant_category_label``（会 ValueError）。
-    """
-
-    label_locale = normalize_locale(locale) or DEFAULT_LOCALE
-    is_en = label_locale.lower().startswith("en")
-    key = str(value or "").strip()
-    if key == "ACTIVITY":
-        return MERCHANT_CATEGORY_LABELS_EN["ACTIVITY"] if is_en else "活动商品"
-    if not is_en:
-        return Spu.merchant_category_label(value)
-    if not key:
-        return MERCHANT_CATEGORY_LABELS_EN["未分类"]
-    return MERCHANT_CATEGORY_LABELS_EN.get(key) or Spu.merchant_category_label(value)
+    value = str(title or "").strip()
+    if not value:
+        return str(title or "")
+    if value not in _REVIEW_NOTIFICATION_TITLES:
+        return title
+    primary = normalize_locale(locale) or DEFAULT_LOCALE
+    is_en = primary.lower().startswith("en")
+    return REVIEW_NOTIFICATION_TITLE_EN if is_en else REVIEW_NOTIFICATION_TITLE_ZH
 
