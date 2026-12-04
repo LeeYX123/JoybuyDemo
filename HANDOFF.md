@@ -2,6 +2,63 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+## 0el3. 英/中商品数据缺口审计 + 收尾补跑（2026-12-05，✅ 已完成，缺口清零）
+
+### 我们在做什么
+用户要求「跑完后检查英文和中文是否有遗漏，有遗漏就跑，没有就关机」。本轮做**只读缺口审计**，
+按审计结果生成最小补跑清单并挂无人值守链（等韩语跑完再动手，避免抢 worker）。
+
+### 审计口径（脚本 `var/check_en_zh_gaps.py`，只读）
+可售商品 = `Spu.status='ACTIVE'` 且至少一个 `Offer.status='ACTIVE'` → **17,874**。
+详情/规格的「文本」只取真正渲染的字段：`content_sections[].title` + `blocks[].text`
+（镜像 `text` 字段不算）、`sku.specification` 非空。
+
+### 审计结论与处理（report: `var/gaps_20261205/report.json`）
+- **英文：无缺口。**
+  - 标题缺 0 / 标题含中文 0 / 规格行缺 0（修复后复查仍为 0）。
+  - `en_detail_missing=17,561` 与 `en_detail_empty=49` **是口径假象**：源 `spu_detail.content_sections`
+    只有 **228** 个可售 SPU 含中文，其余 17,610 本身即英文；缺 en 行时详情按字段回退源文，页面仍是英文。
+  - `en_detail_with_chinese=6` 经人工核对是**故意保留**的外文专名：简体中文版 Pokémon 礼盒的
+    「伊布 (Chinese)/路卡利欧」名称清单、SK-II 商品里的「P&Gプレステージ合同会社」日本法人名。不是漏译，未改。
+- **中文：320 个 SPU 的缺口已全部补齐。**
+  - 标题缺 5（25221/25222/25223/25233/25234）→ 已补。
+  - 详情缺行 68 + 译文为空 22 → 先入队 91 单元补齐缺行；22 个「unit 已 done 但 payload 为空」的旧缺陷
+    只能**重置 unit 后强制重译**（enqueue 不会重新入队），重译后正文全部为中文。
+  - 规格译文行缺 623 SKU → `build-specs` 从术语缓存补齐（missing_terms=0）。
+  - **不算缺口**：28 个 zh 标题无中文，全是品牌/型号名（`AirPods 5`、`AMD Ryzen 9 9950X`、`QCY-QT13-Black` 等），
+    与「标题语言不对」规则区分开，不要机械补译。
+
+### 验证（按验证纪律：只做本次改动相关的针对性验证）
+- 缺口复查（`var/check_en_zh_gaps.py`，`var/gaps_20261205/recheck.log`，最后一轮在补 22 个之后重跑）：
+  `zh_title_missing=0 / zh_detail_missing=0 / zh_detail_empty=0 / zh_spec_row_missing_spus=0 / zh_spec_row_missing_skus=0`；
+  `en_title_missing=0 / en_title_with_chinese=0 / en_spec_row_missing_skus=0`。
+- 抽样 DB 复核：spu 128/129/2032/3299 的 zh `content_sections.blocks[].text` 均为中文
+  （注意 `section.text` 是镜像源文，按设计不翻译）。
+- 补跑链：`var/gaps_20261205/fix_en_zh.sh`（日志 `fix_en_zh.log`）——等 ko 清空 → ko 收尾 →
+  en 6 SPU（确认无需改）→ zh 321 SPU（91 单元 done=91 failed=0；规格 623 SKU）→ verify/qc → 复查。
+- **zh verify 仍有 FAIL，属既有质量 backlog，不是本次缺口**（`var/gaps_20261205/verify_zh2.log`）：
+  terms/placeholders 229、detail structure 49、length ratio 37、spec structure 260、spec values 1196、
+  spec tokens 228、sku coverage 696（en verify 仅 length ratio 535 FAIL，为同标题/品牌名噪声）。
+- `qc_scan`：zh defects=20（unit_dup 3 / english_residue 8 / length 9）、ko defects=53，见 `qc_zh.log` / `qc_ko.log`。
+- **韩语 backlog（未处理，非本次范围）**：`translation_unit` 剩 1 个 ko failed（unit 81291 / spu 3060，llama-server
+  结构化输出 500）；`translation_term` ko failed=1154（规格术语，`build-specs` 回退源文）；
+  zh failed term 1；de 既有 pending 399 单元。
+- 结束后按用户指示关机（复查无真实遗漏）。
+
+### 踩坑（勿再踩）
+- Git Bash heredoc 会把 `\\n` 折成真实换行，把 `"\n".join(parts)` 拆成两行导致
+  `SyntaxError: unterminated string literal`；脚本里改用 `chr(10).join(...)`，或直接用 Write 工具写文件。
+- 判缺口必须先判**源语言**：源详情/规格大多已是英文，缺 en 行 ≠ 缺英文内容；目标语言检查只看
+  `section.title + blocks[].text`，镜像 `section.text` 永远保持源语言，不能算漏译。
+- `translation_unit` 可能 `status='done'` 但 payload 的 `content_sections` 为空（旧版本缺陷）；
+  `enqueue` 会把这类 SPU 判为「已有单元」不再入队，必须手工 `update ... set status='pending', payload=NULL`
+  再 `run` 才会重译。
+- 韩语 `run` 还在跑时不要并行启动别的 `run`（会抢同一批 worker）；等待条件用
+  `translation_unit` pending+translating=0 且 `wmic` 里 `langs ko` 进程退出，连续两轮确认。
+- verify 的 en `length ratio` FAIL 是「en 标题与源相同（品牌型号）/cjk_units」造成的既有噪声，
+  不能据此判定英文缺译。
+
+
 ## 0ei3. 平台整品上下架 ≠ 代商家上架：最终口径落地（2026-12-04，✅ 已提交 `5652155` / **未部署**）
 
 ### 我们在做什么（口径已闭环 Q1–Q11）
