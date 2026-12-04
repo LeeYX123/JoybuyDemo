@@ -16186,3 +16186,43 @@ UUID 与名称、商家店铺页真分页 + 一级品类、返佣列表补 `tier
 > 新增/变更成本、2 小时内共 3,445 行被更新，值都是 `ceil(价×(1−折扣))`，符合新口径），此时再跑
 > `verify_after.py` 会把这类**外部正常变更**报成 hash 差异，不是本次置空漏改。产线执行时请一次性走完
 > report → apply → verify，中间不要穿插其它写报价的任务。
+
+## 0dx. 管理端商品池列表去掉成本列（2026-12-04，✅ 已 commit & push，未部署）
+
+**用户口径（原话）**
+
+> 列表那里，一律不显示【成本】和【商家报价成本】了，列名也改成【价格（零售）】。历史值不需要动了。
+
+**范围**：只改管理端商品池展示（`admin-web/src/views/ProductPoolView.vue`）。未动后端、商家端、storefront；
+`MerchantListingsView.vue`（商家商品管理，商家拿货成本口径）、`ActivityProductsView.vue`、
+`MerchantOrdersView.vue`（发货成本）**全部保留**，本轮只针对商品池。
+
+**改动点（单文件，4 insertions / 37 deletions）**
+
+1. 表头：`<th>价格（成本 / 零售）</th>` → `<th>价格（零售）</th>`。
+2. 列表价格单元格：删掉 `成本 ¥x` / `成本 —` 副行与来源标签（`pool-cost-source`）两个 span，只留 `formatUsd(rowPrice(row))`；
+   多规格仍是一行一 SKU、逐行显示该规格零售价（规则未变）。
+3. 删除只服务于上述展示的 `rowCost()`、`COST_SOURCE_HINTS`（`商家报价成本` / `商品建议成本`）、`costHint()`
+   与样式 `.pool-cost-source`；更新 `rowPrice` 注释并注明本次用户口径。
+4. 详情抽屉：删掉 `<dt>成本价</dt>` 与其 `<dd>`，紧邻的「零售价」保留；规格子表仍是「零售价（该规格）」（本就没有成本列）。
+5. **未删**：接口字段 `cost` / `cost_price` / `sku_cost` / `sku_cost_source`；`editor.cost`（弹窗早已无成本输入，
+   只是 PATCH 不带该键）；页面顶部介绍文案里仍有「商家上架时在此取成本价快照」一句（属既有描述文案、非列表展示，
+   本轮按最小改动未动，若要一并改需另开小任务）。
+
+**验证（按验证纪律仅做针对性验证）**
+
+- `cd admin-web && npm run build`（vite build）→ **`✓ built in 380ms` exit 0**；admin-web 无 lint 配置，跳过。
+- `grep -rn "商家报价成本\|商品建议成本" admin-web/src` → **0 命中**；`grep -n "价格（成本 / 零售）" admin-web/src` → **0 命中**；
+  `grep -n "rowCost\|costHint\|pool-cost" ProductPoolView.vue` → 0 命中。
+- dev 5173（vite dev + HMR，已登录 `admin@joybuy.test`）浏览器实测（IAB，1280×720）：
+  - 表头实际渲染 `["商品","规格","品类","价格（零售）","商家在售数","池状态","商品状态","操作"]`；
+  - 前 5 行价格单元格 innerText 仅 `$26.99 / $29.99 / $33.99 / $41.99 / $39.99`，`.pool-cost-source` 节点数 **0**；
+  - 点「详情」抽屉字段 = 商品 ID / 品类 / 商品类目（爬取）/ **零售价 $289.00** / 商家数 / 状态 / 活动商品 / 规格数，**无成本价**；
+    规格子表表头 `["规格","零售价（该规格）","商家在售数","池状态","报价（在售 / 平台下架）"]`；
+  - 截图（ZCode IAB artifacts）：列表 `call_00_h0xMo7hFzvVf1PBjmvAU9424…png`、详情抽屉 `call_00_DODJUb6xNfYASmNzTbXB7817…png`。
+  - 注：`document.body.innerText` 仍含「成本」二字，来源是页面顶部介绍段落（见改动点 5），不在列表/浮层里。
+- 数据结构未变：页面内 `fetch /api/v1/admin/products?page=1&page_size=2` → **200**，首行仍返回
+  `cost=null / price / sku_price / sku_price_source / sku_cost=null / sku_cost_source`。
+
+**commit**：`599ae44 feat(admin): 商品池列表不再显示成本，价格列改为「价格（零售）」`（路径限定，仅
+`admin-web/src/views/ProductPoolView.vue`）→ 已 `git push origin main`（`4087c61..599ae44`）。**未部署**。
