@@ -16755,3 +16755,101 @@ PDP 吸底条语言、商家页切品类/翻页保留旧列表、分页箭头 SV
    **按规则不动**行，不能为了让统计好看去改它们（会违反用户「已 ≥100 一律不动」口径）。
 5. 移动端 `MobilePDP.vue` 也有自己的数量输入，别只改桌面页——它和桌面共用同一个
    `quantity` prop，口径必须一致（本轮已统一到 `utils/quantity.js`）。
+
+## 0ev. 商家端 M1–M7 + 管理端 A1–A2（2026-12-04，✅ 代码已提交 `b089dc7`，**未部署**）
+
+### 我们在做什么
+按 `docs/26-2026-12-04-optimization-batch.md` 实现商家端 M1–M7（推荐返佣页改版 + 通知中心
+切 tab 加载态）与管理端 A1（返佣活动搜索）/A2（商品池搜索整品下架商品）。未部署；未碰
+`backend/var/variant_price_align_20261204/`、`translation_agent/`、`storefront/`（storefront 的
+未提交改动来自另一代理的 S 批次，与本轮无关）。
+
+### 逐项改动
+- **M1 通知中心**：`merchant-web/src/folio/api.js::noticeTabsHtml` 删除 tab 行右侧
+  「加载中…」span；`noticePageDoc05` 在 `noticeLoading` 期间不再渲染空态（旧列表保留，
+  新数据回来一次性替换）。`noticeLoading` 仍用于防重入。
+- **M2/M4/M5 返佣页**：`api.js::referralOverviewHtml` 改为「本月概览」标题 + 右侧
+  【历史返佣记录】按钮 + 两张卡（邀请新商家本月累计发货金额 / 预估返佣）；删除月份标签、
+  「已完成订单 x 笔」、「当前档位」、「按当前档位实时预估」。`enhanceReferralModal` 不再
+  插入月度记录/订单级明细，只保留概览注入与对旧「推荐与返佣明细」的防御性清理；
+  `base-3.js::referralMerchantActivity` 静态弹窗删除旧明细表与旧取数（`rows`）。
+- **M3 历史返佣记录弹窗**：后端 `GET /api/v1/merchant/referral` 新增 `history`——
+  只含 `PAID`，按 `period` 汇总为 `{period, amount(=shipped_amount 合计), commission(=amount 合计)}`，
+  月份倒序最多 12 行；复用已取到的 commissions 列表（**不新增 SQL**）。前端
+  `window.openReferralHistory()`（api.js）弹窗：三列（月份 / 邀请新商家本月累计发货金额 /
+  返佣金额），右上角 `×` 关闭（`joybuy-ui.css` 新增 `.modal-close-x` + `.modal{position:relative}`），
+  无 PAID 时「暂无历史返佣记录」，不翻页。
+- **M6 档位标签**：`base-3.js` 新增 `referralTierRangeLabel()`：首行「低于 $10,000.00」
+  （不再 `$0 起`）、中间「$10,000.00 起，低于 $50,000.00」、最高「$50,000.00 以上」。
+  后端 `services.py::tier_label_for_amount` 增加 `locale`（zh：`低于 10,000 · 1%` /
+  `50,000 以上 · 3%`；en：`Below 10,000 · 1%` / `50,000 and above · 3%`），
+  `commission_tier_label` / `views_service._tier_label` 透传；商家端按
+  `request_ui_language(request)`（新 helper，`merchant_ops/localization.py`）输出，管理端默认中文。
+- **M7 说明文案**：`base-3.js` 静态句改「…7个工作日内发放至钱包。」；`locale-en.js`
+  精确词条 + 动态月数 PATTERN 同步（英文去掉 by support）。
+- **i18n**：`locale-en.js` 新增「邀请新商家本月累计发货金额」「历史返佣记录」
+  「暂无历史返佣记录」及两条档位 PATTERN（`低于 $X`→`Below $X`、`$X 以上`→`$X and above`）。
+- **A1 返佣活动搜索**：`admin-web/src/views/ActivitiesView.vue` 工具栏新增
+  `type=search` 输入 + 【查询】+【重置】（输入只改草稿，点查询/回车才发请求；重置清空
+  q/状态/月份）。后端 `AdminReferralCommissionsView` 支持 `q`：`Q(referee/referrer public_id
+  iexact) | Q(referee/referrer display_name icontains)`，并用 `Case/When` 让编号精确命中
+  排最前（`order_by("_q_exact_rank", "-period", "-pk")`）；空 q 不拼条件。
+- **A2 商品池搜索**：`admin-web/src/views/ProductPoolView.vue::load()`——q 非空时**不传**
+  `status` / `pool_status` / `status_match`，整库搜索（含 DRAFT/INACTIVE/平台已下架）；
+  清空 q 恢复当前 tab 条件。后端 `_apply_pool_filters` 本来「不传 status=不过滤」，无需改。
+
+### 验证（按验证纪律只做针对性验证，未部署、未跑全量）
+- backend：`manage.py check` → 0 issue；`makemigrations --check --dry-run` → No changes；
+  `ruff check`（改动文件）→ All checks passed；
+  `manage.py test merchant_ops.tests.test_search_20261203.TierLabelTests
+  merchant_ops.tests.test_pool_status_filter merchant_ops.tests.test_referral_commission_20261204`
+  → **25 tests OK**（新增：tier label 中/英两支、history PAID 汇总/12 行上限、admin q
+  被邀请+推荐人/精确优先、pool q-only 能搜到 INACTIVE）。
+- frontend：`merchant-web npm run build` → exit 0；`admin-web npm run build` → exit 0；
+  `npx eslint admin-web/src/views/{ActivitiesView,ProductPoolView}.vue` → 0 error。
+  merchant folio 三个文件跑 eslint 有 **96 个既有基线错误**（`no-func-assign`/`no-unused-vars`/
+  irregular whitespace，静态稿历史问题，改动行未新增错误）；merchant-web 无 lint 脚本。
+- **dev 实测**（浏览器 IAB，`localhost:3000` 买家 `chiq@joybuy.test/123456789` 登录 →
+  POST `/account/merchant-console-session`（staff CHiQ）→ `localhost:5174`；管理端
+  `localhost:5173` 已登录 `admin@joybuy.test`）：
+  - 返佣弹窗（zh）：无月份/无已完成订单数/无当前档位/无预估说明；无「月度返佣记录」与
+    「订单级明细」；规则表三行 = `低于 $10,000.00` / `$10,000.00 起，低于 $50,000.00` /
+    `$50,000.00 以上`；说明句 =「…7个工作日内发放至钱包。」。
+  - 历史返佣记录（zh）：弹出 `月份/邀请新商家本月累计发货金额/返佣金额`，CHiQ 仅一行
+    `2026-11 $80.67 $0.81`；右上角 `×` 存在（computed `position:absolute;top:8px;right:10px`，
+    modal `position:relative`）。
+  - 英文模式（右上切 English）：返佣弹窗/历史弹窗 **CJK 扫描 = false**；规则表
+    `Below $10,000.00` / `$50,000.00 and above`；说明句 `…within 7 business days.`。
+  - 通知中心（EN）：MutationObserver 全程记录 `加载中|Loading` = **0 次**；切「Read」「Unread」
+    后列表保留（Unread 仍 2 条）。
+  - 管理端返佣 tab：搜被邀请商家编号 `JYMNJBRU7TJZ0` → 1 组（橙子店）；搜推荐人名
+    `CHiQ` → HOMCOM 组；搜「橙子」→ 1 组；【重置】清空并恢复 2 组。档位列显示
+    `50,000 以上 · 3%` / `低于 10,000 · 1%`（管理端默认中文）。
+  - 商品池「全部商品」搜 `智能手表S2`（SPU `467c7755-…`，INACTIVE）→ 1 行，池状态
+    「平台已下架」/商品状态「已下架」/按钮「恢复此规格」；【重置】清空回 20 行浏览态；
+    「已下架」tab 同 q 也能搜到 1 行。
+- **restart 说明**：dev :8000 原为 `--noreload`，本轮已 kill(PID 19032) 并用
+  `nohup .venv/Scripts/python.exe backend/manage.py runserver 0.0.0.0:8000 --noreload`
+  重启（日志 `backend/var/devserver_20261204_referral.log`），供另一代理知悉。
+
+### 交付 / 下一步
+- commit：`b089dc7`（14 files：backend 7 + merchant-web 4 + admin-web 2 + docs/25）。
+  HANDOFF 本节与 `docs/25` 的示例标签更新在同一批/紧随的 docs commit。
+- **未部署**；部署时按 AGENTS.md：三端逐个部署后跑 `npm run smoke`（商家/管理/购物/后端
+  任一部署都要跑），dev/预发用 `SMOKE_*_URL` 覆盖。
+- 风险/未做：①管理端 q 未做输入防抖节流（点【查询】才请求，符合全域规则）；
+  ②history 上限 12 行是服务端截断，超过 12 个 PAID 月份时更早月份不在弹窗内（口径要求）；
+  ③订单级明细仍保留在后端接口（`order_details`）与管理端「订单明细」按钮，仅商家端前端不展示。
+
+### 踩过的坑（勿再踩）
+1. `money()` 用 `n.toLocaleString('en-US', …)`，但后端 `tiers[].min` 是**字符串**，直接
+   `money("10000")` 输出 `$10000`（无千分位/无小数）。规则表必须 `money(Number(min))`。
+2. 商家端英文是**渲染后 DOM 本地化**（`locale-en.js` 精确词条 → PATTERN），动态拼接文案
+   （档位区间、说明句）必须补 PATTERN，否则英文态漏中文；后端给的 `tier_label` 已按
+   Accept-Language 出英文，但商家端页面当前不再展示它。
+3. `GET /merchant/referral` 开头 `refresh_current_accruals()` 会 upsert 当月 ACCRUING；
+   测试里造 PAID/PENDING_PAY 历史数据要用**历史月份**，否则撞 `(referral, period)` 唯一约束。
+4. 独立 `GIT_INDEX_FILE` 提交后，主索引相对新 HEAD 会显示反向 staged 修改；必须
+   `git reset`（mixed）同步一次，否则后续 `git commit -a` 可能把本轮改动撤回。
+5. 本轮 HANDOFF 工作树里已有另一代理未提交的「0eu 规格价对齐」段；为保持路径限定提交，
+   HANDOFF 的 docs commit 用「HEAD 版 + 本节」构造 blob 入库，0eu 段仍作为工作树未提交改动保留。
