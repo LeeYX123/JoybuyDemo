@@ -1917,6 +1917,21 @@ async function refreshWallet() {
   }
 }
 
+// 2026-12-04（用户实测「切回钱包管理，提现记录的数字没变」）：提现申请记录原来只在
+// 首屏 fetchAll 拉一次（state.withdrawalsDraft 是 boot 快照），切页重拉只刷了余额与
+// 资金明细 —— 管理端改了提现状态/原因/金额后，商家端「提现申请记录」和资金明细里的
+// 提现行状态一直是旧的。这里补一条单独的提现列表刷新，并入 route 5 的切页重拉。
+async function refreshWithdrawals() {
+  const payload = await safe(apiRequest('/merchant/wallet/withdrawals?page=1&page_size=100'), null)
+  if (!payload) return
+  state.withdrawalsApi = payload.items || []
+  const drafts = state.withdrawalsApi.map((w) => draftWithdrawal(w))
+  // 原地替换：base-2/base-3 的全局 `withdrawals` 与 state.withdrawalsDraft 是同一个
+  // 数组引用（populateGlobals 里赋值），整体赋新数组会让经典脚本读到旧列表。
+  state.withdrawalsDraft.splice(0, state.withdrawalsDraft.length, ...drafts)
+  withdrawals = state.withdrawalsDraft
+}
+
 // ---------------------------------------------------------------------------
 // 商家端「店铺管理」= 商家商品管理：按商品（SPU）一行（2026-11-29 用户口径）
 //
@@ -5439,6 +5454,10 @@ function installDoc05() {
       state.entriesPage.stale = true
       await Promise.all([
         refreshWallet(),
+        // 提现申请记录 / 资金明细里的提现行状态也来自服务端：不重拉会一直停在
+        // 进入商家端时的快照（余额与明细已刷新，提现记录却不动 = 用户看到的
+        // 「钱包没刷新」）。
+        refreshWithdrawals(),
         loadEntriesPage({
           page: merchantWalletPage,
           kindLabel: merchantWalletType,
