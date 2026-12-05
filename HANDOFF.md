@@ -35,8 +35,19 @@
 5. **产线端到端抽查**：`/` 5 种语言（en/zh/ja/ko/de）页脚 demo 声明 **0 命中**、`.footer-legal` 0、© 行仍在；PDP 同 SPU en/zh 标题分别英文/中文；API `0d93a68d…` en-GB → `title=Vaseline…`、`detail_language=en`、AI 总结英文 681 字符、zh-CN 仍为中文标题/详情（**中文不回归**）。
 6. **部署后收尾（清单子代理发现）**：产线另有 **9 条** `product_search_document.title` 仍是中文（SPU id 57/58/59/63/66/67/68/69/87，en-GB 译文已是英文，只是文档没刷新）→ `var/en_sync_20261205/fix_residual_doc_titles.py` DRY→APPLY 更新 9 条（只改 `title`/`search_text`，保留 `published_at`），写后复核 **`docs_with_cjk_title=0`**；再跑一次 `backfill_search_text.py --apply` 把品牌词补回并 `--verify`（`ok=true`、`docs_empty_search_text=0`、中文检索计数不变）。
 
-### 待拍板：产线推荐返佣存量 2 条旧口径记录（本次未动）
-产线 `referral_commission` 共 3 行，其中 **2 条是旧口径演示数据**（public_id `dedfa834…` / `4a17ee53…`，`period=2026-10`、`state=PENDING_PAY`、`12000 / 1% / $120`，与 dev 已清理的 `seed_merchant_demo` 同值），第 3 条 `d575a40e…`（2026-12，ACCRUING，111,672 / 3% / 3,350.16）是真实累计。
+### 部署后事故：商家端引擎脚本被浏览器缓存，用户看到旧 UI（2026-12-05 已修）
+用户验收时报「活动中心→推荐新商家入驻 的返佣规则首行仍是 `$0 … 起，低于 $10,000`」「右上角语言箭头没改」。
+**代码已在产线**（`/src/folio/base-3.js` 的 `referralTierRangeLabel` 首档返回 `'低于 '`；`merchant-desktop.js` 是 `<svg class="folio-shell-caret">`），根因是**缓存**：
+- 商家端引擎是运行时注入的 `/src/folio/*.js`（base-1..4 / merchant-desktop / merchant-mobile / joybuy-ui / chat-ws），**文件名不带 hash**；nginx 原配置只对 `location = /index.html` 设了 `no-cache`，`/src/` 走 `location /` 没有缓存策略 → 浏览器按启发式缓存继续执行部署前的旧引擎。**整批商家端改动在用户浏览器里都会「像没改」**，不止这两处。
+- 修复（nginx，2026-12-05）：在 merchant server 块加
+  ```nginx
+  location = /mobile.html { expires -1; try_files $uri =404; }
+  location ^~ /src/ { expires -1; try_files $uri =404; }   # 引擎脚本每次协商缓存
+  ```
+  备份 `/root/joybuy.nginx.bak.20261205`；`nginx -t` 通过并 reload。验证：`/src/folio/base-3.js`、`/src/folio/merchant-desktop.js`、`/`、`/mobile.html` 均返回 `Cache-Control: no-cache`。
+- **勿再踩**：①部署商家端后必须确认 `/src/` 与两个 HTML 入口都是 `no-cache`，否则用户看到的还是旧引擎；②若以后给引擎脚本加 `?v=<build>` 版本号可从根上解决（本次未改代码，避免用户测试期间再次重建）；③`nginx` 配置不在仓库内，换机/重建服务器时要重新加。
+
+### 待拍板：产线推荐返佣存量 2 条旧口径记录（本次未动）产线 `referral_commission` 共 3 行，其中 **2 条是旧口径演示数据**（public_id `dedfa834…` / `4a17ee53…`，`period=2026-10`、`state=PENDING_PAY`、`12000 / 1% / $120`，与 dev 已清理的 `seed_merchant_demo` 同值），第 3 条 `d575a40e…`（2026-12，ACCRUING，111,672 / 3% / 3,350.16）是真实累计。
 按新口径（基数=已完成订单 `items_total`、按 settled_at 归月）重算后这 2 条金额为 0 且未发放 → 会被**删除**。脚本 `backend/var/referral_recalc_20261204/recalc.py`（默认 DRY_RUN，`--apply`，`--rollback`）。**删除属业务数据变更，未擅自执行，等用户拍板**；若保留，管理端会出现两条「待发放 $120」但无订单明细。
 
 ### 6. 冒烟（`AGENTS.md` 硬门禁）
