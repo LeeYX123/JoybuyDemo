@@ -2,6 +2,60 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+## 0el5. 页脚 demo 声明全语言删除（2026-12-05，✅ 已提交 `4f51a87` / **未部署**）
+
+### 我们在做什么
+用户指令（2026-12-05 原文）：「把底部的这段话去掉【Joyfumi Limited (demo replica). This site is a non-commercial replica built for internal research and does not offer regulated credit, lending or payment services. Payment brands shown are for layout demonstration only.】所有语言都不能出现这种话术」。
+含义：购物端页脚最底部的 demo / 法规声明段落在**所有语言**下都不再出现；**不得用任何别的声明替代**（尤其不要拿真站 Jingdong Retail (UK) Limited 的 FCA 资质文案回填）。页脚到 © 行结束。纯前端改动，已提交 `4f51a87`，未部署（本地 dev 已 HMR 生效）。
+
+### 改了什么（3 个文件，commit `4f51a87`）
+1. `storefront/locales/messages.js`（CRLF，用 Edit 逐处删，换行符未动）：7 个语言块（en / zh / de / fr / nl / ja / ko）各删 2 个键——`footer.legal` 与同类死键 `footer.disclaimer`（后者需求 13.6 起全站零引用、从不渲染）。`git diff --numstat` = **0 增 / 26 删**（en 4 行、zh 2 行、de / fr / nl / ja / ko 各 4 行）。删后 7 语言各 **788** 个 key，key 集合完全一致（parity 守卫通过）。
+2. `storefront/components/AppFooter.vue`（CRLF）：删模板里的注释 + `<p v-if="t('footer.legal')" class="footer-legal">`（4 行）；删 scoped 死样式 `.footer-legal { … }`（连同前置空行共 8 行）；分区注释 `/* © 行 + 法规段落 */` 改为 `/* © 行 */`；文件头按既有惯例补 2 行决策注释（2026-12-05 用户拍板删除、勿用真站 FCA 原文回填）。容器 `.site-footer__inner` 自身 padding 未改。`git diff --numstat` = **3 增 / 13 删**。
+3. `storefront/components/AppFooter.test.js`（LF）：用例 `states the demo nature in the legal block` 改为 `renders no demo or legal disclaimer in the footer`——断言 `.footer-legal` 不存在、整体渲染文本不含 `demo replica` / `Demo project` / `Joyfumi Limited` / `内部研究演示项目`，并断言 © 行与 We support 行仍在（防误删）；新增 `drops the disclaimer keys from every locale`（7 语言均不含这两个键）；文件头注释「© 行与演示声明保留」更正为「© 行保留，演示/法规声明已于 2026-12-05 按用户要求全语言删除」。`git diff --numstat` = **21 增 / 9 删**。
+- 未碰：`footer.copyright`、`footer.weSupport`、三列链接及其它页脚内容；工作区里别人的未提交改动（`storefront/tests/supportChatLauncher.test.js`、`backend/var/…`、`HANDOFF.md` 原有 16 行）一律未动。
+- 另：下文 0p 节「`footer.legal` 未复刻真站原文的原因」条目后追加了 2026-12-05 更新说明（该条目本身保留）。
+
+### 验证（按验证纪律仅做针对性验证）
+工具位置（坑）：pnpm 不在 PATH，且 **`storefront/node_modules/` 下没有 vitest / eslint / prettier**（只有 `nuxt`），三者都装在**仓库根** `node_modules/`，以下命令均在仓库根执行。
+
+- 单测：`node node_modules/vitest/vitest.mjs run --config storefront/vitest.config.js components/AppFooter.test.js tests/messages-parity.test.js tests/locale-whitelist.test.js tests/locale-default.test.js tests/use-locale.test.js tests/locale-priority.test.js tests/locale-reload.test.js tests/locale-account-sync.test.js tests/auth-form.test.js tests/mobile-apply-shop.test.js tests/policy-links.test.js tests/help-pages.test.js` → **12 files / 104 passed**（AppFooter 7 个 = 原 6 + 新 1；改动前基线 5 files / 22 passed）。
+- eslint：`node node_modules/eslint/bin/eslint.js storefront/components/AppFooter.vue storefront/components/AppFooter.test.js storefront/locales/messages.js` → **exit 0，零输出**。
+- prettier：`node node_modules/prettier/bin/prettier.cjs --check`（同上 3 个文件）→ `AppFooter.test.js` 通过；`AppFooter.vue`、`messages.js` **warn（exit 1），均为既有问题、非本次引入**：①工作区是 CRLF 而 prettier 默认 `endOfLine: lf`（未改动的 `AppHeader.vue` 同样 exit 1）；②内容漂移在 HEAD 版本上就有同样条数——`messages.js` 7 处（工作区行 1253 / 2347 / 2355 / 3203 / 3205 / 3209 / 4663），`AppFooter.vue` 1 处（第 3–4 行连续两个空行），与本次改动区域零重叠（已把 HEAD 版与工作区版分别过 prettier、逐 hunk 比对）。**未修**：超出本次范围，且修 `messages.js` 会变成大 diff。
+- grep 收口：`git grep -n -E "footer\.legal|footer\.disclaimer|footer-legal|demo replica" -- storefront merchant-web admin-web` → 仅剩 `storefront/components/AppFooter.test.js` 4 行**否定断言里的字面量**（第 73 / 75 / 86 / 87 行），其余 0 命中；任务范围外（根目录 `tests/`、`playwright*.config.js`、`docs/smoke-tests.md`）0 命中；全站无 `footer.${…}` 这类动态拼键。
+- 7 语言 SSR 实测：带 `Cookie: joybuy-locale=<en-GB | zh-CN | de-DE | fr-FR | nl-NL | ja-JP | ko-KR>` 分别请求 `/`、`/p/0398b5bd-df6c-4d1b-a1e3-85d93a1ab971`、`/pages/about-us` → **21 请求全 200**，`<html lang>` 与 cookie 一致；9 个指定关键词（demo replica / Joyfumi Limited / Demo-Replikat / réplique de démonstration / demo-replica / デモレプリカ / 데모 리플리카 / Demo project / 内部研究演示项目）+ 16 个扩展关键词，大小写不敏感计数**全部 0**，`footer-legal` 元素 0；© 行与 We support 行（元素 + 该语言文案）均在。关键词先对 HEAD 版 `messages.js` 做了阳性对照（每个 ≥ 1），排除关键词写错造成的假 0。报告：`storefront/var/footer_legal_removal_20261205/ssr_probe_report.txt`（脚本 `ssr_probe.mjs` 同目录）。
+- 真实浏览器：①应用内浏览器 1440×900，首页滚到页脚，zh-CN 与 en-GB 各截 1 张（`iab_home_zh-CN_footer_1440x900.png`、`iab_home_en-GB_footer_1440x900.png`）；②仓库自带 `@playwright/test` 无头 Chromium（console / pageerror / requestfailed 监听器先于加载挂好），7 语言 × 3 页面 = **21 次加载**：`.footer-legal` 0、整页文本 0 命中、© 行到页脚底边 **24px**（= 容器 padding-bottom，无空洞）、页脚紧贴页面底部；**console error 0 / warning 0 / pageerror 0 / 请求失败 0**。页脚元素截图 `pw_<页面>_<语言>_footer.png` × 21 与 `report.json` 同目录（脚本 `browser_check.mjs`）。目录 `storefront/var/` 已被 git 忽略。
+- e2e 截图基线：**未重基线**，原因见踩坑 1。
+- 未跑（按验证纪律）：全量 vitest、`purchase funnel` 等其它 e2e（会注册账号并下单，写数据库）、冒烟（本次无部署）。
+
+### 踩坑 / 注意
+1. **首页视觉基线用例早已失效，且与本次无关**：`tests/e2e/purchase-funnel.spec.js` 的 `visual baselines`（`home-1440 / 1280 / 390 / 375`，4 张已跟踪 PNG，11-25 生成）是 `fullPage` 截图，**确实拍到页脚这段声明**。但只跑这 4 个只读用例（`node node_modules/@playwright/test/cli.js test --config playwright.config.js tests/e2e/purchase-funnel.spec.js -g "home baseline" --reporter=list --output <仓库外目录>`）→ **4/4 失败在第 144 行前置断言** `getByRole('link', { name: /Welcome Offers/ })` 找不到（当前首页 "Welcome Offers" 只是顶部通知条的段落文本，不再是链接），**根本没走到 `toHaveScreenshot`**，所以 `--update-snapshots` 也重生成不了。基线里还留着 11-28 就删掉的「Joybuy news」「Personalised settings / Manage cookies」。要重基线必须先改该用例的前置断言，并会一并吸收 11-25 以来的全部首页漂移——超出本次范围，未动。**不要跑同文件里的 `purchase funnel` 用例来"顺手验证"（会写库）。**
+2. 同类话术扫描（只报告、未改，均不在页脚、与本次指令无关）：购物端 `cart.deliveryNotice`（7 语言，"Payment is unavailable in this demo region" 一类）是**死键**，全站零引用、不渲染；商家端 folio 静态稿有「当前为 UI 演示…」「本地演示」「演示处理」「提现处理演示」「平台运营（演示）」「演示审核通过 / 打回」等字样（`merchant-web/src/folio/base-1.js:54`、`base-2.js:72/74`、`base-3.js:150/229/235`，`locale-en.js` 有对应英译；`base-3.js:80-81` 运行时会替换掉其中两条原型演示说明），是否实际渲染未逐条核实；管理端 `admin-web/src/views/FinanceView.vue:113` 提示语含「演示数据」。误报：`storefront/content/help/terms-of-use.js:197` 的「personal non-commercial use」是正常条款；`MobileDrawer*.js/.vue` 的 "replicates" 是代码注释。隐私政策页（`storefront/content/help/privacy-policy*.js`）本来就写着 Jingdong Retail 各实体作为数据管理者，属真站政策正文、非页脚声明，仅记录。
+3. `useLocale().t()` 是纯查表：键删掉后若还有 `t('footer.legal')` 残留，会把 key 名原样渲染到页面上——本次已确认零残留；以后删键必须同时 grep 调用点。
+4. 本机 `grep` 实际是 ugrep：排除目录用 `--exclude-dir=`，不要写 `[/\\]` 字符类（报 bracket 不匹配）。控制台是 GBK，非 ASCII 输出会乱码：关键词用 `\uXXXX` 转义，结果写 UTF-8 临时文件再用读文件工具看。
+5. CRLF 文件（`messages.js`、`AppFooter.vue` 为 `i/lf w/crlf`，`core.autocrlf=true`）用 Edit 工具安全：已验证多行匹配与新增行都保持 CRLF；不要用 sed。改完用 `tr -cd '\r' < 文件 | wc -c` 对比 `wc -l` 核对。
+6. 全仓库 `find .`（含 `.venv`、爬虫数据等）非常慢（超过 5 分钟），要加 `-not -path` 排除或限定子目录。
+
+### 下一步
+- 代码已提交 `4f51a87`（主代理抽查：diff 落到代码——`messages.js` 为 7 块各删 2 键的纯删除且 CRLF 完整；重跑 `AppFooter.test.js` + `messages-parity.test.js` **13/13 通过**；独立带 cookie 探 en / ja / ko / de 首页 SSR：声明关键词 0 命中、`footer-legal` 元素 0、© 行与 We support 行仍在）；本地 dev 已 HMR 生效。**未部署**——并入下一次统一部署，部署后按纪律跑 `npm run smoke`。
+- 本 docs commit 同时把此前一直未提交的 0el4（冷启动服务）一节入库（内容未改）。
+- 待用户决定（本次未动）：①首页视觉基线用例前置断言修复 + 4 张基线重生成；②`cart.deliveryNotice` 死键、商家端 / 管理端「演示」字样是否一并清理。
+
+## 0el4. 冷启动服务（2026-12-05 11:53，✅ 完成 / 仓库零改动）
+
+### 我们在做什么
+用户要求启动本地开发环境。开机状态：Docker 引擎未运行、七端口全空、看护 bash 0。
+
+### 动作 / 验证
+1. Docker Desktop → 15s 就绪 → `docker-compose --env-file .env -f compose.dev.yml up -d`：三容器复用 Running，均 healthy，端口 `0.0.0.0`（33060/63790/1025/8025）。
+2. `migrate --noinput` → **应用了一条新迁移 `checkout.0002_alter_address_city`**（对应 12-05 收货地址「城市/郡非必填」的口径，见记忆 address-display-rules）。
+3. `bash var/start_keepalives_detached.sh` → 四服务看护（backend 又叠成 3 条，已清成 1 条；现四服务各 2 条 bash）。
+4. 验证：四端口 `0.0.0.0`（3000=5252、5173=1208、5174=14880、8000=20280）；`localhost:3000` + `192.168.1.165` 上 3000/5173/5174/8025 **全 200**；health ok（database+cache）。
+5. 数据：`spu=23329 offer=57007 sku=36410`（offer 比 12-03 的 56929 又增 78，属自营 Offer 补齐的正常增量）。
+6. 爬虫出站代理 7997/9098 **仍保持关闭**（遵 12-01 用户指示），需要跑爬虫时另行启动。
+
+### 坑（第 4 次复现）
+`start_keepalives_detached.sh` 每次执行后 **backend 看护必多一条**（其余三个服务稳定）。清理仍用命令结尾锚定正则 `var/run_backend_keepalive\.sh\s*$`；根治（pid 锁文件）仍未实施，用户未拍板。
+
 ## 0el3. 英/中商品数据缺口审计 + 收尾补跑（2026-12-05，✅ 已完成，缺口清零）
 
 ### 我们在做什么
@@ -10723,7 +10777,7 @@ DRAFT SPU 的 Offer 11,457（DRAFT 6,169 / ACTIVE 4,724 / INACTIVE 564）。排�
 - **真站页脚实际结构（EN，`footer_jdiFooter`）vs 批次 A 的差异**：真站是「顶行（Joybuy logo + "Don't just buy, Joybuy" + 语言/货币/国家三框）→ 订阅块（Be the first to know / Enter your email / Subscribe）+ App 块（Download Joybuy App / 二维码 / App Store + Google Play）→ 三列（Get to know us：Contact us / About us / Joybuy news / JoyPlus；Our policies：Cookies Policy / Privacy policy / Terms and Conditions；Let us help you：**空列**）→ We support 支付行 → © 2026 Joybuy. All Rights Reserved + Personalised settings + Manage cookies」。批次 A 只有 3 列 10 链接 + We support 文字 + 声明，缺顶行/订阅/App 块，且列内塞了真站没有的 accessibility/DSA/payment/returns 链接。现 `AppFooter.vue` 已按上述全量重写（配色用真站 CSS 原文 #F5F6FA/#1A1A1A/#505259/#6E7078、容器 1512px）。
 - **两个特殊页实测要点**：①**联系我们** 真站页脚链到 `/discover/contact-us` 是**空态**（"There's nothing more"），有内容的是 `/discover/contact-us-for-web`——顶部**无品类导航**、左侧白卡双 tab（Contact us / Partner with Joybuy，active 红字）、右侧白卡内容：Tab1 = 标题 + 一句 lead + Email/Live Chat/Callback Service 三段；Tab2 = 标题 + Welcome + Enroll as a Vendor / Enroll as a Seller 两段（各带 "Please click here…"）。实现：新增 `layouts/footer-page.vue`（logo+搜索+账号的简顶栏，**不改 AppHeader.vue**）+ `definePageMeta({layout:'footer-page'})` + `pages/pages/contact-us.vue` 页内双 tab。②**关于我们** = `/promo/welcome`（title "Get to know Joybuy…"）：面包屑 → "Welcome to Joybuy" + Sign-in/Sign-up → 三支柱（Fast delivery / Brands you love / 24/7 support）→ 8 个楼层（当日达含 How it works 3 步、品质含 UEFA 合作、24/7 客服含三联络卡、Smarter prices、30 天退货 3 步、安全支付含 Klarna/PayPal/Apple/Google 瓦片 + We accept、邀请好友 3 步、JoyPlus）→ T&C 手风琴 4 条。`pages/pages/about-us.vue` 按此结构 1:1 复刻，图片全部本地化到 `public/images/about/`。
 - **删/增内容页**：**删** accessibility-statement、digital-services-act、payment-and-invoice、returns-and-refunds、partner-with-joybuy 五个 slug（真站页脚无对应；partner 并入 contact-us 第二 tab）；**增** joybuy-news（复刻 about.joybuy.com Newsroom：顶导航/hero/3 支柱/6 国旗/3 条真新闻/资源区）、joyplus（复刻 /membership：hero/11 品类 tab/Plus Price 商品卡/£5 券/Spotify+ClassPass 权益/4 项会员权益/月·年·学生方案/4 FAQ）。`content/footerPages.js` 只保留 cookie-policy/privacy-policy/terms-conditions 三页；`pages/pages/[slug].vue` 也改用 `footer-page` 布局（真站帮助页同口径无品类导航）。
-- **`footer.legal` 未复刻真站原文的原因（重要，勿改回）**：真站页脚底部那段是 **Jingdong Retail (UK) Limited 的 FCA 金融资质声明**（公司号、FRN、Klarna/NewDay 信贷中介资质）。那是第三方公司的监管牌照表述，我们站点不提供受监管信贷/支付服务，照抄有法律风险。现改为同位置两段中性声明：`Joyfumi Limited (demo replica). …` + 既有 demo 说明（EN 展示；ZH 留空，与真站 ZH 页脚一致）。
+- **`footer.legal` 未复刻真站原文的原因（重要，勿改回）**：真站页脚底部那段是 **Jingdong Retail (UK) Limited 的 FCA 金融资质声明**（公司号、FRN、Klarna/NewDay 信贷中介资质）。那是第三方公司的监管牌照表述，我们站点不提供受监管信贷/支付服务，照抄有法律风险。现改为同位置两段中性声明：`Joyfumi Limited (demo replica). …` + 既有 demo 说明（EN 展示；ZH 留空，与真站 ZH 页脚一致）。 **2026-12-05 更新：用户拍板整段 `footer.legal`（含死键 `footer.disclaimer`）全语言删除，页脚不再有任何演示/法规声明；也不要用真站 FCA 原文回填。见 0el5。**
 - **验证（按验证纪律仅做针对性验证）**：eslint 0 error、prettier --check 全过（AppFooter/test、layouts、pages/pages 6 个文件、content、messages.js、app.vue）；vitest **27/27**（AppFooter 4 + AppHeader 13 + AppContainer 3 + use-locale 3 + design-tokens 4）；浏览器 1440×900：7 个内容页 EN/ZH 全 200、首页/search/cart/login/minihome 冒烟 200、**console 0 error / 0 Vue warn**、联系我们无品类导航且双 tab 切换正确、关于我们 hero+3 支柱+8 楼层+3 组步骤+4 条 T&C、45 图 0 破图、替换规则源码+渲染文本 grep 0 残留（邮箱仅 Joybuyfumi@gmail.com）。截图见 `var/footer_rework_20261119/local_*.png`。
 - **踩坑**：①真站 `_lang=en_US` cookie **无效**（页面渲染原始 i18n key 如 `footer.contact`），必须走页脚语言 modal 点 English - EN，站点回写 `_lang=en_GB`；②真站 `<footer>` 在部分页面不存在（Contact us 空态页无 footer 元素），找页脚要用文本标记兜底；③Nuxt 下 `useFetch('/api/…')` 在 SSR 会绕开 nitro devProxy 拿不到数据——要 `import.meta.server ? apiBaseInternal : '/api/v1/…'`，且**必须给静态 `key`**，否则 SSR/客户端 URL 不同 → payload 不复用 → hydration mismatch（JoyPlus 页已按 HomeRecommended 口径修好）；④改 `messages.js` 后 dev HMR 可能吃旧模块，异常时 `touch` 再判断。
 - **遗留项**：①App Store/Google Play 徽章为本地自绘 SVG（不外链商店，符合本地托管约束）；②页脚语言框为 EN↔ZH 点击切换（真站是 modal 三选），货币/国家框为静态展示；③JoyPlus 商品网格用本站商品池 + 按真站约 95 折口径算 Plus Price，非真站同批商品；④ZH 页脚无法规段（与真站一致）。
