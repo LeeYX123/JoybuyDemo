@@ -2,6 +2,34 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+## 0em. 手机经局域网 IP 访问商家端手机版两处修复 + 购物端手机登录键盘修复（2026-12-05，✅ 已提交 `d30eda4` / `a94f8e7`，**未部署**）
+
+### 我们在做什么
+用户问「商家端手机版的域名是？」后用手机打开 `http://192.168.1.165:5174/mobile.html`，被跳到产线 `www.joyfumi.com`；修好后进到登录页，又报「点输入框弹不起键盘」。三个根因都已定位并修复。
+
+### 根因与修复
+1. **未登录被踢到产线**：`mobile.html` 启动先查商家会话，未登录执行 `location.replace(storefrontUrl())`；`merchant-web/src/folio/api.js::storefrontUrl()` 的 dev 回退只认 `localhost / 127.0.0.1 / [::1] / *.localhost`，局域网 IP 落到兜底 `https://www.joyfumi.com`。修复：`import.meta.env.DEV` 下非 joyfumi host 回 `${protocol}//${hostname}:3000`（只影响 dev，产线不动）。
+2. **桌面文档不会切到手机版**：购物端【切换商家端】固定落地商家端根路径（桌面文档 `index.html`，`backend/merchant_ops/views_shop_application.py::_merchant_web_url` 返回 `{base}/`），而桌面入口 `boot-desktop.js` 只有反方向协议（手机版 >780 弹回桌面）。旧 Vue 版 `src/main.js`（commit `556665e`）有「视口 <760 → `/mobile.html?p=<path+query>`」，**11-28 桌面版重构为 folio 时漏带**。修复：`boot-desktop.js` 按原协议恢复，**放在会话门之前**（否则手机先被会话门踢走，永远到不了手机版），主流程整体进 `else` 分支；`git diff -w` 真实改动 25 行。
+3. **手机登录框弹不出键盘**（购物端，`storefront/plugins/no-autofill.client.js`）：全站无痕输入插件在 `mousedown`/`focusin` 捕获阶段把空输入框瞬时置 `readOnly=true` 再下一任务恢复，用于挡桌面 Chrome 自动填充面板；**iOS Safari 对 readOnly 输入框不唤起键盘**，恢复可编辑时焦点事件已过。修复：`pointerdown` 先记 `pointerType`（无 Pointer Event 用 `touchstart` 兜底），`isTouchInput()` 为真时跳过只读拦截；密码框 `type=text` + `-webkit-text-security:disc`、随机字段名、非 WebKit 回退全部不变。**这条产线同样存在**（插件 11-29 上线），建议尽快随下次部署上线。
+
+### 验证（按验证纪律仅做针对性验证；全部 iPhone 13 模拟 390×844、host `192.168.1.165`、全新 context）
+- 主代理快验：T1 未登录开 `/mobile.html` → 最终 `http://192.168.1.165:3000/`（不再产线）；T2 未登录开 `/` → `/mobile.html?p=%2F` → `:3000/`；console 0 错误（`var/merchant_mobile_lan_20261205/quick_t1t2.txt`）。
+- 子代理完整链路（`var/merchant_mobile_lan_20261205/result.md` + 截图）：T3 登录 `chiq@joybuy.test` → `POST /account/merchant-console-session` 200 → 落 `:5174/?lang=zh-CN`（index.html）→ 自动换文档 `/mobile.html?p=%2F%3Flang%3Dzh-CN` → 手机壳（`__JOYPLAY_MOBILE__===true`，h1「经营面板」，无侧栏）**PASS**；T4c 视口 1280×800 → 换回桌面文档落 `/dashboard` **PASS**；T4d 调回 390 → 又切回手机版 **PASS**；T6 全程 console error/warning/pageerror/HTTP≥400/请求失败 **均 0**。
+- 键盘修复：手机模拟点 `#auth-identifier` → `readOnly=false`、无 shield 标记、焦点在、键入 `chiq@joybuy.test` 完整；点 `#auth-password` → `readOnly=false`、`type=text`、`-webkit-text-security=disc`、键入 9 位完整（`keyboard_fix_result3.txt`）。桌面真实鼠标点击：只读拦截仍触发（`ro:true,shield:1` → 恢复 `false`），随后正常键入——**无痕效果未受影响**。
+- eslint：`boot-desktop.js`、`no-autofill.client.js` 0 问题（`api.js` 剩 3 条为既有）；vitest 购物端 `auth-form/form-copy/password-rules/locale-reload` **40/40**、商家端 **13/13**。
+
+### 踩坑 / 既有问题（未改，知悉即可）
+1. **手机壳内导航不改地址栏**：`merchant-mobile.js:126` 是 `history.pushState({joyplay:…}, '')`，只压历史状态，URL 不变 → 手机壳刷新回首页、无深链。既有行为，与本次无关。
+2. **`?lang=` 在窄屏路径未被消费**：`goToMobile()` 把 `pathname+search` 整体编码进 `p`，而 `boot.js::applyLocaleFromUrl()` 只读顶层 `lang`，返回 null、也不清参数 → 地址栏停在 `/?lang=…`。dev 上被 `i18n.js::getLang()` 读购物端 `joybuy-locale` cookie 掩盖（同 host 不分端口）；**产线 `www` 与 `merchant` 是不同主机，cookie 不共享，手机经 handoff 进商家端时语言参数会丢**——待修（应先取出 `lang` 传顶层再换文档）。
+3. **LAN IP 下购物端不渲染手机布局**：移动布局只在 `m.` 主机启用（`middleware/mobile-host.global.js`），IP 字面量没有 `m.` 形态 → 手机开 `192.168.1.165:3000` 是桌面布局，窄屏下头部【切换商家端】按钮 `display:none`（`AppHeader.vue` ~1274），真实用户在 LAN IP 下点不到入口（子代理用 DOM click 绕过）。仅 dev LAN 问题，产线 `m.joyfumi.com` 不受影响。
+4. 商家端手机壳没有底部 tab（`merchant-mobile.css:54` 隐藏 `.mobile-nav`），导航靠头部与首页「业务模块」磁贴——属既定设计。
+5. **商家端只有「手机版 → 桌面」与（现恢复的）「桌面 → 手机版」换文档协议，没有独立手机域名**；`m.merchant.joyfumi.com` 无 DNS、无 nginx 块。用户问「手机版域名」时的正确答复：同一域名 `merchant.joyfumi.com`，按视口宽度自动换文档。
+6. 验证脚本坑：登录表单要等 Nuxt 水合完成再填（dev 下过早填表不会发登录 POST）；Playwright 自带 `devices['iPhone 13']` 即有触摸与 coarse pointer，**Chromium 模拟就能复现 readOnly 拦截**，无需真机。
+
+### 下一步
+- 待用户决定是否部署（`d30eda4` + `a94f8e7` + 此前 `23bb1ee` 已在线上）：购物端键盘修复对产线手机用户有实际影响，建议尽快。
+- 待修（小）：第 2 条 `lang` 在换文档路径丢失。
+
 ## 0el7. 关闭 zh / ko 全量 verify FAIL + 韩语失败术语归零（2026-12-05，✅ 两语言 11/11 PASS）
 
 ### 我们在做什么
