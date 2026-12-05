@@ -2,6 +2,66 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+## 0el7. 关闭 zh / ko 全量 verify FAIL + 韩语失败术语归零（2026-12-05，✅ 两语言 11/11 PASS）
+
+### 我们在做什么
+用户问「zh 全量 verify 的失败项怎么做才能关闭」「韩语 1154 个失败规格术语回退到哪、是不是不用翻的专业术语」。
+本轮把 zh（2,695 条问题）和 ko（7,001 条）都清到 **11 项全 PASS（exit 0）**。
+
+### zh verify 关闭路径（2,695 → 0）
+问题分类与处理（诊断脚本 `var/gaps_20261205/verify_dump_zh.py` → `verify_zh_full.txt`）：
+- `terms 229`（品牌被中文化：Elizabeth Arden→伊丽莎白雅顿）→ **用户拍板 A**：`verify.py` 第 3 项对 zh 豁免
+  「品牌拉丁原文必须出现」，ja/ko/de/fr/nl 不变；占位符泄漏检查保留。
+- `structure 49` + `length 37`：全部是 11-26~11-28 旧译文（旧流水线丢空段）→ 重置 51 个 spu_detail 单元重译。
+- `spec:structure 260` + `spec:values 1196`：220 条 `spec_options: count 0 != 1`，行写在 11-25 前、
+  旧 build-specs 还没组装 spec_options → 341 个 SPU `build-specs --overwrite-specs` 重建。
+- `spec:sku_coverage 696`：旧行记账缺失 + SPU 2636 的 5 个 SKU 日志不同步 + SKU 2955 缺行 → 重建覆盖。
+- `spec:token 228`：源串自身重复 token（`100ml 100ml`、`（30Pcs）30Pcs`）译后自然去重 →
+  规则改为「同一源值内重复 token 只要求译后出现一次」（跨值仍按重数校验）。
+
+### verify.py 规则变更（translation_agent 目录，gitignored，不随 git 提交）
+1. 第 3 项：`if lang != "zh"` 才做品牌原文存在性校验（2026-12-05 用户拍板 A）。
+2. 规格受保护 token：同一源值内按 **去重集合** 计需求次数（`{token for _, token in tokens}`）。
+3. 长度校验：
+   - 拉丁→CJK 的短源文（< `CJK_TARGET_SHORT_SOURCE_CHARS=60`）不做比例判定
+     （`United States of America`→`美国` 0.083、`Butyrospermum Parkii Butter (Shea Butter)`→`乳木果油` 0.098 属正常）；
+   - CJK→CJK 用单独带宽 `(0.3, 5.0)`（zh→ko 正常膨胀 3.3 倍）；
+   - **cjk_source 改为按字段文本判定**（`_is_cjk_text`：汉字数 ≥ 拉丁字母数的一半），
+     不再用单元级「出现一个汉字即 CJK 源」——抓取数据常见「中文小标题 + 英文正文」，
+     旧判定会把正常英译中（比例 ~0.25）全判成截断（曾一次性冒出 3,628 条误报）。
+
+### ko 关闭路径（7,001 → 0）
+- **回答用户**：`build-specs` 的 `missing_terms` 回退到**源文**（规格源数据 99% 是英文，故页面显示英文）；
+  1,154 个失败术语里 1,152 个是 `transport_error: ReadTimeout`（长批时模型超时），2 个占位符不匹配，
+  **不是**「本来不该翻的术语」；其中 9 个源文是中文（`饮水机`/`黑色2`/`巴洛克款耳环`），回退会把中文留在韩语页。
+- 处理：1,154 术语重置重试（1,152 成功）→ 3,617 个「明细记账过期」SPU 重建（`spec:values 6969 → 0`）；
+  4 个品牌被音译的标题重译；3 个结构/长度异常单元重译；SKU 3616 key 数不一致随重建修复。
+- 剩余 5 处模型截断/占位符错序（`spu 12336` 安全警告、`spu 22867` 含 `$\beta$` 的成分表、
+  3 个失败术语）无法靠重试修复 → **人工翻译写库**（我负责把关）：
+  `12336 s1.b2`、`22867 s0.b10/s0.b22`、术语 `INDULGING` / 犬用保健品警告 / `Meat and animal derivatives…`，
+  随后重建受影响 SPU 规格；结论：ko `failed_terms=0`。
+
+### 验证（按验证纪律：只做本次改动相关验证）
+- `translate.py verify --all --langs zh` → **RESULT: PASS（exit 0）**，11 项全 PASS
+  （18,500 text units / 18,493 detail units / 20,722 SKU×locale / 373,001 spec fields / failed_terms=0）；
+  日志 `var/gaps_20261205/verify_zh_final.log`。
+- `translate.py verify --all --langs ko` → **RESULT: PASS（exit 0）**，11 项全 PASS
+  （17,894 / 17,891 / 23,232 / 459,043 / failed_terms=0）；日志 `verify_ko_final.log`。
+- `qc_scan` 残留（标题层，未处理）：zh defects=20（unit_dup 3、english_residue 8 全为品牌型号标题、length 9）；
+  ko defects=53（model_trunc 1、english_residue 51 多为品牌标题、length 1）。
+- 未改动 ja / de / fr / nl：本轮未跑它们的 verify。
+
+### 踩坑（勿再踩）
+- `translation_unit.status='done'` 但 payload 为空是旧版本缺陷，`enqueue` 不会重新入队；
+  必须 `update ... set status='pending', payload=NULL` 才会重译。
+- 旧 `spu_detail_translation` 行的 `spec_options` 为空（11-25 前的 build）必须 `build-specs --overwrite-specs`，
+  普通 `build-specs` 会 `sku_skipped_existing` 跳过。
+- 规格问题只修 `sku_specification_translation` 不够：`spu_detail_translation` 的
+  `specification_tables/specifications/spec_options` 也要重建（`spec:values 6969` 就在明细行上）。
+- 长度校验不能用单元级 cjk_source（混合内容会误判）；也不要用固定带宽套短专有名词。
+- 模型对含 `$\beta$` 的行内公式会截断到公式处；此类块与占位符错序的术语只能人工翻译。
+- 重跑 verify 时若仍有单元处于 `translating`，其问题会暂时「消失」，必须等 run 结束再看全量。
+
 ## 0el6. 统一部署 2026-12-05（✅ 已上线 `419f662`，smoke 21/21 全绿）
 
 ### 我们在做什么
