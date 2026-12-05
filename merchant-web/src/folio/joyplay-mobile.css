@@ -338,3 +338,34 @@ html[data-merchant] { overflow-wrap: anywhere; scroll-padding-top: calc(96px + e
     transition-duration: .01ms !important;
   }
 }
+
+/* ===== 2026-12-05 手机实测批次（A 组：布局 / 样式）。视觉基准 = 2026-12-04 新原型单文件。 ===== */
+
+/* 去掉按钮点击后零点几秒的背景色闪一下（浏览器 tap highlight）。
+   html[data-merchant] 只由 merchant-mobile.js 在手机壳里设置，桌面 index.html 不受影响；
+   原型的 :active / translateY 按压反馈保留。该属性不继承，所以落到每个元素上。 */
+html[data-merchant],
+html[data-merchant] *,
+html[data-merchant] *::before,
+html[data-merchant] *::after { -webkit-tap-highlight-color: transparent; }
+
+/* 平台活动卡配图撑满卡片宽度（新原型 [data-mobile-web-source] #app .activityart.activityart-photo）。 */
+[data-merchant] #app .activityart.activityart-photo { width: 100%; height: 150px; }
+
+/* 钱包密码卡：【设置钱包密码】【修改钱包密码】统一红色。静态稿的 action() 只在「未设置」时给
+   primary，已设置时的「修改钱包密码」是灰白描边按钮（用户实测：颜色不对，应该是红色）。 */
+[data-merchant] .wallet-security > button:not(:disabled),
+[data-merchant] .wallet-security > button:not(:disabled):hover,
+[data-merchant] .wallet-security > button:not(:disabled):active {
+  color: #fff; background: var(--accent); border-color: var(--accent);
+}
+
+/* 【充值】【提现】移到四个指标卡下方后的间距（新原型 wallet-primary-actions + web-mobile-wallet-actions）。 */
+[data-merchant] .wallet-primary-actions.web-mobile-wallet-actions { margin-bottom: var(--space-4); }
+
+/* 推荐新商家入驻弹窗「返佣规则」：左右两列同一行对齐。手机表格模板的标签列只占 32% 且垂直居中，
+   「新人当月已完成订单金额」折成两行后，右侧金额落在两行之间（用户实测：没有水平对齐）。
+   选择器 = 弹层里紧跟 h3 的表格（返佣规则 / 已入驻商家），不影响其它页面的卡片表格。 */
+[data-merchant] .modal h3 + .tablewrap td {
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); column-gap: 12px; align-items: baseline;
+}

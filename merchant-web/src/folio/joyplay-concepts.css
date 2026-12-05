@@ -248,26 +248,40 @@
   justify-self: start; font-size: 10px; line-height: 1.4; padding: 0 3px;
 }
 
-/* JOYBUY-DEV OVERRIDE: 分页窗口化后固定一行（首末页 + 当前±2 + 省略号）。 */
-[data-concept="folio"] #app .pagination > div { flex-wrap: nowrap; gap: 4px; }
-[data-concept="folio"] #app .pagination button {
-  min-width: 28px; padding: 7px 5px; font-size: 11px; font-variant-numeric: tabular-nums;
-  white-space: nowrap;
+/* JOYBUY-DEV FIX（2026-12-05 手机实测）：分页器均分可用宽度、可换行。
+   旧做法「固定一行 + 把按钮压到 14px 宽 / 10px 字」被用户否决（左右很多空间却全挤在中间，
+   页面被挤变形）。现在：页码一行均分，上一页/下一页另起一行各占一半。
+   DOM 不动（静态稿原码），换行靠 order + ::after 占位；.pagination-wide 不再压缩按钮。
+   容器本身仍是 mobile.html 里的「居中 + 纵向」；钱包页自己的 .wallet-pagination 不在此列。 */
+[data-concept="folio"] #app .pagination:not(.wallet-pagination) > div {
+  display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; width: 100%; min-width: 0;
 }
-[data-concept="folio"] #app .pagination .page-gap {
-  display: grid; place-items: center; min-width: 14px; color: var(--muted); font-size: 12px;
+[data-concept="folio"] #app .pagination:not(.wallet-pagination) > div::after { content: ""; order: 2; flex: 0 0 100%; height: 0; }
+[data-concept="folio"] #app .pagination:not(.wallet-pagination) > div > :first-child,
+[data-concept="folio"] #app .pagination:not(.wallet-pagination) > div > :last-child { order: 3; flex: 1 1 40%; max-width: 48%; }
+[data-concept="folio"] #app .pagination:not(.wallet-pagination) button,
+[data-concept="folio"] #app .pagination.pagination-wide:not(.wallet-pagination) button {
+  flex: 1 1 44px; min-width: 44px; max-width: 96px; min-height: 40px; padding: 8px;
+  font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap;
 }
-/* JOYBUY-DEV OVERRIDE: 3/4 位页码（末页窗口）压缩按钮，仍保持单行不换字。 */
-[data-concept="folio"] #app .pagination.pagination-wide > div { gap: 3px; }
-[data-concept="folio"] #app .pagination.pagination-wide button {
-  min-width: 0; padding: 6px 3px; font-size: 10px;
+[data-concept="folio"] #app .pagination.pagination-wide:not(.wallet-pagination) > div { gap: 8px; }
+[data-concept="folio"] #app .pagination:not(.wallet-pagination) .page-gap,
+[data-concept="folio"] #app .pagination.pagination-wide:not(.wallet-pagination) .page-gap {
+  display: grid; place-items: center; flex: 0 0 16px; min-width: 16px; color: var(--muted); font-size: 12px;
 }
-[data-concept="folio"] #app .pagination.pagination-wide .page-gap { min-width: 8px; font-size: 11px; }
 
 /* JOYBUY-DEV OVERRIDE: 375–430 头部单行不溢出（品牌让位，多店 select 收窄）。 */
 @media (max-width: 480px) {
   [data-concept="folio"] body > header { gap: 6px; }
-  [data-concept="folio"] body > header .shell-brand { min-width: 0; overflow: hidden; }
+  /* 2026-12-05 手机实测：品牌名不再被裁切（原 min-width:0 + overflow:hidden 在带返回键的页面
+     把「Joybuy商家端」挤到只剩半个「端」）。品牌不收缩，空间不够时头部换行（下方已允许 flex-wrap）。 */
+  [data-concept="folio"] body > header .shell-brand { flex: 0 0 auto; min-width: 0; overflow: visible; }
+  /* 375 及以下：品牌名缩到 16px（原型 680 断点下是 14px；20px 时英文 Joybuy Global 宽 141px，
+     带返回键的页面在 375 放不下一行），中英文在 375 都保持单行；实在放不下就换行
+     （上方已允许 flex-wrap），不再裁切。 */
+  @media (max-width: 380px) {
+    [data-concept="folio"] body > header .shell-brand b { font-size: 16px; }
+  }
   [data-concept="folio"] body > header .shell-brand b { font-size: 20px; }
   [data-concept="folio"] body > header .shell-brand small { display: none; }
   [data-concept="folio"] .merchant-storefront-tools { gap: 4px; }
@@ -296,3 +310,64 @@
     max-width: none; flex: 1 1 auto; padding: 0 6px; font-size: 12px; text-overflow: clip;
   }
 }
+
+/* ===== 2026-12-05 手机实测批次（A 组：布局 / 样式）。视觉基准 = 2026-12-04 新原型单文件。 ===== */
+
+/* 首页经营面板：数字在各自格内左右居中（用户原话）。差异说明：原型 .overview-metric 是
+   justify-items:start（左对齐），这里按用户要求改为居中。
+   店铺状态过长（英文 Accepting orders）时在格内换行，不再压住右侧「今日订单」数字：
+   4 格一行时可用宽约 78–95px，状态值用 16px（原型同为 16px）保证单个单词不越出格子。 */
+[data-concept="folio"] .overview-metric { justify-items: center; text-align: center; }
+[data-concept="folio"] .overview-metric:first-child strong {
+  font-size: 16px; white-space: normal; overflow-wrap: break-word;
+}
+[data-concept="folio"] .overview-value-row { justify-items: center; }
+[data-concept="folio"] .overview-metric .overview-follower-increase { justify-self: center; }
+
+/* 商品上架中心：商品名最多 3 行，其余省略号（用户原话）。 */
+[data-concept="folio"] .merchant-catalogue .product .product-name {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3;
+  overflow: hidden; white-space: normal; overflow-wrap: anywhere; text-overflow: ellipsis;
+}
+
+/* 订单详情。DOM 类名照新原型（B 组负责把 DOM 改成同名）：
+   web-order-summary / web-order-layout / web-order-main / web-order-item /
+   web-order-progress（track-item done|now + track-dot）/ web-order-amounts。
+   mobile.html 内联样式里没有 web-order-* 的基础规则，这里按原型补齐并做手机版式：
+   8 进度区在状态卡上方（details.concept-order-progress → summary.before，样式沿用上方既有规则）；
+   9 状态卡右侧金额 = 上下两行（上标签、下金额），金额红色；
+   10 底部「订单金额」= dl 行 + 净收益行；已完成订单（.od-completed）隐藏进度区。 */
+[data-concept="folio"] .web-order-summary {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+  gap: 12px 16px; margin-bottom: var(--folio-section-gap);
+}
+[data-concept="folio"] .web-order-summary > div { display: grid; gap: 2px; min-width: 0; }
+[data-concept="folio"] .web-order-summary > div:last-of-type { margin-left: auto; text-align: right; }
+[data-concept="folio"] .web-order-summary p { margin: 0; }
+[data-concept="folio"] .web-order-summary strong {
+  display: block; margin: 0; font-size: 22px; line-height: 1.2; color: var(--red);
+  font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+}
+[data-concept="folio"] .web-order-summary button { margin-left: auto; }
+[data-concept="folio"] .web-order-layout {
+  display: grid; grid-template-columns: minmax(0,1fr); gap: var(--folio-section-gap); align-items: start;
+}
+[data-concept="folio"] .web-order-main { display: grid; gap: var(--folio-section-gap); min-width: 0; }
+[data-concept="folio"] .web-order-item dl,
+[data-concept="folio"] .web-order-amounts dl { margin: 16px 0 0; display: grid; gap: 10px; }
+[data-concept="folio"] .web-order-item dl > div,
+[data-concept="folio"] .web-order-amounts dl > div {
+  display: flex; justify-content: space-between; align-items: baseline; gap: 12px;
+}
+[data-concept="folio"] .web-order-item dt,
+[data-concept="folio"] .web-order-amounts dt { color: var(--muted); }
+[data-concept="folio"] .web-order-item dd,
+[data-concept="folio"] .web-order-amounts dd {
+  margin: 0; text-align: right; overflow-wrap: anywhere; font-variant-numeric: tabular-nums;
+}
+[data-concept="folio"] .web-order-amounts .net { border-top: 1px solid var(--line); padding-top: 12px; font-weight: 700; }
+[data-concept="folio"] .web-order-amounts dl > div:first-child dd,
+[data-concept="folio"] .web-order-amounts .net dd { color: var(--red); }
+[data-concept="folio"] .od-completed .concept-order-progress,
+[data-concept="folio"] .od-completed .web-order-progress,
+[data-concept="folio"] .od-completed .od-progress { display: none; }
