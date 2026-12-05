@@ -109,8 +109,12 @@
 - **代码级根治（commit `23bb1ee`，已部署）**：`merchant-web/vite.config.js` 加 `define: { __FOLIO_BUILD__: JSON.stringify(Date.now().toString(36)) }`，`api.js` 里所有注入路径统一走 `folioScript(path) → path?v=<build>`（`typeof` 守卫，vitest 下回退空串；`eslint.config.js` 登记 `__FOLIO_BUILD__` readonly）。产线 `npm run build`（338ms）后 bundle 内为 `${e}?v=${xn}`，`index.html`/`assets` 均换新 hash；**未重启服务（静态 dist）**，`npm run smoke` 复跑 **21/21 全绿**。此后每次部署引擎 URL 都变，浏览器必然拿新文件。
 - 用户复测提示：普通刷新即可；若仍见旧文案，说明页面是部署前打开的 SPA 实例，整页重开一次。
 
-### 待拍板：产线推荐返佣存量 2 条旧口径记录（本次未动）产线 `referral_commission` 共 3 行，其中 **2 条是旧口径演示数据**（public_id `dedfa834…` / `4a17ee53…`，`period=2026-10`、`state=PENDING_PAY`、`12000 / 1% / $120`，与 dev 已清理的 `seed_merchant_demo` 同值），第 3 条 `d575a40e…`（2026-12，ACCRUING，111,672 / 3% / 3,350.16）是真实累计。
+### 待拍板：产线推荐返佣存量 2 条旧口径记录（本次未动）
+产线 `referral_commission` 共 3 行，其中 **2 条是旧口径演示数据**（public_id `dedfa834…` / `4a17ee53…`，`period=2026-10`、`state=PENDING_PAY`、`12000 / 1% / $120`，与 dev 已清理的 `seed_merchant_demo` 同值），第 3 条 `d575a40e…`（2026-12，ACCRUING，111,672 / 3% / 3,350.16）是真实累计。
 按新口径（基数=已完成订单 `items_total`、按 settled_at 归月）重算后这 2 条金额为 0 且未发放 → 会被**删除**。脚本 `backend/var/referral_recalc_20261204/recalc.py`（默认 DRY_RUN，`--apply`，`--rollback`）。**删除属业务数据变更，未擅自执行，等用户拍板**；若保留，管理端会出现两条「待发放 $120」但无订单明细。
+
+### 已讨论但取消：管理端返佣规则改「区间填写」（2026-12-05，用户「太麻烦了，先不改了」）
+Grilling 已走完两轮（左闭右开、首尾/连续性强制、前后端双拦、比例 0–100 两位小数、只改管理端填写不动其他逻辑、1–6 档、旧数据 GET 时自动展开区间、区间不落库仍存 `{min,rate}`、末档无上限、表单内只读预览、新增 `TIER_RANGE_OVERLAP/GAP/COUNT_INVALID`）。**用户最终决定不做**，未改任何代码/数据/测试（本轮只有只读调研）。调研事实见本轮会话：管理端表单 `admin-web/src/views/ActivitiesView.vue:583-607`（只有 min + rate），后端校验 `backend/merchant_ops/views_service.py:517-555`（首档 0 / 严格递增 / 0–100，无重叠检测），消费端 `_sorted_tiers`/`resolve_tier` 已是左闭右开。**除非用户再次主动提出，不要再改这块**。
 
 ### 6. 冒烟（`AGENTS.md` 硬门禁）
 `SMOKE_ADMIN_EMAIL=ops-do@joybuy.local` + `SMOKE_STAFF_EMAIL=123456789@joybuy.com` → **21 passed / 0 failed / 0 skipped（1.1m）**，含 A05 管理端登录、M04 商家深测。**部署完成。**
