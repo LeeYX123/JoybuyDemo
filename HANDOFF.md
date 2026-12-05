@@ -2,7 +2,56 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
-## 0el5. 页脚 demo 声明全语言删除（2026-12-05，✅ 已提交 `4f51a87` / **未部署**）
+## 0el6. 统一部署 2026-12-05（✅ 已上线 `419f662`，smoke 21/21 全绿）
+
+### 我们在做什么
+用户指令：「统一部署，部署完告诉我，然后你再跑冒烟测试。我要同步一起测试。」
+把产线从 `7bdf710`（2026-12-04 17:16）推进到 `main@419f662`，共 **36 个提交**，覆盖 12-04 夜间批次到 12-05 的全部「未部署」小节（0el5 页脚、0el3 数据审计、0el2/0el 收货地址、0ej1–0ej3 时间/钱包、0ew 画廊按钮、0ei4 语言整页切换、0ei3 整品上下架、0eh 商品池搜索、0eg2 规格价、0el2 中文搜索、0ek 英文补数据、0em S1–S6、0ej M1–M7/A1–A2、0ea 返佣细改等）。
+
+### 1. 部署前备份（硬前置）
+- `/srv/backups/db/joybuy_predeploy_20261205.sql.gz`：**307,589,599 B**，`gzip -t` OK；`--single-transaction --quick --routines --triggers --default-character-set=utf8mb4 --ssl-ca`，`.env` 注入 + `set -o pipefail`。
+
+### 2. 代码（踩坑见下）
+- 产线 detached HEAD `7bdf710` 有 **4 个未跟踪文件与 main 新提交同名**（`reroll_sold_ratings_20261204.py`、`sold_rating_reroll_20261204/rollback.py`、`variant_price_align_20261204/{apply_plan,build_plan}.py`）——逐个 `git hash-object` 比对与 `origin/main` **完全相同**，打包备份到 `/srv/backups/prod_untracked_20261205/untracked_dupes.tar.gz` 后删除。
+- 另有 **5 个已修改的跟踪文件**（`self_cost_null_20261204/{report,verify_after}.json`、`variant_price_backfill_20261204/{pending_recrawl.csv,plan_stats.json,verify_after.json}`）阻塞 checkout；它们在 `7bdf710..main` 区间内**无变更**，属产线跑脚本产生的报告，打包 `modified_artifacts.tar.gz` 后 `git checkout --` 丢弃。
+- `git checkout main && git pull --ff-only origin main` → **`419f662`**；工作区仅剩 `backend/var/` 下历史未跟踪产物。
+- 依赖未变（`package.json` 只改 `test:components` 脚本），未跑 pip/npm install。
+
+### 3. 迁移
+`migrate --plan` 仅 2 条，实测应用 OK：
+- `catalog.0033_product_search_document_search_text`（加列→回填 `''`→NOT NULL→FULLTEXT ngram 索引 `psd_search_text_ft`）
+- `checkout.0002_alter_address_city`（城市可空）
+
+### 4. 三端构建 + 重启
+- storefront `npm run build` ✓（Build complete，5.8 MB）；merchant-web `npm run build` ✓ 438ms；admin-web `node node_modules/vite/bin/vite.js build --base=/admin18vm6u4b83sf/` ✓ 1.90s。
+- `systemctl restart joybuy-api joybuy-storefront` → 两服务 + nginx `active`；`/api/v1/health` 200（database+cache ok）；`www / merchant / admin / api/v1/categories` 全 **200**。
+
+### 5. 产线数据（英文补数据走「dev 导出 → 产线导入」，产线无 GPU 不能重跑模型）
+脚本入库前留在 `backend/var/en_sync_20261205/`（`export_en.py` / `sync_en.py` / `update_search_titles.py`，默认 DRY_RUN、`APPLY=1` 才写）。
+1. **英文译文定向同步**：dev 导出 295 标题 / 277 详情 / 475 规格 / 5 店名（bundle 547 KB，`sha256` 两端一致）→ 产线 `sync_en.py --apply`：**295 标题 updated、277 详情 inserted、475 规格 inserted、5 店名 updated**，0 缺失；`--verify` → `ok=true`，problems 0，店名后缀清零。
+2. **搜索文档标题**：`update_search_titles.py` → **274 条**文档 `title`/`search_text` 更新（`docs_missing 21`：范围内 295 SPU 中有 21 个产线无搜索文档，属无在售报价，未新建）；写后复核 **`docs_with_cjk_title=0`**。**刻意不用 `rebuild_search_document`**（会重置 `published_at` 改变 `sort=newest`）。
+3. **`search_text` 回填**（迁移后全库复算）：DRY `docs_total 17,810 / to_update 17,536` → `--apply` **17,536 条 / 36 批 / 31.2s** → `--verify` **exit 0、ok=true**。
+4. **产线检索实测**（verify 内置）：中文 `瑜伽锻炼套装 1 / 便携式陶瓷材质风扇加热器 4 / 冰箱 171 / 咖啡机 108 / 电视 178 / 火星基地 0`；英文 `iPhone 438 / Galaxy 34 / iPhone18 153 / DAHTEC 2800W 2 / Yoga Workout Set 3`。
+5. **产线端到端抽查**：`/` 5 种语言（en/zh/ja/ko/de）页脚 demo 声明 **0 命中**、`.footer-legal` 0、© 行仍在；PDP 同 SPU en/zh 标题分别英文/中文；API `0d93a68d…` en-GB → `title=Vaseline…`、`detail_language=en`、AI 总结英文 681 字符、zh-CN 仍为中文标题/详情（**中文不回归**）。
+
+### 6. 冒烟（`AGENTS.md` 硬门禁）
+`SMOKE_ADMIN_EMAIL=ops-do@joybuy.local` + `SMOKE_STAFF_EMAIL=123456789@joybuy.com` → **21 passed / 0 failed / 0 skipped（1.1m）**，含 A05 管理端登录、M04 商家深测。**部署完成。**
+
+### 踩坑（勿再踩）
+1. **产线未跟踪文件会阻塞 checkout**：部署前必须 `git status --porcelain --untracked-files=all` 与 `git diff --name-only HEAD origin/main` 求交集；同名且 `hash-object` 相同就可删（git 会写回同内容）。
+2. **产线已修改的跟踪文件同样阻塞 `git checkout main`**（即使该文件在区间内无变更）；`backend/var/*` 报告类先 tar 备份再 `checkout --`。
+3. **`SpuDetailTranslation.created_at/updated_at` 是无默认值的 `DateTimeField`**（不是 auto_now）→ 导入必须显式带值；首次 APPLY 报 `IntegrityError (1048, "Column 'created_at' cannot be null")`，整事务回滚（0 行落库），补时间戳后重跑成功。
+4. **`Spu/Sku.public_id` 是 `UUIDField`**：`Replace("public_id", Value("-"), Value(""))` 会报 `FieldError: Expression contains mixed types: UUIDField, CharField`；直接用 `uuid.UUID(hex)` 拼连字符串做 `public_id__in=` 过滤。
+5. **产线 `Merchant.public_id` 与 dev 不同**（各自随机生成）：5 条店名按 public_id 匹配全 miss，改为按「`名称 查看店铺`」后缀精确匹配（全库仅 5 条带后缀，唯一）。
+6. **不要为了同步标题跑 `rebuild_search_document`**：会重置 `published_at`（0el2 踩坑 6）；只 `update(title, search_text)`。
+7. **国内直连 DO raw TCP 会超时/无路由**（本次先 22/443 全 dead，几分钟后自行恢复）；遇 `Connection timed out` 先重试再判断。
+8. **返佣月度定时任务在产线未挂**（待拍板）：`run_order_sweeps` 未被产线 cron/systemd timer 调度（crontab 仅 `apply_growth_slices` 每分钟一条；无 joybuy timer）。返佣 `ACCRUING→PENDING_PAY` 的每月 1 日核算需要部署侧 cron（HANDOFF 0ea 已注明「生产可单独挂 `0 0 1 * *`」），本次**未擅自添加**。
+
+### 下一步 / 未处理
+- **待用户拍板**：①历史遗留平台下架标记（dev 9 SPU/13 Offer、prod 41 SPU/57 Offer）是否只清「非自营且商家接单中」；②是否给产线挂 `run_order_sweeps`/`run_referral_sweep` cron；③测试数据清理（178 个无订单测试账号 + e2e teardown）；④首页 e2e 截图基线修复与重基线；⑤页脚以外的「演示」字样（`cart.deliveryNotice` 死键、商家端 folio、管理端财务提示）。
+- 范围内 21 个 SPU 产线无搜索文档（无在售报价），如后续上架会自动建文档，无需手工补。
+
+## 0el5. 页脚 demo 声明全语言删除（2026-12-05，✅ 已提交 `4f51a87` / **已随 0el6 部署上线**）
 
 ### 我们在做什么
 用户指令（2026-12-05 原文）：「把底部的这段话去掉【Joyfumi Limited (demo replica). This site is a non-commercial replica built for internal research and does not offer regulated credit, lending or payment services. Payment brands shown are for layout demonstration only.】所有语言都不能出现这种话术」。
