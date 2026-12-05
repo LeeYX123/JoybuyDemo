@@ -13,6 +13,8 @@ import { noAutofill } from '../utils/noAutofill'
 // 颜色/尺寸取自真站 CSS 原文（--sys-background-MainGray #F5F6FA 等）。
 // /checkout 仍走需求 8-8 的极简变体。
 // 需求 13.6：顶行（含语言切换按钮）注释不渲染后 toggleLocale 一并停用，避免孤儿引用。
+// 2026-12-05（用户拍板）：页脚底部的 demo / 法规声明段落全语言删除（i18n 键一并移除），
+// 页脚到 © 行结束；不要用真站 FCA 声明原文回填。
 const { t } = useLocale()
 
 // 2026-11-28（用户拍板）：页脚全站统一——/checkout 不再走精简分支，
@@ -223,10 +225,6 @@ function subscribe() {
       <div class="footer-bottom">
         <p class="footer-bottom__copyright">{{ t('footer.copyright') }}</p>
       </div>
-
-      <!-- 法规段落（真站仅 EN 页脚展示）；需求 13.6：最底部【内部研究演示项目…】
-           声明行去掉，中性 demo 实体法规文案保留（法律安全口径，勿回退）。 -->
-      <p v-if="t('footer.legal')" class="footer-legal">{{ t('footer.legal') }}</p>
     </div>
   </footer>
 </template>
@@ -506,7 +504,7 @@ function subscribe() {
   background: #fff;
 }
 
-/* © 行 + 法规段落 */
+/* © 行 */
 .footer-bottom {
   display: flex;
   flex-wrap: wrap;
@@ -533,14 +531,6 @@ function subscribe() {
 
 .footer-bottom__links a:hover {
   text-decoration: underline;
-}
-
-.footer-legal {
-  margin: var(--space-4) 0 0;
-  color: #6e7078;
-  text-align: center;
-  font-size: 12px;
-  line-height: 1.6;
 }
 
 /* 390/375: 全部块纵向堆叠。 */

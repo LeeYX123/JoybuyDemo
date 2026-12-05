@@ -1,11 +1,12 @@
 import { mount } from '@vue/test-utils'
 import { describe, expect, it } from 'vitest'
 
+import { messages } from '../locales/messages'
 import AppFooter from './AppFooter.vue'
 
 // 需求 12.1（批次 E）→ 需求 16.5（批次 S）→ 文档 04 C08：页脚 1:1 复刻真站 footer_jdiFooter，
 // 三列 9 链接（Get to know us 2 / Our policies 5 / Let us help you 2；Joybuy 新闻已整页删除），
-// 全部指向本地内容页 /pages/<slug>；© 行与演示声明保留。
+// 全部指向本地内容页 /pages/<slug>；© 行保留，演示/法规声明已于 2026-12-05 按用户要求全语言删除。
 const NuxtLinkStub = {
   name: 'NuxtLinkStub',
   props: ['to'],
@@ -65,15 +66,26 @@ describe('AppFooter', () => {
     expect(wrapper.findAll('.footer-support__icon').length).toBe(11)
   })
 
-  it('states the demo nature in the legal block', () => {
+  // 2026-12-05（用户拍板）：页脚底部的 demo / 法规声明段落全语言删除（对应 i18n 键一并移除），
+  // 且不得用真站 FCA 声明原文回填。
+  it('renders no demo or legal disclaimer in the footer', () => {
     const wrapper = mountFooter()
-    const legal = wrapper
-      .findAll('.footer-legal')
-      .map((node) => node.text())
-      .join(' ')
-    expect(legal).toContain('demo replica')
-    // 需求 13.6：最底部【内部研究演示项目…】声明行去掉。
-    expect(legal).not.toContain('Demo project')
+    expect(wrapper.find('.footer-legal').exists()).toBe(false)
+    const text = wrapper.text()
+    expect(text).not.toContain('demo replica')
+    expect(text).not.toContain('Demo project')
+    expect(text).not.toContain('Joyfumi Limited')
+    expect(text).not.toContain('内部研究演示项目')
+    // 页脚其余部分不受影响：© 行与 We support 行仍在。
+    expect(wrapper.find('.footer-bottom__copyright').exists()).toBe(true)
+    expect(wrapper.find('.footer-support').exists()).toBe(true)
+  })
+
+  it('drops the disclaimer keys from every locale', () => {
+    for (const locale of Object.keys(messages)) {
+      expect(messages[locale], locale).not.toHaveProperty('footer.legal')
+      expect(messages[locale], locale).not.toHaveProperty('footer.disclaimer')
+    }
   })
 
   // 需求 17.4：三栏条目间距收紧为真站节奏（14px 字号、列表 gap 16px、

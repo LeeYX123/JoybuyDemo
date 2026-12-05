@@ -161,10 +161,6 @@ export const messages = {
     'footer.personalised': 'Personalised settings',
     'footer.manageCookies': 'Manage cookies',
     'pagesDoc.backHome': 'Back to home',
-    'footer.disclaimer':
-      'Demo project for internal research. Not a real store: checkout and payment are disabled by design.',
-    'footer.legal':
-      'Joyfumi Limited (demo replica). This site is a non-commercial replica built for internal research and does not offer regulated credit, lending or payment services. Payment brands shown are for layout demonstration only.',
     'product.each': 'each',
     'product.inStock': 'in stock',
     'product.unavailableShort': 'Currently unavailable',
@@ -999,8 +995,6 @@ export const messages = {
     'footer.personalised': '个性推荐',
     'footer.manageCookies': 'Cookie管理',
     'pagesDoc.backHome': '回到首页',
-    'footer.disclaimer': '内部研究演示项目，非真实商店：结账与支付功能按设计停用。',
-    'footer.legal': '',
     'product.each': '单价',
     'product.inStock': '有货',
     'product.unavailableShort': '暂时无法购买',
@@ -1821,10 +1815,6 @@ export const messages = {
     'footer.personalised': 'Personalisierte Einstellungen',
     'footer.manageCookies': 'Cookies verwalten',
     'pagesDoc.backHome': 'Zurück zur Startseite',
-    'footer.disclaimer':
-      'Demo-Projekt für interne Forschung. Kein echter Shop: Checkout und Zahlung sind by Design deaktiviert.',
-    'footer.legal':
-      'Joyfumi Limited (Demo-Replikat). Diese Seite ist ein nicht-kommerzielles Replikat für interne Forschung und bietet keine regulierten Kredit-, Darlehens- oder Zahlungsdienstleistungen an. Gezeigte Zahlungsmarken dienen nur der Layout-Demonstration.',
     'product.each': 'pro Stück',
     'product.inStock': 'auf Lager',
     'product.unavailableShort': 'Derzeit nicht verfügbar',
@@ -2684,10 +2674,6 @@ export const messages = {
     'footer.personalised': 'Paramètres personnalisés',
     'footer.manageCookies': 'Gérer les cookies',
     'pagesDoc.backHome': "Retour à l'accueil",
-    'footer.disclaimer':
-      'Projet de démonstration pour la recherche interne. Pas une vraie boutique : le paiement et le checkout sont désactivés par conception.',
-    'footer.legal':
-      "Joyfumi Limited (réplique de démonstration). Ce site est une réplique non commerciale destinée à la recherche interne et n'offre pas de services de crédit, de prêt ou de paiement réglementés. Les marques de paiement affichées ne servent qu'à la démonstration de la mise en page.",
     'product.each': 'la pièce',
     'product.inStock': 'en stock',
     'product.unavailableShort': 'Actuellement indisponible',
@@ -3537,10 +3523,6 @@ export const messages = {
     'footer.personalised': 'Gepersonaliseerde instellingen',
     'footer.manageCookies': 'Cookies beheren',
     'pagesDoc.backHome': 'Terug naar startpagina',
-    'footer.disclaimer':
-      'Demoproject voor intern onderzoek. Geen echte winkel: afrekenen en betalen zijn per ontwerp uitgeschakeld.',
-    'footer.legal':
-      'Joyfumi Limited (demo-replica). Deze site is een niet-commerciële replica voor intern onderzoek en biedt geen gereguleerde krediet-, lenings- of betaaldiensten. Getoonde betaalmerken zijn alleen voor lay-outdemonstratie.',
     'product.each': 'per stuk',
     'product.inStock': 'op voorraad',
     'product.unavailableShort': 'Momenteel niet beschikbaar',
@@ -4383,10 +4365,6 @@ export const messages = {
     'footer.personalised': 'カスタマイズ設定',
     'footer.manageCookies': 'クッキーの管理',
     'pagesDoc.backHome': 'ホームに戻る',
-    'footer.disclaimer':
-      '社内研究用のデモプロジェクトです。実際のショップではなく、設計上、チェックアウトおよび支払い機能は無効になっています。',
-    'footer.legal':
-      'Joyfumi Limited（デモレプリカ）。こちらのサイトは内部研究用に作成された非営利目的のレプリカであり、規制対象となるクレジットや融資、決済サービスは提供しておりません。表示されている決済ブランドはレイアウトのデモンストレーションのみを目的としています。',
     'product.each': '1個ずつ',
     'product.inStock': '在庫あり',
     'product.unavailableShort': '現在、ご利用いただけません',
@@ -5221,10 +5199,6 @@ export const messages = {
     'footer.personalised': '맞춤 설정',
     'footer.manageCookies': '쿠키 관리',
     'pagesDoc.backHome': '홈으로 돌아가기',
-    'footer.disclaimer':
-      '내부 연구용 데모 프로젝트입니다. 실제 스토어이 아니므로 결제 및 지불 기능은 설계상 비활성화되어 있습니다.',
-    'footer.legal':
-      'Joyfumi Limited(데모 리플리카)입니다. 이 사이트는 내부 연구를 위해 제작된 비상업용 리플리카로, 규제 대상인 신용, 대출 또는 결제 서비스를 제공하지 않습니다. 표시된 결제 서비스 브랜드들은 레이아웃 시연을 위한 것입니다.',
     'product.each': '각각',
     'product.inStock': '재고 있음',
     'product.unavailableShort': '현재 이용 불가능합니다.',
