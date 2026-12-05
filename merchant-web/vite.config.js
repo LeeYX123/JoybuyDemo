@@ -45,6 +45,8 @@ function copyFolioEngineScripts() {
 
 export default defineConfig({
   plugins: [vue(), copyFolioEngineScripts()],
+  // 运行时注入的 /src/folio/*.js 不带 hash，用构建戳做 cache-bust（见 api.js folioScript）。
+  define: { __FOLIO_BUILD__: JSON.stringify(Date.now().toString(36)) },
   resolve: {
     alias: {
       '@': fileURLToPath(new URL('./src', import.meta.url)),

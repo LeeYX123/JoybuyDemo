@@ -5962,24 +5962,30 @@ export async function loadShops() {
   return state.shops
 }
 
+// 引擎脚本不带 hash，必须带构建版本号：否则浏览器启发式缓存会继续执行部署前的
+// 旧引擎（2026-12-05 事故：返佣规则文案/语言箭头“像没改”）。版本号由 vite
+// define 注入（vite.config.js），vitest 下无 define 时回退为空串。
+const FOLIO_BUILD = typeof __FOLIO_BUILD__ !== 'undefined' ? __FOLIO_BUILD__ : ''
+const folioScript = (path) => (FOLIO_BUILD ? `${path}?v=${FOLIO_BUILD}` : path)
+
 // 引擎脚本按原顺序注入（classic script，共享全局词法环境）。
 const ENGINE_SCRIPTS = [
-  '/src/folio/base-1.js',
-  '/src/folio/base-2.js',
-  '/src/folio/base-3.js',
-  '/src/folio/base-4.js',
+  folioScript('/src/folio/base-1.js'),
+  folioScript('/src/folio/base-2.js'),
+  folioScript('/src/folio/base-3.js'),
+  folioScript('/src/folio/base-4.js'),
   // 文档05：手机壳同样用统一弹窗 / 空态 / 全屏图片查看器（含双指缩放、下滑关闭）。
-  '/src/folio/joybuy-ui.js',
+  folioScript('/src/folio/joybuy-ui.js'),
 ]
 
 // 桌面版（window.__FOLIO_DESKTOP__ === true，由 boot-desktop.js 打标）：
 // 同一引擎前 3 段，不注入手机壳（base-4 / merchant-mobile.js），改注 merchant-desktop.js。
 const DESKTOP_ENGINE_SCRIPTS = [
-  '/src/folio/base-1.js',
-  '/src/folio/base-2.js',
-  '/src/folio/base-3.js',
+  folioScript('/src/folio/base-1.js'),
+  folioScript('/src/folio/base-2.js'),
+  folioScript('/src/folio/base-3.js'),
   // 文档05：统一弹窗 / 空态 / 全屏图片查看器（在静态稿之后、接线之前注入）。
-  '/src/folio/joybuy-ui.js',
+  folioScript('/src/folio/joybuy-ui.js'),
 ]
 
 function injectScript(src) {
@@ -6034,11 +6040,11 @@ export async function bootEngine(entryRoute) {
     ...(desktop ? { openOrder: (orderId) => openOrderById(orderId) } : {}),
   }
   if (desktop) {
-    await injectScript('/src/folio/merchant-desktop.js')
+    await injectScript(folioScript('/src/folio/merchant-desktop.js'))
   } else {
     window.__JOYPLAY_MOBILE__ = true
     window.__JOYPLAY_CONCEPT__ = 'folio'
-    await injectScript('/src/folio/merchant-mobile.js')
+    await injectScript(folioScript('/src/folio/merchant-mobile.js'))
   }
 
   // 拉取当前店铺的全部模块数据，再映射进静态稿全局状态对象。

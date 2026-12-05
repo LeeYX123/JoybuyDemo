@@ -16,6 +16,9 @@ export default [
     files: ['merchant-web/src/folio/**/*.js'],
     languageOptions: {
       globals: {
+        // 构建戳（vite define 注入，见 merchant-web/vite.config.js）：引擎脚本
+        // cache-bust 用；vitest 下走 typeof 守卫，不会真读这个全局。
+        __FOLIO_BUILD__: 'readonly',
         // 静态稿共享全局（base-1 的 state/数据、base-2/3 的模板与动作、joybuy-ui 的
         // 弹窗/空态/看图器）。函数与数据都可被后续脚本重新赋值，故标 writable；
         // 纯读取的口径函数标 readonly，避免误写。清单由 eslint no-undef 报告反推。
