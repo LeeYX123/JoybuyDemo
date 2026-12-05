@@ -616,6 +616,44 @@ async function fetchOverview(range) {
   return payload
 }
 
+// 店铺状态（封店/解封、能否接单、店名、头像）最近一次成功落到全局的时间戳；0 = 未知。
+// populateGlobals / refreshMerchantState 成功后刷新。【申请提现】的封店判定用它判断手里的
+// 状态是不是旧快照（见下方 S-18 的 withdrawModal 包装）。
+function merchantStateAge() {
+  return state.merchantStateAt ? Date.now() - state.merchantStateAt : Infinity
+}
+
+// 2026-12-05（手机实测「店铺解封后进钱包点【提现】仍提示封店」）：封店判定读的是
+// documentElement.dataset.merchantStatus / sealed，这两个只在首屏 fetchAll 和回到看板
+// （refreshRouteData(0)）时更新；停在别的模块期间店铺被封 / 解封，界面一直是旧状态。
+// 这里单独重拉店铺状态并原地更新全局，不跑整个 populateGlobals（那会顺带清掉
+// resetRequest / passwordGuard 等页内临时态）。拉不到（无权限 / 断网）就保留旧状态。
+//   * /merchant/profile 最轻；没有 store.manage 权限的角色回退经营概览里的 merchant。
+//   * 返回是否拿到了新状态（调用方据此决定要不要补渲染）。
+async function refreshMerchantState() {
+  const profile = await safe(apiRequest('/merchant/profile'), null)
+  let merchant = (profile && profile.merchant) || null
+  if (!merchant) {
+    const overview = await safe(apiRequest('/merchant/overview?range=week'), null)
+    merchant = (overview && overview.merchant) || null
+  }
+  if (!merchant || typeof merchant !== 'object') return false
+  state.merchant = merchant
+  if (state.overview) state.overview.merchant = merchant
+  sealed = !(merchant.can_operate ?? true)
+  immutableShopId = merchant.id || ''
+  document.documentElement.dataset.merchantId = merchant.id || ''
+  document.documentElement.dataset.merchantStatus = merchant.status || ''
+  shopProfile = { name: merchant.name || '商家店铺', avatar: merchant.avatar || '' }
+  state.merchantStateAt = Date.now()
+  return true
+}
+
+function merchantStateSignature() {
+  const merchant = state.merchant || {}
+  return [merchant.id, merchant.status, merchant.can_operate, merchant.name, merchant.avatar].join('|')
+}
+
 // 售后中心列表拉取：失败时记下错误文案（页面渲染 error 态 + 【重新加载】），
 // 成功则清空错误。首屏与【重新加载】共用同一条路径。
 async function loadAfterSalesData() {
@@ -1594,6 +1632,7 @@ function populateGlobals() {
   // —— 全局状态对象（base 脚本声明的 let/const 绑定）——
   balance = num(wallet.balance)
   sealed = !(merchant.can_operate ?? true)
+  state.merchantStateAt = Date.now()
   enabled = Boolean(deposit.enabled)
   immutableShopId = merchant.id || ''
   // 2026-11-27 全站编号改造：静态稿里不属于本模块作用域的编号展示（base-1 店铺状态
@@ -2078,6 +2117,15 @@ function shopCatalogueHtml() {
     + pager
 }
 
+// 规格表外层的限高：桌面端 .tablewrap 自带滚动，46vh 让长表在弹窗里再套一层内滚动。
+// 手机壳的样式把 .tablewrap 设成 overflow:visible（表格整表铺开随页面滚动），限高只会让
+// 表格从容器里溢出到滚动区之外——规格一多，弹窗的可滚动高度远超内容流高度，吸底的【关闭】
+// 被带出视口（2026-12-05 手机实测「规格过多时【关闭】跟着滑走」，34 规格商品可复现）。
+// 手机壳不写限高，整表随弹窗滚动，sticky 操作栏照常吸底。
+function specTableLimitStyle() {
+  return window.__JOYPLAY_MOBILE__ ? '' : ' style="max-height:46vh"'
+}
+
 // 规格表（店铺管理）：只列在售规格，列为 规格 / 零售价 / 成本价（与上架中心详情同口径）。
 // 2026-12-01：规格级 sku_price/sku_cost 优先，缺失回落旧 price/cost。
 function shopVariantTableHtml(variants) {
@@ -2087,7 +2135,7 @@ function shopVariantTableHtml(variants) {
     const cost = firstPrice(variant.sku_cost, variant.cost)
     return `<tr><td>${esc(specText(variant.specification))}</td><td>${moneyOrDash(price)}</td><td>${moneyOrDash(cost)}</td></tr>`
   }).join('')
-  return `<div class="tablewrap" style="max-height:46vh"><table><thead><tr><th>规格</th><th>零售价</th><th>${costPriceLabelHtml()}</th></tr></thead><tbody>${rows}</tbody></table></div>`
+  return `<div class="tablewrap"${specTableLimitStyle()}><table><thead><tr><th>规格</th><th>零售价</th><th>${costPriceLabelHtml()}</th></tr></thead><tbody>${rows}</tbody></table></div>`
 }
 
 function moneyOrDash(value) {
@@ -2108,7 +2156,14 @@ function openShopProductDetail(index) {
   // 注意：base-3 的 modal 会跑 compactCopy()，它会把 <div class="rule"> 整块按白名单
   // 过滤掉（规格表会被吃掉）。规格区因此用 <p class="small"> + .tablewrap，不用 .rule。
   const body = `<div class="product-detail-art">${shopThumbHtml(item)}</div><h3>${esc(item.name || '平台商品')}</h3><div class="info"><div><label>商品ID</label>${esc(item.product_id)}</div><div><label>商品品类</label>${esc(item.merchant_category_label || '—')}${activityTagHtml(item)}</div><div><label>零售价</label><b class="red">${priceTextWithSku(item, 'sku_price', 'price')}</b></div><div><label>在售规格</label>${listedCount}</div></div><p class="small" style="margin-top:14px"><b>本店规格（${variants.length} 个）</b></p>${shopVariantTableHtml(variants)}<p class="small" style="margin-top:10px">上架时该商品全部在售规格一起上架。</p><p class="small" style="margin-top:6px">如需下架商品，请联系平台客服。</p>`
-  modal(esc(`商品详情 · ${item.name || ''}`), body, buttons.join(''))
+  // 2026-12-05（手机实测）：标题只留「商品详情」——统一弹窗的圆形色调图标不要（看着像
+  // 感叹号），标题里的商品名也不要（正文 <h3> 已有商品名，重复）。上架中心详情同样处理。
+  window.__JOYBUY_MODAL_NO_ICON__ = true
+  try {
+    modal('商品详情', body, buttons.join(''))
+  } finally {
+    window.__JOYBUY_MODAL_NO_ICON__ = false
+  }
 }
 
 async function refreshShopListings() {
@@ -2316,7 +2371,13 @@ function overrideActions() {
     const specBlock = `<p class="small" style="margin-top:14px"><b id="catalogSpecTitle">商品规格${specCount != null ? `（${specCount} 个）` : ''}</b></p><div id="catalogSpecTable"><p class="small">规格加载中…</p></div>`
     const body = `<div class="product-detail-art">${productThumb(p)}</div><h3>${esc(p[0])}</h3>${info}${specBlock}<p class="small" style="margin-top:10px">上架时该商品全部在售规格一起上架。</p><p class="small" style="margin-top:6px">如需下架商品，请联系平台客服。</p>`
     const buttons = isListed ? '' : action('上架至我的店铺', `listProduct(${index})`, true)
-    modal('商品详情', body, buttons)
+    // 2026-12-05（手机实测）：上架中心详情弹窗标题左侧不要色调图标（与店铺商品详情一致）。
+    window.__JOYBUY_MODAL_NO_ICON__ = true
+    try {
+      modal('商品详情', body, buttons)
+    } finally {
+      window.__JOYBUY_MODAL_NO_ICON__ = false
+    }
     state.detailFor = productId || ''
     if (!productId) {
       const table = document.getElementById('catalogSpecTable')
@@ -2367,7 +2428,7 @@ function overrideActions() {
       const cost = firstPrice(sku.sku_cost, sku.cost, sku.cost_price, detail.cost)
       return `<tr><td>${esc(specLabelOf(sku))}</td><td>${moneyOrDash(price)}</td><td>${moneyOrDash(cost)}</td></tr>`
     }).join('')
-    return `<div class="tablewrap" style="max-height:46vh"><table><thead><tr><th>规格</th><th>零售价</th><th>${costPriceLabelHtml()}</th></tr></thead><tbody>${body}</tbody></table></div>`
+    return `<div class="tablewrap"${specTableLimitStyle()}><table><thead><tr><th>规格</th><th>零售价</th><th>${costPriceLabelHtml()}</th></tr></thead><tbody>${body}</tbody></table></div>`
   }
 
   // 上架：确认后一次上架该商品全部在售规格（后端按 SKU 幂等，已上架的跳过）。
@@ -3919,7 +3980,11 @@ function installDoc05() {
 
   // S-18：封店时【申请提现】仍可点击，点击后弹提示（原文），关闭弹窗留在原页，不发起提现请求。
   const prevWithdrawModal = withdrawModal
-  withdrawModal = function (...args) {
+  withdrawModal = async function (...args) {
+    // 2026-12-05（手机实测「店铺解封后点【提现】仍提示封店」）：封店判定可能是进模块时
+    // 的旧快照。手里的状态 15s 内刷新过就直接拦；否则先重拉一次店铺状态再定，解封了就
+    // 正常弹申请框。重拉失败同样按现有状态给提示（不卡住、不循环重试）。
+    if (merchantSuspended() && merchantStateAge() >= 15000) await refreshMerchantState()
     if (merchantSuspended()) {
       modal('无法提现', '<p>您当前店铺状态是已封店，无法提现！</p>', action('我知道了', 'closeModal()', true))
       return
@@ -4245,7 +4310,10 @@ function installDoc05() {
       `<form id="shopProfileForm" class="shop-profile-form" onsubmit="event.preventDefault();saveShopProfile()">`
       + `<label class="field-label">店铺头像</label><div class="avatar-editor"><span id="avatarPreview">${avatarPreviewHtml(avatarDraft)}</span><div>`
       + `<input type="file" id="shopAvatarInput" accept="image/png,image/jpeg,image/webp" onchange="chooseShopAvatar(this)" hidden${inputGuard()}>`
-      + `${action('上传头像', "document.getElementById('shopAvatarInput').click()")}${action('恢复默认', 'resetShopAvatar()')}`
+      // 2026-12-05（手机实测）：【上传头像】【恢复默认】必须是 type="button"。action() 生成的
+      // 按钮没有 type（默认 submit），落在 #shopProfileForm 里一点就触发 onsubmit →
+      // saveShopProfile()：还没选图、没点【保存】就 PATCH 了店铺资料并弹「店铺资料已更新」。
+      + `<button type="button" onclick="document.getElementById('shopAvatarInput').click()">上传头像</button><button type="button" onclick="resetShopAvatar()">恢复默认</button>`
       + '<p class="hint">支持 JPG、PNG、WebP 格式，单张不超过 10MB</p></div></div>'
       + '<label class="field-label" for="shopName">店铺名称</label>'
       + `<input id="shopName" value="${esc((shopProfile && shopProfile.name) || '')}" maxlength="30" placeholder="请输入店铺名称"${inputGuard('new-password')} style="width:100%">`
@@ -4490,7 +4558,10 @@ function installDoc05() {
       const src = draft.localUrl || draft.url || ''
       const cls = `attachment${draft.busy ? ' is-busy' : ''}${draft.failed ? ' is-failed' : ''}`
       const retry = draft.failed ? ` onclick="retryChatDraft(${index})"` : ''
-      return `<span class="${cls}"${retry}><img src="${esc(src)}" alt="待发送图片${index + 1}"><button type="button" aria-label="移除图片" onclick="event.stopPropagation();removeChatDraft(${index})">✕</button></span>`
+      // 2026-12-05（手机实测「【X】占据了图片三分之二的区域」）：手机壳的触控尺寸规则
+      // （.chat-composer button{min-width:64px;min-height:44px} / .chat-attachment button{min-height:32px}）
+      // 会压过这里的 20×20，移除按钮被撑到 64×44。行内钉死最小尺寸 = 图标本身大小，贴缩略图右上角。
+      return `<span class="${cls}"${retry}><img src="${esc(src)}" alt="待发送图片${index + 1}"><button type="button" aria-label="移除图片" style="min-width:20px;min-height:20px;border-radius:50%" onclick="event.stopPropagation();removeChatDraft(${index})">✕</button></span>`
     }).join('')
   }
 
@@ -4722,7 +4793,7 @@ function installDoc05() {
     // S-10：Enter 直接发送（Shift+Enter 换行、输入法组词期间的 Enter 不发送），输入框无 placeholder。
     // batch4（2026-12-03）：待发送图片缩略图放在输入框**上方**（原来在 textarea 之后，
     // 一上传就把发送按钮顶下去）。容器与输入框同宽，始终在 composer 顶部。
-    const composer = `<div class="chat-composer" id="chatComposer" ondragover="jyChatDragOver(event)" ondragleave="jyChatDragLeave(event)" ondrop="jyChatDrop(event)"><div id="chatAttachment" class="chat-attachment" ${state.chatDrafts.length ? '' : 'hidden'}>${chatDraftHtml()}</div><textarea id="chatInput" rows="3" aria-label="回复内容"${inputGuard()} oninput="jyChatDraftChange(this.value)" onkeydown="jyChatKeydown(event)" onpaste="handleChatPaste(event)"></textarea><div class="chat-attachment-controls"><input id="chatImageInput" type="file" accept="image/png,image/jpeg,image/webp" multiple onchange="selectChatImages(this)" hidden${inputGuard()}><button type="button" id="chatImageButton" onclick="document.getElementById('chatImageInput').click()">发送图片</button><span class="chat-attachment-count">${state.chatDrafts.length}/${CHAT_MAX_IMAGES}</span>${state.chatSending ? '<button type="button" class="primary" id="chatSendButton" disabled aria-busy="true">发送中…</button>' : '<button type="button" class="primary" id="chatSendButton" onclick="sendChat()">发送消息</button>'}</div></div>`
+    const composer = `<div class="chat-composer" id="chatComposer" ondragover="jyChatDragOver(event)" ondragleave="jyChatDragLeave(event)" ondrop="jyChatDrop(event)"><div id="chatAttachment" class="chat-attachment" ${state.chatDrafts.length ? '' : 'hidden'}>${chatDraftHtml()}</div><textarea id="chatInput" rows="3" aria-label="回复内容"${inputGuard()} oninput="jyChatDraftChange(this.value)" onkeydown="jyChatKeydown(event)" onpaste="handleChatPaste(event)"></textarea><div class="chat-attachment-controls"><input id="chatImageInput" type="file" accept="image/png,image/jpeg,image/webp" multiple onchange="selectChatImages(this)" hidden${inputGuard()}><button type="button" id="chatImageButton" onclick="document.getElementById('chatImageInput').click()">添加图片</button><span class="chat-attachment-count">${state.chatDrafts.length}/${CHAT_MAX_IMAGES}</span>${state.chatSending ? '<button type="button" class="primary" id="chatSendButton" disabled aria-busy="true">发送中…</button>' : '<button type="button" class="primary" id="chatSendButton" onclick="sendChat()">发送消息</button>'}</div></div>`
     // S-07：客服会话标题区不再显示「服务时间：09:00–21:00」，只留会话标题 + Logo 头像（S-06）。
     // S-09：渲染时同步订阅当前 tab（merchant/support），切会话只发 subscribe，不重建连接。
     subscribeChatWsThread()
@@ -5410,7 +5481,18 @@ function installDoc05() {
   //   · 刷新时不清空 items，只置 loading + 顶部细进度条，旧列表留在原地（不闪空）。
   //   —— 「30s 缓存」会把管理端刚改过的订单时间/物流进度吞掉，已彻底移除。
 
+  // 2026-12-05（手机实测「切模块后数据和状态没刷新，解封后仍提示封店」）：模块数据之外，
+  // 切模块时把店铺状态一起重拉——与本模块数据并行，状态真的变了（封店/解封/店名/头像）
+  // 才补渲染一次，避免每次切页都多渲染一遍把刚点进去的输入框焦点冲掉。
+  // 看板（0）自己的 overview 就带 merchant，走原路径不重复请求。
   async function refreshRouteData(route) {
+    if (route === 0) return refreshRouteDataInner(route)
+    const before = merchantStateSignature()
+    const [, refreshed] = await Promise.all([refreshRouteDataInner(route), refreshMerchantState()])
+    if (refreshed && merchantStateSignature() !== before) render()
+  }
+
+  async function refreshRouteDataInner(route) {
     if (route === 3) {
       state.ordersPage.stale = true
       await loadOrdersPage({

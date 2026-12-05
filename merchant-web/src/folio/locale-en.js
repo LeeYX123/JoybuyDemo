@@ -66,7 +66,9 @@ export const PHRASES = {
   钱包管理: 'Wallet',
   保证金管理: 'Deposit',
   售后中心: 'After-sales',
-  平台活动中心: 'Campaigns',
+  // 2026-12-05 手机实测：名称统一为「平台活动中心」，英文同步为 Platform Campaign Center
+  // （首页入口、页面标题、面包屑共用这一条）。
+  平台活动中心: 'Platform Campaign Center',
   消息中心: 'Messages',
   平台通知中心: 'Notifications',
   '♧ 平台通知': '♧ Notifications',

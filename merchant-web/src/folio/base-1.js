@@ -29,7 +29,21 @@ function noAutofillField(node){
   if(['hidden','file','checkbox','radio','button','submit','reset','image','range','color'].includes(type)) return null;
   return node;
 }
+// 触摸输入不走只读拦截（2026-12-05 手机实测「点输入框弹不起键盘」）：iOS Safari / 部分安卓
+// 浏览器对 readOnly 输入框不唤起键盘——focusin 瞬间被置为只读，焦点事件过去后再恢复也弹不出
+// 键盘。自动填充面板是桌面鼠标场景的问题，触摸设备本来就不弹，跳过不影响无痕效果。
+// 与购物端 storefront/plugins/no-autofill.client.js 同一判定：pointerdown 先记 pointerType，
+// 没有 Pointer Event 的老内核用 touchstart 兜底标记；都没有时按 maxTouchPoints +
+// (pointer: coarse) 粗判。桌面鼠标的无痕拦截（mousedown / focusin 瞬时只读）保持不变。
+let lastPointerType='';
+function markPointerType(event){lastPointerType=String((event&&event.pointerType)||'').toLowerCase()}
+function isTouchInput(){
+  if(lastPointerType==='touch'||lastPointerType==='pen')return true;
+  if(lastPointerType==='mouse')return false;
+  try{return navigator.maxTouchPoints>0&&window.matchMedia('(pointer: coarse)').matches}catch{return false}
+}
 function shieldAutofill(event){
+  if(isTouchInput())return;
   const el=noAutofillField(event.target);
   if(!el||el.disabled||el.readOnly||el.value) return;
   if(el.dataset.autofillShield==='1') return;
@@ -37,6 +51,8 @@ function shieldAutofill(event){
   el.readOnly=true;
   setTimeout(function(){if(el.dataset.autofillShield==='1'){el.readOnly=false;delete el.dataset.autofillShield}},0);
 }
+document.addEventListener('pointerdown',markPointerType,true);
+document.addEventListener('touchstart',function(){lastPointerType='touch'},true);
 document.addEventListener('mousedown',shieldAutofill,true);
 document.addEventListener('focusin',shieldAutofill,true);
 function productPage(){let data=products.map((p,i)=>[p,i]).filter(([p])=>(category==='全部品类'||p[1]===category)&&p[0].includes(search));return head('商品管理','从平台商品池精选好物，快速上架至您的店铺。')+`<div class="banner">ⓘ　商品信息由平台统一维护。商家可选品上架，如需停止销售请联系客服。</div><div class="card toolbar"><select onchange="category=this.value;render()">${['全部品类','数码电子','家居生活','服饰箱包','运动户外'].map(x=>`<option ${category===x?'selected':''}>${x}</option>`).join('')}</select><input id="query" placeholder="搜索商品名称" value="${search}"${inputGuard()}>${btn('搜索',"search=document.getElementById('query').value;render()",true)}<span class="small" style="margin-left:auto">平台商品池 · ${data.length} 件商品</span></div><div class="products">${data.map(([p,i])=>`<article class="card product"><div class="image">${art(p[4])}</div><div class="body"><h3>${p[0]}</h3><p class="small">${p[1]}　·　${listed.includes(i)?'已上架':'可上架'}</p><h3 class="red">${money(p[2])} <span class="small">建议零售价</span></h3><div class="actions">${btn('查看详情',`productDetail(${i})`)}<button class="primary" ${listed.includes(i)?'disabled':''} onclick="listProduct(${i})">${listed.includes(i)?'已上架':'点击上架'}</button></div></div></article>`).join('')}</div>${!data.length?'<div class="card">未找到匹配商品，请调整搜索条件。</div>':''}`}

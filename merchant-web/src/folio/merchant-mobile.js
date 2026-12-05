@@ -179,7 +179,8 @@
     [5, '钱包管理', 'amber', '<rect x="3" y="5" width="18" height="15" rx="3"/><path d="M21 10h-7a2 2 0 0 0 0 4h7m-6-2h.01"/>'],
     [6, '保证金管理', 'blue', '<path d="m12 3 8 3v5c0 5-3 8-8 10-5-2-8-5-8-10V6zM8 12l3 3 5-6"/>'],
     [7, '售后中心', 'rose', '<path d="M9 6 4 11l5 5m-5-5h10a5 5 0 0 1 0 10h-3"/>'],
-    [8, '平台活动', 'amber', '<rect x="4" y="6" width="16" height="14" rx="2"/><path d="M8 4v4m8-4v4M4 11h16"/>'],
+    // 2026-12-05 手机实测：首页入口名称改为「平台活动中心」（与页面标题、面包屑一致）。
+    [8, '平台活动中心', 'amber', '<rect x="4" y="6" width="16" height="14" rx="2"/><path d="M8 4v4m8-4v4M4 11h16"/>'],
     [9, '消息中心', 'jade', '<path d="M20 11a8 8 0 0 1-8 8H5l1.5-3A8 8 0 1 1 20 11ZM9 11h6"/>'],
     [10, '平台通知', 'indigo', '<path d="M5 17h14l-2-3v-4a5 5 0 0 0-10 0v4zm5 3h4"/>'],
     ['support', '联系平台客服', 'blue', '<path d="M4 13v-2a8 8 0 0 1 16 0v2M4 13h3v5H5a1 1 0 0 1-1-1zm16 0h-3v5h2a1 1 0 0 0 1-1zm-3 5c-1 2-2 3-5 3"/>'],
@@ -379,6 +380,11 @@
     shopStatus?.remove();
     home.firstElementChild.after(details);
     details.append(stats);
+    // 2026-12-05 手机实测：「订单品类占比」放在首页最底部（两张趋势图之后）。
+    // 原数据层的版式是 lower-grid 在 twocharts 之前，这里只调 DOM 顺序，不动内容。
+    const charts = app.querySelector('.twocharts');
+    const lowerGrid = app.querySelector('.lower-grid');
+    if (charts && lowerGrid && charts.nextElementSibling !== lowerGrid) charts.after(lowerGrid);
   }
 
   function improveProducts() {
@@ -399,6 +405,12 @@
     query.enterKeyHint = 'search';
     query.setAttribute('aria-label', '搜索商品');
     filter.append(query);
+    // 2026-12-05（手机实测「点中的效果，左边框没有对齐输入框的左边框」）：全局 :focus-visible
+    // 把高亮画在裸 input 上，而 input 在搜索框里左侧留了内边距，高亮框整体偏右。改成高亮
+    // 整条搜索框：input 自身不画 outline，焦点落进来时给外层搜索框画一圈贴边描边。
+    query.style.outline = 'none';
+    filter.addEventListener('focusin', () => { filter.style.boxShadow = '0 0 0 2px var(--accent, #df2636)'; });
+    filter.addEventListener('focusout', () => { filter.style.boxShadow = ''; });
     const submit = document.createElement('button');
     submit.type = 'submit';
     submit.textContent = '搜索';
@@ -491,8 +503,44 @@
     list.replaceWith(cards);
   }
 
+  // 2026-12-05（手机实测）：真实数据下订单详情是 doc05 的 .web-order-* 版式（api.js
+  // orderDetailHtml），不是静态稿的 .od-summary——原先 improveOrderDetail 对它直接返回，
+  // 手机上进度卡排在商品信息后面、金额和标签挤在同一行。这里对照新原型：
+  //   ① 订单进度置顶（排在订单状态上面）：折叠态显示当前节点，展开看全部节点
+  //      （details.concept-order-progress + .tracking / .track-item.done|now / .track-dot）；
+  //   ② 摘要右侧金额上下两行（标签在上、金额在下），金额红色。
+  // 只在手机壳里调整 DOM，api.js 的桌面版式不动。
+  function improveWebOrderDetail(order, summary) {
+    const amount = summary.querySelector('strong');
+    if (amount) amount.style.cssText += ';display:block;margin-top:5px;color:var(--red, #df2636)';
+    const progress = app.querySelector('.web-order-progress');
+    if (!progress) return;
+    if (!progress.querySelector('.tracking')) {
+      // 待发货时原卡片只有一句说明文字：补上节点列表（与已发货时的卡片同一套类名）。
+      const step = Math.max(0, Number(merchantOrderProgress(order)) || 0);
+      const list = document.createElement('div');
+      list.className = 'tracking';
+      list.innerHTML = milestones.map((name, index) => `<div class="track-item ${index <= step ? 'done' : ''}${index === step ? ' now' : ''}"${index === step ? ' aria-current="step"' : ''}><span class="track-dot" aria-hidden="true">${index < step ? '✓' : index === step ? '●' : ''}</span><div><b>${esc(name)}</b></div></div>`).join('');
+      progress.append(list);
+    }
+    const current = progress.querySelector('[aria-current="step"] b');
+    const stepText = current ? current.textContent.trim() : String(milestones[0] || '');
+    const disclosure = document.createElement('details');
+    disclosure.className = 'concept-order-progress';
+    disclosure.dataset.orderId = order[0];
+    disclosure.innerHTML = `<summary><span><span class="progress-label">订单履约进度</span><strong>${esc(stepText)}</strong></span><span class="progress-toggle"><span class="progress-show">查看全部进度</span><span class="progress-hide">收起进度</span></span></summary>`;
+    progress.classList.add('od-progress');
+    disclosure.append(progress);
+    summary.before(disclosure);
+  }
+
   function improveOrderDetail() {
     const order = orders[selected];
+    const webSummary = app.querySelector('.web-order-summary');
+    if (webSummary) {
+      if (order) improveWebOrderDetail(order, webSummary);
+      return;
+    }
     const summary = app.querySelector('.od-summary');
     const info = app.querySelector('.od-information');
     let progress = app.querySelector('.od-timeline')?.closest('section');
@@ -548,6 +596,22 @@
   }
 
   function improveWallet() {
+    // 2026-12-05 手机实测（新原型 sharedWeb 钱包版式）：【充值】【提现】从标题行移到四个指标卡
+    // （末两张是「今日新增收益」「店铺总收益」）下方；钱包密码卡保持在顶部不动。
+    // 文案与下方旧版式一致，用「充值 / 提现」（英文走 locale-en 既有词条）。
+    const walletStats = app.querySelector('.web-wallet-stats');
+    const headingActions = app.querySelector('.heading .table-actions');
+    if (walletStats && headingActions?.querySelector('button')) {
+      const actionRow = document.createElement('div');
+      actionRow.className = 'card wallet-primary-actions web-mobile-wallet-actions';
+      actionRow.append(...headingActions.children);
+      headingActions.remove();
+      for (const [handler, label] of [['support()', '充值'], ['withdrawModal()', '提现']]) {
+        const button = actionRow.querySelector(`[onclick="${handler}"]`);
+        if (button) button.textContent = label;
+      }
+      walletStats.after(actionRow);
+    }
     const overview = app.querySelector('.wallet-overview');
     const select = app.querySelector('#merchantWalletFilter');
     if (!overview || !select) return;
@@ -748,14 +812,29 @@
     // 「发送中…」），这里取不到按钮时整段跳过；发送中不改按钮文字。
     const send = composer.querySelector('#chatSendButton');
     if (!send) return;
-    // 需求 2：「添加图片」按钮 + 隐藏 file input 都在 controls 里，整体移到 composer
-    // 末尾（不能像以前那样 remove()，否则手机端没有发图入口）。
+    // 需求 2：【添加图片】按钮 + 隐藏 file input + 张数都在 controls 里（不能 remove()，否则
+    // 手机端没有发图入口）；摆放位置见下方 2026-12-05 说明。
     const controls = send.parentElement;
     input.rows = 1;
     input.placeholder = '输入消息';
     input.setAttribute('aria-label', '输入消息');
     if (!window.__JOYBUY_MERCHANT_CHAT_SENDING__?.()) send.textContent = '发送';
-    composer.append(controls);
+    // 2026-12-05（手机实测「【发送图片】应叫【添加图片】且应在输入框左侧」）：对照新原型
+    // chat-composer-with-image——[待发送预览（跨整行）] [添加图片 · 张数] [输入框] [发送]。
+    // 三列宽度 / 紧凑按钮先写行内（与原型 [data-mobile-web-source] 规则同值），
+    // 样式表补上 .chat-composer-with-image 规则后可删。
+    const preview = shell.querySelector('#chatAttachment');
+    composer.classList.add('chat-composer-with-image');
+    composer.style.gridTemplateColumns = 'auto minmax(0,1fr) auto';
+    if (preview) {
+      preview.style.gridColumn = '1 / -1';
+      preview.style.justifyContent = 'flex-start';
+      composer.prepend(preview);
+    }
+    composer.insertBefore(controls, input);
+    const imageButton = controls.querySelector('#chatImageButton');
+    if (imageButton) imageButton.style.cssText += ';min-width:0;padding-inline:7px;white-space:nowrap';
+    composer.append(send);
   }
 
   function improveNotices() {
@@ -880,6 +959,15 @@
       grid.append(group);
     }
   }
+
+  // 2026-12-05 手机实测：点分页按钮换页后自动回到页面顶部。静态稿的页码 onclick 只做
+  // `listingPage=N;render()`，滚动位置会一直停在底部；事件冒泡到这里时 render 已完成。
+  app.addEventListener('click', (event) => {
+    const button = event.target.closest('.pagination button');
+    if (!button || button.disabled) return;
+    window.scrollTo(0, 0);
+    requestAnimationFrame(() => window.scrollTo(0, 0));
+  });
 
   app.addEventListener('click', (event) => {
     if (!conversationOpen && event.target.closest('.conversation[onclick]')) {
