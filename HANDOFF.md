@@ -33,6 +33,11 @@
 3. **`search_text` 回填**（迁移后全库复算）：DRY `docs_total 17,810 / to_update 17,536` → `--apply` **17,536 条 / 36 批 / 31.2s** → `--verify` **exit 0、ok=true**。
 4. **产线检索实测**（verify 内置）：中文 `瑜伽锻炼套装 1 / 便携式陶瓷材质风扇加热器 4 / 冰箱 171 / 咖啡机 108 / 电视 178 / 火星基地 0`；英文 `iPhone 438 / Galaxy 34 / iPhone18 153 / DAHTEC 2800W 2 / Yoga Workout Set 3`。
 5. **产线端到端抽查**：`/` 5 种语言（en/zh/ja/ko/de）页脚 demo 声明 **0 命中**、`.footer-legal` 0、© 行仍在；PDP 同 SPU en/zh 标题分别英文/中文；API `0d93a68d…` en-GB → `title=Vaseline…`、`detail_language=en`、AI 总结英文 681 字符、zh-CN 仍为中文标题/详情（**中文不回归**）。
+6. **部署后收尾（清单子代理发现）**：产线另有 **9 条** `product_search_document.title` 仍是中文（SPU id 57/58/59/63/66/67/68/69/87，en-GB 译文已是英文，只是文档没刷新）→ `var/en_sync_20261205/fix_residual_doc_titles.py` DRY→APPLY 更新 9 条（只改 `title`/`search_text`，保留 `published_at`），写后复核 **`docs_with_cjk_title=0`**；再跑一次 `backfill_search_text.py --apply` 把品牌词补回并 `--verify`（`ok=true`、`docs_empty_search_text=0`、中文检索计数不变）。
+
+### 待拍板：产线推荐返佣存量 2 条旧口径记录（本次未动）
+产线 `referral_commission` 共 3 行，其中 **2 条是旧口径演示数据**（public_id `dedfa834…` / `4a17ee53…`，`period=2026-10`、`state=PENDING_PAY`、`12000 / 1% / $120`，与 dev 已清理的 `seed_merchant_demo` 同值），第 3 条 `d575a40e…`（2026-12，ACCRUING，111,672 / 3% / 3,350.16）是真实累计。
+按新口径（基数=已完成订单 `items_total`、按 settled_at 归月）重算后这 2 条金额为 0 且未发放 → 会被**删除**。脚本 `backend/var/referral_recalc_20261204/recalc.py`（默认 DRY_RUN，`--apply`，`--rollback`）。**删除属业务数据变更，未擅自执行，等用户拍板**；若保留，管理端会出现两条「待发放 $120」但无订单明细。
 
 ### 6. 冒烟（`AGENTS.md` 硬门禁）
 `SMOKE_ADMIN_EMAIL=ops-do@joybuy.local` + `SMOKE_STAFF_EMAIL=123456789@joybuy.com` → **21 passed / 0 failed / 0 skipped（1.1m）**，含 A05 管理端登录、M04 商家深测。**部署完成。**
@@ -45,7 +50,8 @@
 5. **产线 `Merchant.public_id` 与 dev 不同**（各自随机生成）：5 条店名按 public_id 匹配全 miss，改为按「`名称 查看店铺`」后缀精确匹配（全库仅 5 条带后缀，唯一）。
 6. **不要为了同步标题跑 `rebuild_search_document`**：会重置 `published_at`（0el2 踩坑 6）；只 `update(title, search_text)`。
 7. **国内直连 DO raw TCP 会超时/无路由**（本次先 22/443 全 dead，几分钟后自行恢复）；遇 `Connection timed out` 先重试再判断。
-8. **返佣月度定时任务在产线未挂**（待拍板）：`run_order_sweeps` 未被产线 cron/systemd timer 调度（crontab 仅 `apply_growth_slices` 每分钟一条；无 joybuy timer）。返佣 `ACCRUING→PENDING_PAY` 的每月 1 日核算需要部署侧 cron（HANDOFF 0ea 已注明「生产可单独挂 `0 0 1 * *`」），本次**未擅自添加**。
+8. **storefront 构建期间整站资源短时 404 属预期**：`npm run build` 的 `prebuild: nuxt cleanup` 先删 `.output`，旧进程仍在从被删目录提供 SSR；**构建完成后再 `systemctl restart`**，不要在中途重启；长时间/易断线场景用 `setsid nohup npm run build &` + 轮询日志出现 `Build complete` 且 `.output/public` 存在再重启。
+9. **返佣月度定时任务在产线未挂**（待拍板）：`run_order_sweeps` 未被产线 cron/systemd timer 调度（crontab 仅 `apply_growth_slices` 每分钟一条；无 joybuy timer）。返佣 `ACCRUING→PENDING_PAY` 的每月 1 日核算需要部署侧 cron（HANDOFF 0ea 已注明「生产可单独挂 `0 0 1 * *`」），本次**未擅自添加**。
 
 ### 下一步 / 未处理
 - **待用户拍板**：①历史遗留平台下架标记（dev 9 SPU/13 Offer、prod 41 SPU/57 Offer）是否只清「非自营且商家接单中」；②是否给产线挂 `run_order_sweeps`/`run_referral_sweep` cron；③测试数据清理（178 个无订单测试账号 + e2e teardown）；④首页 e2e 截图基线修复与重基线；⑤页脚以外的「演示」字样（`cart.deliveryNotice` 死键、商家端 folio、管理端财务提示）。
