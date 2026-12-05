@@ -37,6 +37,9 @@ export function storefrontUrl() {
     }
     // 产线：merchant.joyfumi.com / m.joyfumi.com 都回 www 商城。
     if (host.endsWith('joyfumi.com')) return 'https://www.joyfumi.com'
+    // dev server 下的其它 host（手机经局域网 IP 访问 vite，如 192.168.1.165:5174）：
+    // 回同 host 的 :3000 商城，不能落到产线 www（2026-12-05：未登录被踢到产线商城）。
+    if (import.meta.env.DEV) return `${location.protocol}//${location.hostname}:3000`
   }
   return 'https://www.joyfumi.com'
 }
