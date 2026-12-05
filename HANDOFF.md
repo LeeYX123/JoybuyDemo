@@ -2,6 +2,130 @@
 
 > 本文档是新会话的第一入口。每次任务结束前必须更新；详细纪律见 `AGENTS.md`。
 
+## 0en. 商家端手机版缺陷批次 29 项（A 组布局/样式/文案 16 + B 组行为 13，2026-12-05，**未提交、未部署**）
+
+### 我们在做什么
+用户手机逐页实测后提了 29 条问题（1 首页 5 + 2 店铺商品 3 + 3 上架中心 4 + 4 订单 4 + 5 平台活动 3 + 6 钱包 3 + 7 消息 2 + 全局 2，其中全局「按钮闪背景」与「切模块不刷新」分别归 A/B）。主代理拆两组并行：**A 组** 改样式与 `merchant-mobile.js` 的纯布局/排序/文案函数 + `locale-en.js` 词条；**B 组** 改 `api.js` / `base-1.js` / `merchant-mobile.js`（模块切换刷新、聊天输入条、订单详情 DOM、弹窗标题）。两组改动都在工作区，**未拆提交**。
+
+**视觉基准换了**：以 `C:\Users\lyx\Downloads\手机端源码_2026-12-04_15-2.html`（单文件 2354 行，前 ~900 行是 CSS，`[data-merchant]` 段从 313 行起、`[data-mobile-web-source]` 段 883-894 行、订单详情 DOM 967-975 行、钱包 DOM 978 行、手机壳调整 1786-1943 行）为准；旧的 `商家端手机版需求/寰球优选-商家端三案预览.html` 作废，不要再对照。
+
+### 必须先知道的事实
+- **`merchant-mobile.css` 在手机壳里是 disabled 的**：`merchant-mobile.js` 开头把 `#folioBaseCss` 置 disabled、启用 `joyplay-mobile.css` + `joyplay-concepts.css`。手机壳实际生效 = `joyplay-mobile.css` → `joyplay-concepts.css`（后加载、同特异性时赢）→ `mobile.html` 内联 → `joybuy-ui.css`。改 `merchant-mobile.css` 不会生效。
+- `html[data-merchant]` 只由 `merchant-mobile.js` 设置，桌面 `index.html` 没有；要「只影响手机文档」的选择器就用它。
+
+### 改动清单（A 组）
+`merchant-web/src/folio/joyplay-concepts.css`
+1. 分页器：删掉「固定一行 + 压到 14px 宽 / 10px 字」的旧覆盖，改为**页码一行均分、上一页/下一页另起一行各占一半**（DOM 不动，`order` + `::after` 占位换行；`:not(.wallet-pagination)` 排除钱包分页）。
+2. 头部品牌：`.shell-brand` 由 `min-width:0; overflow:hidden` 改为 `flex:0 0 auto; overflow:visible`（不裁切，放不下换行）；≤380px 品牌字号 20→18px，让 375 带返回键的页面仍单行。
+3. 经营面板：`.overview-metric` 改 `justify-items:center; text-align:center`（数字居中）；店铺状态值 16px + `white-space:normal`（英文 Accepting orders 在格内换行）。
+4. 商品上架中心 `.product-name`：`-webkit-line-clamp:3`。
+5. 订单详情（按新原型类名写，等 B 组 DOM 命中）：补 `.web-order-summary / .web-order-layout / .web-order-main / .web-order-item / .web-order-amounts` 基础规则 + 手机版式；状态卡右侧金额上下两行、金额 `var(--red)`；`.od-completed` 下隐藏进度区。
+
+`merchant-web/src/folio/joyplay-mobile.css`（文件末尾新增一段）
+6. `html[data-merchant], html[data-merchant] *` 的 `-webkit-tap-highlight-color: transparent`（按压 `:active` 反馈保留）。
+7. `#app .activityart.activityart-photo { width:100%; height:150px }`（活动卡图撑满）。
+8. `.wallet-security > button` 两种状态统一红底白字。
+9. `.wallet-primary-actions.web-mobile-wallet-actions { margin-bottom }`。
+10. `.modal h3 + .tablewrap td`：标签列 `minmax(0,1.2fr)`、值列 `minmax(0,1fr)`、`align-items:baseline`（返佣规则左右同一行）。
+
+`merchant-web/src/folio/merchant-mobile.js`（4 处，均用 Edit 精确替换）
+11. `modules` 里 `[8,'平台活动']` → `'平台活动中心'`。
+12. `homePage()` 末尾：`.lower-grid`（订单品类占比）移到 `.twocharts` 之后。
+13. `improveWallet()` 开头：sharedWeb 钱包版式（`.web-wallet-stats`）下，把标题行 `.table-actions` 的两个按钮挪进 `.card.wallet-primary-actions.web-mobile-wallet-actions`、插在四个指标卡之后，文案改「充值 / 提现」（与同函数旧版式一致）。
+14. `app` 上加 click 委托：点 `.pagination button` 后 `scrollTo(0,0)`。
+
+`merchant-web/src/folio/locale-en.js`
+15. `平台活动中心: 'Campaigns'` → `'Platform Campaign Center'`（**改的是已有词条的值**，不是新增；首页入口、页面 h1、面包屑共用）。
+
+未改：`merchant-mobile.css`、`mobile.html`（内联里 `.modal .actions` 的吸底规则本来就有且生效，改前实测 `position:sticky`、贴在弹窗底部）。
+
+### 改动清单（B 组）
+`merchant-web/src/folio/base-1.js`（+16）
+1. **触摸跳过无痕输入的只读拦截**：与购物端 `storefront/plugins/no-autofill.client.js` 同一判定（`pointerdown` 记 `pointerType` + `touchstart` 兜底 + `maxTouchPoints`/`(pointer:coarse)` 粗判），触摸/触控笔不置 `readOnly`；桌面鼠标的瞬时只读拦截保留。
+
+`merchant-web/src/folio/api.js`（+98/-6）
+2. **切模块刷新店铺状态**：新增 `refreshMerchantState()`（`/merchant/profile`，无权限回退 `/merchant/overview`）、`merchantStateAge()`、`merchantStateSignature()`；`refreshRouteData` 外层与模块数据**并行**重拉状态，签名变化才补 `render()`（避免冲掉输入焦点）；看板 route 0 走原路径不重复请求。
+3. **提现的封店判定用新状态**：`withdrawModal` 改 `async`，手里的状态超过 15s 未刷新就先 `await refreshMerchantState()` 再判，解封后能正常弹申请框（失败仍按旧状态提示，不循环重试）。
+4. **头像弹窗误触发保存**：`action()` 生成的【上传头像】【恢复默认】没有 `type`，在 `#shopProfileForm` 内默认 submit → `saveShopProfile()`；改成 `<button type="button">`。
+5. **规格过多时【关闭】被滑走**：手机壳 `.tablewrap` 是 `overflow:visible`，规格表却写死 `max-height:46vh` → 内容溢出滚动区、`.actions` 被推出视口（实测 `top=-3125px`）；新增 `specTableLimitStyle()`，手机壳不写限高、桌面仍 46vh。
+6. **商品详情弹窗标题**：两处（店铺商品 / 上架中心）`modal()` 前后 `try/finally` 置 `__JOYBUY_MODAL_NO_ICON__`，标题固定「商品详情」，去掉左侧色调图标（原 info 图标被看成感叹号）与标题里的商品名。
+7. **图片移除按钮**：`chatDraftHtml` 的移除按钮行内钉死 `min-width/min-height:20px`（原被 `.chat-composer button{min-width:64px}` 撑到 64×44，占缩略图过半）。
+
+`merchant-web/src/folio/merchant-mobile.js`（另 +96/-8，与 A 组同文件、不同函数）
+8. **搜索框聚焦高亮对齐**：`input` 自身 `outline:none`，焦点在整条 `.catalogue-controls` 上画 `box-shadow`（原来 `:focus-visible` 画在裸 input 上，左侧内边距导致偏右）。
+9. **订单详情（真实数据走 `.web-order-*`）**：新增 `improveWebOrderDetail`，把 `.web-order-progress` 包成 `details.concept-order-progress`（`tracking` / `track-item.done|now` / `track-dot`，折叠态显示当前节点、展开看全部）并插到 summary 之前；状态右侧金额 `display:block; margin-top:5px; color:var(--red)` 上下两行；已完成订单不加进度区。
+10. **聊天输入条**：【发送图片】→【添加图片】并移到输入框左侧，composer 加 `.chat-composer-with-image`，`#chatAttachment` 跨整行。
+
+`merchant-web/src/folio/locale-en.js`（另加）
+11. `添加图片: 'Add image'`、`待发送图片: 'Image to send'`、`请输入消息内容或添加图片: …` 等词条。
+
+### 验证（按验证纪律只做针对性验证；未跑全量、未跑 e2e、未部署）
+- 工具：`C:\Users\lyx\AppData\Local\Temp\jbmA\shots.mjs`（Playwright，chromium + `devices['iPhone 13']`，host `127.0.0.1`，每档宽 375/390/430 × 中/英各跑一遍）。改前/改后截图在 `var/merchant_mobile_batch_20261205/a/{before,after}_*.png`；逐项的盒模型/计算样式写在同目录临时区 `jbmA\run_*.log`。
+- vitest：`node node_modules/vitest/vitest.mjs run --config merchant-web/vitest.config.js` → **13/13 通过**（address-display 5 + datetime-format 8）。
+- eslint：`merchant-mobile.js` 0 问题；`locale-en.js` 报 4 条 `no-irregular-whitespace`（1527-1530 行），**HEAD 版本同样 4 条**（1525-1528 行，只是行号被我加的 2 行注释顶下去），非本次引入。CSS 未 lint（按任务书）。
+- **B 组**：手机 390 上 8 项断言 PASS（键盘只读/焦点/输入、头像弹窗 0 toast 0 写请求、34 规格弹窗滚到底 `.actions` 在视口内、两处详情标题、订单进度节点、聊天按钮 x=29 < 输入框、移除按钮 20×20）；桌面 1440 八模块冒烟 0 error、0 写请求、鼠标点击仍触发只读拦截；vitest 13/13；eslint 新增 0。
+- **主代理独立复核**（不使用子代理脚本，`var/merchant_mobile_batch_20261205/main/`）：
+  - 店铺商品搜索 tap → `readOnly=false`、焦点在、输入「测试」成功；订单搜索、提现弹窗输入同样通过（输入 100）。
+  - 商品详情（店铺商品 + 上架中心）：`<h2>商品详情</h2>`、`h2` 内无 `svg`、`.actions` `position:sticky`；弹窗滚到底后 `.actions.bottom=648 ≤ 视口 664`。
+  - 上架中心商品名：`-webkit-line-clamp:3`、`overflow:hidden`、高 61px（3×20.3）；分页 `flex-direction:column`、宽 358、`scrollWidth=390` 无横向溢出。
+  - 钱包：`.web-wallet-stats` 在前、`.wallet-security` 在其前、「充值 提现」按钮组在其后；切页请求含 `/merchant/wallet*` 与状态重拉链路。
+  - 首页：`scrollWidth=390`、品牌不裁切、入口文案「平台活动中心」、`webkitTapHighlightColor=rgba(0,0,0,0)`。
+  - 聊天：`.chat-composer-with-image` 生效，【添加图片】x=29、【发送】x=297（按钮在输入框左侧）。
+  - 订单详情：该店铺唯一订单是 **COMPLETED**，按设计隐藏进度区（`hasProgress=false` 属预期）；金额 `rgb(195,19,36)` + `display:block`。**未完成订单的进度置顶只有 B 组内存态验证，未用真实数据验证**。
+  - console error 全程 0。
+- 结果矩阵见本节末「逐项结果」。
+
+### 踩坑（勿再踩）
+1. **只登录买家进不了商家端**：`/merchant/session` 只认 STAFF cookie，登录后必须在购物端点【切换商家端】（`.account-nav__apply`）换商家会话，再开 `/mobile.html`。
+2. **同账号在别处登录会踢会话**（与 host 无关）：截图脚本每页开跑前查 `location.port==='5174' && dataset.merchant`，掉了就重登。
+3. **语言**：购物端 handoff 会带 `?lang=` 并写 `joybuy-locale` cookie，且 cookie 优先于 localStorage；要测中文就给 `127.0.0.1` 预置 `joybuy-locale=zh-CN`，否则「中文轮」其实是英文界面。
+4. **不要等 `networkidle`**：手机壳有轮询 + WebSocket，永远不 idle；只用目标选择器判就绪。
+5. B 组保存文件会触发 Vite 整页刷新，脚本要按页容错 + 重载重试一次。
+6. `chiq@joybuy.test` 店铺当前**订单列表为空**（「共 0 条记录」），要截订单详情只能走深链 `/orders/<id>`（boot.js `routeFromPath` → route 4）。
+7. 该店铺钱包密码是「未设置」态：【修改钱包密码】（已设置态）的红色无法实测（禁止在页面做写操作），只有 CSS 覆盖。
+
+### 仍待办 / 需要主代理或用户拍板
+- **已联调完成**：订单详情 3 条（进度区在上、金额两行红色、底部金额区）A 组 CSS 与 B 组 DOM 已对齐，实测 `.actions`/金额/进度类名均命中。
+- 分页器「页码一行 + 上一页/下一页一行」是对原型（居中、自然宽度、可换行）的再设计，原因是 9 个按钮在 321–376px 里放不下一行；用户若要别的排法需再调。
+- 钱包两个按钮文案由「联系客服充值 / 申请提现」改成「充值 / 提现」；`平台活动中心` 的英文由 Campaigns 改成 Platform Campaign Center——两处都是文案变更，用户不接受可一行改回。
+- 「店铺商品」页（route 1）的商品名**已按主代理裁决加 3 行省略**（与上架中心一致）。
+- `修改钱包密码`（已设置态）的红色只有 CSS 覆盖，**未实测**（该店铺为「未设置」态且禁止写操作）。
+- **未完成订单的进度置顶**：dev 该店铺无未完成订单，只有 B 组内存态验证；需要一条真实未完成订单才能端到端证明。
+- B 组上报的 NEEDS-A（可选优化）：`.chat-composer-with-image` 三条规则目前是行内 style，建议落 CSS；`[data-concept] .chat-composer button{min-width:64px;min-height:44px}` 建议收窄到 `> button`。
+
+### 逐项结果（29 条）
+| # | 问题 | 状态 | 归属 |
+| --- | --- | --- | --- |
+| 1 | 英文【接单中】溢出盖住今日订单 | DONE（375/390/430 中英，格内换行） | A |
+| 2 | 顶部【Joybuy商家端】「端」被裁一半 | DONE（不裁切；≤380 字号 20→18） | A |
+| 3 | 今日订单/曝光/关注数字未居中 | DONE（居中偏差 0） | A |
+| 4 | 【订单品类占比】应在最底 | DONE（移到最后） | A |
+| 5 | 上架中心商品名过长 | DONE（3 行省略，61px≈3×20.3） | A |
+| 6 | 分页按钮挤中间把页面挤变形 | DONE（页码一行均分 + 上下页一行；无横向溢出） | A |
+| 7 | 翻页后应回顶部 | DONE（scrollY 1246→0） | A |
+| 8 | 订单进度应在状态上方且样式不同 | DONE（DOM+CSS 已对齐；无未完成订单，仅内存态验证） | A+B |
+| 9 | 状态右侧金额应上下排且红色 | DONE（block + rgb(195,19,36)） | A+B |
+| 10 | 底部【订单金额】样式不对 | DONE（dl/dt/dd + .net 上边框加粗 + 红色） | A |
+| 11 | 平台活动名称应为【平台活动中心】 | DONE（入口/h1/面包屑；英文 Platform Campaign Center） | A |
+| 12 | 活动图片只占左侧，应撑满 | DONE（width:100%、高 150） | A |
+| 13 | 返佣规则左右金额未水平对齐 | DONE（同基线） | A |
+| 14 | 钱包顶部应是钱包密码 + 按钮红色 | DONE（密码卡在顶；CSS 红底白字） | A |
+| 15 | 充值/提现应在两个收益指标下方 | DONE（移到指标卡下） | A |
+| 16 | 按钮点击闪背景色 | DONE（tap-highlight → transparent，:active 保留） | A |
+| 17 | 切模块不刷新数据/状态（解封后仍提示封店） | DONE（并行重拉状态 + 提现前 15s 判定；拦截 mock 验证） | B |
+| 18 | 上传头像未选图就提示「店铺资料已更新」 | DONE（按钮 type=button；0 toast 0 写请求） | B |
+| 19 | 店铺商品输入框不弹键盘 + 左边框不对齐 | DONE（触摸跳过只读；整条搜索框高亮） | B |
+| 20 | 规格过多时详情【关闭】被滑走 | DONE（手机壳不限高；滚到底 .actions 在视口内） | B |
+| 21 | 详情标题左侧感叹号 + 右侧商品名多余 | DONE（两处标题纯「商品详情」） | B |
+| 22 | 订单管理输入框不弹键盘 | DONE | B |
+| 23 | 商品名称过长应 3 行省略（店铺商品页） | DONE（与上架中心同规则） | A |
+| 24 | 提现输入框不弹键盘 | DONE | B |
+| 25 | 【发送图片】→【添加图片】且移到左侧 | DONE（x=29 < 输入框） | B |
+| 26 | 上传图片的【X】占图片三分之二 | DONE（20×20，约 7%） | B |
+| 27 | 聊天输入区图片预览跨整行（原型） | DONE（`.chat-composer-with-image`） | B |
+| 28 | 桌面回归 | DONE（1440 八模块 0 error、0 写请求、鼠标只读拦截仍在） | A+B |
+| 29 | console / 网络 | DONE（console error 0、无 4xx/5xx 新增） | 主代理 |
+
 ## 0em. 手机经局域网 IP 访问商家端手机版两处修复 + 购物端手机登录键盘修复（2026-12-05，✅ 已提交 `d30eda4` / `a94f8e7`，**未部署**）
 
 ### 我们在做什么
