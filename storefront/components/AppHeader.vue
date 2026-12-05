@@ -1270,9 +1270,17 @@ const brandLogoUrl = '/images/logo.png'
 
   .categories-button__label,
   .top-strip__notice,
-  .top-strip__spacer,
-  .account-nav__apply {
+  .top-strip__spacer {
     display: none;
+  }
+
+  /* 2026-12-05（用户选 A）：窄屏不再隐藏右上角店铺入口。【切换商家端】是进商家端的
+   * 唯一入口，隐藏后手机（局域网 IP 下看到桌面布局）完全进不去；头像下拉按需求 12.2
+   * 仍不放店铺入口。窄屏只收紧高度/内边距/字号，文案与行为不变。 */
+  .account-nav__apply {
+    height: 40px;
+    padding: 0 10px;
+    font-size: 13px;
   }
 }
 
