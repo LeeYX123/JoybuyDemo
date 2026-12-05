@@ -32,7 +32,30 @@ function isMaskableField(node) {
   return skip.includes(type) ? null : node
 }
 
+// 触摸输入不走只读拦截（2026-12-05）：iOS Safari / 部分安卓浏览器对 readOnly
+// 输入框不唤起键盘——focusin 瞬间被置为只读，焦点事件过去后再恢复也弹不出键盘，
+// 表现为"手机上点登录框无法输入"。自动填充面板是桌面鼠标场景的问题，
+// 触摸设备本来就不弹，跳过不影响无痕效果。用 pointerdown 的 pointerType 判定，
+// 没有 Pointer Event 的老内核退化为 touchstart 标记。
+let lastPointerType = ''
+
+function markPointerType(event) {
+  lastPointerType = String((event && event.pointerType) || '').toLowerCase()
+}
+
+function isTouchInput() {
+  if (lastPointerType === 'touch' || lastPointerType === 'pen') return true
+  if (lastPointerType === 'mouse') return false
+  // 未收到 pointer 事件：按是否支持触摸粗判（手机/平板一律视为触摸）。
+  try {
+    return navigator.maxTouchPoints > 0 && window.matchMedia('(pointer: coarse)').matches
+  } catch {
+    return false
+  }
+}
+
 function shieldAutofill(event) {
+  if (isTouchInput()) return
   const el = isMaskableField(event.target)
   if (!el || el.disabled || el.readOnly || el.value) return
   if (el.dataset.autofillShield === '1') return
@@ -92,6 +115,10 @@ function assignFieldNames(root = document) {
 }
 
 export default defineNuxtPlugin(() => {
+  // 先于 mousedown / focusin 记录输入方式（pointerdown 在两者之前触发）。
+  document.addEventListener('pointerdown', markPointerType, true)
+  // 无 Pointer Event 的内核用 touchstart 兜底标记为触摸。
+  document.addEventListener('touchstart', () => { lastPointerType = 'touch' }, true)
   document.addEventListener('mousedown', shieldAutofill, true)
   document.addEventListener('focusin', shieldAutofill, true)
 
