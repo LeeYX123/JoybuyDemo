@@ -25,10 +25,20 @@
 4. 商家端手机壳没有底部 tab（`merchant-mobile.css:54` 隐藏 `.mobile-nav`），导航靠头部与首页「业务模块」磁贴——属既定设计。
 5. **商家端只有「手机版 → 桌面」与（现恢复的）「桌面 → 手机版」换文档协议，没有独立手机域名**；`m.merchant.joyfumi.com` 无 DNS、无 nginx 块。用户问「手机版域名」时的正确答复：同一域名 `merchant.joyfumi.com`，按视口宽度自动换文档。
 6. 验证脚本坑：登录表单要等 Nuxt 水合完成再填（dev 下过早填表不会发登录 POST）；Playwright 自带 `devices['iPhone 13']` 即有触摸与 coarse pointer，**Chromium 模拟就能复现 readOnly 拦截**，无需真机。
+7. **购物端「手机版」按域名判定而非屏幕宽度**（ADR 0001）：只在 `m.` host 渲染移动布局，桌面 host + 宽度 ≤768 才跳 `m.` host；**IP 字面量没有 `m.` 形态**（`useMobileView.js::mobileCounterpartHost` 对 IPv4 返回 null，自动切换为空操作），所以手机经局域网 IP 开 `192.168.1.165:3000` 永远是桌面布局且无法手动切换。这是 dev LAN 的已知限制，产线 `m.joyfumi.com` 不受影响。已向用户提出「IP host 按视口宽度 + UA 渲染移动布局」的方案，**用户选择先只补按钮，方案未做**。
+
+### 追加：窄屏显示右上角【切换商家端 / 申请店铺】（2026-12-05，✅ 已提交 `9e91a8f`，**未部署**）
+用户：「先把购物端手机版的【切换商家端】按钮给我加上吧。当前在手机上，这个按钮看不到。」
+- **根因**：`AppHeader.vue` 的 `@media (max-width: 48rem)` 把 `.account-nav__apply` 与分类文字、通知条一起 `display: none`（当初照真站窄屏做）。但需求 12.2 之后这个按钮是进商家端的**唯一入口**（头像下拉按 12.2 不放入口），窄屏等于两头落空——手机经 LAN IP 看到桌面布局时完全进不去商家端（子代理验证 T3 时只能对隐藏按钮做 DOM click 绕过）。
+- **方案取舍（用户拍板 A）**：主代理最初做成「右上角 + 头像下拉各一个入口」，导致 `AppHeader.test.js` 4 条失败，其中一条正是「需求 12.2：把商家入口从头像下拉删掉」。向用户说明冲突后，用户选 **A = 只放开右上角按钮，下拉不动**（已回滚下拉那行，最终 diff 只有 CSS）。
+- **改动**：仅 `storefront/components/AppHeader.vue` 窄屏媒体查询——把 `.account-nav__apply` 移出 `display:none` 列表，改为 `height:40px; padding:0 10px; font-size:13px`。文案、行为、7 语言词条全部不变（未新增 locale key）。
+- **验证（按验证纪律仅做针对性验证）**：eslint 0；`components/AppHeader.test.js` + `tests/iteration07-merchant-c13-c16.test.js` **38/38**。390×844 iPhone 13 模拟、host `192.168.1.165`、登录 `chiq@joybuy.test` 后：按钮 `display:flex`、`157×40`、完全在视口内，与购物车（181–233）/头像（241–293）同行不重叠，`scrollWidth=390` 无横向溢出；点击 → `POST merchant-console-session` → 落 `:5174/?lang=en-GB` → 自动换文档进手机版商家端（`__JOYPLAY_MOBILE__===true`）；console 0 错误。截图 `var/merchant_mobile_lan_20261205/header_switch_btn_390.png`、`header_switch_result_390.png`。
+- **既有失败（非本次引入，未修）**：`tests/iteration07-c15-followed-merchants.test.js` 的「全部取关后显示空态与【去逛商家】入口」在改动前（stash 后重跑）同样失败，与头部无关。
 
 ### 下一步
-- 待用户决定是否部署（`d30eda4` + `a94f8e7` + 此前 `23bb1ee` 已在线上）：购物端键盘修复对产线手机用户有实际影响，建议尽快。
+- 待用户决定是否部署（`d30eda4` + `a94f8e7` + `9e91a8f`；此前 `23bb1ee` 已在线上）：购物端键盘修复 + 窄屏入口对产线手机用户有实际影响，建议尽快。
 - 待修（小）：第 2 条 `lang` 在换文档路径丢失。
+- 待用户拍板：是否做「IP host 按视口宽度渲染购物端手机布局」（第 7 条），做完手机经 LAN IP 才能看到真正的购物端手机版。
 
 ## 0el7. 关闭 zh / ko 全量 verify FAIL + 韩语失败术语归零（2026-12-05，✅ 两语言 11/11 PASS）
 
